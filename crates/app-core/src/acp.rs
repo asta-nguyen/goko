@@ -101,14 +101,28 @@ impl Connection {
     /// Spawn the agent with a dedicated empty temp dir as its cwd and complete
     /// `initialize` within [`INIT_TIMEOUT`]. Any failure kills the child.
     pub async fn connect(spec: &AcpSpec) -> Result<Connection, AcpError> {
-        Self::connect_with_timeout(spec, INIT_TIMEOUT).await
+        let dir = fresh_dir()?;
+        match Self::spawn(spec, &dir, Some(dir.clone()), INIT_TIMEOUT).await {
+            Ok(connection) => Ok(connection),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(error)
+            }
+        }
     }
 
-    async fn connect_with_timeout(
+    /// Spawn the agent in a caller-provided working directory. That directory
+    /// is never removed by the connection.
+    pub async fn connect_in(spec: &AcpSpec, cwd: &Path) -> Result<Connection, AcpError> {
+        Self::spawn(spec, cwd, None, INIT_TIMEOUT).await
+    }
+
+    async fn spawn(
         spec: &AcpSpec,
+        cwd: &Path,
+        temp_dir: Option<PathBuf>,
         init_timeout: Duration,
     ) -> Result<Connection, AcpError> {
-        let dir = fresh_dir()?;
         let mut command = tokio::process::Command::new(&spec.program);
         command
             .args(&spec.args)
@@ -117,19 +131,17 @@ impl Connection {
                     .iter()
                     .map(|(key, value)| (key.as_str(), value.as_str())),
             )
-            .current_dir(&dir)
+            .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
         crate::platform::configure_child(&mut command);
-        let mut child = command.spawn().map_err(|error| {
-            let _ = std::fs::remove_dir_all(&dir);
-            spawn_error(&spec.program, error)
-        })?;
+        let mut child = command
+            .spawn()
+            .map_err(|error| spawn_error(&spec.program, error))?;
         let job = crate::platform::ChildJob::assign(child.id().unwrap_or(0)).map_err(|error| {
             let _ = child.start_kill();
-            let _ = std::fs::remove_dir_all(&dir);
             spawn_error(&spec.program, error)
         })?;
         let stdin = child.stdin.take().expect("piped agent stdin");
@@ -148,7 +160,7 @@ impl Connection {
             }
         });
 
-        let inner = Arc::new(Inner::new(dir.clone(), writes, child, job));
+        let inner = Arc::new(Inner::new(temp_dir, writes, child, job));
         tokio::spawn(read_loop(Arc::downgrade(&inner), stdout));
         let connection = Connection { inner };
 
@@ -183,8 +195,8 @@ impl Connection {
     /// `timeout` bounds the whole exchange; on expiry `session/cancel` is sent
     /// for that session only and the connection stays alive.
     pub async fn run_session(&self, prompt: &str, timeout: Duration) -> Result<String, AcpError> {
-        let cwd = fresh_dir()?;
-        tokio::time::timeout(timeout, self.session_turn(prompt, cwd))
+        let cwd = TempCwd(fresh_dir()?);
+        tokio::time::timeout(timeout, self.session_turn(prompt, &cwd.0))
             .await
             .map_err(|_| {
                 AcpError::new(
@@ -194,7 +206,48 @@ impl Connection {
             })?
     }
 
-    async fn session_turn(&self, prompt: &str, cwd: PathBuf) -> Result<String, AcpError> {
+    async fn session_turn(&self, prompt: &str, cwd: &Path) -> Result<String, AcpError> {
+        let mut session = self.open_session(cwd).await?;
+        let mut answer = session.start_prompt(prompt)?;
+        let mut reply = String::new();
+        let outcome = loop {
+            tokio::select! {
+                message = &mut answer => {
+                    // The turn is over however the response reads. The reader
+                    // routes lines in order, so every chunk sent before the
+                    // response is already buffered here: drain it.
+                    session.prompt_ended();
+                    while let Ok(update) = session.updates.try_recv() {
+                        append_chunk(&mut reply, &update);
+                    }
+                    break message
+                        .map_err(|_| self.inner.exited())
+                        .and_then(|value| prompt_result(&value));
+                }
+                event = session.next_event() => match event {
+                    Some(SessionEvent::Update(update)) => append_chunk(&mut reply, &update),
+                    Some(SessionEvent::Permission(request)) => {
+                        session.respond_permission(&request, None)?;
+                    }
+                    None => {
+                        session.prompt_ended();
+                        break Err(self.inner.exited());
+                    }
+                },
+            }
+        };
+
+        // An answered prompt — end_turn, a refusal, or the agent's own error —
+        // still gets session/close when advertised. A dead process or a
+        // dropped future skips it: nothing is left to answer, and the handle
+        // already cancelled the turn.
+        session.close().await;
+        outcome?;
+        clean_reply(&reply)
+    }
+
+    /// Open a session in `cwd`; it stays open across prompts.
+    pub async fn open_session(&self, cwd: &Path) -> Result<SessionHandle, AcpError> {
         let cwd_text = cwd
             .to_str()
             .ok_or_else(|| {
@@ -204,8 +257,6 @@ impl Connection {
                 )
             })?
             .to_owned();
-        let mut guard = SessionGuard::new(Arc::clone(&self.inner), cwd);
-
         let result = match self
             .call("session/new", json!({ "cwd": cwd_text, "mcpServers": [] }))
             .await
@@ -223,60 +274,53 @@ impl Connection {
                     "the agent did not return a session id",
                 )
             })?;
+        self.register_session(&session_id)
+    }
 
-        let (updates_tx, mut updates) = mpsc::unbounded_channel::<Value>();
-        self.inner.register_session(&session_id, updates_tx)?;
-        guard.set_session(session_id.clone());
-
-        let mut answer = self.inner.request(
-            "session/prompt",
+    /// Resume a stored session when the agent advertised `loadSession`.
+    pub async fn load_session(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+    ) -> Result<SessionHandle, AcpError> {
+        let cwd_text = cwd
+            .to_str()
+            .ok_or_else(|| {
+                AcpError::new(
+                    Code::Daemon(ErrorCode::Internal),
+                    "the session directory path is not valid UTF-8",
+                )
+            })?
+            .to_owned();
+        self.call(
+            "session/load",
             json!({
-                "sessionId": session_id.as_str(),
-                "prompt": [{ "type": "text", "text": prompt }],
+                "sessionId": session_id,
+                "cwd": cwd_text,
+                "mcpServers": [],
             }),
-        )?;
-        guard.arm();
+        )
+        .await?;
+        self.register_session(session_id)
+    }
 
-        let mut reply = String::new();
-        let mut answered = false;
-        let outcome = loop {
-            tokio::select! {
-                message = &mut answer => {
-                    // The turn is over however the response reads. The reader
-                    // routes lines in order, so every chunk sent before the
-                    // response is already buffered here: drain it.
-                    guard.disarm();
-                    while let Ok(update) = updates.try_recv() {
-                        append_chunk(&mut reply, &update);
-                    }
-                    answered = message.is_ok();
-                    break message
-                        .map_err(|_| self.inner.exited())
-                        .and_then(|value| prompt_result(&value));
-                }
-                update = updates.recv() => match update {
-                    Some(update) => append_chunk(&mut reply, &update),
-                    None => {
-                        guard.disarm();
-                        break Err(self.inner.exited());
-                    }
-                },
-            }
-        };
+    fn register_session(&self, session_id: &str) -> Result<SessionHandle, AcpError> {
+        let (updates_tx, updates) = mpsc::unbounded_channel::<Value>();
+        let (permissions_tx, permissions) = mpsc::unbounded_channel::<PermissionRequest>();
+        self.inner
+            .register_session(session_id, updates_tx, permissions_tx)?;
+        Ok(SessionHandle {
+            inner: Arc::clone(&self.inner),
+            session_id: session_id.to_owned(),
+            updates,
+            permissions,
+            armed: false,
+        })
+    }
 
-        // An answered prompt — end_turn, a refusal, or the agent's own error —
-        // still gets session/close when advertised. A dead process or a
-        // dropped future skips it: nothing is left to answer, and the guard
-        // already cancelled the turn.
-        if answered && self.inner.session_close() {
-            let _ = tokio::time::timeout(
-                SESSION_CLOSE_TIMEOUT,
-                self.call("session/close", json!({ "sessionId": session_id.as_str() })),
-            )
-            .await;
-        }
-        outcome?;
-        clean_reply(&reply)
+    /// True when the agent advertised `session/load`.
+    pub fn supports_load_session(&self) -> bool {
+        self.inner.capabilities.lock().unwrap().load_session
     }
 
     /// Send one request and return its `result`, or the agent's error.
@@ -328,7 +372,135 @@ impl Connection {
             self.inner.record_exit(status);
         }
         drop(child);
-        let _ = std::fs::remove_dir_all(&self.inner.dir);
+        if let Some(dir) = &self.inner.temp_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PermissionRequest {
+    pub id: Value,
+    pub params: Value,
+}
+
+#[derive(Debug)]
+pub enum SessionEvent {
+    Update(Value),
+    Permission(PermissionRequest),
+}
+
+/// One open ACP session. Dropping it cancels an in-flight prompt and
+/// unregisters the session; it never removes the caller's working directory.
+pub struct SessionHandle {
+    inner: Arc<Inner>,
+    session_id: String,
+    updates: mpsc::UnboundedReceiver<Value>,
+    permissions: mpsc::UnboundedReceiver<PermissionRequest>,
+    armed: bool,
+}
+
+impl SessionHandle {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Start a turn. The returned receiver resolves with the `session/prompt`
+    /// response; the caller selects it against [`Self::next_event`].
+    pub fn start_prompt(&mut self, text: &str) -> Result<oneshot::Receiver<Value>, AcpError> {
+        let answer = self.inner.request(
+            "session/prompt",
+            json!({
+                "sessionId": self.session_id.as_str(),
+                "prompt": [{ "type": "text", "text": text }],
+            }),
+        )?;
+        self.armed = true;
+        Ok(answer)
+    }
+
+    pub async fn next_event(&mut self) -> Option<SessionEvent> {
+        tokio::select! {
+            update = self.updates.recv() => update.map(SessionEvent::Update),
+            permission = self.permissions.recv() => permission.map(SessionEvent::Permission),
+        }
+    }
+
+    /// A buffered update or permission request, if one is ready.
+    pub fn try_next_event(&mut self) -> Option<SessionEvent> {
+        if let Ok(update) = self.updates.try_recv() {
+            return Some(SessionEvent::Update(update));
+        }
+        if let Ok(permission) = self.permissions.try_recv() {
+            return Some(SessionEvent::Permission(permission));
+        }
+        None
+    }
+
+    /// Answer an agent permission request. `None` cancels it.
+    pub fn respond_permission(
+        &self,
+        request: &PermissionRequest,
+        option_id: Option<&str>,
+    ) -> Result<(), AcpError> {
+        let outcome = match option_id {
+            Some(option_id) => json!({
+                "outcome": { "outcome": "selected", "optionId": option_id },
+            }),
+            None => json!({ "outcome": { "outcome": "cancelled" } }),
+        };
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": request.id,
+            "result": outcome,
+        });
+        self.inner
+            .writes
+            .send(reply.to_string())
+            .map_err(|_| self.inner.exited())
+    }
+
+    pub fn cancel(&self) {
+        self.inner.notify(
+            "session/cancel",
+            json!({ "sessionId": self.session_id.as_str() }),
+        );
+    }
+
+    /// The prompt response arrived: the turn is over, no cancel needed.
+    pub fn prompt_ended(&mut self) {
+        self.armed = false;
+    }
+
+    /// Close the session when the agent supports it, then unregister it.
+    pub async fn close(&mut self) {
+        if self.inner.session_close() {
+            if let Ok(answer) = self.inner.request(
+                "session/close",
+                json!({ "sessionId": self.session_id.as_str() }),
+            ) {
+                let _ = tokio::time::timeout(SESSION_CLOSE_TIMEOUT, answer).await;
+            }
+        }
+        self.inner.unregister_session(&self.session_id);
+        self.armed = false;
+    }
+}
+
+impl Drop for SessionHandle {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel();
+        }
+        self.inner.unregister_session(&self.session_id);
+    }
+}
+
+struct TempCwd(PathBuf);
+
+impl Drop for TempCwd {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -340,8 +512,8 @@ struct Inner {
     child: tokio::sync::Mutex<Child>,
     /// The child's process tree (a Job Object on Windows).
     job: crate::platform::ChildJob,
-    /// The connection's dedicated empty working directory.
-    dir: PathBuf,
+    /// A directory this connection created and owns, removed on shutdown.
+    temp_dir: Option<PathBuf>,
     capabilities: Mutex<Capabilities>,
     /// The child's exit status once it has been reaped.
     exit: Mutex<Option<ExitStatus>>,
@@ -352,12 +524,15 @@ struct Inner {
 struct Routes {
     pending: HashMap<u64, oneshot::Sender<Value>>,
     sessions: HashMap<String, mpsc::UnboundedSender<Value>>,
+    permissions: HashMap<String, mpsc::UnboundedSender<PermissionRequest>>,
 }
 
 #[derive(Default)]
 struct Capabilities {
     /// The agent advertised `sessionCapabilities.close`.
     session_close: bool,
+    /// The agent advertised `loadSession`.
+    load_session: bool,
     /// The first advertised auth method, kept for the sign-in hint.
     auth: Option<AuthMethod>,
 }
@@ -369,7 +544,7 @@ struct AuthMethod {
 
 impl Inner {
     fn new(
-        dir: PathBuf,
+        temp_dir: Option<PathBuf>,
         writes: mpsc::UnboundedSender<String>,
         child: Child,
         job: crate::platform::ChildJob,
@@ -379,7 +554,7 @@ impl Inner {
             writes,
             child: tokio::sync::Mutex::new(child),
             job,
-            dir,
+            temp_dir,
             capabilities: Mutex::new(Capabilities::default()),
             exit: Mutex::new(None),
             next_id: AtomicU64::new(1),
@@ -425,11 +600,15 @@ impl Inner {
         &self,
         session_id: &str,
         updates: mpsc::UnboundedSender<Value>,
+        permissions: mpsc::UnboundedSender<PermissionRequest>,
     ) -> Result<(), AcpError> {
         let mut shared = self.routes.lock().unwrap();
         match shared.as_mut() {
             Some(routes) => {
                 routes.sessions.insert(session_id.to_owned(), updates);
+                routes
+                    .permissions
+                    .insert(session_id.to_owned(), permissions);
                 Ok(())
             }
             None => Err(self.exited()),
@@ -439,6 +618,7 @@ impl Inner {
     fn unregister_session(&self, session_id: &str) {
         if let Some(routes) = self.routes.lock().unwrap().as_mut() {
             routes.sessions.remove(session_id);
+            routes.permissions.remove(session_id);
         }
     }
 
@@ -477,60 +657,9 @@ impl Drop for Inner {
         // `&mut self` rules out a held child guard; `kill_on_drop` still
         // covers the child itself as the field drops.
         kill_tree(self.child.get_mut(), &self.job);
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// Cleans up one `run_session` however its future ends: `session/cancel`
-/// while a prompt is still in flight, session unregistration, and removal of
-/// the session's temp directory. `Drop` is synchronous, so the cancel goes
-/// through the writer queue.
-struct SessionGuard {
-    inner: Arc<Inner>,
-    cwd: PathBuf,
-    session_id: Option<String>,
-    armed: bool,
-}
-
-impl SessionGuard {
-    fn new(inner: Arc<Inner>, cwd: PathBuf) -> Self {
-        Self {
-            inner,
-            cwd,
-            session_id: None,
-            armed: false,
+        if let Some(dir) = &self.temp_dir {
+            let _ = std::fs::remove_dir_all(dir);
         }
-    }
-
-    fn set_session(&mut self, session_id: String) {
-        self.session_id = Some(session_id);
-    }
-
-    /// A prompt is in flight: a dropped future must cancel the turn.
-    fn arm(&mut self) {
-        self.armed = true;
-    }
-
-    /// The prompt response arrived: the turn is over, no cancel needed.
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for SessionGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            if let Some(session_id) = &self.session_id {
-                self.inner.notify(
-                    "session/cancel",
-                    json!({ "sessionId": session_id.as_str() }),
-                );
-            }
-        }
-        if let Some(session_id) = self.session_id.take() {
-            self.inner.unregister_session(&session_id);
-        }
-        let _ = std::fs::remove_dir_all(&self.cwd);
     }
 }
 
@@ -606,7 +735,7 @@ fn route(inner: &Inner, line: &str) {
     let id = message.get("id").filter(|id| !id.is_null());
     match (id, method) {
         // An agent-to-client request carries both `id` and `method`.
-        (Some(id), Some(method)) => answer_request(inner, id, method),
+        (Some(id), Some(method)) => answer_request(inner, id, method, &message),
         (None, Some("session/update")) => route_update(inner, &message),
         // A response carries `id` and no `method`.
         (Some(id), None) => {
@@ -648,20 +777,43 @@ fn route_update(inner: &Inner, message: &Value) {
     }
 }
 
-fn answer_request(inner: &Inner, id: &Value, method: &str) {
-    let reply = if method == "session/request_permission" {
-        json!({
+fn answer_request(inner: &Inner, id: &Value, method: &str, message: &Value) {
+    if method == "session/request_permission" {
+        let session_id = message
+            .pointer("/params/sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        if let Some(session_id) = session_id {
+            let mut shared = inner.routes.lock().unwrap();
+            if let Some(routes) = shared.as_mut() {
+                if let Some(sender) = routes.permissions.get(&session_id) {
+                    if sender
+                        .send(PermissionRequest {
+                            id: id.clone(),
+                            params,
+                        })
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        // No session handler: keep the old behavior and cancel it.
+        let reply = json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": { "outcome": { "outcome": "cancelled" } },
-        })
-    } else {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": "method not found" },
-        })
-    };
+        });
+        let _ = inner.writes.send(reply.to_string());
+        return;
+    }
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32601, "message": "method not found" },
+    });
     let _ = inner.writes.send(reply.to_string());
 }
 
@@ -745,6 +897,10 @@ fn parse_capabilities(result: &Value) -> Capabilities {
         session_close: result
             .pointer("/agentCapabilities/sessionCapabilities/close")
             .is_some_and(Value::is_object),
+        load_session: result
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         auth: result
             .get("authMethods")
             .and_then(Value::as_array)
@@ -1040,7 +1196,7 @@ fn validate_override(row: &AcpOverride) -> Result<(), BridgeError> {
 /// environment variables, the next word is the program, the rest are args.
 /// No shell is involved; an unbalanced quote or a missing program word is
 /// `invalid_argument`.
-pub(crate) fn parse_command(command: &str) -> Result<AcpSpec, BridgeError> {
+pub fn parse_command(command: &str) -> Result<AcpSpec, BridgeError> {
     let words =
         shlex::split(command).ok_or_else(|| invalid("the command has an unbalanced quote"))?;
     let mut env = Vec::new();
@@ -1558,6 +1714,138 @@ mod tests {
         Connection::connect(&fake_spec(case, dir)).await.unwrap()
     }
 
+    async fn connect_fake_in(case: &str, dir: &Path) -> Connection {
+        Connection::connect_in(&fake_spec(case, dir), dir)
+            .await
+            .unwrap()
+    }
+
+    async fn run_prompt(session: &mut SessionHandle, text: &str) -> Result<String, AcpError> {
+        let mut answer = session.start_prompt(text)?;
+        let mut reply = String::new();
+        let outcome = loop {
+            tokio::select! {
+                message = &mut answer => {
+                    session.prompt_ended();
+                    while let Ok(update) = session.updates.try_recv() {
+                        append_chunk(&mut reply, &update);
+                    }
+                    break message
+                        .map_err(|_| session.inner.exited())
+                        .and_then(|value| prompt_result(&value));
+                }
+                event = session.next_event() => match event {
+                    Some(SessionEvent::Update(update)) => append_chunk(&mut reply, &update),
+                    Some(SessionEvent::Permission(request)) => {
+                        session.respond_permission(&request, None)?;
+                    }
+                    None => {
+                        session.prompt_ended();
+                        break Err(session.inner.exited());
+                    }
+                },
+            }
+        };
+        outcome?;
+        Ok(reply)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_in_keeps_the_caller_cwd() {
+        let dir = TempDir::new("acp-connect-in");
+        let conn = connect_fake_in("ok", dir.path()).await;
+        conn.shutdown().await;
+        assert!(dir.path().exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_session_routes_a_permission_and_answers_it() {
+        let dir = TempDir::new("acp-perm-options");
+        let conn = connect_fake_in("perm_options", dir.path()).await;
+        let mut session = conn.open_session(dir.path()).await.unwrap();
+        let mut answer = session.start_prompt("write it").unwrap();
+        let mut permission = None;
+        let outcome = loop {
+            tokio::select! {
+                message = &mut answer => {
+                    session.prompt_ended();
+                    break message
+                        .map_err(|_| conn.inner.exited())
+                        .and_then(|value| prompt_result(&value));
+                }
+                event = session.next_event() => match event {
+                    Some(SessionEvent::Permission(request)) => {
+                        permission = Some(request);
+                        break Ok(());
+                    }
+                    Some(SessionEvent::Update(_)) => {}
+                    None => break Err(conn.inner.exited()),
+                },
+            }
+        };
+        outcome.unwrap();
+        let request = permission.expect("a permission request");
+        let options = request
+            .params
+            .get("options")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0]["optionId"], "allow");
+        session.respond_permission(&request, Some("allow")).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the prompt should finish")
+            .expect("the prompt response");
+        prompt_result(&response).unwrap();
+        let log = std::fs::read_to_string(dir.path().join("agent.log")).unwrap();
+        assert!(log.contains("\"optionId\": \"allow\""), "{log}");
+        session.close().await;
+        conn.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_session_is_used_when_advertised() {
+        let dir = TempDir::new("acp-load");
+        let conn = connect_fake_in("load", dir.path()).await;
+        assert!(conn.supports_load_session());
+        let mut session = conn.load_session("sess-1", dir.path()).await.unwrap();
+        assert_eq!(session.session_id(), "sess-1");
+        let reply = run_prompt(&mut session, "hello").await.unwrap();
+        assert_eq!(reply, "feat: demo");
+        session.close().await;
+        conn.shutdown().await;
+        let log = std::fs::read_to_string(dir.path().join("agent.log")).unwrap();
+        assert!(log.contains("\"event\": \"session_load\""), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_session_cancel_sends_session_cancel() {
+        let dir = TempDir::new("acp-session-cancel");
+        let conn = connect_fake_in("hang_prompt", dir.path()).await;
+        let mut session = conn.open_session(dir.path()).await.unwrap();
+        let _answer = session.start_prompt("hang").unwrap();
+        session.cancel();
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(log) = std::fs::read_to_string(dir.path().join("agent.log")) {
+                    if log.contains("\"event\": \"session_cancel\"") {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("session/cancel should reach the agent");
+        conn.shutdown().await;
+    }
+
     #[cfg(unix)]
     async fn agent_pid(dir: &Path) -> libc::pid_t {
         pid_in_file(dir, "agent.pid").await
@@ -1681,8 +1969,10 @@ mod tests {
     #[tokio::test]
     async fn connect_timeout_kills_the_agent() {
         let dir = TempDir::new("acp-noinit");
-        let error = Connection::connect_with_timeout(
+        let error = Connection::spawn(
             &fake_spec("no_init", dir.path()),
+            dir.path(),
+            None,
             Duration::from_millis(300),
         )
         .await
@@ -1957,7 +2247,11 @@ mod tests {
         let dir = TempDir::new("acp-shutdown");
         let conn = connect_fake("ok", dir.path()).await;
         let pid = agent_pid(dir.path()).await;
-        let conn_dir = conn.inner.dir.clone();
+        let conn_dir = conn
+            .inner
+            .temp_dir
+            .clone()
+            .expect("the connection owns a temp dir");
 
         conn.shutdown().await;
 
@@ -1972,7 +2266,11 @@ mod tests {
         let dir = TempDir::new("acp-drop");
         let conn = connect_fake("ok", dir.path()).await;
         let pid = agent_pid(dir.path()).await;
-        let conn_dir = conn.inner.dir.clone();
+        let conn_dir = conn
+            .inner
+            .temp_dir
+            .clone()
+            .expect("the connection owns a temp dir");
 
         drop(conn);
 

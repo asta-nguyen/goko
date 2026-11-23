@@ -334,12 +334,14 @@ impl State {
                 // the old one, so every pane's terminal takes a fresh
                 // subscription — the daemon replays its retained output.
                 self.resubscribe_all();
+                self.bots.on_connected(&self.daemon);
             }
             UiEvent::Disconnected { reason } => {
                 // The rows stay: the sessions are still running, the app
                 // just cannot talk to the daemon right now.
                 self.data.connected = false;
                 self.daemon_reason = Some(reason);
+                self.bots.on_disconnected();
             }
             UiEvent::Sessions(list) => {
                 // The daemon's list is authoritative: it replaces the rows.
@@ -387,6 +389,14 @@ impl State {
                 // The pane's terminal resubscribes on the next poll.
                 self.terminal_lagged.insert(session_id);
             }
+            // The Bots view owns these events.
+            event @ (Event::BotUpdated { .. }
+            | Event::BotChatMessage { .. }
+            | Event::BotChatDelta { .. }
+            | Event::BotChatTurn { .. }
+            | Event::BotPermissionRequest { .. }
+            | Event::BotPermissionClosed { .. }
+            | Event::BotItemUpdated { .. }) => self.bots.apply_event(event),
         }
     }
 

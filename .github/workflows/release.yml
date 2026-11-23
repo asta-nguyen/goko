@@ -71,7 +71,7 @@ jobs:
         run: cargo test --workspace
       - name: Test (Windows)
         if: runner.os == 'Windows'
-        run: cargo test --no-fail-fast -p protocol -p daemon -p app-core
+        run: cargo test --no-fail-fast -p protocol -p daemon -p app-core -p bots
 
       - name: Package
         env:

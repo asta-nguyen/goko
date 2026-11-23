@@ -5640,3 +5640,95 @@ fn project_map_status_distinguishes_loading_errors_empty_and_no_matches() {
         );
     }
 }
+
+fn bots_scene(tab: crate::bots::Tab) -> State {
+    let mut s = State::new(test_handle());
+    s.view = View::Bots;
+    s.bots.enabled = true;
+    let bot = protocol::bot::BotInfo {
+        id: "b1".into(),
+        name: "Scout".into(),
+        slug: "scout".into(),
+        agent_id: "fake".into(),
+        agent_label: "Fake".into(),
+        extra_args: vec![],
+        permission_mode: protocol::bot::BotPermissionMode::Ask,
+        paused: false,
+        home_path: "/tmp/scout".into(),
+        chat_id: "c1".into(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    s.bots.entries = vec![protocol::bot::BotListEntry {
+        bot,
+        turn: None,
+        needs_you: 1,
+        last_activity_at: 0,
+    }];
+    s.bots.selected = Some("b1".into());
+    s.bots.items = vec![protocol::bot::BotItem {
+        id: "i1".into(),
+        number: 1,
+        title: "Ship it".into(),
+        description: String::new(),
+        done_means: String::new(),
+        status: protocol::bot::BotItemStatus::Planned,
+        created_at: 0,
+        updated_at: 0,
+        closed_at: None,
+    }];
+    s.bots.chat = Some(protocol::bot::BotChat {
+        chat: protocol::bot::BotChatInfo {
+            id: "c1".into(),
+            bot_id: "b1".into(),
+            title: "Home".into(),
+            kind: "home".into(),
+            created_at: 0,
+            updated_at: 0,
+        },
+        messages: vec![protocol::bot::BotMessage {
+            id: "m1".into(),
+            seq: 1,
+            role: "assistant".into(),
+            kind: "text".into(),
+            body: serde_json::json!({ "text": "feat: demo" }),
+            created_at: 0,
+        }],
+        turn: None,
+    });
+    s.bots.tab = tab;
+    s
+}
+
+#[test]
+fn bots_view_renders_the_list_and_home_items() {
+    let s = bots_scene(crate::bots::Tab::Home);
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let texts: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect();
+    assert!(texts.iter().any(|text| text == "Bots"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "+ New bot"), "{texts:?}");
+    assert!(texts.iter().any(|text| text.contains("Scout")), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "Ship it"), "{texts:?}");
+}
+
+#[test]
+fn bots_view_renders_the_chat() {
+    let s = bots_scene(crate::bots::Tab::Chat);
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let texts: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect();
+    assert!(
+        texts.iter().any(|text| text.contains("feat: demo")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "Chat"), "{texts:?}");
+}

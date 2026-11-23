@@ -77,7 +77,7 @@ if [ "$os" = macos ]; then
 else
   data=${XDG_DATA_HOME:-$HOME/.local/share}
   home="$data/goko"
-  [ -x "$tmp/goko/goko-rune" ] && [ -x "$tmp/goko/gokod" ] || fail "the archive has no goko-rune and gokod"
+  [ -x "$tmp/goko/goko-rune" ] && [ -x "$tmp/goko/gokod" ] && [ -x "$tmp/goko/gokoc" ] || fail "the archive has no goko-rune and gokod"
   mkdir -p "$data" "$bin" "$data/applications"
   # The app looks for gokod beside its own executable, so they stay together.
   rm -rf "$home.new"

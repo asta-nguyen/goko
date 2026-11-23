@@ -2,6 +2,8 @@
 
 ## Changes
 
+- [Goko Bots](changes/2026-11-23-goko-bots/design.md) ([tasks](changes/2026-11-23-goko-bots/tasks.md))
+
 - [Needs you: jump to a waiting terminal](changes/needs-you/delta.md)
 
 - [Current branch in Terminal](changes/terminal-current-branch/delta.md)

@@ -504,6 +504,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bots"
+version = "0.4.0"
+dependencies = [
+ "app-core",
+ "getrandom 0.3.4",
+ "protocol",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -769,9 +785,10 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "daemon"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
+ "bots",
  "getrandom 0.3.4",
  "libc",
  "portable-pty",
@@ -1202,6 +1219,26 @@ name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+
+[[package]]
+name = "goko-cli"
+version = "0.4.0"
+dependencies = [
+ "goko-client",
+ "protocol",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "goko-client"
+version = "0.4.0"
+dependencies = [
+ "protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "goko-rune"
@@ -3702,6 +3739,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3833,6 +3876,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

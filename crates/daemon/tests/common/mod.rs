@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 #![cfg(unix)]
 
+use bots::service::BotService;
 use daemon::paths::Paths;
 use daemon::session::SessionManager;
 use daemon::{auth, server};
@@ -47,6 +48,15 @@ impl TestServer {
 
     /// Serve out of `home`, which may already hold files such as a stale socket.
     pub fn start_in(home: TempDir) -> Self {
+        Self::start_inner(home, None)
+    }
+
+    /// Serve out of `home` with a bot service.
+    pub fn start_with_bots(home: TempDir, bots: Arc<BotService>) -> Self {
+        Self::start_inner(home, Some(bots))
+    }
+
+    fn start_inner(home: TempDir, bots: Option<Arc<BotService>>) -> Self {
         let paths = Paths::at(home.path()).expect("create daemon directory");
         let token = auth::create_token(&paths).expect("create token");
         let listener = server::bind(&paths).expect("bind daemon socket");
@@ -56,12 +66,14 @@ impl TestServer {
         let sessions = Arc::new(SessionManager::new());
         let worktree_operations_lock = paths.worktree_operations_lock();
         let shutdown_sessions = Arc::clone(&sessions);
+        let shutdown_bots = bots.clone();
         tokio::spawn(async move {
             let _ = server::serve(
                 listener,
                 token,
                 Arc::clone(&shutdown_sessions),
                 worktree_operations_lock,
+                bots,
                 shutdown_tx,
                 async {
                     tokio::select! {
@@ -71,6 +83,9 @@ impl TestServer {
                 },
             )
             .await;
+            if let Some(bots) = shutdown_bots {
+                bots.shutdown().await;
+            }
             shutdown_sessions.shutdown().await;
         });
         Self {

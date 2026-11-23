@@ -162,6 +162,15 @@ GOKO_HOME=/tmp/goko-dev apps/rune/run-macos.sh   # Linux: GOKO_HOME=/tmp/goko-de
 A fresh home gets its own daemon, so it never touches sessions in your real one.
 To reset everything, quit Goko and delete that directory.
 
+## Bots
+
+The Bots view (`Terminal | Editor | Bots`) creates a persistent bot with a home
+folder, a purpose, a memory, a Home chat, and items. A bot runs on an ACP agent
+from Settings and acts as you; the daemon keeps `bot.db` and the bot homes in
+`GOKO_HOME`. `gokoc` is the CLI the agent uses inside a turn for items and
+memory; it is installed beside `gokod` and is not on `PATH`. Bots need
+`gokod 0.2.0` or newer.
+
 ## Checks
 
 ```sh

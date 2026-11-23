@@ -352,6 +352,12 @@ impl Daemon {
             .is_some_and(|version| version_at_least(&version, (0, 1, 4)))
     }
 
+    /// True when the daemon serves the bot requests and events.
+    pub fn supports_bots(&self) -> bool {
+        self.daemon_version()
+            .is_some_and(|version| version_at_least(&version, (0, 2, 0)))
+    }
+
     fn send(&self, cmd: Cmd) -> bool {
         match &self.tx {
             Some(tx) if !tx.is_closed() => tx.send(cmd).is_ok(),
@@ -534,7 +540,12 @@ async fn bootstrap(
     event_tx: &mpsc::Sender<UiEvent>,
     wake: &Wake,
 ) -> Result<(), BridgeError> {
-    let response = conn.request(|id| Request::EventsSubscribe { id }).await?;
+    let response = conn
+        .request(|id| Request::EventsSubscribe {
+            id,
+            features: vec!["bots".into()],
+        })
+        .await?;
     result_of(&response)?;
     let response = conn.request(|id| Request::SessionList { id }).await?;
     let list: SessionList =

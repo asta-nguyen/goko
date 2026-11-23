@@ -11,6 +11,8 @@ pub const SCROLLBACK_LINES: usize = 5_000;
 /// keeps fewer lines instead of growing without bound.
 pub const SCROLLBACK_MAX_BYTES: usize = 8 << 20;
 
+pub mod bot;
 pub mod frame;
 pub mod message;
 pub mod session;
+pub mod transport;

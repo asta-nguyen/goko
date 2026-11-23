@@ -11,6 +11,7 @@ The Rust protocol and daemon live in `crates/protocol/` and `crates/daemon/`, sh
 ## Verification
 
 - `cargo build --workspace`, `cargo fmt --check`, and `cargo clippy --workspace -- -D warnings` — passed.
+- `cargo test -p bots` runs the bot store, home, preamble, capability, and chat tests; `cargo test -p goko-cli` builds and tests the `gokoc` client.
 - `cargo test --workspace` runs the protocol and daemon tests (the daemon integration tests start the real `gokod` in a temp `GOKO_HOME`).
 - `gokod --version` prints `gokod 0.1.0`; an unsupported arg prints the usage and exits 2; no args runs the daemon: it holds `daemon.lock` in `GOKO_HOME` (default `~/Library/Application Support/Goko` on macOS, `~/.local/state/goko` on Linux), serves `daemon.sock`, writes `daemon.token` and `daemon.log`, and exits cleanly on SIGTERM/SIGINT. A second `gokod` prints `gokod: already running` and exits 0.
 - The observed checks are recorded in [s1-01 task results](docs/agent-devkit/changes/archive/s1-01-repo-init/tasks.md).

@@ -60,6 +60,8 @@ def initialize(request_id):
         "agentCapabilities": {"sessionCapabilities": {"close": {}}},
         "authMethods": [],
     }
+    if CASE == "load":
+        result["agentCapabilities"]["loadSession"] = True
     if CASE == "auth_fail":
         result["authMethods"] = [
             {"id": "login", "name": "Login with fake", "description": "fake login"}
@@ -151,6 +153,50 @@ def prompt(request_id, params):
     log({"event": "prompt", "sessionId": session_id, "text": text})
     if CASE == "hang_prompt":
         return
+    if CASE == "perm_options":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tool-1",
+                        "title": "Write file",
+                        "kind": "edit",
+                        "status": "pending",
+                    },
+                },
+            }
+        )
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 9001,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCall": {
+                        "toolCallId": "tool-1",
+                        "title": "Write file",
+                        "kind": "edit",
+                    },
+                    "options": [
+                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                    ],
+                },
+            }
+        )
+        line = sys.stdin.readline()
+        if line:
+            try:
+                log({"event": "agent_response", "response": json.loads(line)})
+            except ValueError:
+                pass
+        finish_prompt(request_id, session_id, "ok")
+        return
     if CASE == "perm":
         ask_agent(session_id)
         # Wait for the client's answers, then finish the turn normally.
@@ -192,6 +238,15 @@ def main():
                 initialize(request_id)
         elif method == "session/new":
             new_session(request_id, params)
+        elif method == "session/load":
+            log(
+                {
+                    "event": "session_load",
+                    "sessionId": params.get("sessionId"),
+                    "cwd": params.get("cwd"),
+                }
+            )
+            send({"jsonrpc": "2.0", "id": request_id, "result": {}})
         elif method == "session/prompt":
             prompt(request_id, params)
         elif method == "session/close":

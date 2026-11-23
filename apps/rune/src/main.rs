@@ -4,6 +4,7 @@
 //! drafts with Save/Discard/Cancel guards).
 
 mod askpass;
+mod bots;
 mod chrome;
 mod daemon;
 mod data;
@@ -43,6 +44,7 @@ const NOTICE_LIFETIME: f64 = 8.0;
 pub enum View {
     Terminal,
     Editor,
+    Bots,
     Settings,
 }
 
@@ -111,8 +113,10 @@ pub struct State {
     worktree_groups: HashMap<String, bool>,
     /// Per-worktree session list open, keyed by worktree path; absent = open.
     worktrees_open: HashMap<String, bool>,
-    /// Workspace column mode (terminal / editor / settings).
+    /// Workspace column mode (terminal / editor / bots / settings).
     view: View,
+    /// The Bots view's own state.
+    bots: bots::BotsState,
     /// The native editor workspace: projects/checkouts, sections, docs,
     /// backend worker and ACP runtime.
     editor: editor::state::EditorState,
@@ -339,6 +343,7 @@ impl State {
             worktree_groups: HashMap::new(),
             worktrees_open: HashMap::new(),
             view: View::Terminal,
+            bots: bots::BotsState::default(),
             editor,
             askpass: None,
             daemon,
@@ -1276,22 +1281,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .min_h(0.0)
             .child(settings::view(s, ink))
     } else {
-        let content = if s.view == View::Editor {
-            editor::workspace::workspace(s, ink, &s.editor.kit)
-        } else {
-            panes::terminal_workspace(s, ink)
+        let content = match s.view {
+            View::Editor => editor::workspace::workspace(s, ink, &s.editor.kit),
+            View::Bots => bots::workspace(s, ink),
+            _ => panes::terminal_workspace(s, ink),
         };
         // SessionControls live inside TerminalWorkspace only — the editor
         // has no session pane, so the strip (and its mock Stop/Close) stays
-        // terminal-only like App.tsx.
-        let mut stack = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .h_full()
-            .min_h(0.0)
-            .child(chrome::tab_bar(s, ink));
-        if s.view != View::Editor {
-            stack = stack.child(chrome::controls_bar(s, ink));
+        // terminal-only like App.tsx. The Bots view has neither.
+        let mut stack = col().grow(1.0).min_w(0.0).h_full().min_h(0.0);
+        if s.view != View::Bots {
+            stack = stack.child(chrome::tab_bar(s, ink));
+            if s.view != View::Editor {
+                stack = stack.child(chrome::controls_bar(s, ink));
+            }
         }
         // The content takes what the bars leave: its own `h_full` would
         // be the whole column's height and push the pane's bottom rows
@@ -1531,6 +1534,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.apply_daemon_event(event);
         changed = true;
     }
+    changed |= s.bots.poll(&s.daemon);
     s.save_tabs_if_changed();
     if s.tabs_save_retry_at > now {
         tx.wake_after(std::time::Duration::from_secs_f64(

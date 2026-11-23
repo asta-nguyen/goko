@@ -138,6 +138,26 @@ runner (`worktrees`), the ACP hub and agent configuration (`acp`, `agents`, `acc
   `usage::read_snapshot` folds both into one snapshot; `usage::spawn_poller` re-reads it
   every five seconds and emits a change.
 
+## Bots
+
+`crates/bots` is the daemon-owned bot service. `gokod` opens `GOKO_HOME/bot.db`
+(mode 0600, WAL) and `GOKO_HOME/bots/<slug>/` (mode 0700) and serves every
+`bot.*` request. A bot's Home chat runs one ACP turn at a time in its home
+folder: `app-core`'s `SessionHandle` streams text, tool calls, and permission
+requests, and the daemon persists messages and items in `bot.db`. A later turn
+resumes with `session/load` when the agent advertises it; otherwise a new
+session receives the hidden `<bot-context>` block.
+
+`crates/cli` builds `gokoc`, the agent-facing CLI. It authenticates with a
+run-scoped capability (`GOKO_BOT_CAPABILITY`), never the daemon token, and
+offers status, item, and memory commands. `crates/client` is its transport and
+request client; `protocol::transport` owns the Windows pipe-name derivation.
+
+The app's Bots view (`View::Bots`) lists bots, Home items, and the Home chat.
+Bot events are sent only to connections whose `events.subscribe` carried
+`"bots"`, so an older app's event decoder never sees them. `gokod`'s version is
+0.2.0; the app hides the view for an older daemon.
+
 ## The Rune app
 
 `apps/rune` is built on Rune/wgpu/winit (`rune` pinned to git rev

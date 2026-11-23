@@ -23,6 +23,7 @@ if (Test-Path dist) { Remove-Item -Recurse -Force dist }
 New-Item -ItemType Directory -Force dist/goko | Out-Null
 Copy-Item target/release/goko-rune.exe dist/goko/
 Copy-Item target/release/gokod.exe dist/goko/
+Copy-Item target/release/gokoc.exe dist/goko/
 Copy-Item apps/rune/assets/icon.png dist/goko/icon.png
 Copy-Item README.md dist/goko/
 

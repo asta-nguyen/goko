@@ -1030,6 +1030,13 @@ fn view_switch(s: &State, ink: &Ink) -> El {
             s.view == View::Editor,
             ink,
         ))
+        .child(switch_item(
+            &theme::BOT,
+            "Bots",
+            View::Bots,
+            s.view == View::Bots,
+            ink,
+        ))
 }
 
 /// One segment. Rest is muted, hover lifts an inactive one to the text colour (the
@@ -1048,8 +1055,8 @@ fn switch_item(
     let mut b = row()
         .key(format!("view:{label}"))
         .h(SEG_H)
-        .px(8.0)
-        .gap(6.0)
+        .px(6.0)
+        .gap(4.0)
         .items_center()
         .radius(SEG_RADIUS)
         .hover_group()
