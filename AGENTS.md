@@ -11,8 +11,8 @@ The Rust protocol and daemon live in `crates/protocol/` and `crates/daemon/`, sh
 ## Verification
 
 - `cargo build --workspace`, `cargo fmt --check`, and `cargo clippy --workspace -- -D warnings` — passed.
-- `cargo test -p bots` runs the bot store, home, preamble, capability, and chat tests; `cargo test -p goko-cli` builds and tests the `gokoc` client.
-- `cargo test --workspace` runs the protocol and daemon tests (the daemon integration tests start the real `gokod` in a temp `GOKO_HOME`).
+- `cargo test --workspace` runs the protocol, app-core, bots, client, CLI, and daemon tests (the daemon integration tests start the real `gokod` in a temp `GOKO_HOME`).
+- Bots: `cargo test -p bots` covers the store, homes, chat runtime with the fake ACP agent, capability registry, items, and service; `cargo test -p goko-cli` drives `gokoc` against a fake daemon; `cargo test -p daemon --test bots_ipc` covers the owner/capability handshakes, the opt-in bot events, a corrupt `bot.db`, and shutdown with a live turn. `cargo test -p goko-rune bots` covers the Bots view. `gokod` is 0.2.0 and the app gates the Bots segment on it.
 - `gokod --version` prints `gokod 0.1.0`; an unsupported arg prints the usage and exits 2; no args runs the daemon: it holds `daemon.lock` in `GOKO_HOME` (default `~/Library/Application Support/Goko` on macOS, `~/.local/state/goko` on Linux), serves `daemon.sock`, writes `daemon.token` and `daemon.log`, and exits cleanly on SIGTERM/SIGINT. A second `gokod` prints `gokod: already running` and exits 0.
 - The observed checks are recorded in [s1-01 task results](docs/agent-devkit/changes/archive/s1-01-repo-init/tasks.md).
 - `cargo build --workspace` also builds `crates/vt`, which needs Zig 0.16, the `vendor/ghostty` submodule (`git submodule update --init --depth 1`) and libclang. macOS: `brew install zig@0.16`, then `export ZIG=$(brew --prefix zig@0.16)/bin/zig`. Linux: `apt install clang libclang-dev` and Zig 0.16 from ziglang.org. Windows: Zig 0.16 and LLVM, with `LIBCLANG_PATH` pointing at LLVM's `bin`. Zig fetches its package dependencies over the network on the first build.

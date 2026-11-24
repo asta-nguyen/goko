@@ -22,17 +22,15 @@
 //! - One writer task per connection puts responses, events, and output frames on the
 //!   socket, so frames never interleave.
 
-use crate::auth::Token;
+use crate::auth::{Caller, Token};
 use crate::net;
 use crate::paths::Paths;
 use crate::pty::{PtyError, PtyProcess, Snapshot, StreamItem, FLOW_WINDOW};
 use crate::session::{CreateSpec, SessionError, SessionManager};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use bots::capability::BotCaller;
-use bots::error::BotError;
 use bots::service::BotService;
-use protocol::bot::{BotCreate, BotUpdate};
+use protocol::bot::{Author, BotCreate, BotUpdate};
 use protocol::frame::{self, Frame, FrameError, FrameKind, MAX_FRAME_PAYLOAD, PAINT_SEQ};
 use protocol::message::{
     ErrorCode, Event, Hello, HelloOk, ProtoError, Request, Response, ResponseOutcome,
@@ -57,26 +55,6 @@ use tracing::{debug, warn};
 const OUTGOING_QUEUE: usize = 64;
 /// Retained output goes out in frames of at most this many bytes.
 const SNAPSHOT_PIECE: usize = 64 * 1024;
-
-/// Borrow the bot service or return the dispatch error tuple.
-macro_rules! bot_service {
-    ($state:expr, $shutdown:expr) => {
-        match $state.bots.as_deref() {
-            Some(bots) => bots,
-            None => {
-                return (
-                    Some(Err(proto_error(
-                        ErrorCode::Internal,
-                        "the bot service is unavailable",
-                    ))),
-                    None,
-                    $shutdown,
-                )
-            }
-        }
-    };
-}
-
 /// How long a new connection has to send its hello before it is closed, so a
 /// client that connects and says nothing does not hold a socket for good.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -85,8 +63,9 @@ struct State {
     token: Token,
     started: Instant,
     sessions: Arc<SessionManager>,
-    worktree_operations_lock: PathBuf,
+    /// The bot service, or `None` when `bot.db` could not be opened.
     bots: Option<Arc<BotService>>,
+    worktree_operations_lock: PathBuf,
     shutdown: mpsc::UnboundedSender<()>,
 }
 
@@ -103,8 +82,8 @@ pub async fn serve(
     mut listener: net::Listener,
     token: Token,
     sessions: Arc<SessionManager>,
-    worktree_operations_lock: PathBuf,
     bots: Option<Arc<BotService>>,
+    worktree_operations_lock: PathBuf,
     shutdown_tx: mpsc::UnboundedSender<()>,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
@@ -112,8 +91,8 @@ pub async fn serve(
         token,
         started: Instant::now(),
         sessions,
-        worktree_operations_lock,
         bots,
+        worktree_operations_lock,
         shutdown: shutdown_tx,
     });
     let mut connections = JoinSet::new();
@@ -281,19 +260,13 @@ async fn connection(mut stream: net::Stream, state: &State) -> io::Result<()> {
     served.map(|_| ()).and(written)
 }
 
-/// Who is on the other end of a connection.
-#[derive(Clone, Debug)]
-enum Caller {
-    Owner,
-    Bot(BotCaller),
-}
-
 /// One authenticated connection: its outgoing queue and its subscriptions.
 struct Client<'a> {
     state: &'a State,
     caller: Caller,
     outgoing: mpsc::Sender<Vec<u8>>,
     events: Option<JoinHandle<()>>,
+    /// Bot events, subscribed only when `events.subscribe` asked for `"bots"`.
     bot_events: Option<JoinHandle<()>>,
     terminals: HashMap<SessionId, JoinHandle<()>>,
     /// Each session's input queue. A session's writes go out in order on its
@@ -376,6 +349,23 @@ impl Client<'_> {
                 return Ok(false);
             }
         };
+        if let Caller::Bot(caller) = &self.caller {
+            let refusal = if !bot_request_allowed(&request) {
+                Some("the bot capability cannot send this request")
+            } else {
+                match request_bot_id(&request) {
+                    Some(bot_id) if !bot_id.is_empty() && bot_id != caller.bot_id => {
+                        Some("the capability belongs to another bot")
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(message) = refusal {
+                self.send(&error_response(id, ErrorCode::InvalidArgument, message))
+                    .await?;
+                return Ok(false);
+            }
+        }
 
         let (outcome, output, shutdown) = self.dispatch(request).await;
         // `None`: a queued write, answered by its session's writer task.
@@ -401,28 +391,11 @@ impl Client<'_> {
     ) -> (Option<Result<Value, ProtoError>>, Option<Output>, bool) {
         let sessions = &self.state.sessions;
         let shutdown = matches!(&request, Request::SystemShutdown { .. });
-        if let Caller::Bot(_) = &self.caller {
-            if !matches!(
-                &request,
-                Request::BotCliStatus { .. }
-                    | Request::BotItemList { .. }
-                    | Request::BotItemGet { .. }
-                    | Request::BotItemAdd { .. }
-                    | Request::BotItemSet { .. }
-                    | Request::BotItemComment { .. }
-                    | Request::BotMemoryList { .. }
-                    | Request::BotMemoryForget { .. }
-            ) {
-                return (
-                    Some(Err(proto_error(
-                        ErrorCode::InvalidArgument,
-                        "this request is not available to bots",
-                    ))),
-                    None,
-                    shutdown,
-                );
-            }
-        }
+        let author = if self.caller.is_owner() {
+            Author::Owner
+        } else {
+            Author::Bot
+        };
         let outcome = match request {
             Request::SystemShutdown { .. } => Ok(json!({})),
             Request::SystemHealth { .. } => Ok(json!({
@@ -434,9 +407,204 @@ impl Client<'_> {
                 "protocol_version": PROTOCOL_VERSION,
             })),
             Request::EventsSubscribe { features, .. } => {
-                self.subscribe_events(features);
+                self.subscribe_events(&features);
                 Ok(json!({}))
             }
+            Request::BotList { .. } => self.bots().and_then(|bots| {
+                bots.list()
+                    .map(|bots| json!({ "bots": bots }))
+                    .map_err(Into::into)
+            }),
+            Request::BotCreate {
+                name,
+                purpose,
+                agent,
+                extra_args,
+                permission_mode,
+                ..
+            } => self.bots().and_then(|bots| {
+                bots.create(BotCreate {
+                    name,
+                    purpose,
+                    agent,
+                    extra_args,
+                    permission_mode,
+                })
+                .map(|bot| json!(bot))
+                .map_err(Into::into)
+            }),
+            Request::BotUpdate {
+                bot_id,
+                name,
+                purpose,
+                agent,
+                extra_args,
+                permission_mode,
+                paused,
+                ..
+            } => self.bots().and_then(|bots| {
+                bots.update(BotUpdate {
+                    bot_id,
+                    name,
+                    purpose,
+                    agent,
+                    extra_args,
+                    permission_mode,
+                    paused,
+                })
+                .map(|bot| json!(bot))
+                .map_err(Into::into)
+            }),
+            Request::BotDelete {
+                bot_id,
+                delete_home,
+                ..
+            } => match self.bots() {
+                Ok(bots) => bots
+                    .delete(&bot_id, delete_home)
+                    .await
+                    .map(|()| json!({}))
+                    .map_err(Into::into),
+                Err(error) => Err(error),
+            },
+            Request::BotChatOpen { bot_id, .. } => self.bots().and_then(|bots| {
+                bots.chat_open(&bot_id)
+                    .map(|chat| json!(chat))
+                    .map_err(Into::into)
+            }),
+            Request::BotChatHistory {
+                bot_id,
+                chat_id,
+                before_seq,
+                limit,
+                ..
+            } => self.bots().and_then(|bots| {
+                bots.chat_history(&bot_id, &chat_id, before_seq, limit)
+                    .map(|history| json!(history))
+                    .map_err(Into::into)
+            }),
+            Request::BotChatSend {
+                bot_id,
+                chat_id,
+                text,
+                ..
+            } => self.bots().and_then(|bots| {
+                bots.chat_send(&bot_id, &chat_id, &text)
+                    .map(|turn_id| json!({ "turn_id": turn_id }))
+                    .map_err(Into::into)
+            }),
+            Request::BotChatCancel {
+                bot_id, chat_id, ..
+            } => self.bots().and_then(|bots| {
+                bots.chat_cancel(&bot_id, &chat_id)
+                    .map(|()| json!({}))
+                    .map_err(Into::into)
+            }),
+            Request::BotPermissionAnswer {
+                bot_id,
+                chat_id,
+                request_id,
+                option_id,
+                ..
+            } => self.bots().and_then(|bots| {
+                bots.permission_answer(&bot_id, &chat_id, &request_id, option_id.as_deref())
+                    .map(|()| json!({}))
+                    .map_err(Into::into)
+            }),
+            Request::BotItemList {
+                bot_id,
+                include_closed,
+                ..
+            } => {
+                let bot_id = self.resolve_bot_id(bot_id);
+                self.bots().and_then(|bots| {
+                    bots.items(&bot_id, include_closed)
+                        .map(|items| json!({ "items": items }))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotItemGet { bot_id, number, .. } => {
+                let bot_id = self.resolve_bot_id(bot_id);
+                self.bots().and_then(|bots| {
+                    bots.item_detail(&bot_id, number)
+                        .map(|detail| json!(detail))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotItemAdd {
+                bot_id,
+                title,
+                description,
+                done_means,
+                ..
+            } => {
+                let bot_id = self.resolve_bot_id(bot_id);
+                self.bots().and_then(|bots| {
+                    bots.add_item(
+                        &bot_id,
+                        &title,
+                        description.as_deref(),
+                        done_means.as_deref(),
+                        author,
+                    )
+                    .map(|item| json!(item))
+                    .map_err(Into::into)
+                })
+            }
+            Request::BotItemSet {
+                bot_id,
+                number,
+                status,
+                comment,
+                ..
+            } => {
+                let bot_id = self.resolve_bot_id(bot_id);
+                self.bots().and_then(|bots| {
+                    bots.set_item(&bot_id, number, status, comment.as_deref(), author)
+                        .map(|item| json!(item))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotItemComment {
+                bot_id,
+                number,
+                text,
+                ..
+            } => {
+                let bot_id = self.resolve_bot_id(bot_id);
+                self.bots().and_then(|bots| {
+                    bots.comment_item(&bot_id, number, &text, author)
+                        .map(|item| json!(item))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotMemoryList { bot_id, .. } => {
+                let bot_id = self.resolve_bot_id(bot_id);
+                self.bots().and_then(|bots| {
+                    bots.memory_list(&bot_id)
+                        .map(|text| json!({ "text": text }))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotMemoryForget { bot_id, fact, .. } => {
+                let bot_id = self.resolve_bot_id(bot_id);
+                self.bots().and_then(|bots| {
+                    bots.memory_forget(&bot_id, &fact)
+                        .map(|removed| json!({ "removed": removed }))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotCliStatus { .. } => match &self.caller {
+                Caller::Bot(caller) => self.bots().and_then(|bots| {
+                    bots.cli_status(caller)
+                        .map(|status| json!(status))
+                        .map_err(Into::into)
+                }),
+                Caller::Owner => Err(proto_error(
+                    ErrorCode::InvalidArgument,
+                    "only a bot turn can ask for bot.cli.status",
+                )),
+            },
             Request::SessionCreate {
                 argv,
                 cwd,
@@ -536,201 +704,11 @@ impl Client<'_> {
                     json!({})
                 })
                 .map_err(session_error),
-            // Bot requests are wired to BotService in the next task.
-            Request::BotList { .. } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.list()
-                    .map(|bots| json!({ "bots": bots }))
-                    .map_err(bot_error)
-            }
-            Request::BotCreate {
-                name,
-                purpose,
-                agent,
-                extra_args,
-                permission_mode,
-                ..
-            } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.create(BotCreate {
-                    name,
-                    purpose,
-                    agent,
-                    extra_args,
-                    permission_mode,
-                })
-                .map(|bot| json!(bot))
-                .map_err(bot_error)
-            }
-            Request::BotUpdate {
-                bot_id,
-                name,
-                purpose,
-                agent,
-                extra_args,
-                permission_mode,
-                paused,
-                ..
-            } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.update(
-                    &bot_id,
-                    BotUpdate {
-                        name,
-                        purpose,
-                        agent,
-                        extra_args,
-                        permission_mode,
-                        paused,
-                    },
-                )
-                .map(|bot| json!(bot))
-                .map_err(bot_error)
-            }
-            Request::BotDelete {
-                bot_id,
-                delete_home,
-                ..
-            } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.delete(&bot_id, delete_home)
-                    .map(|()| json!({}))
-                    .map_err(bot_error)
-            }
-            Request::BotChatOpen { bot_id, .. } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.open_chat(&bot_id)
-                    .map(|chat| json!(chat))
-                    .map_err(bot_error)
-            }
-            Request::BotChatHistory {
-                bot_id,
-                chat_id,
-                before_seq,
-                limit,
-                ..
-            } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.history(&bot_id, &chat_id, before_seq, limit)
-                    .map(|history| json!(history))
-                    .map_err(bot_error)
-            }
-            Request::BotChatSend {
-                bot_id,
-                chat_id,
-                text,
-                ..
-            } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.send(&bot_id, &chat_id, &text)
-                    .map(|turn_id| json!({ "turn_id": turn_id }))
-                    .map_err(bot_error)
-            }
-            Request::BotChatCancel {
-                bot_id, chat_id, ..
-            } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.cancel(&bot_id, &chat_id)
-                    .map(|()| json!({}))
-                    .map_err(bot_error)
-            }
-            Request::BotPermissionAnswer {
-                bot_id,
-                chat_id,
-                request_id,
-                option_id,
-                ..
-            } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.answer_permission(&bot_id, &chat_id, &request_id, option_id.as_deref())
-                    .map(|()| json!({}))
-                    .map_err(bot_error)
-            }
-            Request::BotItemList {
-                bot_id,
-                include_closed,
-                ..
-            } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.items(&bot_id, include_closed.unwrap_or(false))
-                    .map(|items| json!({ "items": items }))
-                    .map_err(bot_error)
-            }
-            Request::BotItemGet { bot_id, number, .. } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.item_detail(&bot_id, number)
-                    .map(|detail| json!(detail))
-                    .map_err(bot_error)
-            }
-            Request::BotItemAdd {
-                bot_id,
-                title,
-                description,
-                done_means,
-                ..
-            } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.add_item(
-                    &bot_id,
-                    &title,
-                    description.as_deref(),
-                    done_means.as_deref(),
-                )
-                .map(|item| json!(item))
-                .map_err(bot_error)
-            }
-            Request::BotItemSet {
-                bot_id,
-                number,
-                status,
-                comment,
-                ..
-            } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.set_item(&bot_id, number, status, comment.as_deref(), "owner")
-                    .map(|item| json!(item))
-                    .map_err(bot_error)
-            }
-            Request::BotItemComment {
-                bot_id,
-                number,
-                text,
-                ..
-            } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.comment_item(&bot_id, number, &text, "owner")
-                    .map(|item| json!(item))
-                    .map_err(bot_error)
-            }
-            Request::BotMemoryList { bot_id, .. } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.memory_list(&bot_id)
-                    .map(|text| json!({ "text": text }))
-                    .map_err(bot_error)
-            }
-            Request::BotMemoryForget { bot_id, fact, .. } => {
-                let bots = bot_service!(self.state, shutdown);
-                bots.memory_forget(&bot_id, &fact)
-                    .map(|removed| json!({ "removed": removed }))
-                    .map_err(bot_error)
-            }
-            Request::BotCliStatus { .. } => match &self.caller {
-                Caller::Bot(caller) => {
-                    let bots = bot_service!(self.state, shutdown);
-                    bots.cli_status(caller)
-                        .map(|status| json!(status))
-                        .map_err(bot_error)
-                }
-                Caller::Owner => Err(proto_error(
-                    ErrorCode::InvalidArgument,
-                    "bot.cli.status is only for bots",
-                )),
-            },
         };
         (Some(outcome), None, shutdown)
     }
 
-    fn subscribe_events(&mut self, features: Vec<String>) {
+    fn subscribe_events(&mut self, features: &[String]) {
         if self.events.is_none() {
             let receiver = self.state.sessions.subscribe_events();
             let sessions = Arc::clone(&self.state.sessions);
@@ -744,9 +722,30 @@ impl Client<'_> {
             if let Some(bots) = &self.state.bots {
                 self.bot_events = Some(tokio::spawn(forward_bot_events(
                     self.outgoing.clone(),
-                    bots.events(),
+                    bots.events().subscribe(),
                 )));
             }
+        }
+    }
+
+    /// The bot service, or the `internal` error an unavailable `bot.db` gets.
+    fn bots(&self) -> Result<Arc<BotService>, ProtoError> {
+        self.state.bots.clone().ok_or_else(|| ProtoError {
+            code: ErrorCode::Internal,
+            message: "bots are unavailable".into(),
+            hint: Some("see daemon.log for the bot database error".into()),
+        })
+    }
+
+    /// An empty `bot_id` comes from `gokoc`, which names its bot through the
+    /// capability; the daemon fills it in.
+    fn resolve_bot_id(&self, supplied: String) -> String {
+        if !supplied.is_empty() {
+            return supplied;
+        }
+        match &self.caller {
+            Caller::Bot(caller) => caller.bot_id.clone(),
+            Caller::Owner => supplied,
         }
     }
 
@@ -872,23 +871,53 @@ async fn forward_events(
     }
 }
 
+/// Push bot events to one opted-in client. A lagged receiver skips the gap:
+/// the app reloads `bot.list` and the open chat when it needs to.
 async fn forward_bot_events(
     outgoing: mpsc::Sender<Vec<u8>>,
     mut events: broadcast::Receiver<Event>,
 ) {
     loop {
-        match events.recv().await {
-            Ok(event) => {
-                let Ok(frame) = encode_control(&event) else {
-                    return;
-                };
-                if send_queued(&outgoing, frame).await.is_err() {
-                    return;
-                }
-            }
+        let event = match events.recv().await {
+            Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
             Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let Ok(frame) = encode_control(&event) else {
+            return;
+        };
+        if send_queued(&outgoing, frame).await.is_err() {
+            return;
         }
+    }
+}
+
+/// The requests a bot capability may send.
+fn bot_request_allowed(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::BotCliStatus { .. }
+            | Request::BotItemList { .. }
+            | Request::BotItemGet { .. }
+            | Request::BotItemAdd { .. }
+            | Request::BotItemSet { .. }
+            | Request::BotItemComment { .. }
+            | Request::BotMemoryList { .. }
+            | Request::BotMemoryForget { .. }
+    )
+}
+
+/// The bot id a request carries, when it carries one.
+fn request_bot_id(request: &Request) -> Option<&str> {
+    match request {
+        Request::BotItemList { bot_id, .. }
+        | Request::BotItemGet { bot_id, .. }
+        | Request::BotItemAdd { bot_id, .. }
+        | Request::BotItemSet { bot_id, .. }
+        | Request::BotItemComment { bot_id, .. }
+        | Request::BotMemoryList { bot_id, .. }
+        | Request::BotMemoryForget { bot_id, .. } => Some(bot_id),
+        _ => None,
     }
 }
 
@@ -1020,14 +1049,6 @@ fn session_error(error: SessionError) -> ProtoError {
         SessionError::NotFound(_) => ErrorCode::NotFound,
     };
     proto_error(code, error.to_string())
-}
-
-fn bot_error(error: BotError) -> ProtoError {
-    ProtoError {
-        code: error.code(),
-        message: error.message,
-        hint: error.hint,
-    }
 }
 
 fn pty_error(error: PtyError) -> ProtoError {

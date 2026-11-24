@@ -115,7 +115,7 @@ pub struct State {
     worktrees_open: HashMap<String, bool>,
     /// Workspace column mode (terminal / editor / bots / settings).
     view: View,
-    /// The Bots view's own state.
+    /// The Bots view: the list, the selected bot, Home items, and the chat.
     bots: bots::BotsState,
     /// The native editor workspace: projects/checkouts, sections, docs,
     /// backend worker and ACP runtime.
@@ -343,7 +343,7 @@ impl State {
             worktree_groups: HashMap::new(),
             worktrees_open: HashMap::new(),
             view: View::Terminal,
-            bots: bots::BotsState::default(),
+            bots: Default::default(),
             editor,
             askpass: None,
             daemon,
@@ -990,6 +990,12 @@ impl State {
                 }
                 return;
             }
+            backend::Req::GetSetting { key } if key == bots::state::SELECTED_KEY => {
+                if let Ok(backend::ReplyData::Setting(Some(raw))) = &reply.result {
+                    self.bots.restore_selection(raw);
+                }
+                return;
+            }
             backend::Req::GetSetting { key } if key == settings::SCROLL_SPEED_KEY => {
                 if let Ok(backend::ReplyData::Setting(Some(raw))) = &reply.result
                     && let Ok(val) = raw.parse::<f32>()
@@ -1280,21 +1286,30 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .min_h(0.0)
             .child(settings::view(s, ink))
+    } else if s.view == View::Bots {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .child(bots::workspace(s, ink))
     } else {
-        let content = match s.view {
-            View::Editor => editor::workspace::workspace(s, ink, &s.editor.kit),
-            View::Bots => bots::workspace(s, ink),
-            _ => panes::terminal_workspace(s, ink),
+        let content = if s.view == View::Editor {
+            editor::workspace::workspace(s, ink, &s.editor.kit)
+        } else {
+            panes::terminal_workspace(s, ink)
         };
         // SessionControls live inside TerminalWorkspace only — the editor
         // has no session pane, so the strip (and its mock Stop/Close) stays
-        // terminal-only like App.tsx. The Bots view has neither.
-        let mut stack = col().grow(1.0).min_w(0.0).h_full().min_h(0.0);
-        if s.view != View::Bots {
-            stack = stack.child(chrome::tab_bar(s, ink));
-            if s.view != View::Editor {
-                stack = stack.child(chrome::controls_bar(s, ink));
-            }
+        // terminal-only like App.tsx.
+        let mut stack = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .child(chrome::tab_bar(s, ink));
+        if s.view != View::Editor {
+            stack = stack.child(chrome::controls_bar(s, ink));
         }
         // The content takes what the bars leave: its own `h_full` would
         // be the whole column's height and push the pane's bottom rows
@@ -1491,6 +1506,13 @@ fn setup(s: &mut State, waker: rune::Waker) {
             key: editor::vim::VIM_KEY.to_string(),
         }),
     );
+    // The Bots view's selected bot restores on the same lane.
+    let _ = backend::enqueue(
+        &mut s.editor.backend,
+        backend::Job::project(backend::Req::GetSetting {
+            key: bots::state::SELECTED_KEY.to_string(),
+        }),
+    );
     s.editor.acp.refresh();
     // The quota chips, the accounts they name, and the stored theme.
     let _ = backend::enqueue(
@@ -1534,7 +1556,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.apply_daemon_event(event);
         changed = true;
     }
-    changed |= s.bots.poll(&s.daemon);
     s.save_tabs_if_changed();
     if s.tabs_save_retry_at > now {
         tx.wake_after(std::time::Duration::from_secs_f64(
@@ -1543,6 +1564,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // The replies the session requests are waiting for.
     changed |= s.drain_pending();
+    // The Bots view's replies: the list, chats, items, and dialogs.
+    changed |= bots::state::poll(s);
     // A handoff's approved text goes to the clipboard only now that its
     // session exists.
     if let Some(text) = s.handoff_copy.take() {

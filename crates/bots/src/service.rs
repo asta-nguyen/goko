@@ -1,284 +1,301 @@
-//! The bot service the daemon owns: bots, chats, items, and memory.
+//! The daemon's bot service: admin, Home chat, items, memory, and the
+//! capability handshake.
 
 use crate::capability::{BotCaller, CapabilityRegistry};
 use crate::chat::ChatManager;
 use crate::error::BotError;
-use crate::home::{free_slug, BotsHome, MEMORY_CAP};
-use crate::preamble;
-use crate::store::{BotRecord, BotStore, ItemEventRecord, ItemRecord, MessageRecord};
+use crate::home::{self, BotsHome};
+use crate::item;
+use crate::store::{BotChanges, BotRecord, BotStore, NewBot};
 use protocol::bot::{
-    BotChat, BotChatInfo, BotCliStatus, BotCreate, BotHistory, BotInfo, BotItem, BotItemDetail,
-    BotItemEvent, BotItemStatus, BotListEntry, BotMessage, BotPermissionMode, BotUpdate,
+    Author, BotChat, BotChatHistory, BotCliStatus, BotCreate, BotInfo, BotItem, BotItemDetail,
+    BotListEntry, BotUpdate, ItemStatus,
 };
 use protocol::message::Event;
-use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::broadcast;
 
+/// How long a delete waits for the agent to exit before killing its tree.
+const DELETE_WAIT: Duration = Duration::from_secs(5);
+
 pub struct BotService {
+    bots_root: PathBuf,
     store: Arc<BotStore>,
-    home: BotsHome,
-    chats: ChatManager,
     capabilities: Arc<CapabilityRegistry>,
     events: broadcast::Sender<Event>,
+    chats: ChatManager,
 }
 
 impl BotService {
-    /// Open `bot.db` and the bot homes under `goko_home`.
-    pub fn open(goko_home: &Path, cli: PathBuf) -> Result<Self, BotError> {
-        let store = Arc::new(BotStore::open(&goko_home.join("bot.db"))?);
-        let home = BotsHome::new(goko_home.join("bots"));
+    /// Open `bot.db` and the bot homes. A database that cannot be opened
+    /// returns its error; the daemon then serves terminals with bots
+    /// unavailable, and nothing is deleted.
+    pub fn open(home: &Path) -> Result<Self, BotError> {
+        Self::open_with_timings(
+            home,
+            crate::chat::DEFAULT_IDLE,
+            crate::chat::DEFAULT_CAPABILITY_GRACE,
+        )
+    }
+
+    /// Test hook: shorten the idle close and capability grace.
+    pub fn open_with_timings(
+        home: &Path,
+        idle_timeout: Duration,
+        capability_grace: Duration,
+    ) -> Result<Self, BotError> {
+        let store = Arc::new(BotStore::open(home)?);
+        let bots_root = home.join("bots");
+        app_core::platform::create_private_dir(&bots_root).map_err(|error| {
+            BotError::internal(format!("cannot create {}: {error}", bots_root.display()))
+        })?;
+        let (events, _) = broadcast::channel(512);
         let capabilities = Arc::new(CapabilityRegistry::new());
-        let (events, _) = broadcast::channel(256);
         let chats = ChatManager::new(
             Arc::clone(&store),
-            home.clone(),
-            Arc::clone(&capabilities),
+            home.to_path_buf(),
             events.clone(),
-            goko_home.to_path_buf(),
-            cli,
-        );
+            Arc::clone(&capabilities),
+        )
+        .with_timings(idle_timeout, capability_grace);
         let service = Self {
+            bots_root,
             store,
-            home,
-            chats,
             capabilities,
             events,
+            chats,
         };
-        service.mark_interrupted()?;
+        service.chats.mark_interrupted()?;
         Ok(service)
     }
 
-    pub fn events(&self) -> broadcast::Receiver<Event> {
-        self.events.subscribe()
+    /// The bot-event stream the daemon forwards to opted-in connections.
+    pub fn events(&self) -> broadcast::Sender<Event> {
+        self.events.clone()
+    }
+
+    pub fn store(&self) -> &Arc<BotStore> {
+        &self.store
+    }
+
+    pub fn chats(&self) -> &ChatManager {
+        &self.chats
     }
 
     pub fn authenticate(&self, token: &str) -> Option<BotCaller> {
         self.capabilities.authenticate(token)
     }
 
+    /// Mint a run-scoped capability. The chat runtime does this per turn; the
+    /// method is also the seam the daemon tests use.
+    pub fn issue_capability(&self, bot_id: &str, chat_id: &str, turn_id: &str) -> String {
+        self.capabilities.issue(bot_id, chat_id, turn_id)
+    }
+
+    pub fn revoke_capability(&self, token: &str) {
+        self.capabilities.revoke(token);
+    }
+
+    pub fn expire_capability_after(&self, token: &str, grace: Duration) {
+        self.capabilities.expire_after(token, grace);
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    pub fn bot(&self, bot_id: &str) -> Result<BotRecord, BotError> {
+        self.store
+            .bot(bot_id)?
+            .ok_or_else(|| BotError::not_found(format!("bot {bot_id} not found")))
+    }
+
     pub fn list(&self) -> Result<Vec<BotListEntry>, BotError> {
-        let mut entries = Vec::new();
-        for bot in self.store.bots()? {
-            let chat = self
-                .store
-                .home_chat(&bot.id)?
-                .ok_or_else(|| BotError::internal("the bot has no Home chat"))?;
-            let (turn, open) = self.chats.snapshot(&bot.id, &chat.id)?;
-            let needs_you = self.store.needs_you_count(&bot.id)? + open;
-            entries.push(BotListEntry {
-                bot: self.info(&bot),
-                turn,
-                needs_you,
-                last_activity_at: chat.updated_at,
-            });
+        let mut entries = self.chats.list(self.store.bots()?);
+        for entry in &mut entries {
+            entry.bot.purpose = self.purpose(&entry.bot);
         }
         Ok(entries)
     }
 
-    pub fn create(&self, params: BotCreate) -> Result<BotInfo, BotError> {
-        crate::home::validate_name_purpose(&params.name, &params.purpose)?;
-        if self.store.bot_by_name(params.name.trim())?.is_some() {
-            return Err(BotError::conflict(format!(
+    /// A bot whose name matches `name` after Unicode normalization and
+    /// lowercasing, ignoring `except`.
+    fn duplicate_name(
+        &self,
+        name: &str,
+        except: Option<&str>,
+    ) -> Result<Option<BotRecord>, BotError> {
+        let wanted = normalized_name(name);
+        Ok(self
+            .store
+            .bots()?
+            .into_iter()
+            .find(|bot| Some(bot.id.as_str()) != except && normalized_name(&bot.name) == wanted))
+    }
+
+    /// The purpose line of a bot's `SOUL.md`, empty when it has none.
+    fn purpose(&self, info: &BotInfo) -> String {
+        let purpose = BotsHome::at(&info.home_path)
+            .and_then(|home| home.read_purpose())
+            .unwrap_or_default();
+        if purpose == home::NO_PURPOSE {
+            String::new()
+        } else {
+            purpose
+        }
+    }
+
+    pub fn create(&self, create: BotCreate) -> Result<BotInfo, BotError> {
+        home::validate_name(&create.name)?;
+        home::validate_purpose(&create.purpose)?;
+        if self.duplicate_name(&create.name, None)?.is_some() {
+            return Err(BotError::invalid(format!(
                 "a bot named '{}' already exists",
-                params.name.trim()
+                create.name
             )));
         }
-        app_core::acp::parse_command(&params.agent.command)
-            .map_err(|error| BotError::invalid(error.message))?;
-        let bots = self.store.bots()?;
-        let slug = free_slug(&params.name, |candidate| {
-            bots.iter().any(|bot| bot.slug == candidate)
+        app_core::acp::parse_command(&create.agent.command).map_err(|error| {
+            BotError::invalid(format!("the agent command is invalid: {}", error.message))
+        })?;
+        let slugs = self.store.slugs()?;
+        let slug = home::slug_for(&create.name, |candidate| {
+            slugs
+                .iter()
+                .any(|slug| slug.eq_ignore_ascii_case(candidate))
         });
-        let now = now_ms();
-        let record = BotRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: params.name.trim().to_owned(),
-            slug: slug.clone(),
-            agent_id: params.agent.id,
-            agent_label: params.agent.label,
-            agent_command: params.agent.command,
-            extra_args: params.extra_args,
-            permission_mode: params.permission_mode.as_str().to_owned(),
-            paused: false,
-            home_path: self.home.path(&slug).display().to_string(),
-            chat_id: uuid::Uuid::new_v4().to_string(),
-            created_at: now,
-            updated_at: now,
+        let root = self.bots_root.join(&slug);
+        let bots_home = BotsHome::create(&root, &create.name, &create.purpose)?;
+        let record = match self.store.create_bot(NewBot {
+            name: create.name,
+            slug,
+            agent_id: create.agent.id,
+            agent_label: create.agent.label,
+            agent_command: create.agent.command,
+            extra_args: create.extra_args,
+            permission_mode: create.permission_mode,
+            home_path: root.display().to_string(),
+            created_at: 0,
+        }) {
+            Ok(record) => record,
+            Err(error) => {
+                let _ = bots_home.remove();
+                return Err(error);
+            }
         };
-        let home = self.home.create(&slug, &record.name, &params.purpose)?;
-        let result = (|| {
-            self.store.create_bot(&record, "Home")?;
-            self.write_agent_files(&record)?;
-            Ok(self.info(&record))
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_dir_all(home);
-        }
-        result
+        let mut info = record.info();
+        info.purpose = self.purpose(&info);
+        self.emit(Event::BotUpdated { bot: info.clone() });
+        Ok(info)
     }
 
-    pub fn update(&self, bot_id: &str, params: BotUpdate) -> Result<BotInfo, BotError> {
-        let mut record = self
-            .store
-            .bot(bot_id)?
-            .ok_or_else(|| BotError::not_found("the bot was not found"))?;
-        let old_name = record.name.clone();
-        let old_purpose = self.home.read_soul(&record.slug).unwrap_or_default();
-        if let Some(name) = params.name {
-            let name = name.trim().to_owned();
-            if name != record.name {
-                if self.store.bot_by_name(&name)?.is_some() {
-                    return Err(BotError::conflict(format!(
-                        "a bot named '{name}' already exists"
-                    )));
-                }
-                crate::home::validate_name_purpose(&name, "")?;
-                record.name = name;
+    pub fn update(&self, update: BotUpdate) -> Result<BotInfo, BotError> {
+        let record = self.bot(&update.bot_id)?;
+        if let Some(name) = &update.name {
+            home::validate_name(name)?;
+            if self.duplicate_name(name, Some(&record.id))?.is_some() {
+                return Err(BotError::invalid(format!(
+                    "a bot named '{name}' already exists"
+                )));
             }
         }
-        let mut purpose = old_purpose.clone();
-        if let Some(text) = params.purpose {
-            crate::home::validate_name_purpose(&record.name, &text)?;
-            purpose = text;
+        if let Some(purpose) = &update.purpose {
+            home::validate_purpose(purpose)?;
         }
-        if let Some(agent) = params.agent {
-            app_core::acp::parse_command(&agent.command)
-                .map_err(|error| BotError::invalid(error.message))?;
-            record.agent_id = agent.id;
-            record.agent_label = agent.label;
-            record.agent_command = agent.command;
+        if let Some(agent) = &update.agent {
+            app_core::acp::parse_command(&agent.command).map_err(|error| {
+                BotError::invalid(format!("the agent command is invalid: {}", error.message))
+            })?;
         }
-        if let Some(args) = params.extra_args {
-            record.extra_args = args;
+        let changes = BotChanges {
+            name: update.name.clone(),
+            agent_id: update.agent.as_ref().map(|agent| agent.id.clone()),
+            agent_label: update.agent.as_ref().map(|agent| agent.label.clone()),
+            agent_command: update.agent.as_ref().map(|agent| agent.command.clone()),
+            extra_args: update.extra_args,
+            permission_mode: update.permission_mode,
+            paused: update.paused,
+        };
+        let updated = self.store.update_bot(&record.id, changes)?;
+        if update.name.is_some() || update.purpose.is_some() {
+            let bots_home = BotsHome::at(&updated.home_path)?;
+            let purpose = update
+                .purpose
+                .clone()
+                .unwrap_or_else(|| bots_home.read_purpose().unwrap_or_default());
+            let purpose = if purpose == home::NO_PURPOSE {
+                String::new()
+            } else {
+                purpose
+            };
+            bots_home.write_soul(&updated.name, &purpose)?;
         }
-        if let Some(mode) = params.permission_mode {
-            record.permission_mode = mode.as_str().to_owned();
-        }
-        if let Some(paused) = params.paused {
-            record.paused = paused;
-        }
-        record.updated_at = now_ms();
-        self.store.update_bot(&record)?;
-        if record.name != old_name || purpose != old_purpose {
-            let soul = format!("# {}\n\n{}\n", record.name, purpose.trim());
-            self.home.write_soul(&record.slug, &soul)?;
-        }
-        self.write_agent_files(&record)?;
-        Ok(self.info(&record))
+        let mut info = updated.info();
+        info.purpose = self.purpose(&info);
+        self.emit(Event::BotUpdated { bot: info.clone() });
+        Ok(info)
     }
 
-    pub fn delete(&self, bot_id: &str, delete_home: bool) -> Result<(), BotError> {
-        let record = self
-            .store
-            .bot(bot_id)?
-            .ok_or_else(|| BotError::not_found("the bot was not found"))?;
-        let chat = self.store.home_chat(bot_id)?;
-        if let Some(chat) = &chat {
-            let _ = self.chats.cancel(bot_id, &chat.id);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+    /// Stop the bot's turns, optionally remove its home, then remove the
+    /// record. A failed home removal keeps the record so the delete can be
+    /// retried.
+    pub async fn delete(&self, bot_id: &str, delete_home: bool) -> Result<(), BotError> {
+        let record = self.bot(bot_id)?;
+        self.chats.stop_bot(bot_id, DELETE_WAIT).await;
         if delete_home {
-            self.home.remove(&record.slug)?;
+            let bots_home = BotsHome::at(&record.home_path)?;
+            bots_home.remove()?;
         }
         self.store.delete_bot(bot_id)?;
         Ok(())
     }
 
-    pub fn open_chat(&self, bot_id: &str) -> Result<BotChat, BotError> {
-        self.bot(bot_id)?;
-        let chat = self
-            .store
-            .home_chat(bot_id)?
-            .ok_or_else(|| BotError::internal("the bot has no Home chat"))?;
-        let messages = self.store.messages(&chat.id, None, 100)?;
-        let (turn, _) = self.chats.snapshot(bot_id, &chat.id)?;
-        Ok(BotChat {
-            chat: chat_info(&chat),
-            messages: messages.iter().map(message).collect(),
-            turn,
-        })
+    pub fn chat_open(&self, bot_id: &str) -> Result<BotChat, BotError> {
+        let bot = self.bot(bot_id)?;
+        self.chats.open_chat(&bot)
     }
 
-    pub fn history(
+    pub fn chat_history(
         &self,
         bot_id: &str,
         chat_id: &str,
         before_seq: Option<i64>,
-        limit: Option<usize>,
-    ) -> Result<BotHistory, BotError> {
+        limit: Option<u32>,
+    ) -> Result<BotChatHistory, BotError> {
         let bot = self.bot(bot_id)?;
-        let chat = self
-            .store
-            .chat(chat_id)?
-            .ok_or_else(|| BotError::not_found("the chat was not found"))?;
-        if chat.bot_id != bot.id {
-            return Err(BotError::not_found("the chat was not found"));
-        }
-        let limit = limit.unwrap_or(100).clamp(1, 500);
-        let messages = self.store.messages(chat_id, before_seq, limit + 1)?;
-        let has_more = messages.len() > limit;
-        let messages = if has_more {
-            messages[messages.len() - limit..].to_vec()
-        } else {
-            messages
-        };
-        Ok(BotHistory {
-            messages: messages.iter().map(message).collect(),
-            has_more,
-        })
+        self.chats.history(&bot, chat_id, before_seq, limit)
     }
 
-    pub fn send(&self, bot_id: &str, chat_id: &str, text: &str) -> Result<String, BotError> {
+    pub fn chat_send(&self, bot_id: &str, chat_id: &str, text: &str) -> Result<String, BotError> {
         let bot = self.bot(bot_id)?;
-        let chat = self
-            .store
-            .chat(chat_id)?
-            .ok_or_else(|| BotError::not_found("the chat was not found"))?;
-        if chat.bot_id != bot.id {
-            return Err(BotError::not_found("the chat was not found"));
-        }
-        self.chats.send(bot_id, chat_id, text)
+        self.chats.send(&bot, chat_id, text)
     }
 
-    pub fn cancel(&self, bot_id: &str, chat_id: &str) -> Result<(), BotError> {
-        self.chats.cancel(bot_id, chat_id)
+    pub fn chat_cancel(&self, bot_id: &str, chat_id: &str) -> Result<(), BotError> {
+        let bot = self.bot(bot_id)?;
+        self.chats.cancel(&bot, chat_id)
     }
 
-    pub fn answer_permission(
+    pub fn permission_answer(
         &self,
         bot_id: &str,
         chat_id: &str,
         request_id: &str,
         option_id: Option<&str>,
     ) -> Result<(), BotError> {
-        self.chats
-            .answer_permission(bot_id, chat_id, request_id, option_id)
+        let bot = self.bot(bot_id)?;
+        self.chats.answer(&bot, chat_id, request_id, option_id)
     }
 
     pub fn items(&self, bot_id: &str, include_closed: bool) -> Result<Vec<BotItem>, BotError> {
-        let bot = self.bot(bot_id)?;
-        Ok(self
-            .store
-            .items(&bot.id, include_closed)?
-            .iter()
-            .map(item)
-            .collect())
+        self.bot(bot_id)?;
+        self.store.items(bot_id, include_closed)
     }
 
     pub fn item_detail(&self, bot_id: &str, number: i64) -> Result<BotItemDetail, BotError> {
-        let bot = self.bot(bot_id)?;
-        let item = self
-            .store
-            .item(&bot.id, number)?
-            .ok_or_else(|| BotError::not_found(format!("item {number} was not found")))?;
-        let events = self.store.item_events(&item.id)?;
-        Ok(BotItemDetail {
-            item: item_of(&item),
-            events: events.iter().map(item_event).collect(),
-        })
+        self.bot(bot_id)?;
+        item::detail(&self.store, bot_id, number)
     }
 
     pub fn add_item(
@@ -287,60 +304,33 @@ impl BotService {
         title: &str,
         description: Option<&str>,
         done_means: Option<&str>,
+        author: Author,
     ) -> Result<BotItem, BotError> {
-        let bot = self.bot(bot_id)?;
-        if title.trim().is_empty() {
-            return Err(BotError::invalid("the item title is empty"));
-        }
-        let item = self.store.add_item(
-            &bot.id,
-            title.trim(),
-            description.unwrap_or_default(),
-            done_means.unwrap_or_default(),
+        self.bot(bot_id)?;
+        let item = item::add(
+            &self.store,
+            bot_id,
+            title,
+            description.unwrap_or(""),
+            done_means.unwrap_or(""),
+            author,
         )?;
-        self.emit(Event::BotItemUpdated {
-            item: item_of(&item),
-        });
-        Ok(item_of(&item))
+        self.emit(Event::BotItemUpdated { item: item.clone() });
+        Ok(item)
     }
 
     pub fn set_item(
         &self,
         bot_id: &str,
         number: i64,
-        status: Option<BotItemStatus>,
+        status: Option<ItemStatus>,
         comment: Option<&str>,
-        author: &str,
+        author: Author,
     ) -> Result<BotItem, BotError> {
-        let bot = self.bot(bot_id)?;
-        let mut item = self
-            .store
-            .item(&bot.id, number)?
-            .ok_or_else(|| BotError::not_found(format!("item {number} was not found")))?;
-        if let Some(status) = status {
-            if author == "owner"
-                && !matches!(status, BotItemStatus::Done | BotItemStatus::Cancelled)
-            {
-                return Err(BotError::invalid(
-                    "the owner can only close or cancel an item",
-                ));
-            }
-            item = self
-                .store
-                .set_item_status(&bot.id, number, status.as_str(), author)?;
-        }
-        if let Some(comment) = comment.filter(|text| !text.trim().is_empty()) {
-            self.store
-                .add_item_event(&item.id, "comment", comment.trim(), author)?;
-            item = self
-                .store
-                .item(&bot.id, number)?
-                .ok_or_else(|| BotError::not_found(format!("item {number} was not found")))?;
-        }
-        self.emit(Event::BotItemUpdated {
-            item: item_of(&item),
-        });
-        Ok(item_of(&item))
+        self.bot(bot_id)?;
+        let item = item::set(&self.store, bot_id, number, status, comment, author)?;
+        self.emit(Event::BotItemUpdated { item: item.clone() });
+        Ok(item)
     }
 
     pub fn comment_item(
@@ -348,69 +338,34 @@ impl BotService {
         bot_id: &str,
         number: i64,
         text: &str,
-        author: &str,
+        author: Author,
     ) -> Result<BotItem, BotError> {
+        self.bot(bot_id)?;
+        let item = item::comment(&self.store, bot_id, number, text, author)?;
+        self.emit(Event::BotItemUpdated { item: item.clone() });
+        Ok(item)
+    }
+
+    fn home_of(&self, bot_id: &str) -> Result<BotsHome, BotError> {
         let bot = self.bot(bot_id)?;
-        let item = self
-            .store
-            .item(&bot.id, number)?
-            .ok_or_else(|| BotError::not_found(format!("item {number} was not found")))?;
-        if text.trim().is_empty() {
-            return Err(BotError::invalid("the comment is empty"));
-        }
-        self.store
-            .add_item_event(&item.id, "comment", text.trim(), author)?;
-        let item = self
-            .store
-            .item(&bot.id, number)?
-            .ok_or_else(|| BotError::not_found(format!("item {number} was not found")))?;
-        self.emit(Event::BotItemUpdated {
-            item: item_of(&item),
-        });
-        Ok(item_of(&item))
+        BotsHome::at(&bot.home_path)
     }
 
     pub fn memory_list(&self, bot_id: &str) -> Result<String, BotError> {
-        let bot = self.bot(bot_id)?;
-        self.home.read_memory(&bot.slug)
+        item::memory_list(&self.home_of(bot_id)?)
     }
 
     pub fn memory_forget(&self, bot_id: &str, fact: &str) -> Result<String, BotError> {
-        let bot = self.bot(bot_id)?;
-        let text = self.home.read_memory(&bot.slug)?;
-        if text.len() > MEMORY_CAP {
-            return Err(BotError::invalid("MEMORY.md is over 256 KiB"));
-        }
-        let needle = fact.trim().to_lowercase();
-        if needle.is_empty() {
-            return Err(BotError::invalid("the fact is empty"));
-        }
-        let matches: Vec<&str> = text
-            .lines()
-            .filter(|line| line.to_lowercase().contains(&needle))
-            .collect();
-        if matches.len() != 1 {
-            return Err(BotError::invalid(format!(
-                "the fact matched {} lines; make it more specific",
-                matches.len()
-            )));
-        }
-        let removed = matches[0].to_owned();
-        let next: String = text
-            .lines()
-            .filter(|line| *line != removed)
-            .map(|line| format!("{line}\n"))
-            .collect();
-        if !self.home.replace_memory(&bot.slug, &text, &next)? {
-            return Err(BotError::conflict("MEMORY.md changed while forgetting"));
-        }
-        Ok(removed)
+        item::memory_forget(&self.home_of(bot_id)?, fact)
     }
 
+    /// The capability's bot and turn, for `gokoc bot status`.
     pub fn cli_status(&self, caller: &BotCaller) -> Result<BotCliStatus, BotError> {
         let bot = self.bot(&caller.bot_id)?;
+        let mut info = bot.info();
+        info.purpose = self.purpose(&info);
         Ok(BotCliStatus {
-            bot: self.info(&bot),
+            bot: info,
             chat_id: caller.chat_id.clone(),
             turn_id: caller.turn_id.clone(),
         })
@@ -419,146 +374,231 @@ impl BotService {
     pub async fn shutdown(&self) {
         self.chats.shutdown().await;
     }
+}
 
-    fn bot(&self, bot_id: &str) -> Result<BotRecord, BotError> {
-        self.store
-            .bot(bot_id)?
-            .ok_or_else(|| BotError::not_found("the bot was not found"))
-    }
+fn normalized_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.to_lowercase().nfc().collect()
+}
 
-    fn info(&self, record: &BotRecord) -> BotInfo {
-        BotInfo {
-            id: record.id.clone(),
-            name: record.name.clone(),
-            slug: record.slug.clone(),
-            agent_id: record.agent_id.clone(),
-            agent_label: record.agent_label.clone(),
-            extra_args: record.extra_args.clone(),
-            permission_mode: permission_mode(&record.permission_mode),
-            paused: record.paused,
-            home_path: record.home_path.clone(),
-            chat_id: record.chat_id.clone(),
-            created_at: record.created_at,
-            updated_at: record.updated_at,
+#[cfg(test)]
+mod tests {
+    use super::BotService;
+    use crate::home::BotsHome;
+    use crate::store::BotChanges;
+    use app_core::test_support::TempDir;
+    use protocol::bot::{Author, BotAgent, BotCreate, BotUpdate, ItemStatus, PermissionMode};
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn create(name: &str) -> BotCreate {
+        BotCreate {
+            name: name.into(),
+            purpose: "Watch the repo".into(),
+            agent: BotAgent {
+                id: "fake".into(),
+                label: "Fake".into(),
+                command: "python3 fake".into(),
+            },
+            extra_args: vec![],
+            permission_mode: PermissionMode::Ask,
         }
     }
 
-    fn write_agent_files(&self, record: &BotRecord) -> Result<(), BotError> {
-        let soul = self.home.read_soul(&record.slug).unwrap_or_default();
-        let memory = self
-            .home
-            .read_memory_capped(&record.slug, crate::home::PREAMBLE_MEMORY_CAP)
-            .unwrap_or_default();
-        let text = preamble::compose(record, &soul, &memory);
-        preamble::write_agent_files(&self.home, &record.slug, &text)
+    fn service(temp: &TempDir) -> BotService {
+        BotService::open(temp.path()).unwrap()
     }
 
-    fn emit(&self, event: Event) {
-        let _ = self.events.send(event);
+    #[test]
+    fn a_duplicate_name_is_refused_and_a_slug_collision_gets_a_suffix() {
+        let temp = TempDir::new("bot-service-names");
+        let service = service(&temp);
+        let first = service.create(create("Scout")).unwrap();
+        assert_eq!(first.slug, "scout");
+        let duplicate = service.create(create("scout")).unwrap_err();
+        assert!(duplicate.message.contains("already exists"));
+
+        let second = create("Scout!");
+        // "Scout!" and "Scout" both slugify to scout; the name differs so the
+        // record is allowed and the folder gets -2.
+        let second = service.create(second).unwrap();
+        assert_eq!(second.slug, "scout-2");
+        assert!(Path::new(&second.home_path).is_dir());
+        assert!(Path::new(&first.home_path).is_dir());
     }
 
-    /// A turn that was running when the daemon stopped has no `turn` message;
-    /// mark it so the chat reads as interrupted.
-    fn mark_interrupted(&self) -> Result<(), BotError> {
-        for bot in self.store.bots()? {
-            let Some(chat) = self.store.home_chat(&bot.id)? else {
-                continue;
-            };
-            if self.store.latest_turn(&chat.id)?.is_some() {
-                continue;
-            }
-            if self.store.messages(&chat.id, None, 1)?.is_empty() {
-                continue;
-            }
-            let _ = self.store.append_message(
-                &chat.id,
-                "system",
-                "turn",
-                &json!({ "status": "interrupted" }),
-            );
-        }
-        Ok(())
+    #[test]
+    fn duplicate_names_are_compared_after_unicode_normalization() {
+        let temp = TempDir::new("bot-service-unicode");
+        let service = service(&temp);
+        service.create(create("Élodie")).unwrap();
+        let case = service.create(create("élodie")).unwrap_err();
+        assert!(case.message.contains("already exists"));
+        let decomposed = service.create(create("E\u{301}lodie")).unwrap_err();
+        assert!(decomposed.message.contains("already exists"));
     }
-}
 
-fn permission_mode(value: &str) -> BotPermissionMode {
-    match value {
-        "auto" => BotPermissionMode::Auto,
-        "read-only" => BotPermissionMode::ReadOnly,
-        _ => BotPermissionMode::Ask,
+    #[test]
+    fn an_invalid_agent_command_is_refused() {
+        let temp = TempDir::new("bot-service-command");
+        let service = service(&temp);
+        let mut create = create("Scout");
+        create.agent.command = "python3 \"unbalanced".into();
+        let error = service.create(create).unwrap_err();
+        assert!(error.message.contains("invalid"));
+        assert!(service.list().unwrap().is_empty());
     }
-}
 
-fn chat_info(chat: &crate::store::ChatRecord) -> BotChatInfo {
-    BotChatInfo {
-        id: chat.id.clone(),
-        bot_id: chat.bot_id.clone(),
-        title: chat.title.clone(),
-        kind: chat.kind.clone(),
-        created_at: chat.created_at,
-        updated_at: chat.updated_at,
+    #[test]
+    fn create_writes_the_record_chat_and_home_together() {
+        let temp = TempDir::new("bot-service-create");
+        let service = service(&temp);
+        let info = service.create(create("Scout")).unwrap();
+        let record = service.bot(&info.id).unwrap();
+        assert_eq!(record.name, "Scout");
+        let chat = service.store().home_chat(&info.id).unwrap().unwrap();
+        assert_eq!(chat.id, info.chat_id);
+        assert!(BotsHome::at(&info.home_path)
+            .unwrap()
+            .read_soul()
+            .unwrap()
+            .contains("Scout"));
+        assert!(service.store().path().is_file());
     }
-}
 
-fn message(record: &MessageRecord) -> BotMessage {
-    BotMessage {
-        id: record.id.clone(),
-        seq: record.seq,
-        role: record.role.clone(),
-        kind: record.kind.clone(),
-        body: record.body.clone(),
-        created_at: record.created_at,
+    #[test]
+    fn update_rewrites_the_soul_and_follows_an_agent_command() {
+        let temp = TempDir::new("bot-service-update");
+        let service = service(&temp);
+        let info = service.create(create("Scout")).unwrap();
+        let updated = service
+            .update(BotUpdate {
+                bot_id: info.id.clone(),
+                name: Some("Scout Two".into()),
+                purpose: Some("Watch more".into()),
+                agent: Some(BotAgent {
+                    id: "fake".into(),
+                    label: "Fake".into(),
+                    command: "python3 fake --new".into(),
+                }),
+                extra_args: Some(vec!["--flag".into()]),
+                permission_mode: Some(PermissionMode::ReadOnly),
+                paused: Some(true),
+            })
+            .unwrap();
+        assert_eq!(updated.name, "Scout Two");
+        assert!(updated.paused);
+        assert_eq!(updated.extra_args, vec!["--flag".to_owned()]);
+        let home = BotsHome::at(&updated.home_path).unwrap();
+        assert!(home.read_soul().unwrap().contains("# Scout Two"));
+        assert!(home.read_soul().unwrap().contains("Watch more"));
+        assert_eq!(
+            service.bot(&info.id).unwrap().agent_command,
+            "python3 fake --new"
+        );
+        let other = service.create(create("Other")).unwrap();
+        let duplicate = service
+            .update(BotUpdate {
+                bot_id: info.id,
+                name: Some(other.name.clone()),
+                ..BotUpdate::default()
+            })
+            .unwrap_err();
+        assert!(duplicate.message.contains("already exists"));
     }
-}
 
-fn item_of(record: &ItemRecord) -> BotItem {
-    item(record)
-}
+    #[test]
+    fn items_and_memory_round_trip_through_the_service() {
+        let temp = TempDir::new("bot-service-items");
+        let service = service(&temp);
+        let info = service.create(create("Scout")).unwrap();
+        let item = service
+            .add_item(
+                &info.id,
+                "Check CI",
+                Some("all green"),
+                Some("CI passes"),
+                Author::Bot,
+            )
+            .unwrap();
+        service
+            .set_item(
+                &info.id,
+                item.number,
+                Some(ItemStatus::NeedsYou),
+                None,
+                Author::Bot,
+            )
+            .unwrap();
+        let list = service.list().unwrap();
+        assert_eq!(list[0].needs_you, 1);
+        service
+            .comment_item(&info.id, item.number, "owner note", Author::Owner)
+            .unwrap();
+        let detail = service.item_detail(&info.id, item.number).unwrap();
+        assert_eq!(detail.events.len(), 3);
+        service
+            .memory_forget(&info.id, "absent")
+            .expect_err("nothing to forget");
 
-fn item(record: &ItemRecord) -> BotItem {
-    BotItem {
-        id: record.id.clone(),
-        number: record.number,
-        title: record.title.clone(),
-        description: record.description.clone(),
-        done_means: record.done_means.clone(),
-        status: item_status(&record.status),
-        created_at: record.created_at,
-        updated_at: record.updated_at,
-        closed_at: record.closed_at,
+        let home = BotsHome::at(&info.home_path).unwrap();
+        home.write_memory("a fact\n").unwrap();
+        assert_eq!(service.memory_list(&info.id).unwrap(), "a fact\n");
+        assert_eq!(service.memory_forget(&info.id, "fact").unwrap(), "a fact");
     }
-}
 
-fn item_status(value: &str) -> BotItemStatus {
-    match value {
-        "in_progress" => BotItemStatus::InProgress,
-        "needs_you" => BotItemStatus::NeedsYou,
-        "waiting" => BotItemStatus::Waiting,
-        "done" => BotItemStatus::Done,
-        "cancelled" => BotItemStatus::Cancelled,
-        _ => BotItemStatus::Planned,
+    #[tokio::test]
+    async fn delete_keeps_the_record_when_the_home_cannot_be_removed() {
+        let temp = TempDir::new("bot-service-delete");
+        let service = service(&temp);
+        let info = service.create(create("Scout")).unwrap();
+        // Replace the home folder with a file: removal fails, the record stays.
+        std::fs::remove_dir_all(&info.home_path).unwrap();
+        std::fs::write(&info.home_path, "not a folder").unwrap();
+        let error = service.delete(&info.id, true).await.unwrap_err();
+        assert!(error.message.contains("not a folder") || error.message.contains("cannot remove"));
+        assert!(service.bot(&info.id).is_ok());
+
+        // Without deleting the home, the record goes.
+        service.delete(&info.id, false).await.unwrap();
+        assert!(service.bot(&info.id).is_err());
     }
-}
 
-fn item_event(record: &ItemEventRecord) -> BotItemEvent {
-    BotItemEvent {
-        id: record.id.clone(),
-        item_id: record.item_id.clone(),
-        kind: record.kind.clone(),
-        body: record.body.clone(),
-        author: record.author.clone(),
-        created_at: record.created_at,
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_stops_a_live_turn() {
+        let temp = TempDir::new("bot-service-delete-turn");
+        let service = service(&temp);
+        let mut create = create("Scout");
+        create.agent.command = format!(
+            "FAKE_ACP_CASE=cancel_once python3 {}",
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../app-core/tests/fixtures/fake_acp_agent.py")
+                .display()
+        );
+        let info = service.create(create).unwrap();
+        let _ = service.chat_send(&info.id, &info.chat_id, "hello").unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        service.delete(&info.id, false).await.unwrap();
+        assert!(service.bot(&info.id).is_err());
+        assert!(service.chats().turn(&info.chat_id).is_none());
     }
-}
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_millis() as i64)
-        .unwrap_or_default()
-}
-
-/// A value for a bot request that has no body.
-pub fn empty() -> Value {
-    json!({})
+    #[test]
+    fn a_paused_bot_is_a_store_field_the_chat_refuses() {
+        let temp = TempDir::new("bot-service-paused");
+        let service = service(&temp);
+        let info = service.create(create("Scout")).unwrap();
+        service
+            .store()
+            .update_bot(
+                &info.id,
+                BotChanges {
+                    paused: Some(true),
+                    ..BotChanges::default()
+                },
+            )
+            .unwrap();
+        assert!(service.bot(&info.id).unwrap().paused);
+    }
 }

@@ -74,6 +74,19 @@ instead.
   target and the Visual Studio Build Tools that rustup asks for), plus `git`.
   Windows 10 1809 or later (ConPTY).
 
+## Bots
+
+Goko can run persistent bots: named agents with their own home, a purpose
+(`SOUL.md`), a memory (`MEMORY.md` and `memory/`), a Home chat, and an item
+list. A bot runs on an ACP agent configured in Settings and acts as you. The
+Bots view (beside Terminal and Editor) lists them, shows their items, and
+streams a chat with tool-call and permission cards. `gokod` owns the state in
+`GOKO_HOME/bot.db` and `GOKO_HOME/bots/`. Inside a turn the agent uses `gokoc`
+(`bot status`, `bot item ...`, `bot memory ...`), which authenticates with a
+run-scoped capability rather than the daemon token. Bots need `gokod` 0.2.0 or
+newer; an older daemon disables the segment. This is Phase 1: automations,
+workers, and GitHub/Linear reach come later.
+
 The terminal engine is built with Zig 0.16 and bindgen (libclang); see Build below.
 No Node or pnpm is needed.
 
@@ -93,7 +106,7 @@ cargo build --workspace            # debug
 cargo build --workspace --release  # release
 ```
 
-Binaries land in `target/{debug,release}/`: `goko-rune` (the app) and `gokod`
+Binaries land in `target/{debug,release}/`: `goko-rune` (the app), `gokod`, and `gokoc` (the bot-turn CLI)
 (the daemon).
 
 The macOS bundle and Linux release archive include the Goko app icon. Its vector
@@ -161,15 +174,6 @@ GOKO_HOME=/tmp/goko-dev apps/rune/run-macos.sh   # Linux: GOKO_HOME=/tmp/goko-de
 
 A fresh home gets its own daemon, so it never touches sessions in your real one.
 To reset everything, quit Goko and delete that directory.
-
-## Bots
-
-The Bots view (`Terminal | Editor | Bots`) creates a persistent bot with a home
-folder, a purpose, a memory, a Home chat, and items. A bot runs on an ACP agent
-from Settings and acts as you; the daemon keeps `bot.db` and the bot homes in
-`GOKO_HOME`. `gokoc` is the CLI the agent uses inside a turn for items and
-memory; it is installed beside `gokod` and is not on `PATH`. Bots need
-`gokod 0.2.0` or newer.
 
 ## Checks
 

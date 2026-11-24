@@ -25,6 +25,14 @@ Rune app (apps/rune)                          gokod (crates/daemon)
   `protocol` crate over the transport seam (`apps/rune/src/daemon/net.rs`): `daemon.sock`
   on macOS and Linux, a home-derived named pipe on Windows. It spawns `gokod` when the
   endpoint is absent. The UI thread never touches the transport.
+- **Bots** are daemon-owned. `BotService` opens `GOKO_HOME/bot.db` (0600, WAL) before the
+  server starts and owns every bot home under `GOKO_HOME/bots/<slug>/` (`SOUL.md`,
+  `MEMORY.md`, `memory/`, and `AGENTS.md`/`CLAUDE.md` regenerated each session). A bot
+  turn runs through the ACP client in `crates/app-core` in the bot home, one turn per chat.
+  `gokoc` (`crates/cli`) authenticates with a run-scoped capability from
+  `GOKO_BOT_CAPABILITY`, never the daemon token. A `bot.db` that cannot be opened leaves
+  terminals working and reports bots unavailable; nothing is deleted. See
+  [Goko bots](docs/llm/domains/goko-bots.md).
 - **`crates/app-core`** holds everything that is not UI and not PTY: the `goko.db` store,
   project and checkout validation, Git/file access, worktrees, agents/accounts/ACP,
   language servers, and usage/activity readers.
@@ -33,7 +41,7 @@ Rune app (apps/rune)                          gokod (crates/daemon)
   Windows, where an existing `~/Library/Application Support/Goko` from an earlier version
   is kept. It is private to the user (mode 0700 on Unix, the profile ACL on Windows) and
   holds `daemon.lock`, `daemon.sock` (0600, Unix only), `daemon.token` (0600), `daemon.log`,
-  the app-owned `goko.db` (0600), `usage/claude/<session-id>.json` captures, and
+  the app-owned `goko.db` (0600), the daemon-owned `bot.db` (0600) and `bots/`, `usage/claude/<session-id>.json` captures, and
   `activity/claude/<session-id>` hook files holding `working`, `waiting`, or `done`
   (files older than seven days are pruned at app startup).
 
@@ -137,26 +145,6 @@ runner (`worktrees`), the ACP hub and agent configuration (`acp`, `agents`, `acc
   `rollout-*.jsonl` under `$CODEX_HOME/sessions` (default `~/.codex/sessions`).
   `usage::read_snapshot` folds both into one snapshot; `usage::spawn_poller` re-reads it
   every five seconds and emits a change.
-
-## Bots
-
-`crates/bots` is the daemon-owned bot service. `gokod` opens `GOKO_HOME/bot.db`
-(mode 0600, WAL) and `GOKO_HOME/bots/<slug>/` (mode 0700) and serves every
-`bot.*` request. A bot's Home chat runs one ACP turn at a time in its home
-folder: `app-core`'s `SessionHandle` streams text, tool calls, and permission
-requests, and the daemon persists messages and items in `bot.db`. A later turn
-resumes with `session/load` when the agent advertises it; otherwise a new
-session receives the hidden `<bot-context>` block.
-
-`crates/cli` builds `gokoc`, the agent-facing CLI. It authenticates with a
-run-scoped capability (`GOKO_BOT_CAPABILITY`), never the daemon token, and
-offers status, item, and memory commands. `crates/client` is its transport and
-request client; `protocol::transport` owns the Windows pipe-name derivation.
-
-The app's Bots view (`View::Bots`) lists bots, Home items, and the Home chat.
-Bot events are sent only to connections whose `events.subscribe` carried
-`"bots"`, so an older app's event decoder never sees them. `gokod`'s version is
-0.2.0; the app hides the view for an older daemon.
 
 ## The Rune app
 

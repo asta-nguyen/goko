@@ -28,6 +28,7 @@ pub struct TestServer {
     pub paths: Paths,
     pub token: String,
     pub sessions: Arc<SessionManager>,
+    pub bots: Option<Arc<BotService>>,
     _shutdown: oneshot::Sender<()>,
     _home: TempDir,
 }
@@ -46,17 +47,17 @@ impl TestServer {
         Self::start_in(TempDir::new("server"))
     }
 
+    /// A server with the bot service opened at the same `GOKO_HOME`.
+    pub fn start_with_bots() -> Self {
+        Self::start_in_with(TempDir::new("server-bots"), true)
+    }
+
     /// Serve out of `home`, which may already hold files such as a stale socket.
     pub fn start_in(home: TempDir) -> Self {
-        Self::start_inner(home, None)
+        Self::start_in_with(home, false)
     }
 
-    /// Serve out of `home` with a bot service.
-    pub fn start_with_bots(home: TempDir, bots: Arc<BotService>) -> Self {
-        Self::start_inner(home, Some(bots))
-    }
-
-    fn start_inner(home: TempDir, bots: Option<Arc<BotService>>) -> Self {
+    fn start_in_with(home: TempDir, with_bots: bool) -> Self {
         let paths = Paths::at(home.path()).expect("create daemon directory");
         let token = auth::create_token(&paths).expect("create token");
         let listener = server::bind(&paths).expect("bind daemon socket");
@@ -64,6 +65,8 @@ impl TestServer {
         let (shutdown, stop) = oneshot::channel::<()>();
         let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
         let sessions = Arc::new(SessionManager::new());
+        let bots = with_bots
+            .then(|| Arc::new(BotService::open(home.path()).expect("open the bot service")));
         let worktree_operations_lock = paths.worktree_operations_lock();
         let shutdown_sessions = Arc::clone(&sessions);
         let shutdown_bots = bots.clone();
@@ -72,8 +75,8 @@ impl TestServer {
                 listener,
                 token,
                 Arc::clone(&shutdown_sessions),
+                shutdown_bots.clone(),
                 worktree_operations_lock,
-                bots,
                 shutdown_tx,
                 async {
                     tokio::select! {
@@ -83,15 +86,16 @@ impl TestServer {
                 },
             )
             .await;
-            if let Some(bots) = shutdown_bots {
+            shutdown_sessions.shutdown().await;
+            if let Some(bots) = &shutdown_bots {
                 bots.shutdown().await;
             }
-            shutdown_sessions.shutdown().await;
         });
         Self {
             paths,
             token: token_text,
             sessions,
+            bots,
             _shutdown: shutdown,
             _home: home,
         }

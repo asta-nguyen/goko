@@ -1,7 +1,7 @@
 # Rune chrome
 
 The `goko-rune` app renders the Goko header, project sidebar, workspace tabs,
-terminal panes, session controls and Settings. Tabs and panes attach to
+terminal panes, session controls, Settings, and the Bots view (see [Goko bots](goko-bots.md)). Tabs and panes attach to
 daemon sessions, joined with stored app metadata. The sidebar lists
 registered projects and worktrees from the app backend; checkout selection
 passes through the editor's draft guard. See [Rune editor](rune-editor.md)

@@ -5641,94 +5641,599 @@ fn project_map_status_distinguishes_loading_errors_empty_and_no_matches() {
     }
 }
 
-fn bots_scene(tab: crate::bots::Tab) -> State {
-    let mut s = State::new(test_handle());
-    s.view = View::Bots;
-    s.bots.enabled = true;
-    let bot = protocol::bot::BotInfo {
-        id: "b1".into(),
-        name: "Scout".into(),
-        slug: "scout".into(),
-        agent_id: "fake".into(),
-        agent_label: "Fake".into(),
-        extra_args: vec![],
-        permission_mode: protocol::bot::BotPermissionMode::Ask,
+// ---------------------------------------------------------------------------
+// Bots: the list, create/edit/delete, Home items, and Chat.
+// ---------------------------------------------------------------------------
+
+fn bot_info(id: &str, name: &str) -> protocol::bot::BotInfo {
+    protocol::bot::BotInfo {
+        id: id.into(),
+        name: name.into(),
+        slug: name.to_lowercase(),
+        purpose: "Watch the repo".into(),
+        agent_id: "opencode".into(),
+        agent_label: "OpenCode".into(),
+        extra_args: Vec::new(),
+        permission_mode: protocol::bot::PermissionMode::Ask,
         paused: false,
-        home_path: "/tmp/scout".into(),
-        chat_id: "c1".into(),
-        created_at: 0,
-        updated_at: 0,
-    };
-    s.bots.entries = vec![protocol::bot::BotListEntry {
-        bot,
-        turn: None,
-        needs_you: 1,
-        last_activity_at: 0,
-    }];
-    s.bots.selected = Some("b1".into());
-    s.bots.items = vec![protocol::bot::BotItem {
-        id: "i1".into(),
-        number: 1,
-        title: "Ship it".into(),
+        home_path: format!("/tmp/bots/{id}"),
+        chat_id: format!("chat-{id}"),
+        created_at: 1,
+        updated_at: 2,
+    }
+}
+
+fn bot_turn(status: protocol::bot::TurnStatus) -> protocol::bot::BotTurn {
+    protocol::bot::BotTurn {
+        turn_id: "t1".into(),
+        status,
+        message: None,
+        started_at: 1,
+        ended_at: None,
+    }
+}
+
+fn bot_entry(
+    id: &str,
+    name: &str,
+    turn: Option<protocol::bot::BotTurn>,
+    needs_you: u32,
+) -> protocol::bot::BotListEntry {
+    protocol::bot::BotListEntry {
+        bot: bot_info(id, name),
+        turn,
+        needs_you,
+        last_activity_at: 2,
+    }
+}
+
+fn bot_item(number: i64, title: &str, status: protocol::bot::ItemStatus) -> protocol::bot::BotItem {
+    protocol::bot::BotItem {
+        id: format!("item-{number}"),
+        number,
+        title: title.into(),
         description: String::new(),
         done_means: String::new(),
-        status: protocol::bot::BotItemStatus::Planned,
-        created_at: 0,
-        updated_at: 0,
+        status,
+        created_at: 1,
+        updated_at: 2,
         closed_at: None,
-    }];
-    s.bots.chat = Some(protocol::bot::BotChat {
-        chat: protocol::bot::BotChatInfo {
-            id: "c1".into(),
-            bot_id: "b1".into(),
-            title: "Home".into(),
-            kind: "home".into(),
-            created_at: 0,
-            updated_at: 0,
-        },
-        messages: vec![protocol::bot::BotMessage {
-            id: "m1".into(),
-            seq: 1,
-            role: "assistant".into(),
-            kind: "text".into(),
-            body: serde_json::json!({ "text": "feat: demo" }),
-            created_at: 0,
-        }],
+    }
+}
+
+fn bot_message(
+    id: &str,
+    seq: i64,
+    role: protocol::bot::MessageRole,
+    kind: protocol::bot::MessageKind,
+    body: serde_json::Value,
+) -> protocol::bot::BotMessage {
+    protocol::bot::BotMessage {
+        id: id.into(),
+        seq,
+        role,
+        kind,
+        body,
+        created_at: 1,
+    }
+}
+
+fn chat_state(chat_id: &str) -> bots::state::ChatState {
+    bots::state::ChatState {
+        chat_id: chat_id.into(),
+        messages: Vec::new(),
         turn: None,
-    });
-    s.bots.tab = tab;
+        streaming: None,
+        permissions: Vec::new(),
+        has_more: false,
+        sending: false,
+        queued: false,
+        expanded: std::collections::HashSet::new(),
+    }
+}
+
+fn bots_scene() -> State {
+    let mut s = State::new(test_handle());
+    s.daemon.set_version("0.2.0");
+    s.view = View::Bots;
+    s.bots.loaded = true;
+    s.bots.list = vec![bot_entry("b1", "Scout", None, 0)];
+    s.bots.selected = Some("b1".into());
+    s.editor.acp.agents = vec![app_core::acp::AcpAgent {
+        id: "opencode".into(),
+        label: "OpenCode".into(),
+        enabled: true,
+        command: "opencode acp".into(),
+        prompt: String::new(),
+        available: true,
+        is_default: true,
+    }];
     s
 }
 
-#[test]
-fn bots_view_renders_the_list_and_home_items() {
-    let s = bots_scene(crate::bots::Tab::Home);
-    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    let texts: Vec<String> = rt
-        .elements()
-        .iter()
-        .filter_map(|element| element.text.clone())
-        .collect();
-    assert!(texts.iter().any(|text| text == "Bots"), "{texts:?}");
-    assert!(texts.iter().any(|text| text == "+ New bot"), "{texts:?}");
-    assert!(texts.iter().any(|text| text.contains("Scout")), "{texts:?}");
-    assert!(texts.iter().any(|text| text == "Ship it"), "{texts:?}");
+fn bot_has(rt: &Runtime<State>, wanted: &str) -> bool {
+    els(rt).iter().any(|element| {
+        element.text.as_deref() == Some(wanted) || element.label.as_deref() == Some(wanted)
+    })
 }
 
 #[test]
-fn bots_view_renders_the_chat() {
-    let s = bots_scene(crate::bots::Tab::Chat);
+fn bots_view_switch_shows_three_segments() {
+    let s = State::new(test_handle());
+    s.daemon.set_version("0.2.0");
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let texts: Vec<String> = rt
-        .elements()
-        .iter()
-        .filter_map(|element| element.text.clone())
+    let labels: Vec<String> = els(&rt)
+        .into_iter()
+        .filter(|element| element.role == "segment")
+        .filter_map(|element| element.label)
         .collect();
-    assert!(
-        texts.iter().any(|text| text.contains("feat: demo")),
-        "{texts:?}"
+    assert!(labels.contains(&"Terminal".to_string()));
+    assert!(labels.contains(&"Editor".to_string()));
+    assert!(labels.contains(&"Bots".to_string()));
+}
+
+#[test]
+fn bots_view_renders_the_list_with_status_and_needs_you() {
+    let mut s = bots_scene();
+    s.bots.list = vec![bot_entry(
+        "b1",
+        "Scout",
+        Some(bot_turn(protocol::bot::TurnStatus::WaitingPermission)),
+        2,
+    )];
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Scout"));
+    assert!(bot_has(&rt, "OpenCode"));
+    assert!(bot_has(&rt, "2"));
+    assert!(bot_has(&rt, "waiting for you"));
+}
+
+#[test]
+fn bots_create_lists_the_acp_agents_and_sends_bot_create() {
+    let mut s = bots_scene();
+    s.bots.dialog = Some(bots::state::Dialog::Create(bots::state::BotForm::new(
+        Some("opencode".into()),
+    )));
+    let form = s.bots.form_mut().unwrap();
+    form.name = rune::edit::TextEdit::new("Scout");
+    form.purpose = rune::edit::TextEdit::new("Watch the repo");
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "New bot"));
+    assert!(bot_has(&rt, "OpenCode"));
+    bots::state::create_bot(&mut rt.state);
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotCreate { name, agent, .. }) => {
+            assert_eq!(name, "Scout");
+            assert_eq!(agent.command, "opencode acp");
+        }
+        other => panic!("expected bot.create, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_edit_sends_bot_update() {
+    let mut s = bots_scene();
+    let mut form = bots::state::BotForm::from_bot(&bot_info("b1", "Scout"));
+    form.name = rune::edit::TextEdit::new("Scout Two");
+    form.paused = true;
+    s.bots.dialog = Some(bots::state::Dialog::Edit {
+        bot_id: "b1".into(),
+        form,
+    });
+    bots::state::update_bot(&mut s);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotUpdate {
+            bot_id,
+            name,
+            paused,
+            ..
+        }) => {
+            assert_eq!(bot_id, "b1");
+            assert_eq!(name.as_deref(), Some("Scout Two"));
+            assert_eq!(*paused, Some(true));
+        }
+        other => panic!("expected bot.update, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_saving_a_changed_agent_command_sends_bot_update_for_the_matching_bot() {
+    let mut s = bots_scene();
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "Other", None, 0),
+    ];
+    s.bots.list[1].bot.agent_id = "claude".into();
+    let overrides = vec![app_core::acp::AcpOverride {
+        id: "opencode".into(),
+        enabled: true,
+        command: "opencode acp --new".into(),
+        prompt: String::new(),
+    }];
+    bots::state::follow_agent_changes(&mut s, &overrides);
+    let updates: Vec<_> = s
+        .bots
+        .sent
+        .iter()
+        .filter_map(|request| match request {
+            protocol::message::Request::BotUpdate { bot_id, agent, .. } => {
+                Some((bot_id.clone(), agent.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates.len(), 1, "only the bot on that agent follows it");
+    assert_eq!(updates[0].0, "b1");
+    assert_eq!(
+        updates[0].1.as_ref().map(|agent| agent.command.as_str()),
+        Some("opencode acp --new")
     );
-    assert!(texts.iter().any(|text| text == "Chat"), "{texts:?}");
+}
+
+#[test]
+fn bots_delete_asks_about_the_home_and_sends_bot_delete() {
+    let mut s = bots_scene();
+    s.bots.dialog = Some(bots::state::Dialog::Delete {
+        bot_id: "b1".into(),
+        delete_home: false,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Keep the home folder"));
+    assert!(bot_has(&rt, "Delete bot"));
+    bots::state::delete_bot(&mut rt.state, true);
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotDelete {
+            bot_id,
+            delete_home,
+            ..
+        }) => {
+            assert_eq!(bot_id, "b1");
+            assert!(*delete_home);
+        }
+        other => panic!("expected bot.delete, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_old_daemon_shows_the_disabled_explanation() {
+    let mut s = State::new(test_handle());
+    s.view = View::Bots;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Bots need a newer daemon"));
+    assert!(bot_has(
+        &rt,
+        "Bots need gokod 0.2.0 or newer. Update Goko, then restart the app. Goko never restarts a daemon that may own sessions."
+    ));
+}
+
+#[test]
+fn bots_selected_bot_persists_and_restores() {
+    let mut s = bots_scene();
+    s.bots.selected = None;
+    s.bots.restore_selection("b2");
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "Other", None, 0),
+    ];
+    s.bots.ensure_selection();
+    assert_eq!(s.bots.selected.as_deref(), Some("b2"));
+    s.bots.list.retain(|entry| entry.bot.id != "b2");
+    s.bots.selected = None;
+    s.bots.ensure_selection();
+    assert_eq!(s.bots.selected.as_deref(), Some("b1"));
+}
+
+#[test]
+fn bots_home_groups_items_with_needs_you_first() {
+    let mut s = bots_scene();
+    s.bots.tab = bots::state::BotTab::Home;
+    s.bots.items = vec![
+        bot_item(1, "Planned one", protocol::bot::ItemStatus::Planned),
+        bot_item(2, "Needs you one", protocol::bot::ItemStatus::NeedsYou),
+        bot_item(3, "Done one", protocol::bot::ItemStatus::Done),
+    ];
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let texts: Vec<String> = els(&rt).into_iter().filter_map(|e| e.text).collect();
+    let position = |wanted: &str| texts.iter().position(|text| text == wanted).unwrap();
+    assert!(position("NEEDS YOU") < position("PLANNED"));
+    assert!(position("PLANNED") < position("CLOSED"));
+    assert!(bot_has(&rt, "Needs you one"));
+}
+
+#[test]
+fn bots_home_item_updated_event_moves_a_row_without_losing_the_selection() {
+    let mut s = bots_scene();
+    s.bots.items = vec![
+        bot_item(1, "Needs you one", protocol::bot::ItemStatus::NeedsYou),
+        bot_item(2, "Planned one", protocol::bot::ItemStatus::Planned),
+    ];
+    s.bots.selected_item = Some(1);
+    let mut done = bot_item(1, "Needs you one", protocol::bot::ItemStatus::Done);
+    done.closed_at = Some(5);
+    bots::state::apply_event(
+        &mut s,
+        protocol::message::Event::BotItemUpdated { item: done },
+    );
+    assert_eq!(s.bots.selected_item, Some(1));
+    assert_eq!(s.bots.items[0].number, 2, "the planned item moves first");
+    assert_eq!(s.bots.items[1].status, protocol::bot::ItemStatus::Done);
+}
+
+#[test]
+fn bots_home_selecting_an_item_loads_its_comments_with_bot_item_get() {
+    let mut s = bots_scene();
+    bots::state::open_item(&mut s, 3);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotItemGet { number, bot_id, .. }) => {
+            assert_eq!(*number, 3);
+            assert_eq!(bot_id, "b1");
+        }
+        other => panic!("expected bot.item.get, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_home_new_item_and_comment_send_the_right_requests() {
+    let mut s = bots_scene();
+    s.bots.item_form = Some(bots::state::ItemForm {
+        title: rune::edit::TextEdit::new("Check CI"),
+        done_means: rune::edit::TextEdit::new("green"),
+        ..bots::state::ItemForm::default()
+    });
+    bots::state::add_item(&mut s);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotItemAdd {
+            title, done_means, ..
+        }) => {
+            assert_eq!(title, "Check CI");
+            assert_eq!(done_means.as_deref(), Some("green"));
+        }
+        other => panic!("expected bot.item.add, got {other:?}"),
+    }
+    s.bots.item_comment = rune::edit::TextEdit::new("owner note");
+    bots::state::comment_item(&mut s, 1);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotItemComment { number, text, .. }) => {
+            assert_eq!(*number, 1);
+            assert_eq!(text, "owner note");
+        }
+        other => panic!("expected bot.item.comment, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_home_close_and_cancel_send_bot_item_set() {
+    let mut s = bots_scene();
+    bots::state::set_item_status(&mut s, 1, protocol::bot::ItemStatus::Done);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotItemSet { status, .. }) => {
+            assert_eq!(*status, Some(protocol::bot::ItemStatus::Done));
+        }
+        other => panic!("expected bot.item.set, got {other:?}"),
+    }
+    bots::state::set_item_status(&mut s, 1, protocol::bot::ItemStatus::Cancelled);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotItemSet { status, .. }) => {
+            assert_eq!(*status, Some(protocol::bot::ItemStatus::Cancelled));
+        }
+        other => panic!("expected bot.item.set, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_home_empty_bot_shows_the_empty_state() {
+    let mut s = bots_scene();
+    s.bots.tab = bots::state::BotTab::Home;
+    s.bots.items.clear();
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "No items yet."));
+}
+
+#[test]
+fn bots_chat_delta_appends_to_the_streaming_message() {
+    let mut s = bots_scene();
+    s.bots.chat = Some(chat_state("chat-b1"));
+    for (text, _) in [("he", 1), ("llo", 2)] {
+        bots::state::apply_event(
+            &mut s,
+            protocol::message::Event::BotChatDelta {
+                chat_id: "chat-b1".into(),
+                message_id: "m1".into(),
+                text: text.into(),
+            },
+        );
+    }
+    assert_eq!(
+        s.bots
+            .chat
+            .as_ref()
+            .unwrap()
+            .streaming
+            .as_ref()
+            .map(|(_, text)| text.as_str()),
+        Some("hello")
+    );
+}
+
+#[test]
+fn bots_chat_large_tool_card_collapses_to_show_more() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::ToolCall,
+        serde_json::json!({"title": "Read a big file", "content": "line\n".repeat(40)}),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Show more"));
+    rt.state.bots.toggle_expanded("m1");
+    assert!(rt.state.bots.chat.as_ref().unwrap().expanded.contains("m1"));
+    rt.frame(1.0 / 60.0);
+    assert!(bot_has(&rt, "Read a big file"));
+}
+
+#[test]
+fn bots_chat_allow_and_deny_send_the_option_ids() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.permissions.push(protocol::bot::BotPermission {
+        request_id: "r1".into(),
+        chat_id: "chat-b1".into(),
+        tool_call: serde_json::json!({"title": "Edit src/main.rs"}),
+        options: vec![
+            protocol::bot::BotPermissionOption {
+                option_id: "allow".into(),
+                name: "Allow".into(),
+                kind: "allow_once".into(),
+            },
+            protocol::bot::BotPermissionOption {
+                option_id: "deny".into(),
+                name: "Deny".into(),
+                kind: "reject_once".into(),
+            },
+        ],
+    });
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Allow"));
+    assert!(bot_has(&rt, "Deny"));
+    bots::state::answer_permission(&mut rt.state, "r1", Some("allow"));
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotPermissionAnswer { option_id, .. }) => {
+            assert_eq!(option_id.as_deref(), Some("allow"));
+        }
+        other => panic!("expected bot.permission.answer, got {other:?}"),
+    }
+    bots::state::answer_permission(&mut rt.state, "r1", Some("deny"));
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotPermissionAnswer { option_id, .. }) => {
+            assert_eq!(option_id.as_deref(), Some("deny"));
+        }
+        other => panic!("expected bot.permission.answer, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_chat_stop_sends_cancel() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.turn = Some(bot_turn(protocol::bot::TurnStatus::Running));
+    s.bots.chat = Some(chat);
+    bots::state::cancel_turn(&mut s);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotChatCancel { chat_id, .. }) => {
+            assert_eq!(chat_id, "chat-b1");
+        }
+        other => panic!("expected bot.chat.cancel, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_chat_interrupted_turn_shows_the_banner() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.turn = Some(bot_turn(protocol::bot::TurnStatus::Interrupted));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(
+        &rt,
+        "This turn was interrupted when the daemon restarted. The partial answer was lost."
+    ));
+}
+
+#[test]
+fn bots_chat_loading_earlier_prepends_without_duplicates() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m5",
+        5,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({"text": "five"}),
+    ));
+    s.bots.chat = Some(chat);
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Ok(serde_json::json!({
+        "messages": [
+            bot_message("m3", 3, protocol::bot::MessageRole::User, protocol::bot::MessageKind::Text, serde_json::json!({"text": "three"})),
+            bot_message("m5", 5, protocol::bot::MessageRole::User, protocol::bot::MessageKind::Text, serde_json::json!({"text": "five"})),
+        ],
+        "has_more": false,
+    })))
+    .unwrap();
+    s.bots.pending.push((bots::state::PendingKind::History, rx));
+    bots::state::poll(&mut s);
+    let messages = &s.bots.chat.as_ref().unwrap().messages;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].id, "m3");
+    assert_eq!(messages[1].id, "m5");
+}
+
+#[test]
+fn bots_chat_composer_keeps_a_draft_across_bot_switches() {
+    let mut s = bots_scene();
+    s.bots.list.push(bot_entry("b2", "Other", None, 0));
+    s.bots.draft("b1").text = "hello".into();
+    bots::state::select_bot(&mut s, "b2");
+    bots::state::select_bot(&mut s, "b1");
+    assert_eq!(s.bots.draft_ref("b1").text, "hello");
+}
+
+#[test]
+fn bots_chat_enter_sends_and_shift_enter_inserts_a_newline() {
+    let mut s = bots_scene();
+    s.bots.chat = Some(chat_state("chat-b1"));
+    s.bots.draft("b1").text = "hello".into();
+    let enter = KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    };
+    assert!(bots::state::composer_key(&mut s, "b1", &enter));
+    assert_eq!(s.bots.draft_ref("b1").text, "");
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotChatSend { text, .. }) => {
+            assert_eq!(text, "hello");
+        }
+        other => panic!("expected bot.chat.send, got {other:?}"),
+    }
+    {
+        let draft = s.bots.draft("b1");
+        draft.text = "line".into();
+        draft.anchor = 4;
+        draft.focus = 4;
+    }
+    let shift_enter = KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    };
+    assert!(bots::state::composer_key(&mut s, "b1", &shift_enter));
+    assert_eq!(s.bots.draft_ref("b1").text, "line\n");
+    assert_eq!(
+        s.bots
+            .sent
+            .iter()
+            .filter(|request| matches!(request, protocol::message::Request::BotChatSend { .. }))
+            .count(),
+        1
+    );
 }

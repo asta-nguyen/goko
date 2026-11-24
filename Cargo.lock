@@ -509,12 +509,12 @@ version = "0.4.0"
 dependencies = [
  "app-core",
  "getrandom 0.3.4",
+ "libc",
  "protocol",
  "rusqlite",
  "serde",
  "serde_json",
  "tokio",
- "tracing",
  "unicode-normalization",
  "uuid",
 ]
@@ -1226,6 +1226,7 @@ version = "0.4.0"
 dependencies = [
  "goko-client",
  "protocol",
+ "serde",
  "serde_json",
  "tokio",
 ]
@@ -1248,6 +1249,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "getrandom 0.3.4",
+ "goko-client",
  "lsp-types",
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",

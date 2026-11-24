@@ -64,6 +64,8 @@ pub struct Output {
 }
 
 /// Everything the runtime thread wants `State` to know, drained in `poll`.
+/// `Event` grew with the bot records; the box would only move the cost.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     /// The handshake completed; the dot goes green and the version is kept
@@ -332,6 +334,12 @@ impl Daemon {
         self.version.lock().unwrap().clone()
     }
 
+    /// Test hook: report a version without a live daemon.
+    #[cfg(test)]
+    pub(crate) fn set_version(&self, version: &str) {
+        *self.version.lock().unwrap() = Some(version.to_owned());
+    }
+
     /// True when the daemon is new enough to keep the terminal stream
     /// flowing (it acknowledges the bytes it has sent).
     pub fn supports_flow_control(&self) -> bool {
@@ -352,7 +360,7 @@ impl Daemon {
             .is_some_and(|version| version_at_least(&version, (0, 1, 4)))
     }
 
-    /// True when the daemon serves the bot requests and events.
+    /// True when the daemon owns the bot store and serves `bot.*`.
     pub fn supports_bots(&self) -> bool {
         self.daemon_version()
             .is_some_and(|version| version_at_least(&version, (0, 2, 0)))

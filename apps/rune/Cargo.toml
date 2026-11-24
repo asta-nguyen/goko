@@ -9,6 +9,7 @@ app-core = { path = "../../crates/app-core" }
 base64 = { workspace = true }
 chrono = "0.4"
 getrandom = { workspace = true }
+goko-client = { path = "../../crates/client" }
 lsp-types = { workspace = true }
 protocol = { path = "../../crates/protocol" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "a7f276c3630f85a06a0230295da4d2bd172d8d3b", features = ["native-file-dialog"] }

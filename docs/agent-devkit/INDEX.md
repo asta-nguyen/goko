@@ -2,8 +2,6 @@
 
 ## Changes
 
-- [Goko Bots](changes/2026-11-23-goko-bots/design.md) ([tasks](changes/2026-11-23-goko-bots/tasks.md))
-
 - [Needs you: jump to a waiting terminal](changes/needs-you/delta.md)
 
 - [Current branch in Terminal](changes/terminal-current-branch/delta.md)
@@ -15,6 +13,8 @@
 - [Native Rune editor](changes/rune-native-editor/design.md) ([tasks](changes/rune-native-editor/tasks.md), [delta](changes/rune-native-editor/delta.md))
 
 - [Terminal engine: replace alacritty_terminal with libghostty-vt](changes/2026-11-20-terminal-engine-ghostty/design.md) ([tasks](changes/2026-11-20-terminal-engine-ghostty/tasks.md))
+
+- [Goko Bots](changes/2026-11-23-goko-bots/design.md) ([tasks](changes/2026-11-23-goko-bots/tasks.md))
 
 
 ## Archived changes

@@ -1415,6 +1415,8 @@ fn acp_card(s: &State, ink: &Ink, agent: &AcpAgent) -> El {
                                     .unwrap_or_else(|| agent.prompt.clone()),
                             });
                         }
+                        // A bot on this agent follows its new effective command.
+                        crate::bots::state::follow_agent_changes(s, &overrides);
                         s.editor.acp.set_agents(overrides);
                     }
                 }))

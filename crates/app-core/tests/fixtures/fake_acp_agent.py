@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Fake ACP agent for the acp.rs tests.
+"""Fake ACP agent for the acp.rs and bots tests.
 
 Speaks newline-delimited JSON-RPC 2.0 on stdio. Behavior is selected by the
 FAKE_ACP_CASE environment variable. When FAKE_ACP_LOG names a file, one JSON
-event per line is appended to it (session_new, prompt with the prompt text,
-session_close, session_cancel, agent_response); FAKE_ACP_PIDFILE receives the
-process id at startup, and FAKE_ACP_CHILD_PIDFILE receives the grandchild's
-pid for the with_grandchild case.
+event per line is appended to it (session_new, session_load, prompt with the
+prompt text, session_close, session_cancel, agent_response); FAKE_ACP_PIDFILE
+receives the process id at startup, and FAKE_ACP_CHILD_PIDFILE receives the
+grandchild's pid for the with_grandchild case.
 """
 
 import json
@@ -35,6 +35,7 @@ if CASE == "with_grandchild" and CHILD_PIDFILE:
         handle.write(str(grandchild.pid))
 
 _sessions = 0
+_prompts = 0
 
 
 def send(message):
@@ -46,6 +47,20 @@ def log(event):
     if LOG:
         with open(LOG, "a") as handle:
             handle.write(json.dumps(event) + "\n")
+
+
+if LOG:
+    log(
+        {
+            "event": "env",
+            "GOKO_BOT_CAPABILITY": os.environ.get("GOKO_BOT_CAPABILITY"),
+            "GOKO_BOT_ID": os.environ.get("GOKO_BOT_ID"),
+            "GOKO_BOT_CHAT_ID": os.environ.get("GOKO_BOT_CHAT_ID"),
+            "GOKO_BOT_TURN_ID": os.environ.get("GOKO_BOT_TURN_ID"),
+            "GOKO_CLI": os.environ.get("GOKO_CLI"),
+            "GOKO_HOME": os.environ.get("GOKO_HOME"),
+        }
+    )
 
 
 def noise():
@@ -88,6 +103,17 @@ def new_session(request_id, params):
     send({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": session_id}})
 
 
+def load_session(request_id, params):
+    log(
+        {
+            "event": "session_load",
+            "sessionId": params.get("sessionId"),
+            "cwd": params.get("cwd"),
+        }
+    )
+    send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+
+
 def chunks_for(case):
     if case == "empty":
         return []
@@ -126,13 +152,28 @@ def finish_prompt(request_id, session_id, case):
     send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": stop_for(case)}})
 
 
-def ask_agent(session_id):
+def read_incoming():
+    """One parsed stdin message, or None at EOF."""
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    try:
+        return json.loads(line)
+    except ValueError:
+        return {}
+
+
+def ask_agent(session_id, options):
     send(
         {
             "jsonrpc": "2.0",
             "id": 9001,
             "method": "session/request_permission",
-            "params": {"sessionId": session_id, "options": []},
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {"title": "Edit src/main.rs", "kind": "edit"},
+                "options": options,
+            },
         }
     )
     send(
@@ -145,7 +186,32 @@ def ask_agent(session_id):
     )
 
 
+def wait_for_answers(session_id, request_id, options):
+    """Answer the permission request (id 9001) from stdin, then finish."""
+    while True:
+        incoming = read_incoming()
+        if incoming is None:
+            return
+        if "method" not in incoming and incoming.get("id") == 9001:
+            log({"event": "agent_response", "response": incoming})
+            option = (
+                incoming.get("result", {}).get("outcome", {}).get("optionId")
+            )
+            if option == "deny":
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {"stopReason": "cancelled"},
+                    }
+                )
+            else:
+                finish_prompt(request_id, session_id, "ok")
+            return
+
+
 def prompt(request_id, params):
+    global _prompts
     session_id = params.get("sessionId")
     text = "".join(
         str(part.get("text", "")) for part in params.get("prompt") or []
@@ -153,7 +219,20 @@ def prompt(request_id, params):
     log({"event": "prompt", "sessionId": session_id, "text": text})
     if CASE == "hang_prompt":
         return
-    if CASE == "perm_options":
+    if CASE == "perm":
+        ask_agent(session_id, [])
+        # Wait for the client's answers, then finish the turn normally.
+        seen = set()
+        while len(seen) < 2:
+            incoming = read_incoming()
+            if incoming is None:
+                return
+            if "method" not in incoming and "id" in incoming:
+                seen.add(incoming["id"])
+                log({"event": "agent_response", "response": incoming})
+        finish_prompt(request_id, session_id, "ok")
+        return
+    if CASE == "tool":
         send(
             {
                 "jsonrpc": "2.0",
@@ -163,55 +242,81 @@ def prompt(request_id, params):
                     "update": {
                         "sessionUpdate": "tool_call",
                         "toolCallId": "tool-1",
-                        "title": "Write file",
-                        "kind": "edit",
+                        "title": "Read README.md",
+                        "kind": "read",
                         "status": "pending",
                     },
                 },
             }
         )
+        finish_prompt(request_id, session_id, "ok")
+        return
+    if CASE == "big_tool":
         send(
             {
                 "jsonrpc": "2.0",
-                "id": 9001,
-                "method": "session/request_permission",
+                "method": "session/update",
                 "params": {
                     "sessionId": session_id,
-                    "toolCall": {
-                        "toolCallId": "tool-1",
-                        "title": "Write file",
-                        "kind": "edit",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tool-big",
+                        "title": "Read a big file",
+                        "kind": "read",
+                        "content": "x" * (1024 * 1024 + 200),
                     },
-                    "options": [
-                        {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
-                        {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
-                    ],
                 },
             }
         )
-        line = sys.stdin.readline()
-        if line:
-            try:
-                log({"event": "agent_response", "response": json.loads(line)})
-            except ValueError:
-                pass
         finish_prompt(request_id, session_id, "ok")
         return
-    if CASE == "perm":
-        ask_agent(session_id)
-        # Wait for the client's answers, then finish the turn normally.
-        seen = set()
-        while len(seen) < 2:
-            line = sys.stdin.readline()
-            if not line:
-                return
-            try:
-                incoming = json.loads(line)
-            except ValueError:
-                continue
-            if "method" not in incoming and "id" in incoming:
-                seen.add(incoming["id"])
-                log({"event": "agent_response", "response": incoming})
+    if CASE == "perm_second":
+        _prompts += 1
+        if _prompts == 1:
+            finish_prompt(request_id, session_id, "ok")
+            return
+        ask_agent(
+            session_id,
+            [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+            ],
+        )
+        wait_for_answers(session_id, request_id, params)
+        return
+    if CASE == "perm_options":
+        ask_agent(
+            session_id,
+            [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+            ],
+        )
+        wait_for_answers(session_id, request_id, params)
+        return
+    if CASE == "cancel_once":
+        _prompts += 1
+        if _prompts == 1:
+            # Wait for the cancel of the first turn, then report it.
+            while True:
+                incoming = read_incoming()
+                if incoming is None:
+                    return
+                if incoming.get("method") == "session/cancel":
+                    log(
+                        {
+                            "event": "session_cancel",
+                            "sessionId": incoming.get("params", {}).get("sessionId"),
+                        }
+                    )
+                    send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {"stopReason": "cancelled"},
+                        }
+                    )
+                    return
         finish_prompt(request_id, session_id, "ok")
         return
     finish_prompt(request_id, session_id, CASE)
@@ -239,14 +344,7 @@ def main():
         elif method == "session/new":
             new_session(request_id, params)
         elif method == "session/load":
-            log(
-                {
-                    "event": "session_load",
-                    "sessionId": params.get("sessionId"),
-                    "cwd": params.get("cwd"),
-                }
-            )
-            send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+            load_session(request_id, params)
         elif method == "session/prompt":
             prompt(request_id, params)
         elif method == "session/close":

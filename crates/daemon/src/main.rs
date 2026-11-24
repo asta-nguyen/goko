@@ -1,3 +1,4 @@
+use bots::service::BotService;
 use daemon::lock::{InstanceLock, LockError};
 use daemon::paths::Paths;
 use daemon::session::SessionManager;
@@ -92,19 +93,12 @@ async fn run() -> io::Result<ExitCode> {
     );
 
     let sessions = Arc::new(SessionManager::new());
-    let cli = std::env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            exe.parent()
-                .map(|dir| dir.join(if cfg!(windows) { "gokoc.exe" } else { "gokoc" }))
-        })
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(if cfg!(windows) { "gokoc.exe" } else { "gokoc" })
-        });
-    let bot_service = match bots::service::BotService::open(paths.dir(), cli) {
+    // Bots are a second, optional service: a bot.db that cannot be opened
+    // leaves terminals working and reports bots unavailable.
+    let bots = match BotService::open(paths.dir()) {
         Ok(service) => Some(Arc::new(service)),
         Err(error) => {
-            tracing::warn!("bot service unavailable: {error}");
+            tracing::warn!("bots unavailable: {error}");
             None
         }
     };
@@ -112,8 +106,8 @@ async fn run() -> io::Result<ExitCode> {
         listener,
         token,
         Arc::clone(&sessions),
+        bots.clone(),
         paths.worktree_operations_lock(),
-        bot_service.clone(),
         shutdown_tx,
         async {
             tokio::select! {
@@ -125,10 +119,10 @@ async fn run() -> io::Result<ExitCode> {
     .await?;
 
     tracing::info!("shutting down");
-    if let Some(bot_service) = &bot_service {
-        bot_service.shutdown().await;
-    }
     sessions.shutdown().await;
+    if let Some(bots) = &bots {
+        bots.shutdown().await;
+    }
     // Best effort: the daemon is exiting either way.
     let _ = std::fs::remove_file(paths.socket());
     tracing::info!("gokod stopped");

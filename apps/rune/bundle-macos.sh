@@ -17,6 +17,8 @@ cp "$BIN_DIR/goko-rune" "$APP/Contents/MacOS/goko-rune"
 # The daemon lives beside the app: `daemon_bin()` looks for `gokod` next to
 # the running executable, so the app can start it when no daemon answers.
 cp "$BIN_DIR/gokod" "$APP/Contents/MacOS/gokod"
+# `gokoc` is the bot-turn CLI; the daemon hands its path to the agent, and it
+# stays beside the daemon, never on PATH.
 cp "$BIN_DIR/gokoc" "$APP/Contents/MacOS/gokoc"
 
 cat > "$APP/Contents/Info.plist" <<PLIST

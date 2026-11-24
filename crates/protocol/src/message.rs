@@ -3,8 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::bot::{
-    BotAgent, BotInfo, BotItem, BotItemStatus, BotMessage, BotPermission, BotPermissionMode,
-    BotTurn,
+    BotAgent, BotInfo, BotItem, BotMessage, BotPermission, BotTurn, ItemStatus, PermissionMode,
 };
 use crate::session::{SessionId, SessionInfo};
 
@@ -35,7 +34,9 @@ pub enum Request {
     #[serde(rename = "events.subscribe")]
     EventsSubscribe {
         id: u64,
-        /// `"bots"` opts this connection into the bot events.
+        /// Event families this connection opts into. `"bots"` adds the
+        /// `bot.*` events; an empty list keeps the session-only stream an
+        /// older client expects.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         features: Vec<String>,
     },
@@ -105,7 +106,7 @@ pub enum Request {
         purpose: String,
         agent: BotAgent,
         extra_args: Vec<String>,
-        permission_mode: BotPermissionMode,
+        permission_mode: PermissionMode,
     },
     #[serde(rename = "bot.update")]
     BotUpdate {
@@ -120,7 +121,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         extra_args: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        permission_mode: Option<BotPermissionMode>,
+        permission_mode: Option<PermissionMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paused: Option<bool>,
     },
@@ -140,7 +141,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before_seq: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit: Option<usize>,
+        limit: Option<u32>,
     },
     #[serde(rename = "bot.chat.send")]
     BotChatSend {
@@ -168,8 +169,8 @@ pub enum Request {
     BotItemList {
         id: u64,
         bot_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        include_closed: Option<bool>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        include_closed: bool,
     },
     #[serde(rename = "bot.item.get")]
     BotItemGet {
@@ -193,7 +194,7 @@ pub enum Request {
         bot_id: String,
         number: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<BotItemStatus>,
+        status: Option<ItemStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         comment: Option<String>,
     },
@@ -280,7 +281,7 @@ impl<'de> Deserialize<'de> for ResponseOutcome {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type")]
 pub enum Event {
     #[serde(rename = "session.updated")]
@@ -343,13 +344,11 @@ pub struct ProtoError {
 mod tests {
     use super::{ErrorCode, Event, Hello, HelloOk, ProtoError, Request, Response, ResponseOutcome};
     use crate::bot::{
-        BotAgent, BotInfo, BotItem, BotItemStatus, BotMessage, BotPermission, BotPermissionMode,
-        BotTurn, BotTurnStatus,
+        BotAgent, BotInfo, BotItem, BotMessage, BotPermission, BotTurn, ItemStatus, PermissionMode,
     };
     use crate::session::{SessionId, SessionInfo, SessionState};
     use serde::de::DeserializeOwned;
     use serde::Serialize;
-    use serde_json::json;
 
     fn assert_round_trip<T>(value: &T)
     where
@@ -388,13 +387,18 @@ mod tests {
     #[test]
     fn every_request_round_trips_with_numeric_id() {
         let session_id = SessionId::new();
+        let agent = BotAgent {
+            id: "claude".into(),
+            label: "Claude".into(),
+            command: "claude --acp".into(),
+        };
         let requests = [
             Request::SystemShutdown { id: 1 },
             Request::SystemHealth { id: 2 },
             Request::SystemVersion { id: 3 },
             Request::EventsSubscribe {
                 id: 4,
-                features: vec![],
+                features: vec!["bots".into()],
             },
             Request::SessionCreate {
                 id: 5,
@@ -436,11 +440,122 @@ mod tests {
                 upto_seq: 512,
             },
             Request::SessionOutput { id: 15 },
+            Request::BotList { id: 16 },
+            Request::BotCreate {
+                id: 17,
+                name: "Scout".into(),
+                purpose: "Watch the repo".into(),
+                agent: agent.clone(),
+                extra_args: vec!["--model".into(), "fast".into()],
+                permission_mode: PermissionMode::Ask,
+            },
+            Request::BotUpdate {
+                id: 18,
+                bot_id: "b1".into(),
+                name: Some("Scout 2".into()),
+                purpose: Some("Watch more".into()),
+                agent: Some(agent),
+                extra_args: Some(vec!["--model".into()]),
+                permission_mode: Some(PermissionMode::ReadOnly),
+                paused: Some(true),
+            },
+            Request::BotDelete {
+                id: 19,
+                bot_id: "b1".into(),
+                delete_home: true,
+            },
+            Request::BotChatOpen {
+                id: 20,
+                bot_id: "b1".into(),
+            },
+            Request::BotChatHistory {
+                id: 21,
+                bot_id: "b1".into(),
+                chat_id: "c1".into(),
+                before_seq: Some(40),
+                limit: Some(100),
+            },
+            Request::BotChatSend {
+                id: 22,
+                bot_id: "b1".into(),
+                chat_id: "c1".into(),
+                text: "hello".into(),
+            },
+            Request::BotChatCancel {
+                id: 23,
+                bot_id: "b1".into(),
+                chat_id: "c1".into(),
+            },
+            Request::BotPermissionAnswer {
+                id: 24,
+                bot_id: "b1".into(),
+                chat_id: "c1".into(),
+                request_id: "r1".into(),
+                option_id: Some("allow_once".into()),
+            },
+            Request::BotItemList {
+                id: 25,
+                bot_id: "b1".into(),
+                include_closed: true,
+            },
+            Request::BotItemGet {
+                id: 26,
+                bot_id: "b1".into(),
+                number: 3,
+            },
+            Request::BotItemAdd {
+                id: 27,
+                bot_id: "b1".into(),
+                title: "Check CI".into(),
+                description: Some("all green".into()),
+                done_means: Some("CI passes".into()),
+            },
+            Request::BotItemSet {
+                id: 28,
+                bot_id: "b1".into(),
+                number: 3,
+                status: Some(ItemStatus::NeedsYou),
+                comment: Some("need a token".into()),
+            },
+            Request::BotItemComment {
+                id: 29,
+                bot_id: "b1".into(),
+                number: 3,
+                text: "thanks".into(),
+            },
+            Request::BotMemoryList {
+                id: 30,
+                bot_id: "b1".into(),
+            },
+            Request::BotMemoryForget {
+                id: 31,
+                bot_id: "b1".into(),
+                fact: "old fact".into(),
+            },
+            Request::BotCliStatus { id: 32 },
         ];
 
         for request in requests {
             assert_round_trip(&request);
         }
+    }
+
+    #[test]
+    fn events_subscribe_without_features_parses_as_before() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "type": "events.subscribe",
+            "id": 1,
+        }))
+        .unwrap();
+        assert_eq!(
+            request,
+            Request::EventsSubscribe {
+                id: 1,
+                features: Vec::new(),
+            }
+        );
+        let value = serde_json::to_value(&request).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("features"));
     }
 
     #[test]
@@ -547,6 +662,53 @@ mod tests {
     #[test]
     fn every_event_round_trips() {
         let session = session();
+        let bot = BotInfo {
+            id: "b1".into(),
+            name: "Scout".into(),
+            slug: "scout".into(),
+            purpose: "Watch the repo".into(),
+            agent_id: "claude".into(),
+            agent_label: "Claude".into(),
+            extra_args: Vec::new(),
+            permission_mode: PermissionMode::Ask,
+            paused: false,
+            home_path: "/home/bots/scout".into(),
+            chat_id: "c1".into(),
+            created_at: 1,
+            updated_at: 2,
+        };
+        let item = BotItem {
+            id: "i1".into(),
+            number: 1,
+            title: "Check CI".into(),
+            description: String::new(),
+            done_means: "green".into(),
+            status: ItemStatus::NeedsYou,
+            created_at: 1,
+            updated_at: 2,
+            closed_at: None,
+        };
+        let message = BotMessage {
+            id: "m1".into(),
+            seq: 1,
+            role: crate::bot::MessageRole::Assistant,
+            kind: crate::bot::MessageKind::Text,
+            body: serde_json::json!({"text": "hi"}),
+            created_at: 3,
+        };
+        let turn = BotTurn {
+            turn_id: "t1".into(),
+            status: crate::bot::TurnStatus::Running,
+            message: None,
+            started_at: 4,
+            ended_at: None,
+        };
+        let permission = BotPermission {
+            request_id: "r1".into(),
+            chat_id: "c1".into(),
+            tool_call: serde_json::json!({"title": "Edit"}),
+            options: Vec::new(),
+        };
         let events = [
             Event::SessionUpdated {
                 session: session.clone(),
@@ -558,170 +720,6 @@ mod tests {
             Event::TerminalLagged {
                 session_id: session.id,
             },
-        ];
-
-        for event in events {
-            assert_round_trip(&event);
-        }
-    }
-
-    #[test]
-    fn every_bot_request_round_trips() {
-        let agent = BotAgent {
-            id: "claude".into(),
-            label: "Claude Code".into(),
-            command: "claude".into(),
-        };
-        let requests = vec![
-            Request::BotList { id: 1 },
-            Request::BotCreate {
-                id: 2,
-                name: "Scout".into(),
-                purpose: "watch".into(),
-                agent: agent.clone(),
-                extra_args: vec!["--model".into(), "x".into()],
-                permission_mode: BotPermissionMode::Ask,
-            },
-            Request::BotUpdate {
-                id: 3,
-                bot_id: "b1".into(),
-                name: Some("Scout".into()),
-                purpose: Some("watch".into()),
-                agent: Some(agent.clone()),
-                extra_args: Some(vec![]),
-                permission_mode: Some(BotPermissionMode::ReadOnly),
-                paused: Some(true),
-            },
-            Request::BotDelete {
-                id: 4,
-                bot_id: "b1".into(),
-                delete_home: true,
-            },
-            Request::BotChatOpen {
-                id: 5,
-                bot_id: "b1".into(),
-            },
-            Request::BotChatHistory {
-                id: 6,
-                bot_id: "b1".into(),
-                chat_id: "c1".into(),
-                before_seq: Some(10),
-                limit: Some(50),
-            },
-            Request::BotChatSend {
-                id: 7,
-                bot_id: "b1".into(),
-                chat_id: "c1".into(),
-                text: "hello".into(),
-            },
-            Request::BotChatCancel {
-                id: 8,
-                bot_id: "b1".into(),
-                chat_id: "c1".into(),
-            },
-            Request::BotPermissionAnswer {
-                id: 9,
-                bot_id: "b1".into(),
-                chat_id: "c1".into(),
-                request_id: "p1".into(),
-                option_id: Some("allow".into()),
-            },
-            Request::BotItemList {
-                id: 10,
-                bot_id: "b1".into(),
-                include_closed: Some(true),
-            },
-            Request::BotItemGet {
-                id: 11,
-                bot_id: "b1".into(),
-                number: 3,
-            },
-            Request::BotItemAdd {
-                id: 12,
-                bot_id: "b1".into(),
-                title: "task".into(),
-                description: Some("details".into()),
-                done_means: Some("green".into()),
-            },
-            Request::BotItemSet {
-                id: 13,
-                bot_id: "b1".into(),
-                number: 3,
-                status: Some(BotItemStatus::Done),
-                comment: Some("done".into()),
-            },
-            Request::BotItemComment {
-                id: 14,
-                bot_id: "b1".into(),
-                number: 3,
-                text: "note".into(),
-            },
-            Request::BotMemoryList {
-                id: 15,
-                bot_id: "b1".into(),
-            },
-            Request::BotMemoryForget {
-                id: 16,
-                bot_id: "b1".into(),
-                fact: "old fact".into(),
-            },
-            Request::BotCliStatus { id: 17 },
-        ];
-
-        for request in requests {
-            assert_round_trip(&request);
-        }
-    }
-
-    #[test]
-    fn every_bot_event_round_trips() {
-        let bot = BotInfo {
-            id: "b1".into(),
-            name: "Scout".into(),
-            slug: "scout".into(),
-            agent_id: "claude".into(),
-            agent_label: "Claude Code".into(),
-            extra_args: vec![],
-            permission_mode: BotPermissionMode::Ask,
-            paused: false,
-            home_path: "/tmp/scout".into(),
-            chat_id: "c1".into(),
-            created_at: 1,
-            updated_at: 1,
-        };
-        let message = BotMessage {
-            id: "m1".into(),
-            seq: 1,
-            role: "assistant".into(),
-            kind: "text".into(),
-            body: json!({ "text": "hi" }),
-            created_at: 1,
-        };
-        let turn = BotTurn {
-            turn_id: "t1".into(),
-            status: BotTurnStatus::Running,
-            message: None,
-            started_at: 1,
-            ended_at: None,
-        };
-        let item = BotItem {
-            id: "i1".into(),
-            number: 1,
-            title: "task".into(),
-            description: String::new(),
-            done_means: String::new(),
-            status: BotItemStatus::Planned,
-            created_at: 1,
-            updated_at: 1,
-            closed_at: None,
-        };
-        let permission = BotPermission {
-            request_id: "p1".into(),
-            chat_id: "c1".into(),
-            tool_call: json!({ "title": "ls" }),
-            options: vec![],
-        };
-        let events = vec![
             Event::BotUpdated { bot },
             Event::BotChatMessage {
                 chat_id: "c1".into(),
@@ -742,7 +740,7 @@ mod tests {
             },
             Event::BotPermissionClosed {
                 chat_id: "c1".into(),
-                request_id: "p1".into(),
+                request_id: "r1".into(),
             },
             Event::BotItemUpdated { item },
         ];
@@ -750,18 +748,6 @@ mod tests {
         for event in events {
             assert_round_trip(&event);
         }
-    }
-
-    #[test]
-    fn events_subscribe_with_bots_feature_round_trips() {
-        let request = Request::EventsSubscribe {
-            id: 4,
-            features: vec!["bots".into()],
-        };
-        assert_round_trip(&request);
-        let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["type"], "events.subscribe");
-        assert_eq!(value["features"][0], "bots");
     }
 
     #[test]

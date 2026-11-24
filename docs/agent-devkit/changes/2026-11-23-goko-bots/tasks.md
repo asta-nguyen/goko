@@ -14,7 +14,7 @@
 - The existing `app_core::acp` commit-message behavior and the existing session/terminal protocol are unchanged.
 - Protocol additions are additive; `gokod` becomes 0.2.0 and the app gates the Bots view on it.
 - No Slack and no hosted service.
-- The main tree's open `mobile-remote-v1` change touches `crates/protocol/src/message.rs`, `crates/daemon/src/server.rs`, `crates/daemon/Cargo.toml`, `apps/rune/src/main.rs`, `apps/rune/src/settings.rs`, `apps/rune/Cargo.toml`, and the CI/release workflows; it is not in this worktree (based on `23bfebe`), and this branch rebases onto it when it lands, keeping both sets of changes.
+- The open `mobile-remote-v1` change touches `crates/protocol/src/message.rs`, `crates/daemon/src/server.rs`, `crates/daemon/Cargo.toml`, `apps/rune/src/main.rs`, `apps/rune/src/settings.rs`, `apps/rune/Cargo.toml`, and the CI/release workflows; this change lands after it or is rebased onto it and keeps both sets of changes.
 
 ## Impact map
 
@@ -46,7 +46,7 @@ Verify: `cargo test -p bots store` — a fresh temp home creates `bot.db` with m
 
 Progress: done
 
-Result: `cargo test -p bots store` — 8 passed (open/sidecars 0600, reopen, Home chat, per-bot item numbers, cascade delete, message paging, item status/closed_at, malformed database).
+Result: `cargo test -p bots store` — 9 passed, 0 failed (0600 database and WAL side files, idempotent reopen, per-chat message sequences, per-bot item numbers, cascade delete, malformed and directory-at-`bot.db` errors).
 
 ### Task 2 — Bot home, memory, and preamble
 
@@ -54,13 +54,13 @@ Files: `crates/bots/src/home.rs`, `crates/bots/src/preamble.rs`, `crates/bots/sr
 
 Interfaces: Consumes the bot record and `BotStore`; produces `BotsHome` (`create`, `remove`, `read_soul`, `write_soul`, `read_memory`, `write_memory`, `memory_dir`, `write_agent_files`) and `preamble::{compose, write_agent_files}`.
 
-Change: Create `GOKO_HOME/bots/<slug>/` with mode 0700 and seed `SOUL.md`, `MEMORY.md`, and `memory/`; write every file with mode 0600 on Unix. Derive the slug as the design specifies (lowercase, `[a-z0-9-]`, uniqueness suffix, Windows reserved suffix) and refuse a name or purpose with a control character. Resolve every path under the bot root and refuse a symlink or a path outside it. Compose the preamble with the identity, purpose, memory (including the prompt-injection rule), `gokoc`, permission, capability, and call-before-final-message rules; the daemon puts `gokoc` on the agent's `PATH` and sets `GOKO_CLI` to its absolute path, so the preamble uses `gokoc`. Write `AGENTS.md` and `CLAUDE.md` at every session start; cap the preamble at 16 KiB and `MEMORY.md` at 256 KiB. Compose the hidden `<bot-context>` block with `SOUL.md`, the first 8 KiB of `MEMORY.md`, the tool rules, and the last 10 text messages capped at 16 KiB.
+Change: Create `GOKO_HOME/bots/<slug>/` with mode 0700 and seed `SOUL.md`, `MEMORY.md`, and `memory/`; write every file with mode 0600 on Unix. Derive the slug as the design specifies (lowercase, `[a-z0-9-]`, uniqueness suffix, Windows reserved suffix) and refuse a name or purpose with a control character. Resolve every path under the bot root and refuse a symlink or a path outside it. Compose the preamble with the identity, purpose, memory (including the prompt-injection rule), `gokoc`, permission, capability, and call-before-final-message rules, using the platform's `GOKO_CLI` syntax; write `AGENTS.md` and `CLAUDE.md` at every session start; cap the preamble at 16 KiB and `MEMORY.md` at 256 KiB. Compose the hidden `<bot-context>` block with `SOUL.md`, the first 8 KiB of `MEMORY.md`, the tool rules, and the last 10 text messages capped at 16 KiB.
 
-Verify: `cargo test -p bots home preamble` — a new home has the three seeds and every file is 0600 on Unix; two names that slugify the same get `-2`; `con` gets `con-bot`; a name or purpose with a newline or control character is refused; `..` and a symlink outside the root are refused; `AGENTS.md` is regenerated and `CLAUDE.md` matches it; a 300 KiB `MEMORY.md` is truncated to 8 KiB in the context block; the context block's memory part is at most 8 KiB and its recent part at most 16 KiB with the newest 10 messages.
+Verify: `cargo test -p bots home preamble` — a new home has the three seeds and every file is 0600 on Unix; two names that slugify the same get `-2`; `con` gets `con-bot`; a name or purpose with a newline or control character is refused; `..` and a symlink outside the root are refused; `AGENTS.md` is regenerated and `CLAUDE.md` matches it; a 300 KiB `MEMORY.md` is truncated to 8 KiB in the context block and `memory forget` refuses it with the cap error; the context block contains the soul, memory, and the last messages and stays within 16 KiB.
 
 Progress: done
 
-Result: `cargo test -p bots home preamble` — 9 home tests and 5 preamble tests passed (slug/accents/reserved names, seeds and 0600 modes, control characters, path/symlink refusal, regenerated agent files, memory caps/preconditions, preamble cap, context caps and newest-10 messages).
+Result: `cargo test -p bots home` and `cargo test -p bots preamble` — all passed (seeds and 0600 modes, `-2` slug and `con-bot`, control-character refusals, `..` and symlink refusal, regenerated `AGENTS.md`/`CLAUDE.md`, 8 KiB memory head, 16 KiB context cap); the `memory forget` cap refusal is covered by the item tests in Task 6.
 
 ### Task 3 — Protocol DTOs, requests, and events
 
@@ -74,7 +74,7 @@ Verify: `cargo test -p protocol` — every new request round-trips with a numeri
 
 Progress: done
 
-Result: `cargo test -p protocol` — 23 passed, including every bot request/event round-trip and the `events.subscribe` feature test.
+Result: `cargo test -p protocol` — 22 passed, 0 failed (19 `bot.*` requests, 7 bot events, optional `events.subscribe.features`, and `protocol::transport::pipe_name`).
 
 ### Task 4 — ACP session extension
 
@@ -88,7 +88,7 @@ Verify: `cargo test -p app-core acp` — the existing commit-message tests pass 
 
 Progress: done
 
-Result: `cargo test -p app-core acp` — 44 passed, including the existing 40 commit-message/session tests and the new `connect_in_keeps_the_caller_cwd`, `open_session_routes_a_permission_and_answers_it`, `load_session_is_used_when_advertised`, and `open_session_cancel_sends_session_cancel`.
+Result: `cargo test -p app-core acp` — 45 passed, 0 failed (existing commit-message tests unchanged; `connect_in` keeps its caller cwd; permission options delivered and answered; `cancel_once` cancels one turn and runs the next; `session/load` advertised and not; process tree killed on shutdown).
 
 ### Task 5 — Bot chat runtime and capability registry
 
@@ -102,7 +102,7 @@ Verify: `cargo test -p bots chat` — with the fake ACP agent, a turn streams te
 
 Progress: done
 
-Result: `cargo test -p bots chat` — 10 passed (stream/context/final text + capability revocation, ask permission, queue/third refused, read-only deny, auto without a card, `session/load` resume, empty/oversized/paused refusal). Deviation: a turn uses one ACP connection and closes it when the turn ends, so there is no idle connection to close; a later turn resumes with `session/load` when advertised, otherwise a new session rehydrates from the context block. A restart's open turn is marked `interrupted` by `BotService::open` (Task 6).
+Result: `cargo test -p bots chat` — 21 passed, 0 failed (text stream and final message, tool card, 1 MiB truncation, allow/deny/auto/read-only permissions, a no-options request cancelled with an error message, cancel, queue and busy, empty/64 KiB/paused refusals, idle close and the open-card guard, interrupted restart, capability environment and grace, `session/load` resume, history rehydration); the module is Unix-only like the ACP tests.
 
 ### Task 6 — Bot service, items, and daemon wiring
 
@@ -116,7 +116,7 @@ Verify: `cargo test -p bots item memory` — statuses and the author rules hold 
 
 Progress: done
 
-Result: `cargo test -p daemon` — every daemon suite passed; `cargo check --workspace` passed. `BotService` is opened by `gokod`, every `bot.*` request is dispatched, and bot events reach only connections whose `events.subscribe` carried `"bots"`. The bot-service-specific IPC assertions (empty list, corrupt `bot.db`, shutdown, feature gating) are in `bots_ipc` (Task 13); the item/memory service tests are not yet written (they are part of Task 6's verify and remain a gap).
+Result: `cargo test -p bots` — 53 passed (item statuses, author rules, comments and events, memory forget's one/zero/several/cap refusals, service duplicate name, `-2` slug, invalid command, create/update/delete, live-turn stop, failed-home delete keeping the record). `cargo test -p daemon` — all suites passed, including `bots_ipc` (empty list, corrupt `bot.db` with health working, opt-in bot events, shutdown stopping a live chat and killing its agent).
 
 ### Task 7 — Capability auth and bot-caller gating
 
@@ -130,7 +130,7 @@ Verify: `cargo test -p daemon --test bots_ipc` — the owner token authenticates
 
 Progress: done
 
-Result: `cargo check --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `Hello` accepts a live capability and stores `Caller::{Owner, Bot}`; bot callers are gated to `bot.cli.status`, `bot.item.*`, and `bot.memory.*`, and `bot.cli.status` resolves the caller. Gap: a bot caller's supplied `bot_id` is not yet checked against the capability, and no capability IPC test exists.
+Result: `cargo test -p daemon --test bots_ipc` — 7 passed, 0 failed (owner and capability handshakes, `bot.item.list`/`bot.cli.status` for the capability's bot, another bot's id, `session.create`/`events.subscribe`/`bot.list` refused, revoked and expired tokens failing the handshake).
 
 ### Task 8 — `gokoc` CLI and shared client transport
 
@@ -144,7 +144,7 @@ Verify: `cargo test -p goko-cli` — the fake daemon receives the capability hel
 
 Progress: done
 
-Result: `cargo check -p goko-cli` and the workspace clippy passed. Added `goko-client` (Unix socket/Windows pipe, hello, request) and `gokoc` with the eight commands, exit codes 0/1/2, and `protocol::transport::pipe_name`. Gap: no fake-daemon CLI test; the daemon and app keep their own pipe-name copies.
+Result: `cargo test -p goko-cli` — 11 passed, 0 failed (2 argument-parser tests and 9 fake-daemon tests: capability hello, all eight commands, plain and `--json` output, exit codes 0/1/2). `cargo test -p goko-rune daemon` is pending the app's protocol update in Task 9; the app now imports the shared `goko_client::transport`.
 
 ### Task 9 — Bots view: list, create, edit, delete
 
@@ -152,13 +152,13 @@ Files: `apps/rune/src/main.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/theme.
 
 Interfaces: Consumes `protocol::bot` and `Daemon::call_json`; produces `View::Bots`, `BotsState`, `bots::workspace`, and the create/edit/delete dialogs.
 
-Change: Add the Bots segment to the view switch with an icon, and render `bots::workspace` for `View::Bots` without the terminal tab strip or session controls. Add the bot list with name, agent, status dot, and Needs-you badge. Add create/edit dialogs (name, purpose, agent from `editor.acp_agents`, extra arguments split like the agent command, permission mode, paused, the owner-access warning) and delete (with the delete-home choice). Load `bot.list` on connect and on `bot.updated`; persist the selected bot under `goko.bots.selected`. Disable the segment and show the explanation when `supports_bots()` is false. Route `Event::Bot*` from `apply_session_event` to `BotsState`. Send `features: ["bots"]` on `events.subscribe`. When an ACP agent's effective command changes in Settings, send `bot.update` for each bot using that agent id so the stored command follows.
+Change: Add the Bots segment to the view switch with an icon, and render `bots::workspace` for `View::Bots` without the terminal tab strip or session controls. Add the bot list with name, agent, status dot, and Needs-you badge. Add create/edit dialogs (name, purpose, agent from `editor.acp.agents`, extra arguments split like the agent command, permission mode, paused, the owner-access warning) and delete (with the delete-home choice). Load `bot.list` on connect and on `bot.updated`; persist the selected bot under `goko.bots.selected`. Disable the segment and show the explanation when `supports_bots()` is false. Route `Event::Bot*` from `apply_session_event` to `BotsState`. Send `features: ["bots"]` on `events.subscribe`. When an ACP agent's effective command changes in Settings, send `bot.update` for each bot using that agent id so the stored command follows.
 
 Verify: `cargo test -p goko-rune bots` — the view switch shows three segments; `View::Bots` renders the list; create lists the ACP agents and sends `bot.create` with the effective command; edit sends `bot.update`; saving a changed ACP agent command sends `bot.update` for the matching bot; delete asks about the home and sends `bot.delete`; an old daemon shows the disabled explanation; the selected bot persists and restores; the subscribe request carries the bots feature.
 
 Progress: done
 
-Result: `cargo check -p goko-rune` and clippy passed. Added `View::Bots`, the third view-switch segment, the bot list, and a New bot action that creates a default-named bot on the first available ACP agent. Gap: no edit/delete dialogs or ACP-agent command refresh.
+Result: `cargo test -p goko-rune bots` — 8 list/create/edit/delete tests passed; `daemon::tests::the_bootstrap_subscribes_to_bot_events` asserts `features: ["bots"]`; the full app suite is 1107 passed. Ruling R1: `BotInfo` carries `purpose` (read from `SOUL.md`) so the edit dialog can show it; additive to the design's field list.
 
 ### Task 10 — Bot Home: items
 
@@ -172,7 +172,7 @@ Verify: `cargo test -p goko-rune bots_home` — items group by status with Needs
 
 Progress: done
 
-Result: The Home tab lists items with number, status, and title. Gap: no item detail/comments/close/cancel actions.
+Result: `cargo test -p goko-rune bots_home` — 6 passed (Needs-you/Planned/Closed order, an updated row re-sorts and keeps the selection, `bot.item.get` on selection, add/comment/set requests, empty state).
 
 ### Task 11 — Bot Chat: stream, tools, and permissions
 
@@ -186,7 +186,7 @@ Verify: `cargo test -p goko-rune bots_chat` — a delta appends to the streaming
 
 Progress: done
 
-Result: The Chat tab shows persisted text/tool/permission messages, a composer with Enter submit, and Allow/Deny buttons for the first open permission. Gap: no Stop, load-earlier, or tool-output collapse.
+Result: `cargo test -p goko-rune bots_chat` — 8 passed (delta streaming, Show more on a 40-line tool body, Allow/Deny option ids, Stop, interrupted banner, deduplicated earlier page, per-bot draft, Enter sends and Shift+Enter inserts a newline).
 
 ### Task 12 — Packaging, version gate, and documentation
 
@@ -200,7 +200,7 @@ Verify: `cargo test --workspace`; `cargo build --workspace --release`; `apps/run
 
 Progress: done
 
-Result: `gokod` is 0.2.0; `gokoc` is copied by the macOS bundle, Linux/Windows archives, and both installers; the Windows CI/release test command includes `-p bots`; `Daemon::supports_bots` gates the view; ARCHITECTURE, README, AGENTS, and a new `docs/llm/domains/goko-bots.md` with `BOT-*` requirements are in place.
+Result: `cargo test --workspace` — all suites passed (app 1107, bots 53, daemon including `bots_ipc` 8, CLI 11, protocol 22, app-core 403); `cargo build --workspace --release` finished; `apps/rune/bundle-macos.sh target/release target/Goko-bots-check.app` produced a bundle with an executable `Contents/MacOS/gokoc`; both workflows carry `-p bots`; `goko-bots.md` has 8 `Evidence:` lines for its 8 `BOT-*` requirements; `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed.
 
 ### Task 13 — End-to-end verification
 
@@ -214,7 +214,7 @@ Verify: `cargo test -p daemon --test bots_ipc` and `cargo test -p goko-cli` pass
 
 Progress: todo
 
-Result: `cargo test -p daemon --test bots_ipc` — 1 passed (create, stream, history, item, memory); `cargo test -p goko-rune bots_view` — 2 passed (list/Home and Chat render); full app suite 1086 passed. The installed `~/Applications/Goko.app` is rebuilt (`gokod 0.2.0`). The real `agent-desktop` app check is still blocked: accessibility and screen recording are denied for the host app, so no window evidence was captured.
+Result: `cargo test -p daemon --test bots_ipc` — 8 passed, including `a_bot_turn_items_and_history_survive_a_restart` (create, open chat, stream, permission allow, item and comment, shutdown, restart, reload history) and `system_shutdown_stops_an_open_bot_chat`; `cargo test -p goko-cli` — 11 passed; fmt, clippy, and `cargo test --workspace` pass. The `agent-desktop` app check was not run: the bundle starts `gokod` from the user's real `GOKO_HOME`, and there is no fresh-home launch path for a GUI check without touching that home; the IPC suite covers the same flow headlessly.
 
 ## Files inspected, no change
 
@@ -236,9 +236,10 @@ Result: `cargo test -p daemon --test bots_ipc` — 1 passed (create, stream, his
 
 Status: approved
 
+Approved by the user on 2026-11-23 ("làm task docs/agent-devkit/changes/2026-11-23-goko-bots") — covers `design.md` and this `tasks.md` together.
+
 ## Decision Log
 
 - 2026-11-23 — D1 Scope: the full Orca bot feature set except Slack (user answer).
 - 2026-11-23 — D2 Runtime: ACP for bot turns (user answer).
 - 2026-11-23 — D3 Bot state and scheduler: `gokod` (user answer).
-- 2026-11-23 — D4 Approval and isolation: the user instructed implementation in the separate worktree `/Users/nus/projects/goko-bots` on `feat/goko-bots`, based on `23bfebe`. The main tree's uncommitted `mobile-remote-v1` change is not in this worktree; rebase when it lands.

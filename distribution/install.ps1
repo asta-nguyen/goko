@@ -47,8 +47,11 @@ try {
 
     Expand-Archive -Path $zip -DestinationPath $temp -Force
     $source = Join-Path $temp "goko"
-    if (-not (Test-Path (Join-Path $source "goko-rune.exe")) -or -not (Test-Path (Join-Path $source "gokoc.exe"))) {
+    if (-not (Test-Path (Join-Path $source "goko-rune.exe"))) {
         Fail "the archive does not contain goko-rune.exe"
+    }
+    if (-not (Test-Path (Join-Path $source "gokoc.exe"))) {
+        Fail "the archive does not contain gokoc.exe"
     }
 
     # Replace the install in place; a running app keeps its mapped files until

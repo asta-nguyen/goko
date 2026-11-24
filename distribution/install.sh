@@ -64,6 +64,7 @@ if [ "$os" = macos ]; then
   apps=${GOKO_APP_DIR:-$HOME/Applications}
   app="$apps/Goko.app"
   [ -d "$tmp/Goko.app" ] || fail "the archive has no Goko.app"
+  [ -x "$tmp/Goko.app/Contents/MacOS/gokoc" ] || fail "the app has no gokoc"
   /usr/bin/codesign --verify --deep --strict "$tmp/Goko.app" || fail "invalid app signature"
   mkdir -p "$apps"
   rm -rf "$app"
@@ -77,7 +78,7 @@ if [ "$os" = macos ]; then
 else
   data=${XDG_DATA_HOME:-$HOME/.local/share}
   home="$data/goko"
-  [ -x "$tmp/goko/goko-rune" ] && [ -x "$tmp/goko/gokod" ] && [ -x "$tmp/goko/gokoc" ] || fail "the archive has no goko-rune and gokod"
+  [ -x "$tmp/goko/goko-rune" ] && [ -x "$tmp/goko/gokod" ] && [ -x "$tmp/goko/gokoc" ] || fail "the archive has no goko-rune, gokod, and gokoc"
   mkdir -p "$data" "$bin" "$data/applications"
   # The app looks for gokod beside its own executable, so they stay together.
   rm -rf "$home.new"

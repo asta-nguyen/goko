@@ -1,18 +1,19 @@
-//! Bot protocol types shared by the daemon, the app, and `gokoc`.
+//! Bot wire types: the daemon-owned bot records, the chat journal, items, and
+//! the capability-scoped CLI view.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// How the daemon answers ACP permission requests for a bot.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BotPermissionMode {
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
     Ask,
     Auto,
-    #[serde(rename = "read-only")]
     ReadOnly,
 }
 
-impl BotPermissionMode {
+impl PermissionMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ask => "ask",
@@ -20,35 +21,120 @@ impl BotPermissionMode {
             Self::ReadOnly => "read-only",
         }
     }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            "read-only" => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
 }
 
+/// What a chat exists for. Phase 1 writes only `Home`.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BotItemStatus {
-    Planned,
-    InProgress,
-    NeedsYou,
-    Waiting,
-    Done,
-    Cancelled,
+pub enum ChatKind {
+    Home,
+    Automation,
+    Worker,
 }
 
-impl BotItemStatus {
+impl ChatKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Planned => "planned",
-            Self::InProgress => "in_progress",
-            Self::NeedsYou => "needs_you",
-            Self::Waiting => "waiting",
-            Self::Done => "done",
-            Self::Cancelled => "cancelled",
+            Self::Home => "home",
+            Self::Automation => "automation",
+            Self::Worker => "worker",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "home" => Some(Self::Home),
+            "automation" => Some(Self::Automation),
+            "worker" => Some(Self::Worker),
+            _ => None,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BotTurnStatus {
+pub enum MessageRole {
+    User,
+    Assistant,
+    System,
+}
+
+impl MessageRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "user" => Some(Self::User),
+            "assistant" => Some(Self::Assistant),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Text,
+    Thought,
+    ToolCall,
+    ToolResult,
+    Permission,
+    Context,
+    Error,
+    Turn,
+    Unknown,
+}
+
+impl MessageKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Thought => "thought",
+            Self::ToolCall => "tool_call",
+            Self::ToolResult => "tool_result",
+            Self::Permission => "permission",
+            Self::Context => "context",
+            Self::Error => "error",
+            Self::Turn => "turn",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "text" => Some(Self::Text),
+            "thought" => Some(Self::Thought),
+            "tool_call" => Some(Self::ToolCall),
+            "tool_result" => Some(Self::ToolResult),
+            "permission" => Some(Self::Permission),
+            "context" => Some(Self::Context),
+            "error" => Some(Self::Error),
+            "turn" => Some(Self::Turn),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
     Running,
     WaitingPermission,
     Done,
@@ -57,7 +143,7 @@ pub enum BotTurnStatus {
     Interrupted,
 }
 
-impl BotTurnStatus {
+impl TurnStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
@@ -68,6 +154,113 @@ impl BotTurnStatus {
             Self::Interrupted => "interrupted",
         }
     }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "running" => Some(Self::Running),
+            "waiting_permission" => Some(Self::WaitingPermission),
+            "done" => Some(Self::Done),
+            "cancelled" => Some(Self::Cancelled),
+            "error" => Some(Self::Error),
+            "interrupted" => Some(Self::Interrupted),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    Planned,
+    InProgress,
+    NeedsYou,
+    Waiting,
+    Done,
+    Cancelled,
+}
+
+impl ItemStatus {
+    /// `done` and `cancelled` set `closed_at`.
+    pub fn is_closed(self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::InProgress => "in_progress",
+            Self::NeedsYou => "needs_you",
+            Self::Waiting => "waiting",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "planned" => Some(Self::Planned),
+            "in_progress" => Some(Self::InProgress),
+            "needs_you" => Some(Self::NeedsYou),
+            "waiting" => Some(Self::Waiting),
+            "done" => Some(Self::Done),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemEventKind {
+    Comment,
+    Status,
+    Ask,
+    Answer,
+}
+
+impl ItemEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Comment => "comment",
+            Self::Status => "status",
+            Self::Ask => "ask",
+            Self::Answer => "answer",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "comment" => Some(Self::Comment),
+            "status" => Some(Self::Status),
+            "ask" => Some(Self::Ask),
+            "answer" => Some(Self::Answer),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Author {
+    Bot,
+    Owner,
+}
+
+impl Author {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bot => "bot",
+            Self::Owner => "owner",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "bot" => Some(Self::Bot),
+            "owner" => Some(Self::Owner),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -75,10 +268,13 @@ pub struct BotInfo {
     pub id: String,
     pub name: String,
     pub slug: String,
+    /// The purpose line of `SOUL.md`, so the edit dialog can show it.
+    #[serde(default)]
+    pub purpose: String,
     pub agent_id: String,
     pub agent_label: String,
     pub extra_args: Vec<String>,
-    pub permission_mode: BotPermissionMode,
+    pub permission_mode: PermissionMode,
     pub paused: bool,
     pub home_path: String,
     pub chat_id: String,
@@ -86,10 +282,10 @@ pub struct BotInfo {
     pub updated_at: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BotTurn {
     pub turn_id: String,
-    pub status: BotTurnStatus,
+    pub status: TurnStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub started_at: i64,
@@ -97,7 +293,7 @@ pub struct BotTurn {
     pub ended_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BotListEntry {
     pub bot: BotInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,68 +302,48 @@ pub struct BotListEntry {
     pub last_activity_at: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BotChatInfo {
     pub id: String,
     pub bot_id: String,
     pub title: String,
-    pub kind: String,
+    pub kind: ChatKind,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BotMessage {
     pub id: String,
     pub seq: i64,
-    pub role: String,
-    pub kind: String,
+    pub role: MessageRole,
+    pub kind: MessageKind,
     pub body: Value,
     pub created_at: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct BotChat {
-    pub chat: BotChatInfo,
-    pub messages: Vec<BotMessage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub turn: Option<BotTurn>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct BotHistory {
-    pub messages: Vec<BotMessage>,
-    pub has_more: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BotItem {
     pub id: String,
     pub number: i64,
     pub title: String,
     pub description: String,
     pub done_means: String,
-    pub status: BotItemStatus,
+    pub status: ItemStatus,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<i64>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BotItemEvent {
     pub id: String,
     pub item_id: String,
-    pub kind: String,
+    pub kind: ItemEventKind,
     pub body: String,
-    pub author: String,
+    pub author: Author,
     pub created_at: i64,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct BotItemDetail {
-    pub item: BotItem,
-    pub events: Vec<BotItemEvent>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -177,7 +353,7 @@ pub struct BotPermissionOption {
     pub kind: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BotPermission {
     pub request_id: String,
     pub chat_id: String,
@@ -185,6 +361,8 @@ pub struct BotPermission {
     pub options: Vec<BotPermissionOption>,
 }
 
+/// An ACP agent a bot can run on: the settings agent's id and label plus the
+/// effective command line.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BotAgent {
     pub id: String,
@@ -198,26 +376,75 @@ pub struct BotCreate {
     pub purpose: String,
     pub agent: BotAgent,
     pub extra_args: Vec<String>,
-    pub permission_mode: BotPermissionMode,
+    pub permission_mode: PermissionMode,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BotUpdate {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<BotAgent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_args: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<BotPermissionMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
 }
 
+/// `bot.list` result.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct BotList {
+    pub bots: Vec<BotListEntry>,
+}
+
+/// `bot.chat.open` result: the Home chat and its newest messages.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct BotChat {
+    pub chat: BotChatInfo,
+    pub messages: Vec<BotMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<BotTurn>,
+}
+
+/// `bot.chat.history` result.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct BotChatHistory {
+    pub messages: Vec<BotMessage>,
+    pub has_more: bool,
+}
+
+/// `bot.item.get` result.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct BotItemDetail {
+    pub item: BotItem,
+    pub events: Vec<BotItemEvent>,
+}
+
+/// `bot.chat.send` result.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotSendReply {
+    pub turn_id: String,
+}
+
+/// `bot.memory.list` result.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotMemory {
+    pub text: String,
+}
+
+/// `bot.memory.forget` result.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotMemoryForget {
+    pub removed: String,
+}
+
+/// `bot.cli.status` result: the capability's bot and turn.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BotCliStatus {
     pub bot: BotInfo,
     pub chat_id: String,

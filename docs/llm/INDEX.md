@@ -7,7 +7,7 @@ Maintenance rules: [AGENTS.md](AGENTS.md).
 
 - [App icons](domains/app-icons.md) — Goko icon assets, macOS bundles, and Linux launcher packaging
 - [Architecture overview](architecture/overview.md) — process topology, domains, and cross-domain dependencies
-- [Goko bots](domains/goko-bots.md) — daemon-owned bots, ACP chat, items, and `gokoc`
+- [Goko bots](domains/goko-bots.md) — bot store, homes, ACP chat runtime, capability CLI, items, and the Bots view
 - [Gokod daemon](domains/gokod-daemon.md) — transport (Unix socket or Windows named pipe), PTY driver, process stop, and GOKO_HOME resolution
 - [Rune chrome](domains/rune-chrome.md) — project sidebar, live terminal tabs and panes, session controls, and native Settings and Appearance
 - [Rune editor](domains/rune-editor.md) — native Files, Changes, History, Stashes, and Servers workspace over app-core with draft guards, worker isolation, ranked Context search, and ACP commit messages

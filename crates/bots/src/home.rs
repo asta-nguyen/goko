@@ -1,381 +1,438 @@
-//! A bot's home folder: what it is (`SOUL.md`), what it remembers
-//! (`MEMORY.md`, `memory/`), and the files that point its agent at both.
+//! A bot's home folder: `GOKO_HOME/bots/<slug>/` with its soul, memory, and
+//! the agent files regenerated at every session start.
 
 use crate::error::BotError;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use unicode_normalization::char::is_combining_mark;
-use unicode_normalization::UnicodeNormalization;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
-pub const SOUL_FILE: &str = "SOUL.md";
-pub const MEMORY_FILE: &str = "MEMORY.md";
-pub const AGENTS_FILE: &str = "AGENTS.md";
-pub const CLAUDE_FILE: &str = "CLAUDE.md";
-pub const MEMORY_DIR: &str = "memory";
+/// `MEMORY.md` is capped here; `memory forget` refuses to edit a larger file
+/// rather than truncating it.
 pub const MEMORY_CAP: usize = 256 * 1024;
-pub const PREAMBLE_MEMORY_CAP: usize = 8 * 1024;
+/// The preamble reads at most this much of `MEMORY.md`.
+pub const MEMORY_READ_CAP: usize = 8 * 1024;
+/// `AGENTS.md` and `CLAUDE.md` are capped here.
+pub const PREAMBLE_CAP: usize = 16 * 1024;
 
-const SLUG_MAX: usize = 40;
+/// The seed text of a new `MEMORY.md`: a short intro and no facts.
+const MEMORY_INTRO: &str = "# Memory
 
-/// The root that holds every bot home (`GOKO_HOME/bots`).
+What this bot learned. One fact per line.
+";
+/// The purpose line of a bot created without one.
+pub const NO_PURPOSE: &str = "This bot has no purpose yet.";
+
+/// Windows device names a folder may not use.
+const RESERVED_SLUGS: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// A bot's home folder. Every path this type opens is resolved under the
+/// root; a symlink or a path outside it is refused.
 #[derive(Clone, Debug)]
 pub struct BotsHome {
     root: PathBuf,
 }
 
 impl BotsHome {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    /// A home at an existing `root`. A symlinked root is refused.
+    pub fn at(root: impl Into<PathBuf>) -> Result<Self, BotError> {
+        let root = root.into();
+        let home = Self { root };
+        if let Ok(meta) = fs::symlink_metadata(home.root()) {
+            if meta.file_type().is_symlink() {
+                return Err(BotError::invalid(format!(
+                    "the bot home {} is a symlink",
+                    home.root().display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(BotError::invalid(format!(
+                    "the bot home {} is not a folder",
+                    home.root().display()
+                )));
+            }
+        }
+        Ok(home)
+    }
+
+    /// Create `root` (mode 0700) and seed `SOUL.md`, `MEMORY.md`, and
+    /// `memory/`. Every file is written 0600 on Unix.
+    pub fn create(root: &Path, name: &str, purpose: &str) -> Result<Self, BotError> {
+        validate_name(name)?;
+        validate_purpose(purpose)?;
+        app_core::platform::create_private_dir(root).map_err(|error| {
+            BotError::internal(format!("cannot create {}: {error}", root.display()))
+        })?;
+        let home = Self::at(root)?;
+        home.write_soul(name, purpose)?;
+        home.write_memory(MEMORY_INTRO)?;
+        app_core::platform::create_private_dir(&home.memory_dir()).map_err(|error| {
+            BotError::internal(format!(
+                "cannot create {}: {error}",
+                home.memory_dir().display()
+            ))
+        })?;
+        Ok(home)
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    pub fn path(&self, slug: &str) -> PathBuf {
-        self.root.join(slug)
-    }
-
-    fn checked_path(&self, slug: &str) -> Result<PathBuf, BotError> {
-        validate_slug(slug)?;
-        Ok(self.path(slug))
-    }
-
-    /// Create the home, its `SOUL.md`, `MEMORY.md`, and `memory/`.
-    pub fn create(&self, slug: &str, name: &str, purpose: &str) -> Result<PathBuf, BotError> {
-        validate_slug(slug)?;
-        validate_name_purpose(name, purpose)?;
-        app_core::platform::create_private_dir(&self.root)?;
-        let home = self.path(slug);
-        match fs::create_dir(&home) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(BotError::conflict(format!(
-                    "the bot home {} already exists",
-                    home.display()
-                )));
-            }
-            Err(error) => return Err(error.into()),
+    /// Remove the home and everything in it.
+    pub fn remove(&self) -> Result<(), BotError> {
+        match fs::remove_dir_all(&self.root) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(BotError::internal(
+                format!("cannot remove {}: {error}", self.root.display()),
+            )),
+            _ => Ok(()),
         }
-        let purpose = purpose.trim();
-        let soul = if purpose.is_empty() {
-            format!("# {name}\n\nThis bot has no purpose yet.\n")
+    }
+
+    pub fn soul_path(&self) -> Result<PathBuf, BotError> {
+        self.resolve("SOUL.md")
+    }
+
+    pub fn memory_path(&self) -> Result<PathBuf, BotError> {
+        self.resolve("MEMORY.md")
+    }
+
+    pub fn memory_dir(&self) -> PathBuf {
+        self.root.join("memory")
+    }
+
+    pub fn read_soul(&self) -> Result<String, BotError> {
+        let path = self.soul_path()?;
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) => Err(BotError::internal(format!(
+                "cannot read {}: {error}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// The purpose line of `SOUL.md`: everything after its `# <name>` heading.
+    pub fn read_purpose(&self) -> Result<String, BotError> {
+        let soul = self.read_soul()?;
+        let purpose = soul
+            .split_once("\n\n")
+            .map(|(_, purpose)| purpose.trim())
+            .unwrap_or("");
+        Ok(if purpose.is_empty() {
+            NO_PURPOSE.to_owned()
         } else {
-            format!("# {name}\n\n{purpose}\n")
+            purpose.to_owned()
+        })
+    }
+
+    /// Write `SOUL.md` as `# <name>` and the purpose (or the no-purpose line).
+    pub fn write_soul(&self, name: &str, purpose: &str) -> Result<(), BotError> {
+        validate_name(name)?;
+        validate_purpose(purpose)?;
+        let purpose = if purpose.trim().is_empty() {
+            NO_PURPOSE
+        } else {
+            purpose.trim()
         };
-        write_private(&home.join(SOUL_FILE), soul.as_bytes())?;
-        let memory = "# Memory\n\nWhat this bot learns that helps in any chat. One dated line per fact; details go in `memory/<topic>.md`.\n";
-        write_private(&home.join(MEMORY_FILE), memory.as_bytes())?;
-        app_core::platform::create_private_dir(&home.join(MEMORY_DIR))?;
-        Ok(home)
+        self.write_private(&self.soul_path()?, &format!("# {name}\n\n{purpose}\n"))
     }
 
-    /// Remove the home tree, refusing a symlink or a path outside the root.
-    pub fn remove(&self, slug: &str) -> Result<(), BotError> {
-        let home = self.checked_path(slug)?;
-        let metadata = fs::symlink_metadata(&home)?;
-        if metadata.file_type().is_symlink() {
-            return Err(BotError::invalid("the bot home is a symlink"));
+    pub fn read_memory(&self) -> Result<String, BotError> {
+        let path = self.memory_path()?;
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) => Err(BotError::internal(format!(
+                "cannot read {}: {error}",
+                path.display()
+            ))),
         }
-        let root = self.root.canonicalize()?;
-        let resolved = home.canonicalize()?;
-        if !resolved.starts_with(&root) {
-            return Err(BotError::invalid("the bot home is outside the bots root"));
+    }
+
+    /// Write `MEMORY.md`; a body over [`MEMORY_CAP`] is refused.
+    pub fn write_memory(&self, text: &str) -> Result<(), BotError> {
+        if text.len() > MEMORY_CAP {
+            return Err(BotError::invalid(
+                "MEMORY.md is larger than 256 KiB; shorten it before writing",
+            ));
         }
-        fs::remove_dir_all(&resolved)?;
-        Ok(())
+        self.write_private(&self.memory_path()?, text)
     }
 
-    pub fn read_soul(&self, slug: &str) -> Result<String, BotError> {
-        read_text(&self.checked_path(slug)?.join(SOUL_FILE))
+    /// The preamble's view of memory: its first [`MEMORY_READ_CAP`] bytes.
+    pub fn memory_head(&self) -> Result<String, BotError> {
+        let text = self.read_memory()?;
+        Ok(truncate(&text, MEMORY_READ_CAP).to_owned())
     }
 
-    pub fn write_soul(&self, slug: &str, text: &str) -> Result<(), BotError> {
-        write_private(&self.checked_path(slug)?.join(SOUL_FILE), text.as_bytes())
+    /// Write `AGENTS.md` and `CLAUDE.md` with the same preamble.
+    pub fn write_agent_files(&self, preamble: &str) -> Result<(), BotError> {
+        let preamble = truncate(preamble, PREAMBLE_CAP);
+        self.write_private(&self.resolve("AGENTS.md")?, preamble)?;
+        self.write_private(&self.resolve("CLAUDE.md")?, preamble)
     }
 
-    pub fn read_memory(&self, slug: &str) -> Result<String, BotError> {
-        read_text(&self.checked_path(slug)?.join(MEMORY_FILE))
+    fn write_private(&self, path: &Path, text: &str) -> Result<(), BotError> {
+        use std::io::Write;
+        let mut options = fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        let mut file = app_core::platform::open_private(&mut options, path).map_err(|error| {
+            BotError::internal(format!("cannot write {}: {error}", path.display()))
+        })?;
+        file.write_all(text.as_bytes()).map_err(|error| {
+            BotError::internal(format!("cannot write {}: {error}", path.display()))
+        })
     }
 
-    /// At most `max` bytes of `MEMORY.md`, cut on a UTF-8 boundary.
-    pub fn read_memory_capped(&self, slug: &str, max: usize) -> Result<String, BotError> {
-        let bytes = fs::read(self.checked_path(slug)?.join(MEMORY_FILE))?;
-        Ok(String::from_utf8_lossy(&bytes[..bytes.len().min(max)]).into_owned())
-    }
-
-    pub fn write_memory(&self, slug: &str, text: &str) -> Result<(), BotError> {
-        write_private(&self.checked_path(slug)?.join(MEMORY_FILE), text.as_bytes())
-    }
-
-    /// Replace `MEMORY.md` only if it still holds `expected`.
-    pub fn replace_memory(&self, slug: &str, expected: &str, text: &str) -> Result<bool, BotError> {
-        let path = self.checked_path(slug)?.join(MEMORY_FILE);
-        if read_text(&path)? != expected {
-            return Ok(false);
+    /// Resolve a relative path under the root. `..`, an absolute path, a
+    /// symlinked component, or a result outside the root is refused.
+    fn resolve(&self, relative: &str) -> Result<PathBuf, BotError> {
+        let relative = Path::new(relative);
+        if relative.is_absolute() {
+            return Err(BotError::invalid(format!(
+                "{relative:?} must be relative to the bot home"
+            )));
         }
-        write_private(&path, text.as_bytes())?;
-        Ok(true)
-    }
-
-    pub fn memory_dir(&self, slug: &str) -> Result<PathBuf, BotError> {
-        Ok(self.checked_path(slug)?.join(MEMORY_DIR))
-    }
-
-    /// Write `AGENTS.md` and `CLAUDE.md`, the preamble every session reads.
-    pub fn write_agent_files(&self, slug: &str, text: &str) -> Result<(), BotError> {
-        let home = self.checked_path(slug)?;
-        write_private(&home.join(AGENTS_FILE), text.as_bytes())?;
-        write_private(&home.join(CLAUDE_FILE), text.as_bytes())
+        let mut path = self.root.clone();
+        for component in relative.components() {
+            match component {
+                Component::Normal(part) => {
+                    path.push(part);
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
+                        if meta.file_type().is_symlink() {
+                            return Err(BotError::invalid(format!(
+                                "{} is a symlink",
+                                path.display()
+                            )));
+                        }
+                    }
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(BotError::invalid(format!(
+                        "{relative:?} leaves the bot home"
+                    )));
+                }
+            }
+        }
+        if !path.starts_with(&self.root) {
+            return Err(BotError::invalid(format!(
+                "{relative:?} leaves the bot home"
+            )));
+        }
+        Ok(path)
     }
 }
 
-/// A slug is a single folder name under the bots root.
-pub fn validate_slug(slug: &str) -> Result<(), BotError> {
-    if slug.is_empty()
-        || slug.len() > SLUG_MAX + 8
-        || !slug
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        || slug.starts_with('-')
-        || slug.ends_with('-')
-    {
-        return Err(BotError::invalid("the bot folder name is not valid"));
-    }
-    Ok(())
-}
-
-/// A name and purpose are written into the bot's files; control characters
-/// could forge their structure.
-pub fn validate_name_purpose(name: &str, purpose: &str) -> Result<(), BotError> {
+/// A name is written into the bot's files, so a control character or a line
+/// break is refused.
+pub fn validate_name(name: &str) -> Result<(), BotError> {
     if name.trim().is_empty() {
         return Err(BotError::invalid("the bot name is empty"));
     }
-    if name.chars().any(char::is_control) || purpose.chars().any(char::is_control) {
-        return Err(BotError::invalid(
-            "the bot name and purpose cannot contain control characters",
-        ));
+    validate_text("name", name)
+}
+
+pub fn validate_purpose(purpose: &str) -> Result<(), BotError> {
+    validate_text("purpose", purpose)
+}
+
+fn validate_text(label: &str, text: &str) -> Result<(), BotError> {
+    if text.chars().any(|c| c.is_control()) {
+        return Err(BotError::invalid(format!(
+            "the bot {label} contains a control character or a line break"
+        )));
     }
     Ok(())
 }
 
-/// A filesystem-safe, unique slug for a bot name.
-pub fn free_slug(name: &str, taken: impl Fn(&str) -> bool) -> String {
-    let base = slugify(name);
-    if !taken(&base) {
-        return base;
+/// The slug for `name`: lowercased, `[a-z0-9-]` only, made unique against
+/// `taken` with `-2`, `-3`, and suffixed `-bot` for a Windows device name.
+pub fn slug_for(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut slug = String::new();
+    for character in name.to_lowercase().chars() {
+        if character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-' {
+            slug.push(character);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let mut slug = slug.trim_matches('-').to_owned();
+    if slug.is_empty() {
+        slug = "bot".to_owned();
+    }
+    if RESERVED_SLUGS.contains(&slug.as_str()) {
+        slug.push_str("-bot");
+    }
+    if !taken(&slug) {
+        return slug;
     }
     for suffix in 2.. {
-        let candidate = format!("{base}-{suffix}");
+        let candidate = format!("{slug}-{suffix}");
         if !taken(&candidate) {
             return candidate;
         }
     }
-    unreachable!("the suffix loop always finds a free name")
+    unreachable!("an unbounded suffix always finds a free slug")
 }
 
-pub fn slugify(name: &str) -> String {
-    let mut slug = String::new();
-    for ch in name.nfkd() {
-        if is_combining_mark(ch) {
-            continue;
-        }
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_alphanumeric() {
-            slug.push(lower);
-        } else if ch == 'đ' || ch == 'Đ' {
-            slug.push('d');
-        } else if ch.is_whitespace() || ch == '-' || ch == '_' || !ch.is_ascii() {
-            slug.push('-');
-        }
+/// The longest prefix of `text` no longer than `cap`, on a character boundary.
+pub fn truncate(text: &str, cap: usize) -> &str {
+    if text.len() <= cap {
+        return text;
     }
-    let slug = slug
-        .split('-')
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    let slug = if slug.len() > SLUG_MAX {
-        slug[..SLUG_MAX].trim_end_matches('-').to_owned()
-    } else {
-        slug
-    };
-    let slug = if slug.is_empty() {
-        "bot".to_owned()
-    } else {
-        slug
-    };
-    if is_windows_reserved(&slug) {
-        format!("{slug}-bot")
-    } else {
-        slug
+    let mut end = cap;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
     }
-}
-
-fn is_windows_reserved(slug: &str) -> bool {
-    matches!(slug, "con" | "prn" | "aux" | "nul")
-        || (slug.len() == 4
-            && (slug.starts_with("com") || slug.starts_with("lpt"))
-            && slug.as_bytes()[3].is_ascii_digit()
-            && slug.as_bytes()[3] != b'0')
-}
-
-fn read_text(path: &Path) -> Result<String, BotError> {
-    fs::read_to_string(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            BotError::not_found(format!("{} is missing", path.display()))
-        } else {
-            BotError::storage(format!("cannot read {}: {error}", path.display()))
-        }
-    })
-}
-
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), BotError> {
-    let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    let mut file = app_core::platform::open_private(&mut options, path)?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    Ok(())
+    &text[..end]
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::path::PathBuf;
+    use super::{slug_for, BotsHome, MEMORY_CAP, NO_PURPOSE};
+    use crate::error::BotError;
+    use app_core::test_support::TempDir;
+    use std::collections::HashSet;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "goko-bots-home-{tag}-{}-{}",
-                std::process::id(),
-                uuid::Uuid::new_v4()
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn slugify_handles_accents_reserved_names_and_collisions() {
-        assert_eq!(slugify("My Bot"), "my-bot");
-        assert_eq!(slugify("Đức Anh"), "duc-anh");
-        assert_eq!(slugify("con"), "con-bot");
-        assert_eq!(slugify("com1"), "com1-bot");
-        assert_eq!(slugify("???"), "bot");
-        assert_eq!(free_slug("My Bot", |_| false), "my-bot");
-        assert_eq!(free_slug("My Bot", |slug| slug == "my-bot"), "my-bot-2");
-        assert_eq!(
-            free_slug("My Bot", |slug| slug == "my-bot" || slug == "my-bot-2"),
-            "my-bot-3"
-        );
-    }
-
-    #[test]
-    fn create_seeds_soul_memory_and_memory_dir() {
-        let dir = TempDir::new("create");
-        let home = BotsHome::new(dir.path());
-        let path = home.create("scout", "Scout", "Watch the repo.").unwrap();
-        assert!(path.join(SOUL_FILE).exists());
-        assert!(path.join(MEMORY_FILE).exists());
-        assert!(path.join(MEMORY_DIR).is_dir());
-        assert!(home.read_soul("scout").unwrap().contains("Watch the repo."));
-        assert!(home.read_memory("scout").unwrap().contains("# Memory"));
+    fn home() -> (TempDir, BotsHome) {
+        let temp = TempDir::new("bot-home");
+        let root = temp.path().join("bots/scout");
+        let home = BotsHome::create(&root, "Scout", "Watch the repo").unwrap();
+        (temp, home)
     }
 
     #[cfg(unix)]
+    fn mode(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
     #[test]
-    fn create_writes_files_0600() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new("modes");
-        let home = BotsHome::new(dir.path());
-        home.create("scout", "Scout", "purpose").unwrap();
-        for file in [SOUL_FILE, MEMORY_FILE] {
-            let mode = fs::metadata(home.path("scout").join(file))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600, "{file} must be 0600");
+    fn a_new_home_has_the_three_seeds() {
+        let (temp, home) = home();
+        assert!(home.root().is_dir());
+        assert_eq!(home.root(), temp.path().join("bots/scout"));
+        assert!(home.read_soul().unwrap().contains("# Scout"));
+        assert!(home.read_soul().unwrap().contains("Watch the repo"));
+        assert!(home
+            .read_memory()
+            .unwrap()
+            .contains("What this bot learned"));
+        assert!(home.memory_dir().is_dir());
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(home.root()), 0o700);
+            assert_eq!(mode(&home.soul_path().unwrap()), 0o600);
+            assert_eq!(mode(&home.memory_path().unwrap()), 0o600);
         }
     }
 
     #[test]
-    fn create_refuses_a_bad_slug_and_control_characters() {
-        let dir = TempDir::new("refuse");
-        let home = BotsHome::new(dir.path());
-        assert!(home.create("../scout", "Scout", "purpose").is_err());
-        assert!(home.create("scout", "Sco\nut", "purpose").is_err());
-        assert!(home.create("scout", "Scout", "pur\npose").is_err());
-        assert!(home.create("scout", "   ", "purpose").is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn remove_refuses_a_symlink() {
-        use std::os::unix::fs::symlink;
-        let dir = TempDir::new("symlink");
-        let outside = TempDir::new("outside");
-        let home = BotsHome::new(dir.path());
-        fs::create_dir_all(dir.path()).unwrap();
-        symlink(outside.path(), home.path("scout")).unwrap();
-        assert!(home.remove("scout").is_err());
-        assert!(outside.path().exists());
+    fn an_empty_purpose_uses_the_no_purpose_line() {
+        let temp = TempDir::new("bot-home-empty");
+        let home = BotsHome::create(&temp.path().join("bots/empty"), "Empty", "").unwrap();
+        assert!(home.read_soul().unwrap().contains(NO_PURPOSE));
     }
 
     #[test]
-    fn agent_files_are_regenerated() {
-        let dir = TempDir::new("agents");
-        let home = BotsHome::new(dir.path());
-        home.create("scout", "Scout", "purpose").unwrap();
-        home.write_agent_files("scout", "one").unwrap();
-        home.write_agent_files("scout", "two").unwrap();
+    fn slugs_collide_with_a_suffix_and_windows_names_get_bot() {
+        let mut taken = HashSet::new();
+        let first = slug_for("Scout", |slug| taken.contains(slug));
+        taken.insert(first.clone());
+        assert_eq!(first, "scout");
+        let second = slug_for("scout!", |slug| taken.contains(slug));
+        assert_eq!(second, "scout-2");
+        taken.insert(second);
+        let third = slug_for("SCOUT", |slug| taken.contains(slug));
+        assert_eq!(third, "scout-3");
+
+        assert_eq!(slug_for("con", |_| false), "con-bot");
+        assert_eq!(slug_for("CON", |_| false), "con-bot");
+        assert_eq!(slug_for("Lpt9", |_| false), "lpt9-bot");
+        assert_eq!(slug_for("  ", |_| false), "bot");
+    }
+
+    #[test]
+    fn a_name_or_purpose_with_a_control_character_is_refused() {
+        let temp = TempDir::new("bot-home-control");
+        let root = temp.path().join("bots/bad");
+        assert!(BotsHome::create(&root, "bad\nname", "p").is_err());
+        assert!(BotsHome::create(&root, "ok", "bad\rpurpose").is_err());
+        assert!(BotsHome::create(&root, "ok", "tab\there").is_err());
+        assert!(BotsHome::create(&root, "ok", "fine").is_ok());
+    }
+
+    #[test]
+    fn a_parent_path_or_a_symlink_outside_the_root_is_refused() {
+        let (temp, home) = home();
+        let error = home.soul_path().unwrap();
+        assert!(error.starts_with(home.root()));
+        assert!(matches!(home.write_agent_files("x"), Ok(())));
+
+        let outside = temp.path().join("outside.md");
+        std::fs::write(&outside, "outside").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(home.memory_path().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside, home.root().join("MEMORY.md")).unwrap();
+            let refused = home.read_memory();
+            assert!(refused.is_err(), "a symlinked memory must be refused");
+        }
+
+        let mut escaped = home.clone();
+        escaped.root = home.root().join("..").join("..");
+        assert!(escaped.resolve("../outside.md").is_err());
+    }
+
+    #[test]
+    fn a_symlinked_root_is_refused() {
+        let temp = TempDir::new("bot-home-root-link");
+        let real = temp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(BotsHome::at(link).is_err());
+        }
+        #[cfg(not(unix))]
+        assert!(BotsHome::at(real).is_ok());
+    }
+
+    #[test]
+    fn agent_files_are_regenerated_and_identical() {
+        let (_temp, home) = home();
+        home.write_agent_files("first").unwrap();
         assert_eq!(
-            fs::read_to_string(home.path("scout").join(AGENTS_FILE)).unwrap(),
-            "two"
+            std::fs::read_to_string(home.root().join("AGENTS.md")).unwrap(),
+            "first"
         );
         assert_eq!(
-            fs::read_to_string(home.path("scout").join(CLAUDE_FILE)).unwrap(),
-            "two"
+            std::fs::read_to_string(home.root().join("CLAUDE.md")).unwrap(),
+            "first"
         );
-    }
-
-    #[test]
-    fn memory_caps_and_preconditions() {
-        let dir = TempDir::new("memory");
-        let home = BotsHome::new(dir.path());
-        home.create("scout", "Scout", "purpose").unwrap();
-        let big = "x".repeat(300 * 1024);
-        home.write_memory("scout", &big).unwrap();
-        assert_eq!(home.read_memory("scout").unwrap().len(), big.len());
+        home.write_agent_files("second").unwrap();
         assert_eq!(
-            home.read_memory_capped("scout", 8 * 1024).unwrap().len(),
-            8 * 1024
+            std::fs::read_to_string(home.root().join("AGENTS.md")).unwrap(),
+            "second"
         );
-        assert!(!home.replace_memory("scout", "not the file", "new").unwrap());
-        let current = home.read_memory("scout").unwrap();
-        assert!(home.replace_memory("scout", &current, "new").unwrap());
-        assert_eq!(home.read_memory("scout").unwrap(), "new");
+        #[cfg(unix)]
+        assert_eq!(mode(&home.root().join("AGENTS.md")), 0o600);
     }
 
     #[test]
-    fn remove_deletes_the_home() {
-        let dir = TempDir::new("remove");
-        let home = BotsHome::new(dir.path());
-        let path = home.create("scout", "Scout", "purpose").unwrap();
-        home.remove("scout").unwrap();
-        assert!(!path.exists());
+    fn memory_over_the_cap_is_refused_and_its_head_is_capped() {
+        let (_temp, home) = home();
+        let large = "x".repeat(MEMORY_CAP + 1);
+        let refused: BotError = home.write_memory(&large).unwrap_err();
+        assert!(refused.message.contains("256 KiB"));
+        let exactly = "y".repeat(MEMORY_CAP);
+        home.write_memory(&exactly).unwrap();
+        assert_eq!(home.memory_head().unwrap().len(), super::MEMORY_READ_CAP);
     }
 }

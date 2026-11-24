@@ -1021,6 +1021,7 @@ fn view_switch(s: &State, ink: &Ink) -> El {
             "Terminal",
             View::Terminal,
             s.view == View::Terminal,
+            true,
             ink,
         ))
         .child(switch_item(
@@ -1028,6 +1029,7 @@ fn view_switch(s: &State, ink: &Ink) -> El {
             "Editor",
             View::Editor,
             s.view == View::Editor,
+            true,
             ink,
         ))
         .child(switch_item(
@@ -1035,6 +1037,7 @@ fn view_switch(s: &State, ink: &Ink) -> El {
             "Bots",
             View::Bots,
             s.view == View::Bots,
+            s.daemon.supports_bots(),
             ink,
         ))
 }
@@ -1047,9 +1050,16 @@ fn switch_item(
     label: &str,
     target: View,
     active: bool,
+    enabled: bool,
     ink: &Ink,
 ) -> El {
-    let tone = if active { ink.text } else { ink.muted };
+    let tone = if active {
+        ink.text
+    } else if enabled {
+        ink.muted
+    } else {
+        ink.muted.alpha(0.5)
+    };
     // An active segment is already at full strength; hover only lifts the others.
     let hover_tone = ink.text;
     let mut b = row()
@@ -1083,22 +1093,28 @@ fn switch_item(
                 .matched("view-thumb"),
         );
     }
-    b.child(
-        theme::ic(icon, 14.0, tone)
-            .key("icon")
-            .group_color(hover_tone),
-    )
-    .child(
-        theme::txt(label, TAB, tone)
-            .key("label")
-            .group_color(hover_tone),
-    )
+    let mut b = b
+        .child(
+            theme::ic(icon, 14.0, tone)
+                .key("icon")
+                .group_color(hover_tone),
+        )
+        .child(
+            theme::txt(label, TAB, tone)
+                .key("label")
+                .group_color(hover_tone),
+        );
     // View switches pass through the editor's draft guard: leaving the
     // Editor view with unsaved work raises Save/Discard/Cancel first.
-    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-        navigation::navigate(s, PendingNav::SetView(target), tx);
-        crate::yield_focus(s, tx);
-    })
+    if enabled {
+        b = b.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            navigation::navigate(s, PendingNav::SetView(target), tx);
+            crate::yield_focus(s, tx);
+        });
+    } else {
+        b = b.help("Bots need gokod 0.2.0 or newer");
+    }
+    b
 }
 
 // ---------------------------------------------------------------------------

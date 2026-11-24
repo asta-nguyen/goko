@@ -1,9 +1,11 @@
-//! Run-scoped tokens for `gokoc`: a token names one bot, chat, and turn.
+//! Run-scoped capability tokens: `gokoc` authenticates with one instead of
+//! the daemon token, and it dies with its turn.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// The bot, chat, and turn a capability authorizes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BotCaller {
     pub bot_id: String,
@@ -13,66 +15,80 @@ pub struct BotCaller {
 
 struct Entry {
     caller: BotCaller,
-    expires_at: Instant,
+    /// `None` while the turn runs; set when the turn ends.
+    expires_at: Option<Instant>,
 }
 
+#[derive(Default)]
 pub struct CapabilityRegistry {
     entries: Mutex<HashMap<String, Entry>>,
 }
 
-impl Default for CapabilityRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl CapabilityRegistry {
     pub fn new() -> Self {
-        Self {
-            entries: Mutex::new(HashMap::new()),
-        }
+        Self::default()
     }
 
-    /// A 64-hex-character token, valid for `ttl`.
-    pub fn issue(&self, caller: BotCaller, ttl: Duration) -> String {
+    /// Mint 64 hex characters from 32 random bytes and remember them.
+    pub fn issue(&self, bot_id: &str, chat_id: &str, turn_id: &str) -> String {
         let mut bytes = [0_u8; 32];
-        let _ = getrandom::fill(&mut bytes);
+        if getrandom::fill(&mut bytes).is_err() {
+            // getrandom only fails where no OS entropy exists; a zero token
+            // would be worse than no token, so fall back to the address of a
+            // fresh allocation plus the clock.
+            let now = Instant::now();
+            bytes[..16].copy_from_slice(&now.elapsed().as_nanos().to_ne_bytes());
+            let address = &bytes as *const _ as usize as u128;
+            bytes[16..].copy_from_slice(&address.to_ne_bytes());
+        }
         let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        let entry = Entry {
-            caller,
-            expires_at: Instant::now() + ttl,
+        let caller = BotCaller {
+            bot_id: bot_id.to_owned(),
+            chat_id: chat_id.to_owned(),
+            turn_id: turn_id.to_owned(),
         };
-        self.entries
-            .lock()
-            .expect("the capability registry lock")
-            .insert(token.clone(), entry);
+        self.entries.lock().unwrap().insert(
+            token.clone(),
+            Entry {
+                caller,
+                expires_at: None,
+            },
+        );
         token
     }
 
-    /// Resolve a live token; an expired one is removed.
-    pub fn authenticate(&self, token: &str) -> Option<BotCaller> {
-        let mut entries = self.entries.lock().expect("the capability registry lock");
-        let entry = entries.get(token)?;
-        if entry.expires_at <= Instant::now() {
-            entries.remove(token);
-            return None;
+    /// Remove the token now.
+    pub fn revoke(&self, token: &str) {
+        self.entries.lock().unwrap().remove(token);
+    }
+
+    /// Keep the token valid for `grace` from now, then forget it. Called when
+    /// its turn ends, so the bot can still make its last item calls.
+    pub fn expire_after(&self, token: &str, grace: Duration) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(token) {
+            entry.expires_at = Some(Instant::now() + grace);
         }
-        Some(entry.caller.clone())
     }
 
-    pub fn revoke(&self, token: &str) -> bool {
-        self.entries
-            .lock()
-            .expect("the capability registry lock")
-            .remove(token)
-            .is_some()
+    /// The caller a live token authorizes. An expired token is removed and
+    /// refused.
+    pub fn authenticate(&self, token: &str) -> Option<BotCaller> {
+        let mut entries = self.entries.lock().unwrap();
+        match entries.get(token) {
+            Some(entry) if entry.expires_at.is_none_or(|at| at > Instant::now()) => {
+                Some(entry.caller.clone())
+            }
+            Some(_) => {
+                entries.remove(token);
+                None
+            }
+            None => None,
+        }
     }
 
+    /// How many tokens are held (live or in their grace).
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .expect("the capability registry lock")
-            .len()
+        self.entries.lock().unwrap().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -82,40 +98,44 @@ impl CapabilityRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn caller() -> BotCaller {
-        BotCaller {
-            bot_id: "b1".into(),
-            chat_id: "c1".into(),
-            turn_id: "t1".into(),
-        }
-    }
+    use super::CapabilityRegistry;
+    use std::time::Duration;
 
     #[test]
-    fn a_token_resolves_and_revokes() {
+    fn a_live_capability_authenticates_and_a_revoked_one_does_not() {
         let registry = CapabilityRegistry::new();
-        let token = registry.issue(caller(), Duration::from_secs(60));
+        let token = registry.issue("b1", "c1", "t1");
         assert_eq!(token.len(), 64);
-        assert_eq!(registry.authenticate(&token), Some(caller()));
-        assert!(registry.revoke(&token));
-        assert_eq!(registry.authenticate(&token), None);
+        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let caller = registry.authenticate(&token).unwrap();
+        assert_eq!(caller.bot_id, "b1");
+        assert_eq!(caller.chat_id, "c1");
+        assert_eq!(caller.turn_id, "t1");
+        assert_eq!(registry.len(), 1);
+
+        registry.revoke(&token);
+        assert!(registry.authenticate(&token).is_none());
         assert_eq!(registry.len(), 0);
     }
 
     #[test]
-    fn an_expired_token_is_removed() {
+    fn a_token_expires_after_its_grace() {
         let registry = CapabilityRegistry::new();
-        let token = registry.issue(caller(), Duration::from_millis(0));
-        assert_eq!(registry.authenticate(&token), None);
+        let token = registry.issue("b1", "c1", "t1");
+        registry.expire_after(&token, Duration::from_millis(20));
+        assert!(registry.authenticate(&token).is_some());
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(registry.authenticate(&token).is_none());
         assert_eq!(registry.len(), 0);
     }
 
     #[test]
     fn two_tokens_differ() {
         let registry = CapabilityRegistry::new();
-        let first = registry.issue(caller(), Duration::from_secs(60));
-        let second = registry.issue(caller(), Duration::from_secs(60));
-        assert_ne!(first, second);
+        assert_ne!(
+            registry.issue("b1", "c1", "t1"),
+            registry.issue("b1", "c1", "t1")
+        );
+        assert_eq!(registry.len(), 2);
     }
 }

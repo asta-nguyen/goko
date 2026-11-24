@@ -1,4 +1,6 @@
-//! A small daemon client for `gokoc`: connect, hello, and one request.
+//! The transport and request/response client shared by the app and `gokoc`.
 
 pub mod client;
 pub mod transport;
+
+pub use client::{Client, ClientError};
