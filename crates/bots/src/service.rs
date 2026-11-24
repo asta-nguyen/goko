@@ -6,10 +6,13 @@ use crate::chat::ChatManager;
 use crate::error::BotError;
 use crate::home::{self, BotsHome};
 use crate::item;
+use crate::launch;
+use crate::options::OptionsProbe;
 use crate::store::{BotChanges, BotRecord, BotStore, NewBot};
 use protocol::bot::{
-    Author, BotChat, BotChatHistory, BotCliStatus, BotCreate, BotInfo, BotItem, BotItemDetail,
-    BotListEntry, BotUpdate, ItemStatus,
+    Author, BotAgent, BotAgentOptions, BotChat, BotChatHistory, BotCliBot, BotCliRoster,
+    BotCliStatus, BotCreate, BotInfo, BotItem, BotItemDetail, BotListEntry, BotRequestPurpose,
+    BotRequestReceipt, BotUpdate, ItemStatus,
 };
 use protocol::message::Event;
 use std::path::{Path, PathBuf};
@@ -26,6 +29,7 @@ pub struct BotService {
     capabilities: Arc<CapabilityRegistry>,
     events: broadcast::Sender<Event>,
     chats: ChatManager,
+    options: OptionsProbe,
 }
 
 impl BotService {
@@ -66,6 +70,7 @@ impl BotService {
             capabilities,
             events,
             chats,
+            options: OptionsProbe::default(),
         };
         service.chats.mark_interrupted()?;
         Ok(service)
@@ -156,9 +161,9 @@ impl BotService {
                 create.name
             )));
         }
-        app_core::acp::parse_command(&create.agent.command).map_err(|error| {
-            BotError::invalid(format!("the agent command is invalid: {}", error.message))
-        })?;
+        validate_command(&create.agent.command)?;
+        validate_option("model", create.model.as_deref())?;
+        validate_option("effort", create.effort.as_deref())?;
         let slugs = self.store.slugs()?;
         let slug = home::slug_for(&create.name, |candidate| {
             slugs
@@ -175,6 +180,8 @@ impl BotService {
             agent_command: create.agent.command,
             extra_args: create.extra_args,
             permission_mode: create.permission_mode,
+            model: create.model,
+            effort: create.effort,
             home_path: root.display().to_string(),
             created_at: 0,
         }) {
@@ -204,10 +211,10 @@ impl BotService {
             home::validate_purpose(purpose)?;
         }
         if let Some(agent) = &update.agent {
-            app_core::acp::parse_command(&agent.command).map_err(|error| {
-                BotError::invalid(format!("the agent command is invalid: {}", error.message))
-            })?;
+            validate_command(&agent.command)?;
         }
+        validate_option("model", update.model.as_deref())?;
+        validate_option("effort", update.effort.as_deref())?;
         let changes = BotChanges {
             name: update.name.clone(),
             agent_id: update.agent.as_ref().map(|agent| agent.id.clone()),
@@ -215,9 +222,30 @@ impl BotService {
             agent_command: update.agent.as_ref().map(|agent| agent.command.clone()),
             extra_args: update.extra_args,
             permission_mode: update.permission_mode,
+            model: update.model,
+            effort: update.effort,
             paused: update.paused,
         };
         let updated = self.store.update_bot(&record.id, changes)?;
+        let launch_mode_changed = record.permission_mode != updated.permission_mode
+            && launch::spec_for(&updated.agent_id).is_some_and(|spec| {
+                [record.permission_mode, updated.permission_mode]
+                    .into_iter()
+                    .any(|mode| {
+                        spec.application(mode)
+                            .is_some_and(launch::ModeApply::at_launch)
+                    })
+            });
+        if record.agent_id != updated.agent_id
+            || record.agent_command != updated.agent_command
+            || record.extra_args != updated.extra_args
+            || launch_mode_changed
+        {
+            self.chats.restart_bot(&updated)?;
+        }
+        if record.paused && !updated.paused {
+            self.chats.resume_requests_for(&updated)?;
+        }
         if update.name.is_some() || update.purpose.is_some() {
             let bots_home = BotsHome::at(&updated.home_path)?;
             let purpose = update
@@ -242,6 +270,7 @@ impl BotService {
     /// retried.
     pub async fn delete(&self, bot_id: &str, delete_home: bool) -> Result<(), BotError> {
         let record = self.bot(bot_id)?;
+        self.chats.fail_requests_to(bot_id, "the bot was deleted")?;
         self.chats.stop_bot(bot_id, DELETE_WAIT).await;
         if delete_home {
             let bots_home = BotsHome::at(&record.home_path)?;
@@ -371,12 +400,85 @@ impl BotService {
         })
     }
 
+    /// Send a request from a bot turn to the bot `to` names.
+    pub fn request_send(
+        &self,
+        caller: &BotCaller,
+        to: &str,
+        purpose: BotRequestPurpose,
+        text: &str,
+    ) -> Result<BotRequestReceipt, BotError> {
+        let sender = self.bot(&caller.bot_id)?;
+        let target = crate::request::resolve_target(&self.store.bots()?, to)?.clone();
+        self.chats.send_request(
+            &sender,
+            &caller.chat_id,
+            &caller.turn_id,
+            &target,
+            purpose,
+            text,
+        )
+    }
+
+    /// The roster `gokoc bot list` prints: no home paths, commands, or tokens.
+    pub fn cli_roster(&self) -> Result<BotCliRoster, BotError> {
+        let bots = self
+            .store
+            .bots()?
+            .into_iter()
+            .map(|bot| {
+                let turn = self.chats.turn(&bot.chat_id).map(|turn| turn.status);
+                let needs_you = self.chats.needs_you(&bot);
+                BotCliBot {
+                    name: bot.name,
+                    agent_label: bot.agent_label,
+                    paused: bot.paused,
+                    turn,
+                    needs_you,
+                }
+            })
+            .collect();
+        Ok(BotCliRoster { bots })
+    }
+
+    /// Start the queued requests a previous daemon left behind.
+    pub fn resume_requests(&self) -> Result<(), BotError> {
+        self.chats.resume_requests()
+    }
+
+    pub async fn agent_options(
+        &self,
+        agent: BotAgent,
+        refresh: bool,
+    ) -> Result<BotAgentOptions, BotError> {
+        self.options.get(agent, refresh).await
+    }
+
     pub async fn shutdown(&self) {
+        self.options.shutdown().await;
         self.chats.shutdown().await;
     }
 }
 
-fn normalized_name(name: &str) -> String {
+fn validate_command(command: &str) -> Result<(), BotError> {
+    if !command.is_empty() {
+        app_core::acp::parse_command(command).map_err(|error| {
+            BotError::invalid(format!("the agent command is invalid: {}", error.message))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_option(label: &str, value: Option<&str>) -> Result<(), BotError> {
+    if value.is_some_and(|value| value.len() > 256 || value.chars().any(char::is_control)) {
+        return Err(BotError::invalid(format!(
+            "{label} must not exceed 256 bytes or contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn normalized_name(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     name.to_lowercase().nfc().collect()
 }
@@ -384,10 +486,14 @@ fn normalized_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::BotService;
+    use crate::capability::BotCaller;
     use crate::home::BotsHome;
     use crate::store::BotChanges;
     use app_core::test_support::TempDir;
-    use protocol::bot::{Author, BotAgent, BotCreate, BotUpdate, ItemStatus, PermissionMode};
+    use protocol::bot::{
+        Author, BotAgent, BotCreate, BotRequestPurpose, BotUpdate, ItemStatus, PermissionMode,
+    };
+    use protocol::message::ErrorCode;
     use std::path::Path;
     use std::time::Duration;
 
@@ -396,12 +502,14 @@ mod tests {
             name: name.into(),
             purpose: "Watch the repo".into(),
             agent: BotAgent {
-                id: "fake".into(),
+                id: "codex".into(),
                 label: "Fake".into(),
                 command: "python3 fake".into(),
             },
             extra_args: vec![],
             permission_mode: PermissionMode::Ask,
+            model: None,
+            effort: None,
         }
     }
 
@@ -477,13 +585,15 @@ mod tests {
                 name: Some("Scout Two".into()),
                 purpose: Some("Watch more".into()),
                 agent: Some(BotAgent {
-                    id: "fake".into(),
+                    id: "codex".into(),
                     label: "Fake".into(),
                     command: "python3 fake --new".into(),
                 }),
                 extra_args: Some(vec!["--flag".into()]),
                 permission_mode: Some(PermissionMode::ReadOnly),
                 paused: Some(true),
+                model: None,
+                effort: None,
             })
             .unwrap();
         assert_eq!(updated.name, "Scout Two");
@@ -582,6 +692,55 @@ mod tests {
         service.delete(&info.id, false).await.unwrap();
         assert!(service.bot(&info.id).is_err());
         assert!(service.chats().turn(&info.chat_id).is_none());
+    }
+
+    #[test]
+    fn request_send_resolves_the_target_by_name() {
+        let temp = TempDir::new("bot-service-request-send");
+        let service = service(&temp);
+        let sender = service.create(create("Scout")).unwrap();
+        service.create(create("Coder 1")).unwrap();
+        let caller = BotCaller {
+            bot_id: sender.id.clone(),
+            chat_id: sender.chat_id.clone(),
+            turn_id: "turn-1".into(),
+        };
+
+        let error = service
+            .request_send(&caller, "coder 1", BotRequestPurpose::Question, "Fix it")
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert_eq!(error.message, "the sending bot's turn is not running");
+
+        let error = service
+            .request_send(&caller, "Nobody", BotRequestPurpose::Question, "Fix it")
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(
+            error.message,
+            "there is no bot named Nobody; the bots are: Scout, Coder 1"
+        );
+    }
+
+    #[test]
+    fn cli_roster_lists_every_bot_without_paths() {
+        let temp = TempDir::new("bot-service-roster");
+        let service = service(&temp);
+        service.create(create("Scout")).unwrap();
+        service.create(create("Coder 1")).unwrap();
+
+        let roster = service.cli_roster().unwrap();
+        assert_eq!(roster.bots.len(), 2);
+        assert_eq!(roster.bots[0].name, "Scout");
+        assert_eq!(roster.bots[0].agent_label, "Fake");
+        assert!(!roster.bots[0].paused);
+        assert!(roster.bots[0].turn.is_none());
+        assert_eq!(roster.bots[0].needs_you, 0);
+        assert_eq!(roster.bots[1].name, "Coder 1");
+
+        let json = serde_json::to_string(&roster).unwrap();
+        assert!(!json.contains("home_path"));
+        assert!(!json.contains("agent_command"));
     }
 
     #[test]

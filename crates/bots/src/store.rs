@@ -4,8 +4,9 @@
 use crate::error::BotError;
 use crate::schema;
 use protocol::bot::{
-    Author, BotChatInfo, BotInfo, BotItem, BotItemEvent, BotMessage, ChatKind, ItemEventKind,
-    ItemStatus, MessageKind, MessageRole, PermissionMode,
+    Author, BotChatInfo, BotInfo, BotItem, BotItemEvent, BotMessage, BotRequestPurpose,
+    BotRequestStatus, ChatKind, ItemEventKind, ItemStatus, MessageKind, MessageRole,
+    PermissionMode,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -28,6 +29,8 @@ pub struct BotRecord {
     pub agent_command: String,
     pub extra_args: Vec<String>,
     pub permission_mode: PermissionMode,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub paused: bool,
     pub home_path: String,
     pub chat_id: String,
@@ -46,6 +49,8 @@ impl BotRecord {
             agent_label: self.agent_label.clone(),
             extra_args: self.extra_args.clone(),
             permission_mode: self.permission_mode,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
             paused: self.paused,
             home_path: self.home_path.clone(),
             chat_id: self.chat_id.clone(),
@@ -65,6 +70,8 @@ pub struct NewBot {
     pub agent_command: String,
     pub extra_args: Vec<String>,
     pub permission_mode: PermissionMode,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub home_path: String,
     pub created_at: i64,
 }
@@ -78,7 +85,45 @@ pub struct BotChanges {
     pub agent_command: Option<String>,
     pub extra_args: Option<Vec<String>>,
     pub permission_mode: Option<PermissionMode>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub paused: Option<bool>,
+}
+
+/// One bot-to-bot request row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BotRequestRecord {
+    pub id: String,
+    pub from_bot_id: String,
+    pub from_chat_id: String,
+    pub from_turn_id: String,
+    pub to_bot_id: String,
+    pub to_chat_id: String,
+    pub purpose: BotRequestPurpose,
+    pub text: String,
+    pub depth: u32,
+    pub root_request_id: Option<String>,
+    pub status: BotRequestStatus,
+    pub answer: Option<String>,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub answered_at: Option<i64>,
+}
+
+/// Everything a new request row needs; the store supplies the id and times.
+#[derive(Clone, Debug)]
+pub struct NewBotRequest {
+    pub from_bot_id: String,
+    pub from_chat_id: String,
+    pub from_turn_id: String,
+    pub to_bot_id: String,
+    pub to_chat_id: String,
+    pub purpose: BotRequestPurpose,
+    pub text: String,
+    pub depth: u32,
+    pub root_request_id: Option<String>,
+    pub status: BotRequestStatus,
 }
 
 pub struct BotStore {
@@ -138,8 +183,9 @@ impl BotStore {
             let tx = conn.transaction()?;
             tx.execute(
                 "INSERT INTO bots (id, name, slug, agent_id, agent_label, agent_command,
-                    extra_args, permission_mode, paused, home_path, chat_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?11)",
+                    extra_args, permission_mode, paused, home_path, chat_id, created_at, updated_at,
+                    permission, model, effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?11, ?12, ?13, ?14)",
                 params![
                     id,
                     new.name,
@@ -148,10 +194,13 @@ impl BotStore {
                     new.agent_label,
                     new.agent_command,
                     serde_json::to_string(&new.extra_args).unwrap_or_else(|_| "[]".into()),
-                    new.permission_mode.as_str(),
+                    legacy_permission(new.permission_mode),
                     new.home_path,
                     chat_id,
                     created_at,
+                    new.permission_mode.as_str(),
+                    new.model.filter(|value| !value.is_empty()),
+                    new.effort.filter(|value| !value.is_empty()),
                 ],
             )?;
             tx.execute(
@@ -233,6 +282,12 @@ impl BotStore {
         if let Some(permission_mode) = changes.permission_mode {
             record.permission_mode = permission_mode;
         }
+        if let Some(model) = changes.model {
+            record.model = (!model.is_empty()).then_some(model);
+        }
+        if let Some(effort) = changes.effort {
+            record.effort = (!effort.is_empty()).then_some(effort);
+        }
         if let Some(paused) = changes.paused {
             record.paused = paused;
         }
@@ -241,7 +296,8 @@ impl BotStore {
             let conn = self.lock()?;
             conn.execute(
                 "UPDATE bots SET name = ?2, agent_id = ?3, agent_label = ?4, agent_command = ?5,
-                    extra_args = ?6, permission_mode = ?7, paused = ?8, updated_at = ?9
+                    extra_args = ?6, permission_mode = ?7, paused = ?8, updated_at = ?9,
+                    permission = ?10, model = ?11, effort = ?12
                  WHERE id = ?1",
                 params![
                     id,
@@ -250,9 +306,12 @@ impl BotStore {
                     record.agent_label,
                     record.agent_command,
                     serde_json::to_string(&record.extra_args).unwrap_or_else(|_| "[]".into()),
-                    record.permission_mode.as_str(),
+                    legacy_permission(record.permission_mode),
                     record.paused,
                     record.updated_at,
+                    record.permission_mode.as_str(),
+                    record.model,
+                    record.effort,
                 ],
             )?;
         }
@@ -436,6 +495,185 @@ impl BotStore {
                 row_to_message,
             )
             .optional()?)
+    }
+
+    /// Store a new request row and return it as stored.
+    pub fn create_request(&self, new: NewBotRequest) -> Result<BotRequestRecord, BotError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_ms();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO bot_requests (id, from_bot_id, from_chat_id, from_turn_id, to_bot_id,
+                to_chat_id, purpose, text, depth, root_request_id, status, answer, error,
+                created_at, updated_at, answered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12, ?12, NULL)",
+            params![
+                id,
+                new.from_bot_id,
+                new.from_chat_id,
+                new.from_turn_id,
+                new.to_bot_id,
+                new.to_chat_id,
+                new.purpose.as_str(),
+                new.text,
+                new.depth,
+                new.root_request_id,
+                new.status.as_str(),
+                now,
+            ],
+        )?;
+        conn.query_row(
+            &format!("{REQUEST_COLUMNS_SELECT} WHERE id = ?1"),
+            params![id],
+            row_to_request,
+        )
+        .map_err(BotError::from)
+    }
+
+    pub fn request(&self, id: &str) -> Result<Option<BotRequestRecord>, BotError> {
+        let conn = self.lock()?;
+        Ok(conn
+            .query_row(
+                &format!("{REQUEST_COLUMNS_SELECT} WHERE id = ?1"),
+                params![id],
+                row_to_request,
+            )
+            .optional()?)
+    }
+
+    /// Queued requests to a chat, oldest first.
+    pub fn queued_requests(&self, to_chat_id: &str) -> Result<Vec<BotRequestRecord>, BotError> {
+        self.requests_where("to_chat_id = ?1 AND status = 'queued'", params![to_chat_id])
+    }
+
+    pub fn mark_request_running(&self, id: &str) -> Result<BotRequestRecord, BotError> {
+        let now = now_ms();
+        self.update_request(
+            id,
+            "UPDATE bot_requests SET status = 'running', updated_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )
+    }
+
+    pub fn mark_request_delivered(&self, id: &str) -> Result<BotRequestRecord, BotError> {
+        let now = now_ms();
+        self.update_request(
+            id,
+            "UPDATE bot_requests SET status = 'delivered', updated_at = ?2, answered_at = ?2
+             WHERE id = ?1",
+            params![id, now],
+        )
+    }
+
+    pub fn mark_request_answered(
+        &self,
+        id: &str,
+        answer: &str,
+    ) -> Result<BotRequestRecord, BotError> {
+        let now = now_ms();
+        self.update_request(
+            id,
+            "UPDATE bot_requests SET status = 'answered', answer = ?2, updated_at = ?3,
+                answered_at = ?3
+             WHERE id = ?1",
+            params![id, answer, now],
+        )
+    }
+
+    pub fn mark_request_failed(&self, id: &str, error: &str) -> Result<BotRequestRecord, BotError> {
+        let now = now_ms();
+        self.update_request(
+            id,
+            "UPDATE bot_requests SET status = 'failed', error = ?2, updated_at = ?3,
+                answered_at = ?3
+             WHERE id = ?1",
+            params![id, error, now],
+        )
+    }
+
+    /// Fail every running request, returning the rows it changed, oldest first.
+    pub fn mark_running_requests_failed(
+        &self,
+        error: &str,
+    ) -> Result<Vec<BotRequestRecord>, BotError> {
+        let now = now_ms();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let ids: Vec<String> = {
+            let mut statement = tx.prepare(
+                "SELECT id FROM bot_requests WHERE status = 'running' ORDER BY created_at, rowid",
+            )?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        for id in &ids {
+            tx.execute(
+                "UPDATE bot_requests SET status = 'failed', error = ?2, updated_at = ?3,
+                    answered_at = ?3
+                 WHERE id = ?1",
+                params![id, error, now],
+            )?;
+        }
+        let mut requests = Vec::new();
+        for id in &ids {
+            requests.push(tx.query_row(
+                &format!("{REQUEST_COLUMNS_SELECT} WHERE id = ?1"),
+                params![id],
+                row_to_request,
+            )?);
+        }
+        tx.commit()?;
+        Ok(requests)
+    }
+
+    /// Every request sent to a bot, oldest first.
+    pub fn requests_to(&self, bot_id: &str) -> Result<Vec<BotRequestRecord>, BotError> {
+        self.requests_where("to_bot_id = ?1", params![bot_id])
+    }
+
+    /// Every request sent by a bot, oldest first.
+    pub fn requests_from(&self, bot_id: &str) -> Result<Vec<BotRequestRecord>, BotError> {
+        self.requests_where("from_bot_id = ?1", params![bot_id])
+    }
+
+    fn requests_where(
+        &self,
+        condition: &str,
+        values: impl rusqlite::Params,
+    ) -> Result<Vec<BotRequestRecord>, BotError> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(&format!(
+            "{REQUEST_COLUMNS_SELECT} WHERE {condition} ORDER BY created_at, rowid"
+        ))?;
+        let rows = statement.query_map(values, row_to_request)?;
+        let mut requests = Vec::new();
+        for row in rows {
+            requests.push(row?);
+        }
+        Ok(requests)
+    }
+
+    /// Apply one status update and return the row it changed.
+    fn update_request(
+        &self,
+        id: &str,
+        sql: &str,
+        values: impl rusqlite::Params,
+    ) -> Result<BotRequestRecord, BotError> {
+        let conn = self.lock()?;
+        if conn.execute(sql, values)? == 0 {
+            return Err(BotError::not_found(format!("request {id} not found")));
+        }
+        conn.query_row(
+            &format!("{REQUEST_COLUMNS_SELECT} WHERE id = ?1"),
+            params![id],
+            row_to_request,
+        )
+        .map_err(BotError::from)
     }
 
     pub fn add_item(
@@ -644,7 +882,20 @@ impl BotStore {
 }
 
 const BOT_COLUMNS_SELECT: &str = "SELECT id, name, slug, agent_id, agent_label, agent_command,
-    extra_args, permission_mode, paused, home_path, chat_id, created_at, updated_at FROM bots";
+    extra_args, permission, paused, home_path, chat_id, created_at, updated_at, model, effort
+    FROM bots";
+
+const REQUEST_COLUMNS_SELECT: &str = "SELECT id, from_bot_id, from_chat_id, from_turn_id,
+    to_bot_id, to_chat_id, purpose, text, depth, root_request_id, status, answer, error,
+    created_at, updated_at, answered_at FROM bot_requests";
+
+fn legacy_permission(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::FullAccess => "auto",
+        PermissionMode::ReadOnly => "read-only",
+        _ => "ask",
+    }
+}
 
 fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
     let extra_args: String = row.get(6)?;
@@ -663,6 +914,8 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
         chat_id: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+        model: row.get(13)?,
+        effort: row.get(14)?,
     })
 }
 
@@ -686,6 +939,29 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotMessage> {
         kind: MessageKind::parse(&row.get::<_, String>(3)?).unwrap_or(MessageKind::Unknown),
         body: serde_json::from_str(&body).unwrap_or(Value::String(body)),
         created_at: row.get(5)?,
+    })
+}
+
+fn row_to_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRequestRecord> {
+    Ok(BotRequestRecord {
+        id: row.get(0)?,
+        from_bot_id: row.get(1)?,
+        from_chat_id: row.get(2)?,
+        from_turn_id: row.get(3)?,
+        to_bot_id: row.get(4)?,
+        to_chat_id: row.get(5)?,
+        purpose: BotRequestPurpose::parse(&row.get::<_, String>(6)?)
+            .unwrap_or(BotRequestPurpose::Question),
+        text: row.get(7)?,
+        depth: row.get::<_, i64>(8)? as u32,
+        root_request_id: row.get(9)?,
+        status: BotRequestStatus::parse(&row.get::<_, String>(10)?)
+            .unwrap_or(BotRequestStatus::Failed),
+        answer: row.get(11)?,
+        error: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+        answered_at: row.get(15)?,
     })
 }
 
@@ -737,11 +1013,14 @@ fn enable_wal(conn: &Connection) -> Result<(), BotError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BotChanges, BotStore, NewBot};
+    use super::{BotChanges, BotRecord, BotStore, NewBot, NewBotRequest};
+    use crate::schema;
     use app_core::test_support::TempDir;
     use protocol::bot::{
-        Author, ItemEventKind, ItemStatus, MessageKind, MessageRole, PermissionMode,
+        Author, BotRequestPurpose, BotRequestStatus, ItemEventKind, ItemStatus, MessageKind,
+        MessageRole, PermissionMode,
     };
+    use rusqlite::{params, Connection};
     use serde_json::json;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -755,8 +1034,25 @@ mod tests {
             agent_command: "claude --acp".into(),
             extra_args: vec![],
             permission_mode: PermissionMode::Ask,
+            model: None,
+            effort: None,
             home_path: format!("/tmp/bots/{name}"),
             created_at: 0,
+        }
+    }
+
+    fn new_request(from: &BotRecord, to: &BotRecord) -> NewBotRequest {
+        NewBotRequest {
+            from_bot_id: from.id.clone(),
+            from_chat_id: from.chat_id.clone(),
+            from_turn_id: "turn-1".into(),
+            to_bot_id: to.id.clone(),
+            to_chat_id: to.chat_id.clone(),
+            purpose: BotRequestPurpose::Question,
+            text: "how is it going?".into(),
+            depth: 1,
+            root_request_id: None,
+            status: BotRequestStatus::Queued,
         }
     }
 
@@ -799,7 +1095,103 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 3);
+    }
+
+    #[test]
+    fn migration_2_converts_phase_1_rows() {
+        let temp = TempDir::new("bot-store-v1");
+        let rows = [
+            (
+                "claude",
+                "auto",
+                "npx -y @zed-industries/claude-agent-acp",
+                PermissionMode::FullAccess,
+                "",
+            ),
+            (
+                "devin",
+                "ask",
+                "DEVIN_PERMISSION_MODE=auto devin acp --model swe-2-flash-max",
+                PermissionMode::AcceptEdits,
+                "",
+            ),
+            (
+                "codex",
+                "read-only",
+                "custom-codex",
+                PermissionMode::ReadOnly,
+                "custom-codex",
+            ),
+        ];
+        {
+            let conn = Connection::open(temp.path().join("bot.db")).unwrap();
+            conn.execute_batch(schema::MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            for (id, mode, command, _, _) in rows {
+                conn.execute(
+                    "INSERT INTO bots (id, name, slug, agent_id, agent_label, agent_command,
+                        permission_mode, home_path, chat_id, created_at, updated_at)
+                     VALUES (?1, ?1, ?1, ?1, ?1, ?2, ?3, '', ?1, 0, 0)",
+                    params![id, command, mode],
+                )
+                .unwrap();
+            }
+        }
+        let store = BotStore::open(temp.path()).unwrap();
+        for (id, _, _, mode, command) in rows {
+            let bot = store.bot(id).unwrap().unwrap();
+            assert_eq!(bot.permission_mode, mode, "{id}");
+            assert_eq!(bot.agent_command, command, "{id}");
+        }
+    }
+
+    #[test]
+    fn model_and_effort_round_trip_and_clear() {
+        let temp = TempDir::new("bot-store-config");
+        let store = BotStore::open(temp.path()).unwrap();
+        let mut new = new_bot("Scout");
+        new.model = Some("fast".into());
+        new.effort = Some("high".into());
+        let bot = store.create_bot(new).unwrap();
+        assert_eq!(bot.info().model.as_deref(), Some("fast"));
+        assert_eq!(bot.info().effort.as_deref(), Some("high"));
+        store
+            .update_bot(
+                &bot.id,
+                BotChanges {
+                    model: Some(String::new()),
+                    effort: Some(String::new()),
+                    ..BotChanges::default()
+                },
+            )
+            .unwrap();
+        let stored = store.bot(&bot.id).unwrap().unwrap();
+        assert_eq!((stored.model, stored.effort), (None, None));
+    }
+
+    #[test]
+    fn permission_mode_column_keeps_its_check() {
+        let temp = TempDir::new("bot-store-permission");
+        let store = BotStore::open(temp.path()).unwrap();
+        let mut new = new_bot("Scout");
+        new.permission_mode = PermissionMode::FullAccess;
+        let bot = store.create_bot(new).unwrap();
+        let conn = store.lock().unwrap();
+        let legacy: String = conn
+            .query_row(
+                "SELECT permission_mode FROM bots WHERE id = ?1",
+                [&bot.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy, "auto");
+        assert!(conn
+            .execute(
+                "UPDATE bots SET permission_mode = 'full-access' WHERE id = ?1",
+                [&bot.id],
+            )
+            .is_err());
     }
 
     #[test]
@@ -933,5 +1325,174 @@ mod tests {
         let home = temp.path().join("home");
         std::fs::create_dir_all(home.join("bot.db")).unwrap();
         assert!(BotStore::open(&home).is_err());
+    }
+
+    #[test]
+    fn a_request_round_trips_every_field() {
+        let temp = TempDir::new("bot-store-request-round");
+        let store = BotStore::open(temp.path()).unwrap();
+        let from = store.create_bot(new_bot("from")).unwrap();
+        let to = store.create_bot(new_bot("to")).unwrap();
+        let root = store.create_request(new_request(&from, &to)).unwrap();
+        let mut new = new_request(&from, &to);
+        new.purpose = BotRequestPurpose::Handoff;
+        new.text = "take over".into();
+        new.depth = 2;
+        new.root_request_id = Some(root.id.clone());
+        let created = store.create_request(new).unwrap();
+        let stored = store.request(&created.id).unwrap().unwrap();
+        assert_eq!(stored, created);
+        assert_eq!(stored.from_bot_id, from.id);
+        assert_eq!(stored.from_chat_id, from.chat_id);
+        assert_eq!(stored.from_turn_id, "turn-1");
+        assert_eq!(stored.to_bot_id, to.id);
+        assert_eq!(stored.to_chat_id, to.chat_id);
+        assert_eq!(stored.purpose, BotRequestPurpose::Handoff);
+        assert_eq!(stored.text, "take over");
+        assert_eq!(stored.depth, 2);
+        assert_eq!(stored.root_request_id.as_deref(), Some(root.id.as_str()));
+        assert_eq!(stored.status, BotRequestStatus::Queued);
+        assert_eq!(
+            (stored.answer, stored.error, stored.answered_at),
+            (None, None, None)
+        );
+        assert!(stored.created_at > 0);
+        assert_eq!(stored.created_at, stored.updated_at);
+    }
+
+    #[test]
+    fn queued_requests_come_back_oldest_first() {
+        let temp = TempDir::new("bot-store-request-queue");
+        let store = BotStore::open(temp.path()).unwrap();
+        let from = store.create_bot(new_bot("from")).unwrap();
+        let to = store.create_bot(new_bot("to")).unwrap();
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            let mut new = new_request(&from, &to);
+            new.text = format!("q{index}");
+            ids.push(store.create_request(new).unwrap().id);
+        }
+        let mut running = new_request(&from, &to);
+        running.status = BotRequestStatus::Running;
+        store.create_request(running).unwrap();
+        let queued: Vec<String> = store
+            .queued_requests(&to.chat_id)
+            .unwrap()
+            .into_iter()
+            .map(|request| request.id)
+            .collect();
+        assert_eq!(queued, ids);
+    }
+
+    #[test]
+    fn request_status_transitions_are_stored() {
+        let temp = TempDir::new("bot-store-request-status");
+        let store = BotStore::open(temp.path()).unwrap();
+        let from = store.create_bot(new_bot("from")).unwrap();
+        let to = store.create_bot(new_bot("to")).unwrap();
+        let first = store.create_request(new_request(&from, &to)).unwrap();
+        let running = store.mark_request_running(&first.id).unwrap();
+        assert_eq!(running.status, BotRequestStatus::Running);
+        let answered = store.mark_request_answered(&first.id, "fine").unwrap();
+        assert_eq!(answered.status, BotRequestStatus::Answered);
+        assert_eq!(answered.answer.as_deref(), Some("fine"));
+        assert!(answered.answered_at.is_some());
+        let second = store.create_request(new_request(&from, &to)).unwrap();
+        let failed = store.mark_request_failed(&second.id, "boom").unwrap();
+        assert_eq!(failed.status, BotRequestStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some("boom"));
+        assert!(failed.answered_at.is_some());
+        let third = store.create_request(new_request(&from, &to)).unwrap();
+        let delivered = store.mark_request_delivered(&third.id).unwrap();
+        assert_eq!(delivered.status, BotRequestStatus::Delivered);
+        assert!(delivered.answered_at.is_some());
+        let error = store.mark_request_answered("missing", "x").unwrap_err();
+        assert_eq!(error.code, protocol::message::ErrorCode::NotFound);
+        assert!(error.message.contains("request missing not found"));
+    }
+
+    #[test]
+    fn running_requests_fail_together() {
+        let temp = TempDir::new("bot-store-request-restart");
+        let store = BotStore::open(temp.path()).unwrap();
+        let from = store.create_bot(new_bot("from")).unwrap();
+        let to = store.create_bot(new_bot("to")).unwrap();
+        let mut new = new_request(&from, &to);
+        new.status = BotRequestStatus::Running;
+        let first = store.create_request(new).unwrap();
+        let mut new = new_request(&from, &to);
+        new.status = BotRequestStatus::Running;
+        let second = store.create_request(new).unwrap();
+        let queued = store.create_request(new_request(&from, &to)).unwrap();
+        let failed = store.mark_running_requests_failed("restart").unwrap();
+        let ids: Vec<String> = failed.iter().map(|request| request.id.clone()).collect();
+        assert_eq!(ids, vec![first.id.clone(), second.id.clone()]);
+        assert!(failed
+            .iter()
+            .all(|request| request.status == BotRequestStatus::Failed));
+        assert!(failed
+            .iter()
+            .all(|request| request.error.as_deref() == Some("restart")));
+        let unchanged = store.request(&queued.id).unwrap().unwrap();
+        assert_eq!(unchanged.status, BotRequestStatus::Queued);
+        assert_eq!(unchanged.error, None);
+    }
+
+    #[test]
+    fn deleting_a_bot_removes_its_requests() {
+        let temp = TempDir::new("bot-store-request-cascade");
+        let store = BotStore::open(temp.path()).unwrap();
+        let a = store.create_bot(new_bot("a")).unwrap();
+        let b = store.create_bot(new_bot("b")).unwrap();
+        store.create_request(new_request(&a, &b)).unwrap();
+        store.create_request(new_request(&b, &a)).unwrap();
+        assert_eq!(store.requests_to(&b.id).unwrap().len(), 1);
+        assert_eq!(store.requests_from(&b.id).unwrap().len(), 1);
+        assert!(store.delete_bot(&a.id).unwrap());
+        assert!(store.requests_to(&b.id).unwrap().is_empty());
+        assert!(store.requests_from(&b.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_3_keeps_phase_1_data() {
+        let temp = TempDir::new("bot-store-v2");
+        {
+            let conn = Connection::open(temp.path().join("bot.db")).unwrap();
+            conn.execute_batch(schema::MIGRATIONS[0]).unwrap();
+            conn.execute_batch(schema::MIGRATIONS[1]).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute(
+                "INSERT INTO bots (id, name, slug, agent_id, agent_label, agent_command,
+                    permission_mode, home_path, chat_id, created_at, updated_at)
+                 VALUES ('bot', 'bot', 'bot', 'claude', 'Claude', '', 'ask', '', 'chat', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_chats (id, bot_id, title, kind, created_at, updated_at)
+                 VALUES ('chat', 'bot', 'Home', 'home', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bot_messages (id, chat_id, seq, role, kind, body, created_at)
+                 VALUES ('message', 'chat', 1, 'user', 'text', '{\"text\":\"hello\"}', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = BotStore::open(temp.path()).unwrap();
+        let version: i64 = store
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        let bot = store.bot("bot").unwrap().unwrap();
+        assert_eq!(bot.chat_id, "chat");
+        let (messages, _) = store.messages("chat", None, 10).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].body, json!({ "text": "hello" }));
+        assert!(store.requests_to(&bot.id).unwrap().is_empty());
     }
 }

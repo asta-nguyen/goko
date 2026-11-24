@@ -5655,6 +5655,8 @@ fn bot_info(id: &str, name: &str) -> protocol::bot::BotInfo {
         agent_label: "OpenCode".into(),
         extra_args: Vec::new(),
         permission_mode: protocol::bot::PermissionMode::Ask,
+        model: None,
+        effort: None,
         paused: false,
         home_path: format!("/tmp/bots/{id}"),
         chat_id: format!("chat-{id}"),
@@ -5734,7 +5736,7 @@ fn chat_state(chat_id: &str) -> bots::state::ChatState {
 
 fn bots_scene() -> State {
     let mut s = State::new(test_handle());
-    s.daemon.set_version("0.2.0");
+    s.daemon.set_version("0.3.0");
     s.view = View::Bots;
     s.bots.loaded = true;
     s.bots.list = vec![bot_entry("b1", "Scout", None, 0)];
@@ -5760,7 +5762,7 @@ fn bot_has(rt: &Runtime<State>, wanted: &str) -> bool {
 #[test]
 fn bots_view_switch_shows_three_segments() {
     let s = State::new(test_handle());
-    s.daemon.set_version("0.2.0");
+    s.daemon.set_version("0.3.0");
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let labels: Vec<String> = els(&rt)
@@ -5771,6 +5773,43 @@ fn bots_view_switch_shows_three_segments() {
     assert!(labels.contains(&"Terminal".to_string()));
     assert!(labels.contains(&"Editor".to_string()));
     assert!(labels.contains(&"Bots".to_string()));
+}
+
+#[test]
+fn bots_sidebar_wraps_empty_state_and_long_errors() {
+    const EMPTY: &str = "New bot creates one with a home, a purpose, and a chat.";
+    let error = "Unavailable".repeat(20);
+    let mut s = bots_scene();
+    s.bots.selected = None;
+    s.bots.list.clear();
+    s.bots.error = Some(error.clone());
+    let mut rt = Runtime::new(s, view, (1040.0, 614.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let elements = els(&rt);
+    let panel = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("bots-list"))
+        .unwrap();
+    let title = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some("No bots yet."))
+        .unwrap();
+    for wanted in [EMPTY, error.as_str()] {
+        let text = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some(wanted))
+            .unwrap();
+        assert!(
+            text.rect[0] + text.rect[2] <= panel.rect[0] + panel.rect[2],
+            "{wanted:?} overflows the sidebar: text {:?}, panel {:?}",
+            text.rect,
+            panel.rect
+        );
+        assert!(
+            text.rect[3] > title.rect[3],
+            "{wanted:?} should wrap onto multiple lines"
+        );
+    }
 }
 
 #[test]
@@ -5807,7 +5846,7 @@ fn bots_create_lists_the_acp_agents_and_sends_bot_create() {
     match rt.state.bots.sent.last() {
         Some(protocol::message::Request::BotCreate { name, agent, .. }) => {
             assert_eq!(name, "Scout");
-            assert_eq!(agent.command, "opencode acp");
+            assert!(agent.command.is_empty());
         }
         other => panic!("expected bot.create, got {other:?}"),
     }
@@ -5899,16 +5938,252 @@ fn bots_delete_asks_about_the_home_and_sends_bot_delete() {
 }
 
 #[test]
-fn bots_old_daemon_shows_the_disabled_explanation() {
+fn bots_gate_on_0_3_0() {
     let mut s = State::new(test_handle());
+    s.daemon.set_version("0.2.0");
     s.view = View::Bots;
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
     assert!(bot_has(&rt, "Bots need a newer daemon"));
     assert!(bot_has(
         &rt,
-        "Bots need gokod 0.2.0 or newer. Update Goko, then restart the app. Goko never restarts a daemon that may own sessions."
+        "Bots need gokod 0.3.0 or newer. Update Goko, then restart the app. Goko never restarts a daemon that may own sessions."
     ));
+    rt.state.daemon.set_version("0.3.0");
+    assert!(rt.state.daemon.supports_bots());
+}
+
+fn bot_agent_options(agent: &str) -> protocol::bot::BotAgentOptions {
+    use protocol::bot::{BotAgentOptions, BotChoice, PermissionMode};
+    BotAgentOptions {
+        agent_id: agent.into(),
+        models: vec![
+            BotChoice {
+                value: "fast".into(),
+                name: "Fast Model".into(),
+                description: None,
+            },
+            BotChoice {
+                value: "accurate".into(),
+                name: "Accurate Model".into(),
+                description: None,
+            },
+        ],
+        current_model: Some("fast".into()),
+        efforts: vec![BotChoice {
+            value: "high".into(),
+            name: "High Effort".into(),
+            description: None,
+        }],
+        current_effort: Some("high".into()),
+        permission_modes: vec![PermissionMode::AcceptEdits, PermissionMode::FullAccess],
+        default_permission_mode: PermissionMode::AcceptEdits,
+        error: None,
+        hint: None,
+    }
+}
+
+#[test]
+fn bots_opening_the_dialog_requests_agent_options() {
+    let mut s = bots_scene();
+    bots::state::open_create(&mut s, Some("opencode".into()));
+    assert!(matches!(
+        s.bots.sent.last(),
+        Some(protocol::message::Request::BotAgentOptions { agent, refresh: false, .. })
+            if agent.id == "opencode" && agent.command.is_empty()
+    ));
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Loading models…"));
+    let mut s = bots_scene();
+    bots::state::open_edit(&mut s, &bot_info("b1", "Scout"));
+    assert!(matches!(
+        s.bots.sent.last(),
+        Some(protocol::message::Request::BotAgentOptions { .. })
+    ));
+}
+
+#[test]
+fn bots_switching_agent_resets_model_effort_and_mode() {
+    use protocol::bot::PermissionMode;
+    let mut s = bots_scene();
+    let mut devin = s.editor.acp.agents[0].clone();
+    devin.id = "devin".into();
+    devin.label = "Devin".into();
+    devin.command = app_core::acp::preset_command("devin").unwrap().into();
+    s.editor.acp.agents.push(devin);
+    let mut bot = bot_info("b1", "Scout");
+    bot.model = Some("old".into());
+    bot.effort = Some("old".into());
+    bots::state::open_edit(&mut s, &bot);
+    s.bots.options.insert(
+        "devin".into(),
+        bots::state::AgentOptionsState::Ready(bot_agent_options("devin")),
+    );
+    bots::state::switch_agent(&mut s, "devin");
+    let form = s.bots.form_mut().unwrap();
+    assert_eq!(form.model, None);
+    assert_eq!(form.effort, None);
+    assert_eq!(form.permission_mode, PermissionMode::AcceptEdits);
+    bots::state::update_bot(&mut s);
+    assert!(matches!(
+        s.bots.sent.last(),
+        Some(protocol::message::Request::BotUpdate { model: Some(model), effort: Some(effort), .. })
+            if model.is_empty() && effort.is_empty()
+    ));
+}
+
+#[test]
+fn bots_a_settings_reset_sends_an_empty_command() {
+    let mut s = bots_scene();
+    s.editor.acp.agents[0].command = "opencode acp --custom".into();
+    bots::state::follow_agent_changes(
+        &mut s,
+        &[app_core::acp::AcpOverride {
+            id: "opencode".into(),
+            enabled: true,
+            command: "opencode acp".into(),
+            prompt: String::new(),
+        }],
+    );
+    assert!(matches!(
+        s.bots.sent.last(),
+        Some(protocol::message::Request::BotUpdate { agent: Some(agent), .. })
+            if agent.command.is_empty()
+    ));
+}
+
+fn bots_dialog(options: protocol::bot::BotAgentOptions) -> Runtime<State> {
+    let mut s = bots_scene();
+    let id = options.agent_id.clone();
+    s.editor.acp.agents[0].id = id.clone();
+    bots::state::open_create(&mut s, Some(id.clone()));
+    let state = if options.error.is_some() {
+        bots::state::AgentOptionsState::Failed(options)
+    } else {
+        bots::state::AgentOptionsState::Ready(options)
+    };
+    s.bots.options.insert(id.clone(), state);
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn bots_dialog_lists_models_and_efforts() {
+    let rt = bots_dialog(bot_agent_options("opencode"));
+    for text in [
+        "Model",
+        "Effort",
+        "Agent default (Fast Model)",
+        "Agent default (High Effort)",
+    ] {
+        assert!(bot_has(&rt, text), "missing {text}");
+    }
+}
+
+#[test]
+fn bots_dialog_shows_only_offered_modes() {
+    let rt = bots_dialog(bot_agent_options("devin"));
+    assert!(bot_has(&rt, "Accept edits"));
+    assert!(bot_has(&rt, "Full access"));
+    assert!(!bot_has(&rt, "Ask"));
+    assert!(!bot_has(&rt, "Read only"));
+}
+
+#[test]
+fn bots_full_access_shows_the_danger_line() {
+    let mut rt = bots_dialog(bot_agent_options("opencode"));
+    click_label(&mut rt, "Full access");
+    rt.frame(0.1);
+    assert!(bot_has(
+        &rt,
+        "Dangerous: everything is allowed without asking you."
+    ));
+}
+
+#[test]
+fn bots_options_error_shows_hint_and_retry() {
+    let mut options = bot_agent_options("gemini");
+    options.error = Some("Missing API key".into());
+    options.hint = Some("Sign in and retry.".into());
+    let mut rt = bots_dialog(options);
+    for text in ["Missing API key", "Sign in and retry.", "Retry", "Save"] {
+        assert!(bot_has(&rt, text), "missing {text}");
+    }
+    bots::state::request_agent_options(&mut rt.state, true);
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotAgentOptions { refresh: true, .. })
+    ));
+}
+
+#[test]
+fn bots_no_models_shows_the_extra_arguments_note() {
+    let mut options = bot_agent_options("opencode");
+    options.models.clear();
+    options.efforts.clear();
+    let rt = bots_dialog(options);
+    assert!(bot_has(
+        &rt,
+        "This agent does not report its models; use Extra arguments."
+    ));
+    assert!(!bot_has(&rt, "Model"));
+}
+
+#[test]
+fn bots_header_shows_model_effort_and_usage() {
+    use protocol::bot::{BotCost, BotUsage};
+    let mut s = bots_scene();
+    let bot = &mut s.bots.list[0].bot;
+    bot.model = Some("accurate".into());
+    bot.effort = Some("high".into());
+    let chat_id = bot.chat_id.clone();
+    s.bots.options.insert(
+        "opencode".into(),
+        bots::state::AgentOptionsState::Ready(bot_agent_options("opencode")),
+    );
+    let usage = BotUsage {
+        used: 15022,
+        size: 200000,
+        cost: Some(BotCost {
+            amount: 0.0264,
+            currency: "USD".into(),
+        }),
+    };
+    bots::state::apply_event(
+        &mut s,
+        protocol::message::Event::BotChatUsage {
+            chat_id: chat_id.clone(),
+            usage: usage.clone(),
+        },
+    );
+    assert_eq!(s.bots.usage.get(&chat_id), Some(&usage));
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    for text in [
+        "Accurate Model",
+        "High Effort",
+        "15k / 200k context · $0.03",
+    ] {
+        assert!(bot_has(&rt, text), "missing {text}");
+    }
+}
+
+#[test]
+fn bots_header_without_cost_shows_context_only() {
+    let mut s = bots_scene();
+    s.bots.usage.insert(
+        "chat-b1".into(),
+        protocol::bot::BotUsage {
+            used: 499,
+            size: 100000,
+            cost: None,
+        },
+    );
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "499 / 100k context"));
 }
 
 #[test]
@@ -6236,4 +6511,120 @@ fn bots_chat_enter_sends_and_shift_enter_inserts_a_newline() {
             .count(),
         1
     );
+}
+
+fn bot_request_body(text: &str, kind: &str, purpose: &str) -> serde_json::Value {
+    serde_json::json!({
+        "text": text,
+        "bot_request": {
+            "id": "r1",
+            "kind": kind,
+            "from": "PM",
+            "to": "Coder 1",
+            "purpose": purpose,
+            "depth": 1,
+        },
+    })
+}
+
+#[test]
+fn bots_chat_shows_a_request_line_and_the_sending_bot() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("Fix it", "request", "handoff"),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "PM asked Coder 1 (handoff)"));
+    assert!(bot_has(&rt, "PM (bot)"));
+    assert!(bot_has(&rt, "Fix it"));
+    assert!(!bot_has(&rt, "You"));
+}
+
+#[test]
+fn bots_chat_shows_status_answer_and_error_lines() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("CI is green", "status", "status"),
+    ));
+    chat.messages.push(bot_message(
+        "m2",
+        2,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("Done", "answer", "question"),
+    ));
+    chat.messages.push(bot_message(
+        "m3",
+        3,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("Handed over", "answer", "handoff"),
+    ));
+    chat.messages.push(bot_message(
+        "m4",
+        4,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("It failed", "error", "question"),
+    ));
+    chat.messages.push(bot_message(
+        "m5",
+        5,
+        protocol::bot::MessageRole::System,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("Are you there?", "sent", "question"),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    for line in [
+        "PM told Coder 1 (status)",
+        "Coder 1 answered PM (question)",
+        "Coder 1 reported back to PM (handoff)",
+        "Coder 1 could not answer PM (question)",
+        "PM asked Coder 1 (question)",
+    ] {
+        assert!(bot_has(&rt, line), "missing {line}");
+    }
+    assert!(bot_has(&rt, "PM (bot)"));
+    assert!(bot_has(&rt, "Coder 1 (bot)"));
+    let danger = rt.state.ink.danger;
+    let error_line = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("Coder 1 could not answer PM (question)"))
+        .expect("the error line");
+    assert_eq!(error_line.text_color, Some(danger));
+}
+
+#[test]
+fn bots_chat_an_owner_message_still_shows_you() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({"text": "Hello there"}),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "You"));
+    assert!(bot_has(&rt, "Hello there"));
 }

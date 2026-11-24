@@ -30,18 +30,170 @@ async fn handshake(socket: &Path, token: &str) -> Value {
 }
 
 async fn create_bot(client: &mut Client, name: &str) -> Value {
+    create_bot_as(client, name, "fake", "python3 fake").await
+}
+
+async fn create_bot_with(client: &mut Client, name: &str, command: &str) -> Value {
+    create_bot_as(client, name, "codex", command).await
+}
+
+async fn create_bot_as(client: &mut Client, name: &str, agent_id: &str, command: &str) -> Value {
     let reply = client
         .request(json!({
             "type": "bot.create",
             "name": name,
             "purpose": "Watch the repo",
-            "agent": {"id": "fake", "label": "Fake", "command": "python3 fake"},
+            "agent": {"id": agent_id, "label": "Fake", "command": command},
             "extra_args": [],
             "permission_mode": "ask",
         }))
         .await;
     assert!(reply.get("result").is_some(), "create failed: {reply}");
     reply["result"].clone()
+}
+
+/// A fake-agent command; `gate` makes the prompt wait for that file.
+fn fake_agent(case: &str, log: &Path, gate: Option<&Path>) -> String {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../app-core/tests/fixtures/fake_acp_agent.py");
+    let gate = gate
+        .map(|gate| format!(" FAKE_ACP_GATE={}", gate.display()))
+        .unwrap_or_default();
+    format!(
+        "FAKE_ACP_CASE={case} FAKE_ACP_LOG={}{gate} python3 {}",
+        log.display(),
+        fixture.display()
+    )
+}
+
+fn log_events(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// The capability the fake agent logged when its turn's agent started.
+async fn wait_capability(path: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(token) = log_events(path)
+            .into_iter()
+            .find(|entry| entry["event"] == "env")
+            .and_then(|entry| entry["GOKO_BOT_CAPABILITY"].as_str().map(str::to_owned))
+        {
+            return token;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never logged its capability"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn history(client: &mut Client, bot: &Value) -> Vec<Value> {
+    let reply = client
+        .request(json!({
+            "type": "bot.chat.history",
+            "bot_id": bot["id"],
+            "chat_id": bot["chat_id"],
+        }))
+        .await;
+    assert!(reply.get("result").is_some(), "history failed: {reply}");
+    reply["result"]["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn marked(messages: &[Value], kind: &str) -> Vec<Value> {
+    messages
+        .iter()
+        .filter(|message| message["body"]["bot_request"]["kind"] == kind)
+        .cloned()
+        .collect()
+}
+
+async fn wait_marked(client: &mut Client, bot: &Value, kind: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(message) = marked(&history(client, bot).await, kind).into_iter().next() {
+            return message;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the {kind} message should arrive"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The hidden context message carrying `needle`.
+async fn wait_context(client: &mut Client, bot: &Value, needle: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(message) = history(client, bot).await.into_iter().find(|message| {
+            message["kind"] == "context"
+                && message["body"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(needle))
+        }) {
+            return message;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the {needle} context should arrive"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait until the chat's last turn message is done.
+async fn wait_turn_done(client: &mut Client, bot: &Value) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let done = history(client, bot)
+            .await
+            .iter()
+            .rev()
+            .find(|message| message["kind"] == "turn")
+            .is_some_and(|message| message["body"]["status"] == "done");
+        if done {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the turn should end done");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Handshake with `token` until it names `turn_id`, then return that client.
+async fn wait_status_turn(socket: &Path, token: &str, turn_id: &str) -> Client {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let mut client = Client::connect(socket).await;
+        client.hello(PROTOCOL_VERSION, token).await;
+        let reply = client.recv().await.expect("a handshake reply");
+        if reply.get("daemon_version").is_some() {
+            let status = client.request(json!({"type": "bot.cli.status"})).await;
+            if status["result"]["turn_id"] == turn_id {
+                return client;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the capability should follow the turn {turn_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn turn_count(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .filter(|message| message["kind"] == "turn")
+        .count()
 }
 
 #[tokio::test]
@@ -72,6 +224,58 @@ async fn a_corrupt_bot_db_leaves_health_working() {
     let reply = client.request(json!({"type": "system.shutdown"})).await;
     assert_eq!(reply["result"], json!({}));
     assert!(daemon.exited_within(Duration::from_secs(5)).await.is_some());
+}
+
+#[tokio::test]
+async fn agent_options_through_gokod() {
+    let home = TempDir::new("bot-agent-options");
+    let paths = Paths::at(home.path()).unwrap();
+    let mut daemon = Daemon::start(&home);
+    let mut client = common::connect(&paths).await;
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../app-core/tests/fixtures/fake_acp_agent.py");
+    let reply = client
+        .request(json!({
+            "type": "bot.agent.options",
+            "agent": {"id": "claude", "label": "Claude",
+                "command": format!("FAKE_ACP_CASE=config python3 '{}'", fixture.display())},
+        }))
+        .await;
+    assert_eq!(reply["result"]["models"][1]["value"], "fast");
+    assert_eq!(reply["result"]["current_effort"], "low");
+    assert_eq!(
+        reply["result"]["permission_modes"],
+        json!(["ask", "read-only"])
+    );
+    assert_eq!(
+        client.request(json!({"type": "system.shutdown"})).await["result"],
+        json!({})
+    );
+    assert!(daemon.exited_within(Duration::from_secs(5)).await.is_some());
+}
+
+#[tokio::test]
+async fn a_capability_cannot_ask_for_agent_options() {
+    let server = TestServer::start_with_bots();
+    let mut owner = server.authenticated().await;
+    let bot = create_bot(&mut owner, "Scout").await;
+    let token = server.bots.as_ref().unwrap().issue_capability(
+        bot["id"].as_str().unwrap(),
+        bot["chat_id"].as_str().unwrap(),
+        "turn-options",
+    );
+    let mut caller = capability_client(&server.paths.socket(), &token).await;
+    let reply = caller
+        .request(json!({
+            "type": "bot.agent.options",
+            "agent": {"id": "claude", "label": "Claude", "command": ""},
+        }))
+        .await;
+    assert_eq!(reply["error"]["code"], "invalid_argument");
+    assert!(reply["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("capability"));
 }
 
 #[tokio::test]
@@ -266,7 +470,7 @@ async fn system_shutdown_stops_an_open_bot_chat() {
             "type": "bot.create",
             "name": "Scout",
             "purpose": "Watch the repo",
-            "agent": {"id": "fake", "label": "Fake", "command": command},
+            "agent": {"id": "codex", "label": "Fake", "command": command},
             "extra_args": [],
             "permission_mode": "ask",
         }))
@@ -314,7 +518,7 @@ async fn a_bot_turn_items_and_history_survive_a_restart() {
             "type": "bot.create",
             "name": "Scout",
             "purpose": "Watch the repo",
-            "agent": {"id": "fake", "label": "Fake", "command": command},
+            "agent": {"id": "codex", "label": "Fake", "command": command},
             "extra_args": [],
             "permission_mode": "ask",
         }))
@@ -448,4 +652,488 @@ async fn a_bot_turn_items_and_history_survive_a_restart() {
         .any(|event| event["kind"] == "comment" && event["body"] == "owner note"));
     client.request(json!({"type": "system.shutdown"})).await;
     assert!(daemon.exited_within(Duration::from_secs(5)).await.is_some());
+}
+
+#[tokio::test]
+async fn a_bot_turn_hands_off_and_receives_the_answer() {
+    let home = TempDir::new("bots-handoff");
+    let paths = Paths::at(home.path()).unwrap();
+    let pm_log = home.path().join("pm.log");
+    let pm_gate = home.path().join("pm.gate");
+    let coder_log = home.path().join("coder.log");
+    let mut daemon = Daemon::start(&home);
+    let mut client = common::connect(&paths).await;
+    let pm = create_bot_with(
+        &mut client,
+        "PM",
+        &fake_agent("gate", &pm_log, Some(&pm_gate)),
+    )
+    .await;
+    let coder = create_bot_with(&mut client, "Coder 1", &fake_agent("ok", &coder_log, None)).await;
+
+    let sent = client
+        .request(json!({
+            "type": "bot.chat.send",
+            "bot_id": pm["id"],
+            "chat_id": pm["chat_id"],
+            "text": "do it",
+        }))
+        .await;
+    assert!(sent["result"]["turn_id"].is_string(), "send failed: {sent}");
+    let token = wait_capability(&pm_log).await;
+    let mut caller = capability_client(&paths.socket(), &token).await;
+
+    let reply = caller
+        .request(json!({
+            "type": "bot.request.send",
+            "to": "coder 1",
+            "purpose": "handoff",
+            "text": "Fix it",
+        }))
+        .await;
+    assert_eq!(reply["result"]["status"], "running", "send failed: {reply}");
+    assert_eq!(reply["result"]["to"], "Coder 1");
+    assert_eq!(reply["result"]["purpose"], "handoff");
+
+    let answer = wait_marked(&mut client, &pm, "answer").await;
+    assert_eq!(answer["body"]["text"], "feat: demo");
+    assert_eq!(answer["role"], "user");
+    assert_eq!(answer["body"]["bot_request"]["to"], "Coder 1");
+    let coder_messages = history(&mut client, &coder).await;
+    let requests = marked(&coder_messages, "request");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["body"]["text"], "Fix it");
+    assert_eq!(requests[0]["body"]["bot_request"]["from"], "PM");
+
+    let roster = caller.request(json!({"type": "bot.cli.list"})).await;
+    let bots = roster["result"]["bots"].as_array().expect("a roster");
+    let names: Vec<_> = bots.iter().map(|bot| bot["name"].clone()).collect();
+    assert_eq!(names, vec![json!("PM"), json!("Coder 1")]);
+    assert!(bots.iter().all(|bot| bot.get("home_path").is_none()));
+
+    std::fs::write(&pm_gate, b"").unwrap();
+    let reply = client.request(json!({"type": "system.shutdown"})).await;
+    assert_eq!(reply["result"], json!({}));
+    assert!(daemon
+        .exited_within(Duration::from_secs(10))
+        .await
+        .is_some());
+}
+
+#[tokio::test]
+async fn the_owner_cannot_send_bot_requests() {
+    let server = TestServer::start_with_bots();
+    let mut client = server.authenticated().await;
+    let sent = client
+        .request(json!({
+            "type": "bot.request.send",
+            "to": "Scout",
+            "purpose": "question",
+            "text": "hello",
+        }))
+        .await;
+    assert_eq!(sent["error"]["code"], "invalid_argument");
+    assert!(sent["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("bot turn"));
+
+    let roster = client.request(json!({"type": "bot.cli.list"})).await;
+    assert_eq!(roster["error"]["code"], "invalid_argument");
+    assert!(roster["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("bot.cli.list"));
+}
+
+#[tokio::test]
+async fn bot_request_refusals_are_domain_errors() {
+    let home = TempDir::new("bots-request-refusals");
+    let paths = Paths::at(home.path()).unwrap();
+    let pm_log = home.path().join("pm.log");
+    let pm_gate = home.path().join("pm.gate");
+    let coder_log = home.path().join("coder.log");
+    let mut daemon = Daemon::start(&home);
+    let mut client = common::connect(&paths).await;
+    let pm = create_bot_with(
+        &mut client,
+        "PM",
+        &fake_agent("gate", &pm_log, Some(&pm_gate)),
+    )
+    .await;
+    let coder = create_bot_with(&mut client, "Coder 1", &fake_agent("ok", &coder_log, None)).await;
+
+    let sent = client
+        .request(json!({
+            "type": "bot.chat.send",
+            "bot_id": pm["id"],
+            "chat_id": pm["chat_id"],
+            "text": "do it",
+        }))
+        .await;
+    assert!(sent["result"]["turn_id"].is_string(), "send failed: {sent}");
+    let token = wait_capability(&pm_log).await;
+    let mut caller = capability_client(&paths.socket(), &token).await;
+
+    let itself = caller
+        .request(json!({
+            "type": "bot.request.send",
+            "to": "pm",
+            "purpose": "question",
+            "text": "hello",
+        }))
+        .await;
+    assert_eq!(itself["error"]["code"], "invalid_argument");
+    assert!(itself["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("itself"));
+
+    let unknown = caller
+        .request(json!({
+            "type": "bot.request.send",
+            "to": "Nobody",
+            "purpose": "question",
+            "text": "hello",
+        }))
+        .await;
+    assert_eq!(unknown["error"]["code"], "not_found");
+    assert!(unknown["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("the bots are: PM, Coder 1"));
+
+    let paused = client
+        .request(json!({
+            "type": "bot.update",
+            "bot_id": coder["id"],
+            "paused": true,
+        }))
+        .await;
+    assert_eq!(paused["result"]["paused"], true);
+    let refused = caller
+        .request(json!({
+            "type": "bot.request.send",
+            "to": "coder 1",
+            "purpose": "question",
+            "text": "hello",
+        }))
+        .await;
+    assert_eq!(refused["error"]["code"], "invalid_argument");
+    assert_eq!(refused["error"]["message"], "Coder 1 is paused");
+
+    std::fs::write(&pm_gate, b"").unwrap();
+    let reply = client.request(json!({"type": "system.shutdown"})).await;
+    assert_eq!(reply["result"], json!({}));
+    assert!(daemon
+        .exited_within(Duration::from_secs(10))
+        .await
+        .is_some());
+}
+
+#[tokio::test]
+async fn deleting_the_target_answers_the_sender() {
+    let home = TempDir::new("bots-request-delete");
+    let paths = Paths::at(home.path()).unwrap();
+    let pm_log = home.path().join("pm.log");
+    let pm_gate = home.path().join("pm.gate");
+    let coder_log = home.path().join("coder.log");
+    let mut daemon = Daemon::start(&home);
+    let mut client = common::connect(&paths).await;
+    let pm = create_bot_with(
+        &mut client,
+        "PM",
+        &fake_agent("gate", &pm_log, Some(&pm_gate)),
+    )
+    .await;
+    let coder = create_bot_with(
+        &mut client,
+        "Coder 1",
+        &fake_agent("hang_prompt", &coder_log, None),
+    )
+    .await;
+
+    let sent = client
+        .request(json!({
+            "type": "bot.chat.send",
+            "bot_id": pm["id"],
+            "chat_id": pm["chat_id"],
+            "text": "do it",
+        }))
+        .await;
+    assert!(sent["result"]["turn_id"].is_string(), "send failed: {sent}");
+    let token = wait_capability(&pm_log).await;
+    let mut caller = capability_client(&paths.socket(), &token).await;
+    let reply = caller
+        .request(json!({
+            "type": "bot.request.send",
+            "to": "Coder 1",
+            "purpose": "question",
+            "text": "Are you there?",
+        }))
+        .await;
+    assert_eq!(reply["result"]["status"], "running", "send failed: {reply}");
+
+    let deleted = client
+        .request(json!({"type": "bot.delete", "bot_id": coder["id"], "delete_home": true}))
+        .await;
+    assert!(deleted.get("result").is_some(), "delete failed: {deleted}");
+
+    let error = wait_marked(&mut client, &pm, "error").await;
+    assert_eq!(error["body"]["text"], "the bot was deleted");
+    assert_eq!(marked(&history(&mut client, &pm).await, "error").len(), 1);
+
+    std::fs::write(&pm_gate, b"").unwrap();
+    let reply = client.request(json!({"type": "system.shutdown"})).await;
+    assert_eq!(reply["result"], json!({}));
+    assert!(daemon
+        .exited_within(Duration::from_secs(10))
+        .await
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_full_handoff_round_trip_through_gokod() {
+    let home = TempDir::new("bots-round-trip");
+    let paths = Paths::at(home.path()).unwrap();
+    let pm_log = home.path().join("pm.log");
+    let pm_gate = home.path().join("pm.gate");
+    let coder_log = home.path().join("coder.log");
+    let mut daemon = Daemon::start(&home);
+    let mut client = common::connect(&paths).await;
+    let pm = create_bot_with(
+        &mut client,
+        "PM",
+        &fake_agent("gate", &pm_log, Some(&pm_gate)),
+    )
+    .await;
+    let coder = create_bot_with(&mut client, "Coder 1", &fake_agent("ok", &coder_log, None)).await;
+
+    let sent = client
+        .request(json!({
+            "type": "bot.chat.send",
+            "bot_id": pm["id"],
+            "chat_id": pm["chat_id"],
+            "text": "do it",
+        }))
+        .await;
+    assert!(sent["result"]["turn_id"].is_string(), "send failed: {sent}");
+    let token = wait_capability(&pm_log).await;
+    let mut caller = capability_client(&paths.socket(), &token).await;
+
+    let reply = caller
+        .request(json!({
+            "type": "bot.request.send",
+            "to": "Coder 1",
+            "purpose": "handoff",
+            "text": "Fix it",
+        }))
+        .await;
+    assert_eq!(reply["result"]["status"], "running", "send failed: {reply}");
+
+    // The target's request turn: one request message and the hidden block.
+    let request = wait_marked(&mut client, &coder, "request").await;
+    assert_eq!(request["role"], "user");
+    assert_eq!(request["body"]["text"], "Fix it");
+    let coder_messages = history(&mut client, &coder).await;
+    assert_eq!(marked(&coder_messages, "request").len(), 1);
+    let block = wait_context(&mut client, &coder, "<bot-request>").await;
+    assert!(block["body"]["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("Fix it")));
+
+    // The sender's chat: the sent line, then the answer, which queues behind
+    // the still-running first turn.
+    let line = wait_marked(&mut client, &pm, "sent").await;
+    assert_eq!(line["role"], "system");
+    assert_eq!(line["body"]["text"], "PM asked Coder 1 (handoff)");
+    let answer = wait_marked(&mut client, &pm, "answer").await;
+    assert_eq!(answer["role"], "user");
+    assert_eq!(answer["body"]["text"], "feat: demo");
+    assert_eq!(marked(&history(&mut client, &pm).await, "answer").len(), 1);
+
+    // Opening the gate ends the first turn and runs the queued answer turn.
+    std::fs::write(&pm_gate, b"").unwrap();
+    let answer_block = wait_context(&mut client, &pm, "<bot-request-answer>").await;
+    assert!(answer_block["body"]["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("Fix it")));
+    assert_eq!(marked(&history(&mut client, &pm).await, "answer").len(), 1);
+    wait_turn_done(&mut client, &pm).await;
+
+    // A later turn of the same session: the token is re-armed, and a status
+    // needs no turn in the target.
+    std::fs::remove_file(&pm_gate).unwrap();
+    let sent = client
+        .request(json!({
+            "type": "bot.chat.send",
+            "bot_id": pm["id"],
+            "chat_id": pm["chat_id"],
+            "text": "again",
+        }))
+        .await;
+    let second = sent["result"]["turn_id"]
+        .as_str()
+        .expect("a turn id")
+        .to_owned();
+    assert_eq!(wait_capability(&pm_log).await, token);
+    let mut caller = wait_status_turn(&paths.socket(), &token, &second).await;
+    let turns = turn_count(&history(&mut client, &coder).await);
+    let reply = caller
+        .request(json!({
+            "type": "bot.request.send",
+            "to": "Coder 1",
+            "purpose": "status",
+            "text": "CI is green",
+        }))
+        .await;
+    assert_eq!(
+        reply["result"]["status"], "delivered",
+        "send failed: {reply}"
+    );
+    let status = wait_marked(&mut client, &coder, "status").await;
+    assert_eq!(status["role"], "user");
+    assert_eq!(status["body"]["text"], "CI is green");
+    assert_eq!(turn_count(&history(&mut client, &coder).await), turns);
+
+    std::fs::write(&pm_gate, b"").unwrap();
+    let reply = client.request(json!({"type": "system.shutdown"})).await;
+    assert_eq!(reply["result"], json!({}));
+    assert!(daemon
+        .exited_within(Duration::from_secs(10))
+        .await
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_capability_works_in_a_later_turn_of_the_session() {
+    let home = TempDir::new("bots-capability-turn");
+    let paths = Paths::at(home.path()).unwrap();
+    let pm_log = home.path().join("pm.log");
+    let pm_gate = home.path().join("pm.gate");
+    std::fs::write(&pm_gate, b"").unwrap();
+    let mut daemon = Daemon::start(&home);
+    let mut client = common::connect(&paths).await;
+    let pm = create_bot_with(
+        &mut client,
+        "PM",
+        &fake_agent("gate", &pm_log, Some(&pm_gate)),
+    )
+    .await;
+
+    let first = client
+        .request(json!({
+            "type": "bot.chat.send",
+            "bot_id": pm["id"],
+            "chat_id": pm["chat_id"],
+            "text": "one",
+        }))
+        .await;
+    assert!(
+        first["result"]["turn_id"].is_string(),
+        "send failed: {first}"
+    );
+    let token = wait_capability(&pm_log).await;
+    wait_turn_done(&mut client, &pm).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    std::fs::remove_file(&pm_gate).unwrap();
+    let second = client
+        .request(json!({
+            "type": "bot.chat.send",
+            "bot_id": pm["id"],
+            "chat_id": pm["chat_id"],
+            "text": "two",
+        }))
+        .await;
+    let turn_id = second["result"]["turn_id"]
+        .as_str()
+        .expect("a turn id")
+        .to_owned();
+    let mut caller = wait_status_turn(&paths.socket(), &token, &turn_id).await;
+    let status = caller.request(json!({"type": "bot.cli.status"})).await;
+    assert_eq!(status["result"]["turn_id"], turn_id);
+    assert_eq!(status["result"]["bot"]["id"], pm["id"]);
+    let envs = log_events(&pm_log)
+        .iter()
+        .filter(|entry| entry["event"] == "env")
+        .count();
+    assert_eq!(envs, 1, "the second turn should reuse the agent process");
+
+    std::fs::write(&pm_gate, b"").unwrap();
+    let reply = client.request(json!({"type": "system.shutdown"})).await;
+    assert_eq!(reply["result"], json!({}));
+    assert!(daemon
+        .exited_within(Duration::from_secs(10))
+        .await
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_restart_resumes_a_queued_request() {
+    let home = TempDir::new("bots-request-restart");
+    let paths = Paths::at(home.path()).unwrap();
+    let pm_log = home.path().join("pm.log");
+    let pm_gate = home.path().join("pm.gate");
+    let coder_log = home.path().join("coder.log");
+    let coder_gate = home.path().join("coder.gate");
+    let mut daemon = Daemon::start(&home);
+    let mut client = common::connect(&paths).await;
+    let pm = create_bot_with(
+        &mut client,
+        "PM",
+        &fake_agent("gate", &pm_log, Some(&pm_gate)),
+    )
+    .await;
+    let coder = create_bot_with(
+        &mut client,
+        "Coder 1",
+        &fake_agent("gate", &coder_log, Some(&coder_gate)),
+    )
+    .await;
+
+    for bot in [&pm, &coder] {
+        let sent = client
+            .request(json!({
+                "type": "bot.chat.send",
+                "bot_id": bot["id"],
+                "chat_id": bot["chat_id"],
+                "text": "work",
+            }))
+            .await;
+        assert!(sent["result"]["turn_id"].is_string(), "send failed: {sent}");
+    }
+    let token = wait_capability(&pm_log).await;
+    let mut caller = capability_client(&paths.socket(), &token).await;
+    let reply = caller
+        .request(json!({
+            "type": "bot.request.send",
+            "to": "Coder 1",
+            "purpose": "question",
+            "text": "Are you there?",
+        }))
+        .await;
+    assert_eq!(reply["result"]["status"], "queued", "send failed: {reply}");
+
+    let reply = client.request(json!({"type": "system.shutdown"})).await;
+    assert_eq!(reply["result"], json!({}));
+    assert!(daemon
+        .exited_within(Duration::from_secs(10))
+        .await
+        .is_some());
+
+    // The queued request starts on the next daemon and its answer arrives.
+    std::fs::write(&coder_gate, b"").unwrap();
+    let mut daemon = Daemon::start(&home);
+    let mut client = common::connect(&paths).await;
+    let answer = wait_marked(&mut client, &pm, "answer").await;
+    assert_eq!(answer["body"]["text"], "feat: demo");
+
+    std::fs::write(&pm_gate, b"").unwrap();
+    let reply = client.request(json!({"type": "system.shutdown"})).await;
+    assert_eq!(reply["result"], json!({}));
+    assert!(daemon
+        .exited_within(Duration::from_secs(10))
+        .await
+        .is_some());
 }

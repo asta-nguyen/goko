@@ -3,9 +3,9 @@
 use crate::error::BotError;
 use rusqlite::Connection;
 
-/// Migration 1 creates the Phase 1 tables. Later phases append migrations;
-/// they never rebuild these tables.
-const MIGRATIONS: &[&str] = &["
+/// Migration 1 creates the tables. Later migrations add columns without
+/// rebuilding them.
+pub(crate) const MIGRATIONS: &[&str] = &["
 CREATE TABLE bots (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -67,6 +67,42 @@ CREATE TABLE bot_item_events (
     author TEXT NOT NULL CHECK (author IN ('bot','owner')),
     created_at INTEGER NOT NULL
 );
+", "
+ALTER TABLE bots ADD COLUMN permission TEXT NOT NULL DEFAULT 'ask'
+    CHECK (permission IN ('ask','accept-edits','auto','full-access','read-only'));
+ALTER TABLE bots ADD COLUMN model TEXT;
+ALTER TABLE bots ADD COLUMN effort TEXT;
+UPDATE bots SET permission = CASE permission_mode
+    WHEN 'auto' THEN 'full-access' WHEN 'read-only' THEN 'read-only' ELSE 'ask' END;
+UPDATE bots SET permission = 'accept-edits' WHERE agent_id = 'devin' AND permission = 'ask';
+UPDATE bots SET agent_command = '' WHERE (agent_id, agent_command) IN (
+    ('devin', 'DEVIN_PERMISSION_MODE=auto devin acp --model swe-2-flash-max'),
+    ('opencode', 'opencode acp'),
+    ('claude', 'npx -y @zed-industries/claude-agent-acp'),
+    ('codex', 'npx -y @zed-industries/codex-acp'),
+    ('gemini', 'gemini --experimental-acp')
+);
+", "
+CREATE TABLE bot_requests (
+    id TEXT PRIMARY KEY,
+    from_bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    from_chat_id TEXT NOT NULL REFERENCES bot_chats(id) ON DELETE CASCADE,
+    from_turn_id TEXT NOT NULL,
+    to_bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    to_chat_id TEXT NOT NULL REFERENCES bot_chats(id) ON DELETE CASCADE,
+    purpose TEXT NOT NULL CHECK (purpose IN ('status','question','handoff')),
+    text TEXT NOT NULL,
+    depth INTEGER NOT NULL,
+    root_request_id TEXT REFERENCES bot_requests(id) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued','running','delivered','answered','failed')),
+    answer TEXT,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    answered_at INTEGER
+);
+CREATE INDEX bot_requests_queue ON bot_requests(to_chat_id, status, created_at);
+CREATE INDEX bot_requests_sender ON bot_requests(from_chat_id, created_at);
 "];
 
 /// Apply every migration the database has not seen. Reopening an up-to-date
@@ -75,9 +111,11 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), BotError> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     for (index, sql) in MIGRATIONS.iter().enumerate() {
         if index as i64 >= version {
-            conn.execute_batch(sql)
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)
                 .map_err(|error| BotError::internal(format!("bot database migration: {error}")))?;
-            conn.pragma_update(None, "user_version", (index + 1) as i64)?;
+            tx.pragma_update(None, "user_version", (index + 1) as i64)?;
+            tx.commit()?;
         }
     }
     Ok(())

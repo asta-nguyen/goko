@@ -6,15 +6,22 @@ the ACP agents configured in Settings, in its own home, and acts as the owner.
 `gokod` owns the bot store, homes, and chat runtime; the app renders the Bots
 view and never opens `bot.db`.
 
-Phase 1 covers the core and interactive chat. Automations, workers, GitHub and
-Linear reach, and parity extras are later phases; the tables and events they
-need are reserved in the same schema.
+Settings can override the agent's built-in bot launch command. The create and
+edit dialogs probe the selected agent for available models, effort levels, and
+permission modes. Chat shows the last reported context usage and cost. The
+Codex ACP adapter offers daemon-side Ask and Full access only; Read only is
+not offered with that adapter.
+
+A bot turn can send another bot on the same daemon a `status`, `question`, or
+`handoff` request with `gokoc bot send`; a question or handoff runs as a turn in
+the target's Home chat and its final text comes back to the sender as a new turn.
+The capability lives as long as the agent session and is re-armed for each turn.
 
 ## Requirements
 
 ### BOT-capability
 
-The system SHALL authenticate `gokoc` with a 64-hex-character run-scoped capability in `Hello`, never the daemon token, keep it in memory keyed to the bot, chat, and turn, revoke it 60 seconds after the turn ends, and allow it only `bot.cli.status`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, and `bot.memory.forget`, resolving an empty `bot_id` from the capability and refusing another bot's id.
+The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hello`, never the daemon token, issue it when a bot's agent process starts, keep it in memory keyed to the bot, the chat, and the current turn, re-arm it with the new turn id at each turn of that session, refuse it once 60 seconds have passed after a turn ends until the next turn, forget it when the session closes, and allow it only `bot.cli.status`, `bot.cli.list`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, `bot.memory.forget`, and `bot.request.send`, resolving an empty `bot_id` from the capability and refusing another bot's id.
 
 #### Scenario: A bot capability asks for items
 
@@ -22,17 +29,35 @@ The system SHALL authenticate `gokoc` with a 64-hex-character run-scoped capabil
 - WHEN `gokoc bot item list` sends `bot.item.list` with an empty `bot_id`
 - THEN the daemon resolves bot A and returns its items
 
+#### Scenario: A bot capability sends a request
+
+- GIVEN a live capability for bot A's running turn
+- WHEN `gokoc bot send --to B --type question --text "Ready?"` sends `bot.request.send`
+- THEN the daemon records bot A as the sender and returns a receipt
+
+#### Scenario: An owner connection asks for a bot request
+
+- GIVEN an owner connection with the daemon token
+- WHEN it sends `bot.request.send`
+- THEN the daemon refuses with `invalid_argument`
+
 #### Scenario: A revoked capability
 
 - GIVEN a capability whose turn has ended and grace has passed
 - WHEN it opens a connection
 - THEN the handshake fails with `auth_failed`
 
-Evidence: `crates/bots/src/capability.rs`, `crates/daemon/src/auth.rs`, `crates/daemon/src/server.rs`, `crates/daemon/tests/bots_ipc.rs`
+#### Scenario: A later turn of the same session
+
+- GIVEN a bot whose first turn ended more than 60 seconds ago and whose agent session is still open
+- WHEN the owner sends another message and the agent runs `gokoc bot status` with the token from its environment
+- THEN the daemon accepts it and reports the new turn id
+
+Evidence: `crates/bots/src/capability.rs`, `crates/bots/src/chat.rs`, `crates/daemon/src/auth.rs`, `crates/daemon/src/server.rs`, `crates/daemon/tests/bots_ipc.rs`
 
 ### BOT-chat
 
-The system SHALL run one ACP turn at a time per chat in the bot home, persist the user message before prompting, stream `agent_message_chunk` text as `bot.chat.delta`, persist tool calls, tool results, thoughts, and the final text, cap every message body at 1 MiB with a `truncated` marker, queue one send while a turn runs and refuse a third with `busy`, cancel with `session/cancel`, and close an idle session after 30 minutes without a turn or an open permission request.
+The system SHALL run one ACP turn at a time per chat in the bot home, persist the user message before prompting, stream `agent_message_chunk` text as `bot.chat.delta`, persist tool calls, tool results, thoughts, and the final text, cap every message body at 1 MiB with a `truncated` marker, queue one owner send while a turn runs and refuse a third owner send with `busy`, queue up to 16 bot requests in arrival order, run a request turn with its hidden request block and one marked user message, run an answer turn with its hidden answer block without appending a second user message, cancel with `session/cancel`, and close an idle session after 30 minutes without a turn or an open permission request.
 
 #### Scenario: A streaming turn
 
@@ -52,11 +77,17 @@ The system SHALL run one ACP turn at a time per chat in the bot home, persist th
 - WHEN the owner sends once more and then a third time
 - THEN the second message waits and the third is refused with `busy`
 
-Evidence: `crates/bots/src/chat.rs`, `crates/app-core/src/acp.rs`, `crates/app-core/tests/fixtures/fake_acp_agent.py`
+#### Scenario: A queued bot request
+
+- GIVEN a running turn in Coder 1's Home chat
+- WHEN two bots each send a question
+- THEN both requests wait in arrival order and run one after the other
+
+Evidence: `crates/bots/src/chat.rs`, `crates/bots/src/request.rs`, `crates/app-core/src/acp.rs`, `crates/app-core/tests/fixtures/fake_acp_agent.py`
 
 ### BOT-cli
 
-The system SHALL provide `gokoc` with `bot status`, `bot item add|list|show|set|comment`, and `bot memory list|forget`, requiring `GOKO_HOME` and `GOKO_BOT_CAPABILITY` (exit 2 otherwise), never starting a daemon, printing plain text by default and the daemon's result object with `--json` on the list commands, and exiting 0 on success, 1 on a daemon or domain error, and 2 on usage.
+The system SHALL provide `gokoc` with `bot status`, `bot list`, `bot send`, `bot item add|list|show|set|comment`, and `bot memory list|forget`, requiring `GOKO_HOME` and `GOKO_BOT_CAPABILITY` (exit 2 otherwise), never starting a daemon, printing plain text by default and the daemon's result object with `--json` on the list and send commands, and exiting 0 on success, 1 on a daemon or domain error, and 2 on usage.
 
 #### Scenario: Outside a bot turn
 
@@ -69,6 +100,18 @@ The system SHALL provide `gokoc` with `bot status`, `bot item add|list|show|set|
 - GIVEN `MEMORY.md` with two lines containing the fact
 - WHEN `gokoc bot memory forget --fact` runs
 - THEN it exits 1 and lists the candidate lines
+
+#### Scenario: List and send
+
+- GIVEN a bot turn with two bots on the daemon
+- WHEN `gokoc bot list` and `gokoc bot send --to Coder-1 --type question --text "Ready?"` run
+- THEN the list prints both names and the send prints a receipt with `queued` or `running`
+
+#### Scenario: A refused send
+
+- GIVEN a bot turn
+- WHEN `gokoc bot send --to PM --type status --text "hi"` names the sender itself
+- THEN it exits 1 and the error names the self-send refusal
 
 Evidence: `crates/cli/src/main.rs`, `crates/cli/src/args.rs`, `crates/cli/src/commands.rs`, `crates/cli/tests/bots_cli.rs`, `crates/client/src/client.rs`
 
@@ -108,33 +151,159 @@ The system SHALL store per-bot numbered items with `planned`, `in_progress`, `ne
 
 Evidence: `crates/bots/src/item.rs`, `crates/bots/src/store.rs`, `crates/bots/src/service.rs`
 
+### BOT-launch
+
+The system SHALL start a bot's agent from its launch spec (Devin `devin acp --process-model in-process`, Claude `npx -y @zed-industries/claude-agent-acp`, OpenCode `opencode acp`, Gemini `gemini --experimental-acp`, Codex `npx -y @zed-industries/codex-acp`) when the bot's stored command is empty, or from the stored Settings command otherwise, then add the spec's permission-mode environment or arguments and the bot's extra arguments, and answer the owner-only `bot.agent.options` by starting the agent in a new temporary directory, reading its `configOptions` within 60 seconds, closing and deleting the probe session where advertised, and caching the result for 10 minutes per agent and command.
+
+#### Scenario: A Devin bot on the built-in command
+
+- GIVEN a Devin bot whose stored command is empty
+- WHEN its next turn starts
+- THEN the daemon runs `devin acp --process-model in-process` in the bot home
+
+#### Scenario: Agent options for the dialog
+
+- GIVEN the owner opens the create dialog with OpenCode selected
+- WHEN the app sends `bot.agent.options`
+- THEN the reply lists OpenCode's models and the permission modes `ask`, `accept-edits`, `full-access`, and `read-only`, and a second request within 10 minutes reuses it
+
+Evidence: `crates/bots/src/launch.rs`, `crates/bots/src/options.rs`, `crates/daemon/src/server.rs`, `crates/daemon/tests/bots_ipc.rs`
+
+### BOT-model
+
+The system SHALL store an owner-chosen model and effort per bot (none meaning the agent's default) and, before each prompt, send `session/set_config_option` for the session option whose category is `model` or `thought_level` when the bot's value differs from the session's current value, adding one chat `error` message and continuing on the agent's value when the agent does not list or rejects it.
+
+#### Scenario: A chosen model
+
+- GIVEN a Devin bot with model `swe-2-flash-medium` and a session on another model
+- WHEN the owner sends a message
+- THEN the daemon sets the `model` option to `swe-2-flash-medium` before the prompt
+
+#### Scenario: A model the agent no longer lists
+
+- GIVEN a bot whose stored model is not among the agent's model values
+- WHEN the owner sends a message
+- THEN the chat gets an `error` message naming the model and the turn runs on the agent's default
+
+Evidence: `crates/bots/src/acp_driver.rs`, `crates/app-core/src/acp.rs`, `crates/bots/src/store.rs`, `crates/bots/src/schema.rs`
+
 ### BOT-permissions
 
-The system SHALL answer ACP permission requests by the bot's mode: `ask` waits for the owner and shows a card, `auto` answers the first allow option without asking, and `read-only` denies `edit`, `delete`, `move`, and `execute` while allowing reads. A card survives an app disconnect, the first answer wins, and a turn end closes every card.
+The system SHALL apply the bot's permission mode (`ask`, `accept-edits`, `auto`, `full-access`, `read-only`, offered per agent by its launch spec) through its `mode` option, environment, or arguments when specified, end the turn with an error before prompting when a stored mode is not offered or a mode set through the `mode` option cannot be applied (except `full-access` for the latter), and answer the agent's permission requests with a card for `ask`, `accept-edits`, and `auto`, the first allow option for `full-access`, and for `read-only` allow only tool kinds `read`, `search`, `think`, and `fetch` and reject the rest. A card survives an app disconnect, the first answer wins, and a turn end closes every card.
 
 #### Scenario: The owner allows an edit
 
-- GIVEN an `ask` bot whose agent requests permission to edit
+- GIVEN a Claude bot in `ask`, whose agent runs in mode `default` and requests permission to edit
 - WHEN the owner answers with the allow option
 - THEN the daemon writes that option to the agent and the turn continues
 
-#### Scenario: Read-only denies an edit
+#### Scenario: Read-only rejects leaving plan mode
 
-- GIVEN a `read-only` bot
-- WHEN the agent requests permission for an `edit`
-- THEN the daemon chooses a reject option (or cancels) and the turn ends as the agent decides
+- GIVEN a Claude bot in `read-only`, whose agent runs in mode `plan`
+- WHEN the agent requests permission for a `switch_mode` tool call
+- THEN the daemon chooses a reject option without a card
 
-Evidence: `crates/bots/src/chat.rs`, `crates/bots/src/capability.rs`
+#### Scenario: A mode the agent does not list
+
+- GIVEN a Devin bot in `auto` whose agent's `mode` option does not list `smart`
+- WHEN the owner sends a message
+- THEN the turn ends with an error and no prompt reaches the agent
+
+#### Scenario: An existing Codex read-only bot
+
+- GIVEN a Codex ACP bot saved in `read-only`
+- WHEN the owner sends a message
+- THEN the turn ends with an error before prompting and the saved mode stays `read-only`
+
+Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/launch.rs`, `crates/bots/src/chat.rs`
+
+### BOT-request-ui
+
+The system SHALL render a bot request, status, answer, or error line in the Chat tab from the message body's `bot_request` object, centred and muted, naming both bots and the purpose, labelling the request or answer text with the sending bot's name and "(bot)" instead of "You", and showing a failed answer in the danger colour.
+
+#### Scenario: A request line
+
+- GIVEN Coder 1 received a handoff from PM
+- WHEN the owner opens Coder 1's Chat
+- THEN a centred line says "PM asked Coder 1 (handoff)" and the request text is labelled "PM (bot)"
+
+#### Scenario: An answer line
+
+- GIVEN PM received Coder 1's answer to its question
+- WHEN the owner opens PM's Chat
+- THEN a centred line says "Coder 1 answered PM (question)" and the answer text is labelled "Coder 1 (bot)"
+
+#### Scenario: A failed answer
+
+- GIVEN Coder 1's turn failed while answering PM
+- WHEN the owner opens PM's Chat
+- THEN a centred line says "Coder 1 could not answer PM (question)" in the danger colour
+
+Evidence: `apps/rune/src/bots/chat.rs`, `apps/rune/src/view_tests.rs`
+
+### BOT-requests
+
+The system SHALL let a bot turn send a `status`, `question`, or `handoff` request to another bot on the same daemon by name, identified by its capability, refusing a self-send, an unknown name, a paused target, an empty or over-64-KiB text, a depth above 3, a target queue of 16 requests, and a sender turn that is not running; write a `status` as a user message in the target's Home chat with no turn and no answer; run a `question` or `handoff` as a request turn whose final text is the answer, persist the request and answer in both chats with a `bot_request` body marker, start or queue an answer turn in the sender's chat, and never change the target's purpose, model, effort, permission mode, or paused flag.
+
+#### Scenario: A handoff is answered
+
+- GIVEN bots PM and Coder 1 on one daemon, both idle
+- WHEN PM runs `gokoc bot send --to "Coder 1" --type handoff --text "Fix the failing test"`
+- THEN Coder 1's Home chat shows the request, Coder 1 takes a turn, its final text appears in PM's Home chat, and PM takes an answer turn
+
+#### Scenario: Status starts no turn
+
+- GIVEN an idle bot Coder 1
+- WHEN PM sends `--type status --text "CI is green"`
+- THEN Coder 1's chat shows "PM told Coder 1" and no turn starts
+
+#### Scenario: A busy target queues
+
+- GIVEN Coder 1 is running a turn
+- WHEN PM sends a question
+- THEN the receipt says `queued`, the request waits in Coder 1's queue, and it runs after the current turn
+
+#### Scenario: The depth limit
+
+- GIVEN a bot turn at depth 3
+- WHEN it sends any request
+- THEN the daemon refuses it and the error names the depth limit
+
+#### Scenario: A paused or deleted target
+
+- GIVEN a request queued for Coder 1
+- WHEN Coder 1 is paused before the request runs, or is deleted
+- THEN the request fails and PM's chat gets an error answer
+
+#### Scenario: The owner sees both sides
+
+- GIVEN PM asked Coder 1 a question
+- WHEN the owner opens either Home chat
+- THEN the request line appears in Coder 1's chat and the answer line appears in PM's chat
+
+#### Scenario: A restart
+
+- GIVEN one queued and one running request when `gokod` stops
+- WHEN it opens again
+- THEN the running request fails with an error answer and the queued request runs for an unpaused target
+
+Evidence: `crates/bots/src/request.rs`, `crates/bots/src/chat.rs`, `crates/bots/src/service.rs`, `crates/bots/src/store.rs`, `crates/bots/src/schema.rs`, `crates/protocol/src/bot.rs`, `crates/daemon/src/server.rs`, `crates/cli/src/args.rs`, `crates/cli/src/commands.rs`, `apps/rune/src/bots/chat.rs`
 
 ### BOT-restart
 
-The system SHALL keep `bot.db` and bot homes across app and daemon restarts, mark a turn that was running when the daemon stopped as `interrupted`, keep the user message while the partial assistant text is lost, and start a new session on the next send; a `bot.db` that cannot be opened leaves terminals working and `bot.*` returning `internal` with a hint.
+The system SHALL keep `bot.db` and bot homes across app and daemon restarts, mark a turn that was running when the daemon stopped as `interrupted`, keep the user message while the partial assistant text is lost, start a new session on the next send, mark a running bot request `failed` with an error answer to its sender, and start the queued bot requests for unpaused targets whose Home chat is idle; a `bot.db` that cannot be opened leaves terminals working and `bot.*` returning `internal` with a hint.
 
 #### Scenario: A daemon restart mid-turn
 
 - GIVEN a turn was running when `gokod` stopped
 - WHEN the daemon opens again and the app loads the chat
 - THEN the journal ends with an `interrupted` turn and the next send starts a new session
+
+#### Scenario: A restart with bot requests
+
+- GIVEN one queued and one running bot request when `gokod` stops
+- WHEN it opens again
+- THEN the running request's sender gets an error answer and the queued request starts
 
 #### Scenario: A corrupt database
 
@@ -146,13 +315,13 @@ Evidence: `crates/bots/src/chat.rs`, `crates/bots/src/service.rs`, `crates/daemo
 
 ### BOT-ui
 
-The system SHALL add a Bots segment beside Terminal and Editor, render a bot list with agent, status, and Needs-you badge, Home with Needs-you/In progress/Planned/Closed groups and item actions, Chat with streamed Markdown, tool cards (20 lines or 8 KiB before Show more), permission cards, a composer (Enter sends, Shift+Enter inserts a newline), Stop and a queued indicator, create/edit/delete dialogs, and disable the segment with an explanation when `gokod` is older than 0.2.0.
+The system SHALL add a Bots segment beside Terminal and Editor, render a bot list with agent, status, and Needs-you badge, Home with Needs-you/In progress/Planned/Closed groups and item actions, Chat with streamed Markdown, tool cards (20 lines or 8 KiB before Show more), permission cards, a composer (Enter sends, Shift+Enter inserts a newline), Stop and a queued indicator, a header with the bot's model, effort, and usage, create/edit/delete dialogs whose Model and Effort selects and permission-mode buttons come from `bot.agent.options`, and disable the segment with an explanation when `gokod` is older than 0.3.0.
 
 #### Scenario: An old daemon
 
-- GIVEN `gokod` 0.1.x
+- GIVEN `gokod` 0.2.x
 - WHEN the app opens
-- THEN the Bots segment is disabled and explains that a newer daemon is needed
+- THEN the Bots segment is disabled and explains that gokod 0.3.0 or newer is needed
 
 #### Scenario: A permission card
 
@@ -160,7 +329,25 @@ The system SHALL add a Bots segment beside Terminal and Editor, render a bot lis
 - WHEN the owner opens Chat
 - THEN the card lists the ACP options and the first answer closes it
 
+#### Scenario: Options fail to load
+
+- GIVEN Gemini without an API key
+- WHEN the owner selects Gemini in the create dialog
+- THEN the dialog shows the error, its hint, and Retry, and the bot can still be saved with Agent default
+
 Evidence: `apps/rune/src/bots.rs`, `apps/rune/src/bots/state.rs`, `apps/rune/src/bots/list.rs`, `apps/rune/src/bots/home.rs`, `apps/rune/src/bots/chat.rs`, `apps/rune/src/bots/create.rs`, `apps/rune/src/view_tests.rs`, `apps/rune/src/chrome.rs`
+
+### BOT-usage
+
+The system SHALL keep the latest ACP `usage_update` of each chat in memory, emit it as `bot.chat.usage` when it changes, return it with `bot.chat.open`, and show it in the Bots header as "<used> / <size> context" with the cost when the agent reports one.
+
+#### Scenario: Claude reports usage
+
+- GIVEN a Claude bot whose agent sends `usage_update` with `used` 15022, `size` 200000, and a USD cost of 0.03
+- WHEN the owner looks at the Bots header
+- THEN it shows "15k / 200k context · $0.03"
+
+Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/chat.rs`, `crates/protocol/src/bot.rs`, `apps/rune/src/bots.rs`
 
 ## Sources
 
@@ -169,7 +356,11 @@ Evidence: `apps/rune/src/bots.rs`, `apps/rune/src/bots/state.rs`, `apps/rune/src
 - `crates/bots/src/schema.rs`
 - `crates/bots/src/home.rs`
 - `crates/bots/src/preamble.rs`
+- `crates/bots/src/request.rs`
 - `crates/bots/src/chat.rs`
+- `crates/bots/src/acp_driver.rs`
+- `crates/bots/src/launch.rs`
+- `crates/bots/src/options.rs`
 - `crates/bots/src/capability.rs`
 - `crates/bots/src/item.rs`
 - `crates/bots/src/service.rs`

@@ -6,8 +6,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use app_core::error::{BridgeError, Code};
 use protocol::bot::{
-    BotChat, BotChatHistory, BotInfo, BotItem, BotItemDetail, BotListEntry, BotMessage, BotTurn,
-    MessageKind, MessageRole, PermissionMode,
+    BotAgent, BotAgentOptions, BotChat, BotChatHistory, BotInfo, BotItem, BotItemDetail,
+    BotListEntry, BotMessage, BotTurn, BotUsage, MessageKind, MessageRole, PermissionMode,
 };
 use protocol::message::Request;
 use serde_json::Value;
@@ -34,6 +34,8 @@ pub enum PendingKind {
     List,
     Create,
     Update,
+    FollowAgent,
+    AgentOptions(String),
     Delete(String),
     OpenChat(String),
     History,
@@ -149,6 +151,12 @@ pub struct BotForm {
     pub extra_args: rune::edit::TextEdit,
     pub agent_id: Option<String>,
     pub permission_mode: PermissionMode,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub model_picker: rune_kit::ComboboxState,
+    pub effort_picker: rune_kit::ComboboxState,
+    use_offered_default: bool,
+    pending_mode: Option<PermissionMode>,
     pub paused: bool,
 }
 
@@ -158,8 +166,14 @@ impl BotForm {
             name: rune::edit::TextEdit::new(""),
             purpose: rune::edit::TextEdit::new(""),
             extra_args: rune::edit::TextEdit::new(""),
+            permission_mode: initial_permission(agent_id.as_deref()),
             agent_id,
-            permission_mode: PermissionMode::Ask,
+            model: None,
+            effort: None,
+            model_picker: Default::default(),
+            effort_picker: Default::default(),
+            use_offered_default: true,
+            pending_mode: None,
             paused: false,
         }
     }
@@ -171,7 +185,36 @@ impl BotForm {
             extra_args: rune::edit::TextEdit::new(bot.extra_args.join(" ")),
             agent_id: Some(bot.agent_id.clone()),
             permission_mode: bot.permission_mode,
+            model: bot.model.clone(),
+            effort: bot.effort.clone(),
+            model_picker: Default::default(),
+            effort_picker: Default::default(),
+            use_offered_default: false,
+            pending_mode: None,
             paused: bot.paused,
+        }
+    }
+}
+
+fn initial_permission(agent_id: Option<&str>) -> PermissionMode {
+    if agent_id == Some("devin") {
+        PermissionMode::AcceptEdits
+    } else {
+        PermissionMode::Ask
+    }
+}
+
+pub enum AgentOptionsState {
+    Loading,
+    Ready(BotAgentOptions),
+    Failed(BotAgentOptions),
+}
+
+impl AgentOptionsState {
+    pub fn options(&self) -> Option<&BotAgentOptions> {
+        match self {
+            Self::Loading => None,
+            Self::Ready(options) | Self::Failed(options) => Some(options),
         }
     }
 }
@@ -207,6 +250,8 @@ pub struct BotsState {
     pub tab: BotTab,
     pub drafts: HashMap<String, rune::edit::TextEdit>,
     pub chat: Option<ChatState>,
+    pub options: HashMap<String, AgentOptionsState>,
+    pub usage: HashMap<String, BotUsage>,
     pub items: Vec<BotItem>,
     pub item_detail: Option<BotItemDetail>,
     pub selected_item: Option<i64>,
@@ -249,6 +294,15 @@ impl BotsState {
     pub fn form_mut(&mut self) -> Option<&mut BotForm> {
         match &mut self.dialog {
             Some(Dialog::Create(form)) | Some(Dialog::Edit { form, .. }) => Some(form),
+            _ => None,
+        }
+    }
+
+    fn form_agent(&self) -> Option<&str> {
+        match &self.dialog {
+            Some(Dialog::Create(form)) | Some(Dialog::Edit { form, .. }) => {
+                form.agent_id.as_deref()
+            }
             _ => None,
         }
     }
@@ -300,12 +354,133 @@ fn call(s: &mut State, kind: PendingKind, build: impl Fn(u64) -> Request + Send 
     #[cfg(test)]
     let record = build(0);
     let Some(reply) = s.daemon.call_json::<Value>(build) else {
+        if let PendingKind::AgentOptions(agent_id) = kind {
+            finish_options(
+                s,
+                agent_id,
+                Err(BridgeError::new(
+                    Code::Disconnected,
+                    "The daemon is not reachable.",
+                )),
+            );
+            return;
+        }
         s.bots.error = Some("the daemon is not reachable".into());
         return;
     };
     #[cfg(test)]
     s.bots.sent.push(record);
     s.bots.pending.push((kind, reply));
+}
+
+pub fn open_create(s: &mut State, agent: Option<String>) {
+    s.bots.dialog = Some(Dialog::Create(BotForm::new(agent)));
+    s.bots.dialog_error = None;
+    request_agent_options(s, false);
+}
+
+pub fn open_edit(s: &mut State, bot: &BotInfo) {
+    s.bots.dialog = Some(Dialog::Edit {
+        bot_id: bot.id.clone(),
+        form: BotForm::from_bot(bot),
+    });
+    s.bots.dialog_error = None;
+    request_agent_options(s, false);
+}
+
+pub fn switch_agent(s: &mut State, agent: &str) {
+    let ready = matches!(s.bots.options.get(agent), Some(AgentOptionsState::Ready(_)));
+    if let Some(form) = s.bots.form_mut()
+        && form.agent_id.as_deref() != Some(agent)
+    {
+        form.agent_id = Some(agent.to_owned());
+        form.model = None;
+        form.effort = None;
+        form.model_picker.close();
+        form.effort_picker.close();
+        form.use_offered_default = true;
+        if !ready {
+            // While options are pending, saving uses the new agent's default.
+            form.pending_mode = Some(form.permission_mode);
+            form.permission_mode = initial_permission(Some(agent));
+        }
+        request_agent_options(s, false);
+    }
+}
+
+pub fn request_agent_options(s: &mut State, refresh: bool) {
+    let Some(agent) = selected_agent(s, s.bots.form_agent()) else {
+        return;
+    };
+    if !refresh {
+        match s.bots.options.get(&agent.id) {
+            Some(AgentOptionsState::Ready(_)) => {
+                select_offered_default(&mut s.bots, &agent.id);
+                return;
+            }
+            Some(AgentOptionsState::Loading) => return,
+            _ => {}
+        }
+    }
+    let agent_id = agent.id.clone();
+    s.bots
+        .options
+        .insert(agent_id.clone(), AgentOptionsState::Loading);
+    call(s, PendingKind::AgentOptions(agent_id), move |id| {
+        Request::BotAgentOptions {
+            id,
+            agent: agent.clone(),
+            refresh,
+        }
+    });
+}
+
+fn select_offered_default(bots: &mut BotsState, id: &str) {
+    let Some(options) = bots.options.get(id).and_then(AgentOptionsState::options) else {
+        return;
+    };
+    let default = options.default_permission_mode;
+    if !options.permission_modes.contains(&default) {
+        return;
+    }
+    if let Some(form) = match &mut bots.dialog {
+        Some(Dialog::Create(form)) | Some(Dialog::Edit { form, .. }) => Some(form),
+        _ => None,
+    } && form.use_offered_default
+        && form.agent_id.as_deref() == Some(id)
+    {
+        let preferred = form.pending_mode.take().unwrap_or(form.permission_mode);
+        form.permission_mode = if options.permission_modes.contains(&preferred) {
+            preferred
+        } else {
+            default
+        };
+    }
+}
+
+fn finish_options(s: &mut State, agent_id: String, reply: Result<Value, BridgeError>) {
+    let result = reply.and_then(|value| {
+        serde_json::from_value::<BotAgentOptions>(value)
+            .map_err(|_| BridgeError::new(Code::Disconnected, malformed()))
+    });
+    let options = result.unwrap_or_else(|error| BotAgentOptions {
+        agent_id: agent_id.clone(),
+        models: Vec::new(),
+        current_model: None,
+        efforts: Vec::new(),
+        current_effort: None,
+        permission_modes: Vec::new(),
+        default_permission_mode: initial_permission(Some(&agent_id)),
+        error: Some(error.message),
+        hint: error.hint,
+    });
+    let state = if options.error.is_some() {
+        AgentOptionsState::Failed(options)
+    } else {
+        AgentOptionsState::Ready(options)
+    };
+    s.bots.options.insert(agent_id.clone(), state);
+    select_offered_default(&mut s.bots, &agent_id);
 }
 
 pub fn request_list(s: &mut State) {
@@ -400,6 +575,10 @@ pub fn poll(s: &mut State) -> bool {
 }
 
 fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeError>) {
+    if let PendingKind::AgentOptions(agent_id) = kind {
+        finish_options(s, agent_id, result);
+        return;
+    }
     let value = match result {
         Ok(value) => value,
         Err(error) => {
@@ -430,10 +609,13 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
             }
             None => s.bots.dialog_error = Some(malformed()),
         },
-        PendingKind::Update => match parse::<BotInfo>(value) {
+        PendingKind::AgentOptions(_) => unreachable!("handled before generic replies"),
+        PendingKind::Update | PendingKind::FollowAgent => match parse::<BotInfo>(value) {
             Some(bot) => {
-                s.bots.dialog = None;
-                s.bots.dialog_error = None;
+                if matches!(kind, PendingKind::Update) {
+                    s.bots.dialog = None;
+                    s.bots.dialog_error = None;
+                }
                 request_list(s);
                 if s.bots.selected.as_deref() == Some(bot.id.as_str()) {
                     request_open_chat(s, &bot.id);
@@ -456,6 +638,11 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
         }
         PendingKind::OpenChat(bot_id) => match parse::<BotChat>(value) {
             Some(chat) => {
+                if let Some(usage) = &chat.usage {
+                    s.bots.usage.insert(chat.chat.id.clone(), usage.clone());
+                } else {
+                    s.bots.usage.remove(&chat.chat.id);
+                }
                 if s.bots.selected.as_deref() == Some(bot_id.as_str()) {
                     s.bots.chat = Some(ChatState::new(&chat));
                 }
@@ -560,6 +747,9 @@ fn malformed() -> String {
 pub fn apply_event(s: &mut State, event: protocol::message::Event) {
     use protocol::message::Event;
     match event {
+        Event::BotChatUsage { chat_id, usage } => {
+            s.bots.usage.insert(chat_id, usage);
+        }
         Event::BotUpdated { bot } => {
             match s.bots.list.iter_mut().find(|entry| entry.bot.id == bot.id) {
                 Some(entry) => entry.bot = bot,
@@ -822,6 +1012,8 @@ pub fn create_bot(s: &mut State) {
         agent,
         extra_args,
         permission_mode: form.permission_mode,
+        model: form.model.clone(),
+        effort: form.effort.clone(),
     };
     call(s, PendingKind::Create, move |id| Request::BotCreate {
         id,
@@ -830,6 +1022,8 @@ pub fn create_bot(s: &mut State) {
         agent: create.agent.clone(),
         extra_args: create.extra_args.clone(),
         permission_mode: create.permission_mode,
+        model: create.model.clone(),
+        effort: create.effort.clone(),
     });
 }
 
@@ -857,6 +1051,8 @@ pub fn update_bot(s: &mut State) {
         extra_args: Some(extra_args),
         permission_mode: Some(form.permission_mode),
         paused: Some(form.paused),
+        model: Some(form.model.clone().unwrap_or_default()),
+        effort: Some(form.effort.clone().unwrap_or_default()),
     };
     call(s, PendingKind::Update, move |id| Request::BotUpdate {
         id,
@@ -867,21 +1063,31 @@ pub fn update_bot(s: &mut State) {
         extra_args: update.extra_args.clone(),
         permission_mode: update.permission_mode,
         paused: update.paused,
+        model: update.model.clone(),
+        effort: update.effort.clone(),
     });
 }
 
-fn selected_agent(s: &State, agent_id: Option<&str>) -> Option<protocol::bot::BotAgent> {
+fn selected_agent(s: &State, agent_id: Option<&str>) -> Option<BotAgent> {
     let agent = s
         .editor
         .acp
         .agents
         .iter()
         .find(|agent| Some(agent.id.as_str()) == agent_id)?;
-    Some(protocol::bot::BotAgent {
+    Some(BotAgent {
         id: agent.id.clone(),
         label: agent.label.clone(),
-        command: agent.command.clone(),
+        command: bot_command(&agent.id, &agent.command),
     })
+}
+
+fn bot_command(id: &str, command: &str) -> String {
+    if app_core::acp::preset_command(id) == Some(command) {
+        String::new()
+    } else {
+        command.to_owned()
+    }
 }
 
 pub fn delete_bot(s: &mut State, delete_home: bool) {
@@ -953,6 +1159,19 @@ pub fn comment_item(s: &mut State, number: i64) {
 /// When an ACP agent's effective command changes in Settings, each bot on
 /// that agent follows it through `bot.update`.
 pub fn follow_agent_changes(s: &mut State, overrides: &[app_core::acp::AcpOverride]) {
+    for row in overrides {
+        if s.editor
+            .acp
+            .agents
+            .iter()
+            .any(|agent| agent.id == row.id && agent.command != row.command)
+        {
+            s.bots.options.remove(&row.id);
+            s.bots.pending.retain(
+                |(kind, _)| !matches!(kind, PendingKind::AgentOptions(id) if id == &row.id),
+            );
+        }
+    }
     let bots: Vec<BotInfo> = s.bots.list.iter().map(|entry| entry.bot.clone()).collect();
     for bot in bots {
         let Some(row) = overrides.iter().find(|row| row.id == bot.agent_id) else {
@@ -975,11 +1194,11 @@ pub fn follow_agent_changes(s: &mut State, overrides: &[app_core::acp::AcpOverri
             agent: Some(protocol::bot::BotAgent {
                 id: agent.id.clone(),
                 label: agent.label.clone(),
-                command: row.command.clone(),
+                command: bot_command(&agent.id, &row.command),
             }),
             ..protocol::bot::BotUpdate::default()
         };
-        call(s, PendingKind::Update, move |id| Request::BotUpdate {
+        call(s, PendingKind::FollowAgent, move |id| Request::BotUpdate {
             id,
             bot_id: update.bot_id.clone(),
             name: update.name.clone(),
@@ -988,6 +1207,8 @@ pub fn follow_agent_changes(s: &mut State, overrides: &[app_core::acp::AcpOverri
             extra_args: update.extra_args.clone(),
             permission_mode: update.permission_mode,
             paused: update.paused,
+            model: update.model.clone(),
+            effort: update.effort.clone(),
         });
     }
 }

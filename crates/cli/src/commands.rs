@@ -2,7 +2,10 @@
 
 use crate::args::Command;
 use goko_client::{Client, ClientError};
-use protocol::bot::{BotCliStatus, BotItem, BotItemDetail, BotMemory, BotMemoryForget};
+use protocol::bot::{
+    BotCliBot, BotCliRoster, BotCliStatus, BotItem, BotItemDetail, BotMemory, BotMemoryForget,
+    BotRequestReceipt,
+};
 use protocol::message::Request;
 use serde::Deserialize;
 use serde_json::Value;
@@ -136,8 +139,59 @@ pub async fn run(home: PathBuf, token: String, command: Command) -> Result<(), C
             let forgotten: BotMemoryForget = fit(result)?;
             println!("removed: {}", forgotten.removed);
         }
+        Command::BotList { json } => {
+            let result = client.call(|id| Request::BotCliList { id }).await?;
+            if json {
+                print_json(&result)?;
+            } else {
+                for bot in fit::<BotCliRoster>(result)?.bots {
+                    print_bot(&bot);
+                }
+            }
+        }
+        Command::Send {
+            to,
+            purpose,
+            text,
+            json,
+        } => {
+            let result = client
+                .call(|id| Request::BotRequestSend {
+                    id,
+                    to,
+                    purpose,
+                    text,
+                })
+                .await?;
+            if json {
+                print_json(&result)?;
+            } else {
+                let receipt: BotRequestReceipt = fit(result)?;
+                println!(
+                    "request {} to {} ({}) {}",
+                    receipt.request_id,
+                    receipt.to,
+                    receipt.purpose.as_str(),
+                    receipt.status.as_str()
+                );
+            }
+        }
     }
     Ok(())
+}
+
+fn print_bot(bot: &BotCliBot) {
+    let paused = if bot.paused { " paused" } else { "" };
+    let turn = bot
+        .turn
+        .map(|turn| format!(" [{}]", turn.as_str()))
+        .unwrap_or_default();
+    let needs = if bot.needs_you > 0 {
+        format!(" needs you: {}", bot.needs_you)
+    } else {
+        String::new()
+    };
+    println!("{} ({}){paused}{turn}{needs}", bot.name, bot.agent_label);
 }
 
 fn print_item(item: &BotItem) {

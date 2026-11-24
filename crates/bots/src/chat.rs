@@ -1,23 +1,24 @@
 //! The bot chat runtime: one ACP session per chat, one turn at a time, a
 //! persisted journal, permission cards, and the run-scoped capability.
 
+use crate::acp_driver::{self, LiveSession, Permission, Update};
 use crate::capability::CapabilityRegistry;
 use crate::error::BotError;
 use crate::home::{truncate, BotsHome};
+use crate::launch;
 use crate::preamble;
-use crate::store::{BotRecord, BotStore};
-use app_core::acp::{
-    AcpError, Connection, PermissionRequest, PermissionResponder, SessionHandle, TurnItem,
-};
-use app_core::error::Code;
+use crate::request::{self, MarkerKind};
+use crate::store::{BotRecord, BotRequestRecord, BotStore, NewBotRequest};
+use app_core::acp::{AcpError, PermissionRequest, PermissionResponder, TurnItem};
 use protocol::bot::{
     BotChat, BotChatHistory, BotChatInfo, BotListEntry, BotMessage, BotPermission,
-    BotPermissionOption, BotTurn, MessageKind, MessageRole, PermissionMode, TurnStatus,
+    BotPermissionOption, BotRequestPurpose, BotRequestReceipt, BotRequestStatus, BotTurn, BotUsage,
+    MessageKind, MessageRole, TurnStatus,
 };
-use protocol::message::{ErrorCode, Event};
+use protocol::message::Event;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -34,16 +35,90 @@ pub const DEFAULT_CAPABILITY_GRACE: Duration = Duration::from_secs(60);
 pub const HISTORY_LIMIT: u32 = 100;
 /// How many earlier text messages a new session rehydrates from.
 const CONTEXT_MESSAGES: u32 = 10;
+/// A running request fails with this when the daemon restarts.
+const RESTART_ERROR: &str = "the daemon restarted before the bot answered";
+/// A finished request turn with no final text answers with this.
+const EMPTY_ANSWER: &str = "The bot finished without an answer.";
 
-/// A live ACP process and its session for one chat.
-struct LiveSession {
-    connection: Connection,
-    session: SessionHandle,
+#[derive(Clone, Debug)]
+enum TurnOrigin {
+    Owner,
+    Request(RequestTurn),
+    Answer(AnswerTurn),
+}
+
+#[derive(Clone, Debug)]
+struct RequestTurn {
+    request_id: String,
+    root_request_id: Option<String>,
+    from_bot_name: String,
+    to_bot_name: String,
+    purpose: BotRequestPurpose,
+    depth: u32,
+    text: String,
+}
+
+impl RequestTurn {
+    fn chain_root(&self) -> String {
+        self.root_request_id
+            .clone()
+            .unwrap_or_else(|| self.request_id.clone())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AnswerTurn {
+    chain_root: String,
+    from_bot_name: String,
+    to_bot_name: String,
+    purpose: BotRequestPurpose,
+    depth: u32,
+    request_text: String,
+    outcome: Result<String, String>,
+}
+
+/// Where an answer goes: the sender's chat, the names to show, and the
+/// request's depth and chain root.
+#[derive(Clone, Debug)]
+struct AnswerRoute {
+    request_id: String,
+    from_bot_id: String,
+    from_chat_id: String,
+    from_bot_name: String,
+    to_bot_name: String,
+    purpose: BotRequestPurpose,
+    depth: u32,
+    request_text: String,
+    chain_root: String,
+}
+
+impl AnswerRoute {
+    fn new(row: &BotRequestRecord, from_bot_name: &str, to_bot_name: &str) -> Self {
+        Self {
+            request_id: row.id.clone(),
+            from_bot_id: row.from_bot_id.clone(),
+            from_chat_id: row.from_chat_id.clone(),
+            from_bot_name: from_bot_name.to_owned(),
+            to_bot_name: to_bot_name.to_owned(),
+            purpose: row.purpose,
+            depth: row.depth,
+            request_text: row.text.clone(),
+            chain_root: row
+                .root_request_id
+                .clone()
+                .unwrap_or_else(|| row.id.clone()),
+        }
+    }
+
+    fn from_turn(turn: &RequestTurn, row: &BotRequestRecord) -> Self {
+        Self::new(row, &turn.from_bot_name, &turn.to_bot_name)
+    }
 }
 
 struct RunningTurn {
     turn: BotTurn,
     cancel: mpsc::UnboundedSender<()>,
+    origin: TurnOrigin,
 }
 
 struct PendingPermission {
@@ -53,15 +128,19 @@ struct PendingPermission {
 struct QueuedTurn {
     text: String,
     turn_id: String,
+    origin: TurnOrigin,
 }
 
 struct ChatSlot {
     bot_id: String,
     turn: Option<RunningTurn>,
-    queued: Option<QueuedTurn>,
+    queued: VecDeque<QueuedTurn>,
     pending: HashMap<String, PendingPermission>,
     live: Option<LiveSession>,
+    session_token: Option<String>,
     idle: Option<tokio::task::JoinHandle<()>>,
+    restart: bool,
+    usage: Option<BotUsage>,
 }
 
 impl ChatSlot {
@@ -69,12 +148,37 @@ impl ChatSlot {
         Self {
             bot_id,
             turn: None,
-            queued: None,
+            queued: VecDeque::new(),
             pending: HashMap::new(),
             live: None,
+            session_token: None,
             idle: None,
+            restart: false,
+            usage: None,
         }
     }
+}
+
+fn slot_mut<'a>(
+    chats: &'a mut HashMap<String, ChatSlot>,
+    bot_id: &str,
+    chat_id: &str,
+) -> &'a mut ChatSlot {
+    chats
+        .entry(chat_id.to_owned())
+        .or_insert_with(|| ChatSlot::new(bot_id.to_owned()))
+}
+
+/// The daemon's chat runtime state, shared by the manager and each turn job.
+#[derive(Clone)]
+struct Runtime {
+    store: Arc<BotStore>,
+    chats: Arc<Mutex<HashMap<String, ChatSlot>>>,
+    events: broadcast::Sender<Event>,
+    capabilities: Arc<CapabilityRegistry>,
+    home: PathBuf,
+    idle_timeout: Duration,
+    capability_grace: Duration,
 }
 
 /// The daemon's chat runtime. Every store call is synchronous and no lock is
@@ -143,7 +247,30 @@ impl ChatManager {
                 )?;
             }
         }
+        let runtime = self.runtime();
+        for row in self.store.mark_running_requests_failed(RESTART_ERROR)? {
+            let (Ok(Some(sender)), Ok(Some(target))) = (
+                self.store.bot(&row.from_bot_id),
+                self.store.bot(&row.to_bot_id),
+            ) else {
+                continue;
+            };
+            let route = AnswerRoute::new(&row, &sender.name, &target.name);
+            runtime.post_answer(&route, &Err(RESTART_ERROR.to_owned()))?;
+        }
         Ok(())
+    }
+
+    fn runtime(&self) -> Runtime {
+        Runtime {
+            store: Arc::clone(&self.store),
+            chats: Arc::clone(&self.chats),
+            events: self.events.clone(),
+            capabilities: Arc::clone(&self.capabilities),
+            home: self.home.clone(),
+            idle_timeout: self.idle_timeout,
+            capability_grace: self.capability_grace,
+        }
     }
 
     fn chat_of(&self, bot: &BotRecord, chat_id: &str) -> Result<BotChatInfo, BotError> {
@@ -163,10 +290,13 @@ impl ChatManager {
             .home_chat(&bot.id)?
             .ok_or_else(|| BotError::not_found("the bot has no Home chat"))?;
         let (messages, _) = self.store.messages(&chat.id, None, HISTORY_LIMIT)?;
+        let slots = self.chats.lock().unwrap();
+        let slot = slots.get(&chat.id);
         Ok(BotChat {
             chat,
             messages,
-            turn: self.turn(&bot.chat_id),
+            turn: slot.and_then(|slot| slot.turn.as_ref().map(|running| running.turn.clone())),
+            usage: slot.and_then(|slot| slot.usage.clone()),
         })
     }
 
@@ -214,22 +344,25 @@ impl ChatManager {
         }
         self.chat_of(bot, chat_id)?;
         let mut chats = self.chats.lock().unwrap();
-        let slot = chats
-            .entry(chat_id.to_owned())
-            .or_insert_with(|| ChatSlot::new(bot.id.clone()));
+        let slot = slot_mut(&mut chats, &bot.id, chat_id);
         if slot.bot_id != bot.id {
             return Err(BotError::invalid("the chat belongs to another bot"));
         }
         if slot.turn.is_some() {
-            if slot.queued.is_some() {
+            if slot
+                .queued
+                .iter()
+                .any(|queued| matches!(queued.origin, TurnOrigin::Owner))
+            {
                 return Err(BotError::invalid(
                     "the chat is busy; only one message may wait",
                 ));
             }
             let turn_id = uuid::Uuid::new_v4().to_string();
-            slot.queued = Some(QueuedTurn {
+            slot.queued.push_back(QueuedTurn {
                 text: text.to_owned(),
                 turn_id: turn_id.clone(),
+                origin: TurnOrigin::Owner,
             });
             return Ok(turn_id);
         }
@@ -237,21 +370,249 @@ impl ChatManager {
             idle.abort();
         }
         let turn_id = uuid::Uuid::new_v4().to_string();
-        start_turn(
-            &self.store,
-            &self.chats,
-            &self.events,
-            &self.capabilities,
-            &self.home,
-            self.idle_timeout,
-            self.capability_grace,
+        self.runtime().start_turn(
             bot.clone(),
             chat_id.to_owned(),
             text.to_owned(),
             turn_id.clone(),
+            TurnOrigin::Owner,
             &mut chats,
         );
         Ok(turn_id)
+    }
+
+    /// The depth and chain root of a chat's running turn, for a bot about to
+    /// send a request from it.
+    pub fn running_chain(
+        &self,
+        chat_id: &str,
+        turn_id: &str,
+    ) -> Result<(u32, Option<String>), BotError> {
+        let chats = self.chats.lock().unwrap();
+        let running = chats.get(chat_id).and_then(|slot| slot.turn.as_ref());
+        match running {
+            Some(running)
+                if running.turn.turn_id == turn_id
+                    && matches!(
+                        running.turn.status,
+                        TurnStatus::Running | TurnStatus::WaitingPermission
+                    ) =>
+            {
+                match &running.origin {
+                    TurnOrigin::Owner => Ok((0, None)),
+                    TurnOrigin::Request(turn) => Ok((turn.depth, Some(turn.chain_root()))),
+                    TurnOrigin::Answer(turn) => Ok((turn.depth, Some(turn.chain_root.clone()))),
+                }
+            }
+            _ => Err(BotError::invalid("the sending bot's turn is not running")),
+        }
+    }
+
+    /// Deliver a bot's request to another bot's Home chat and start its turn.
+    pub fn send_request(
+        &self,
+        sender: &BotRecord,
+        chat_id: &str,
+        turn_id: &str,
+        target: &BotRecord,
+        purpose: BotRequestPurpose,
+        text: &str,
+    ) -> Result<BotRequestReceipt, BotError> {
+        self.chat_of(sender, chat_id)?;
+        let (depth, root_request_id) = self.running_chain(chat_id, turn_id)?;
+        let queued = self.store.queued_requests(&target.chat_id)?.len();
+        request::validate_send(sender, target, text, depth + 1, queued)?;
+        let row = self.store.create_request(NewBotRequest {
+            from_bot_id: sender.id.clone(),
+            from_chat_id: chat_id.to_owned(),
+            from_turn_id: turn_id.to_owned(),
+            to_bot_id: target.id.clone(),
+            to_chat_id: target.chat_id.clone(),
+            purpose,
+            text: text.to_owned(),
+            depth: depth + 1,
+            root_request_id,
+            status: BotRequestStatus::Queued,
+        })?;
+        let runtime = self.runtime();
+        runtime.persist(
+            chat_id,
+            MessageRole::System,
+            MessageKind::Text,
+            json!({
+                "text": request::line_text(
+                    MarkerKind::Sent,
+                    &sender.name,
+                    &target.name,
+                    purpose,
+                ),
+                "bot_request": request::marker(
+                    &row.id,
+                    MarkerKind::Sent,
+                    &sender.name,
+                    &target.name,
+                    purpose,
+                    row.depth,
+                ),
+            }),
+        )?;
+        let origin = RequestTurn {
+            request_id: row.id.clone(),
+            root_request_id: row.root_request_id.clone(),
+            from_bot_name: sender.name.clone(),
+            to_bot_name: target.name.clone(),
+            purpose,
+            depth: row.depth,
+            text: row.text.clone(),
+        };
+        let status = if purpose == BotRequestPurpose::Status {
+            runtime.persist(
+                &target.chat_id,
+                MessageRole::User,
+                MessageKind::Text,
+                json!({
+                    "text": text,
+                    "bot_request": request::marker(
+                        &row.id,
+                        MarkerKind::Status,
+                        &sender.name,
+                        &target.name,
+                        purpose,
+                        row.depth,
+                    ),
+                }),
+            )?;
+            self.store.mark_request_delivered(&row.id)?;
+            BotRequestStatus::Delivered
+        } else {
+            let turn_id = uuid::Uuid::new_v4().to_string();
+            let mut chats = self.chats.lock().unwrap();
+            let slot = slot_mut(&mut chats, &target.id, &target.chat_id);
+            if slot.turn.is_none() {
+                self.store.mark_request_running(&row.id)?;
+                runtime.start_turn(
+                    target.clone(),
+                    target.chat_id.clone(),
+                    row.text.clone(),
+                    turn_id,
+                    TurnOrigin::Request(origin),
+                    &mut chats,
+                );
+                BotRequestStatus::Running
+            } else {
+                slot.queued.push_back(QueuedTurn {
+                    text: row.text.clone(),
+                    turn_id,
+                    origin: TurnOrigin::Request(origin),
+                });
+                BotRequestStatus::Queued
+            }
+        };
+        Ok(BotRequestReceipt {
+            request_id: row.id,
+            to: target.name.clone(),
+            purpose,
+            status,
+        })
+    }
+
+    /// Fail every queued or running request to a bot and answer its sender.
+    pub fn fail_requests_to(&self, bot_id: &str, reason: &str) -> Result<(), BotError> {
+        let Some(target) = self.store.bot(bot_id)? else {
+            return Ok(());
+        };
+        let runtime = self.runtime();
+        for row in self.store.requests_to(bot_id)? {
+            if !matches!(
+                row.status,
+                BotRequestStatus::Queued | BotRequestStatus::Running
+            ) {
+                continue;
+            }
+            let Some(sender) = self.store.bot(&row.from_bot_id)? else {
+                continue;
+            };
+            let failed = self.store.mark_request_failed(&row.id, reason)?;
+            let route = AnswerRoute::new(&failed, &sender.name, &target.name);
+            runtime.deliver_answer(&route, Err(reason.to_owned()))?;
+        }
+        Ok(())
+    }
+
+    /// Start queued requests for every unpaused bot.
+    pub fn resume_requests(&self) -> Result<(), BotError> {
+        for bot in self.store.bots()? {
+            self.resume_requests_for(&bot)?;
+        }
+        Ok(())
+    }
+
+    /// Start a bot's queued requests, oldest first.
+    pub fn resume_requests_for(&self, bot: &BotRecord) -> Result<(), BotError> {
+        if bot.paused {
+            return Ok(());
+        }
+        let queued = self.store.queued_requests(&bot.chat_id)?;
+        if queued.is_empty() {
+            return Ok(());
+        }
+        let mut chats = self.chats.lock().unwrap();
+        let mut in_memory: Vec<String> = slot_mut(&mut chats, &bot.id, &bot.chat_id)
+            .queued
+            .iter()
+            .filter_map(|queued| match &queued.origin {
+                TurnOrigin::Request(turn) => Some(turn.request_id.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Some(TurnOrigin::Request(turn)) = chats
+            .get(&bot.chat_id)
+            .and_then(|slot| slot.turn.as_ref())
+            .map(|running| &running.origin)
+        {
+            in_memory.push(turn.request_id.clone());
+        }
+        for row in queued {
+            if in_memory.contains(&row.id) {
+                continue;
+            }
+            let Some(sender) = self.store.bot(&row.from_bot_id)? else {
+                continue;
+            };
+            let origin = TurnOrigin::Request(RequestTurn {
+                request_id: row.id.clone(),
+                root_request_id: row.root_request_id.clone(),
+                from_bot_name: sender.name.clone(),
+                to_bot_name: bot.name.clone(),
+                purpose: row.purpose,
+                depth: row.depth,
+                text: row.text.clone(),
+            });
+            let turn_id = uuid::Uuid::new_v4().to_string();
+            let idle = chats
+                .get(&bot.chat_id)
+                .is_none_or(|slot| slot.turn.is_none());
+            if idle {
+                self.store.mark_request_running(&row.id)?;
+                self.runtime().start_turn(
+                    bot.clone(),
+                    bot.chat_id.clone(),
+                    row.text.clone(),
+                    turn_id,
+                    origin,
+                    &mut chats,
+                );
+            } else {
+                slot_mut(&mut chats, &bot.id, &bot.chat_id)
+                    .queued
+                    .push_back(QueuedTurn {
+                        text: row.text.clone(),
+                        turn_id,
+                        origin,
+                    });
+            }
+        }
+        Ok(())
     }
 
     pub fn cancel(&self, bot: &BotRecord, chat_id: &str) -> Result<(), BotError> {
@@ -318,7 +679,17 @@ impl ChatManager {
             })
             .unwrap_or_default();
         for chat_id in &chat_ids {
-            let _ = self.cancel_chat(chat_id);
+            let cancel = {
+                let mut chats = self.chats.lock().unwrap();
+                let Some(slot) = chats.get_mut(chat_id) else {
+                    continue;
+                };
+                slot.queued.clear();
+                slot.turn.as_ref().map(|turn| turn.cancel.clone())
+            };
+            if let Some(cancel) = cancel {
+                let _ = cancel.send(());
+            }
         }
         let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
@@ -334,15 +705,18 @@ impl ChatManager {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         for chat_id in &chat_ids {
-            let live = {
+            let (live, token) = {
                 let mut chats = self.chats.lock().unwrap();
-                chats.get_mut(chat_id).and_then(|slot| {
+                chats.get_mut(chat_id).map_or((None, None), |slot| {
                     if let Some(idle) = slot.idle.take() {
                         idle.abort();
                     }
-                    slot.live.take()
+                    (slot.live.take(), slot.session_token.take())
                 })
             };
+            if let Some(token) = token {
+                self.capabilities.revoke(&token);
+            }
             if let Some(live) = live {
                 live.session.close().await;
                 live.connection.shutdown().await;
@@ -354,9 +728,39 @@ impl ChatManager {
         }
     }
 
+    /// Invalidate the saved session as well as the process so a launch
+    /// change cannot resume the old agent session on the next turn.
+    pub fn restart_bot(&self, bot: &BotRecord) -> Result<(), BotError> {
+        let mut chats = self.chats.lock().unwrap();
+        self.store.set_chat_session(&bot.chat_id, None)?;
+        if let Some(slot) = chats.get_mut(&bot.chat_id) {
+            if slot.turn.is_some() {
+                slot.restart = true;
+            } else {
+                if let Some(idle) = slot.idle.take() {
+                    idle.abort();
+                }
+                if let Some(live) = slot.live.take() {
+                    tokio::spawn(live.close());
+                }
+                if let Some(token) = slot.session_token.take() {
+                    self.capabilities.revoke(&token);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Cancel every turn, close every session, and wait up to two seconds.
     pub async fn shutdown(&self) {
-        let chat_ids: Vec<String> = self.chats.lock().unwrap().keys().cloned().collect();
+        let chat_ids: Vec<String> = {
+            let mut chats = self.chats.lock().unwrap();
+            // Queued requests stay `queued` in bot.db and resume on the next open.
+            for slot in chats.values_mut() {
+                slot.queued.clear();
+            }
+            chats.keys().cloned().collect()
+        };
         for chat_id in &chat_ids {
             let _ = self.cancel_chat(chat_id);
         }
@@ -373,18 +777,26 @@ impl ChatManager {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let live: Vec<LiveSession> = {
+        let (live, tokens): (Vec<LiveSession>, Vec<String>) = {
             let mut chats = self.chats.lock().unwrap();
-            chats
-                .values_mut()
-                .filter_map(|slot| {
-                    if let Some(idle) = slot.idle.take() {
-                        idle.abort();
-                    }
-                    slot.live.take()
-                })
-                .collect()
+            let mut live = Vec::new();
+            let mut tokens = Vec::new();
+            for slot in chats.values_mut() {
+                if let Some(idle) = slot.idle.take() {
+                    idle.abort();
+                }
+                if let Some(session) = slot.live.take() {
+                    live.push(session);
+                }
+                if let Some(token) = slot.session_token.take() {
+                    tokens.push(token);
+                }
+            }
+            (live, tokens)
         };
+        for token in &tokens {
+            self.capabilities.revoke(token);
+        }
         for session in live {
             session.session.close().await;
             session.connection.shutdown().await;
@@ -414,70 +826,248 @@ impl ChatManager {
     }
 }
 
-/// Take the chat's live session for a turn and stop its idle timer.
-fn take_live(chats: &Mutex<HashMap<String, ChatSlot>>, chat_id: &str) -> Option<LiveSession> {
+/// Take the chat's live session and its capability for a turn and stop its
+/// idle timer.
+fn take_live(
+    chats: &Mutex<HashMap<String, ChatSlot>>,
+    chat_id: &str,
+) -> (Option<LiveSession>, Option<String>) {
     let mut chats = chats.lock().unwrap();
-    let slot = chats.get_mut(chat_id)?;
+    let Some(slot) = chats.get_mut(chat_id) else {
+        return (None, None);
+    };
     if let Some(idle) = slot.idle.take() {
         idle.abort();
     }
-    slot.live.take()
+    (slot.live.take(), slot.session_token.take())
 }
 
-/// Begin a turn on a free chat slot. The caller holds the `chats` lock.
-#[allow(clippy::too_many_arguments)]
-fn start_turn(
-    store: &Arc<BotStore>,
-    chats: &Arc<Mutex<HashMap<String, ChatSlot>>>,
-    events: &broadcast::Sender<Event>,
-    capabilities: &Arc<CapabilityRegistry>,
-    home: &Path,
-    idle_timeout: Duration,
-    capability_grace: Duration,
-    bot: BotRecord,
-    chat_id: String,
-    text: String,
-    turn_id: String,
-    chats_guard: &mut std::sync::MutexGuard<'_, HashMap<String, ChatSlot>>,
-) {
-    let now = now_ms();
-    let turn = BotTurn {
-        turn_id: turn_id.clone(),
-        status: TurnStatus::Running,
-        message: None,
-        started_at: now,
-        ended_at: None,
-    };
-    let (cancel, cancel_rx) = mpsc::unbounded_channel();
-    let slot = chats_guard
-        .entry(chat_id.clone())
-        .or_insert_with(|| ChatSlot::new(bot.id.clone()));
-    if let Some(idle) = slot.idle.take() {
-        idle.abort();
+impl Runtime {
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
     }
-    slot.turn = Some(RunningTurn {
-        turn: turn.clone(),
-        cancel,
-    });
-    let _ = events.send(Event::BotChatTurn {
-        chat_id: chat_id.clone(),
-        turn,
-    });
-    let job = TurnJob {
-        store: Arc::clone(store),
-        chats: Arc::clone(chats),
-        events: events.clone(),
-        capabilities: Arc::clone(capabilities),
-        home: home.to_path_buf(),
-        bot,
-        chat_id,
-        turn_id,
-        text,
-        cancel: Some(cancel_rx),
-        idle_timeout,
-        capability_grace,
-    };
-    tokio::spawn(async move { run_turn(job).await });
+
+    fn persist(
+        &self,
+        chat_id: &str,
+        role: MessageRole,
+        kind: MessageKind,
+        body: Value,
+    ) -> Result<BotMessage, BotError> {
+        let message = self
+            .store
+            .append_message(chat_id, role, kind, &cap_body(body))?;
+        self.emit(Event::BotChatMessage {
+            chat_id: chat_id.to_owned(),
+            message: message.clone(),
+        });
+        Ok(message)
+    }
+
+    /// Begin a turn on a free chat slot. The caller holds the `chats` lock.
+    fn start_turn(
+        &self,
+        bot: BotRecord,
+        chat_id: String,
+        text: String,
+        turn_id: String,
+        origin: TurnOrigin,
+        chats_guard: &mut std::sync::MutexGuard<'_, HashMap<String, ChatSlot>>,
+    ) {
+        let now = now_ms();
+        let turn = BotTurn {
+            turn_id: turn_id.clone(),
+            status: TurnStatus::Running,
+            message: None,
+            started_at: now,
+            ended_at: None,
+        };
+        let (cancel, cancel_rx) = mpsc::unbounded_channel();
+        let slot = chats_guard
+            .entry(chat_id.clone())
+            .or_insert_with(|| ChatSlot::new(bot.id.clone()));
+        if let Some(idle) = slot.idle.take() {
+            idle.abort();
+        }
+        slot.turn = Some(RunningTurn {
+            turn: turn.clone(),
+            cancel,
+            origin: origin.clone(),
+        });
+        let _ = self.events.send(Event::BotChatTurn {
+            chat_id: chat_id.clone(),
+            turn,
+        });
+        let job = TurnJob {
+            store: Arc::clone(&self.store),
+            chats: Arc::clone(&self.chats),
+            events: self.events.clone(),
+            capabilities: Arc::clone(&self.capabilities),
+            home: self.home.clone(),
+            bot,
+            chat_id,
+            turn_id,
+            text,
+            origin,
+            cancel: Some(cancel_rx),
+            idle_timeout: self.idle_timeout,
+            capability_grace: self.capability_grace,
+        };
+        tokio::spawn(async move { run_turn(job).await });
+    }
+
+    /// Post the answer or error message in the sender's chat.
+    fn post_answer(
+        &self,
+        route: &AnswerRoute,
+        outcome: &Result<String, String>,
+    ) -> Result<(), BotError> {
+        let (kind, text) = match outcome {
+            Ok(answer) => (MarkerKind::Answer, answer),
+            Err(error) => (MarkerKind::Error, error),
+        };
+        self.persist(
+            &route.from_chat_id,
+            MessageRole::User,
+            MessageKind::Text,
+            json!({
+                "text": text,
+                "bot_request": request::marker(
+                    &route.request_id,
+                    kind,
+                    &route.from_bot_name,
+                    &route.to_bot_name,
+                    route.purpose,
+                    route.depth,
+                ),
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// Post an answer and start its turn in the sender's chat, unless the
+    /// sender is paused. The `chats` lock must not be held.
+    fn deliver_answer(
+        &self,
+        route: &AnswerRoute,
+        outcome: Result<String, String>,
+    ) -> Result<(), BotError> {
+        let Some(sender) = self.store.bot(&route.from_bot_id)? else {
+            return Ok(());
+        };
+        self.post_answer(route, &outcome)?;
+        if sender.paused {
+            return Ok(());
+        }
+        let text = match &outcome {
+            Ok(answer) => answer.clone(),
+            Err(error) => error.clone(),
+        };
+        let turn = AnswerTurn {
+            chain_root: route.chain_root.clone(),
+            from_bot_name: route.from_bot_name.clone(),
+            to_bot_name: route.to_bot_name.clone(),
+            purpose: route.purpose,
+            depth: route.depth.saturating_sub(1),
+            request_text: route.request_text.clone(),
+            outcome,
+        };
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let mut chats = self.chats.lock().unwrap();
+        let slot = slot_mut(&mut chats, &sender.id, &sender.chat_id);
+        if slot.turn.is_some() {
+            slot.queued.push_back(QueuedTurn {
+                text,
+                turn_id,
+                origin: TurnOrigin::Answer(turn),
+            });
+        } else {
+            self.start_turn(
+                sender.clone(),
+                sender.chat_id.clone(),
+                text,
+                turn_id,
+                TurnOrigin::Answer(turn),
+                &mut chats,
+            );
+        }
+        Ok(())
+    }
+
+    /// Start the next queued turn that can run. The `chats` lock must not be
+    /// held.
+    fn start_next(&self, bot: &BotRecord, chat_id: &str) {
+        let mut failures: Vec<(AnswerRoute, String)> = Vec::new();
+        {
+            let mut chats = self.chats.lock().unwrap();
+            while chats.get(chat_id).is_some_and(|slot| slot.turn.is_none()) {
+                let Some(queued) = chats
+                    .get_mut(chat_id)
+                    .and_then(|slot| slot.queued.pop_front())
+                else {
+                    break;
+                };
+                match queued.origin {
+                    TurnOrigin::Owner => {
+                        self.start_turn(
+                            bot.clone(),
+                            chat_id.to_owned(),
+                            queued.text,
+                            queued.turn_id,
+                            TurnOrigin::Owner,
+                            &mut chats,
+                        );
+                        break;
+                    }
+                    TurnOrigin::Answer(turn) => {
+                        if bot.paused {
+                            continue;
+                        }
+                        self.start_turn(
+                            bot.clone(),
+                            chat_id.to_owned(),
+                            queued.text,
+                            queued.turn_id,
+                            TurnOrigin::Answer(turn),
+                            &mut chats,
+                        );
+                        break;
+                    }
+                    TurnOrigin::Request(turn) => {
+                        let row = match self.store.request(&turn.request_id) {
+                            Ok(Some(row)) if row.status == BotRequestStatus::Queued => row,
+                            _ => continue,
+                        };
+                        let Ok(Some(target)) = self.store.bot(&row.to_bot_id) else {
+                            continue;
+                        };
+                        if target.paused {
+                            let reason = format!("{} is paused", target.name);
+                            if self.store.mark_request_failed(&row.id, &reason).is_ok() {
+                                failures.push((AnswerRoute::from_turn(&turn, &row), reason));
+                            }
+                            continue;
+                        }
+                        if self.store.mark_request_running(&row.id).is_err() {
+                            continue;
+                        }
+                        self.start_turn(
+                            target.clone(),
+                            chat_id.to_owned(),
+                            queued.text,
+                            queued.turn_id,
+                            TurnOrigin::Request(turn),
+                            &mut chats,
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        for (route, reason) in failures {
+            let _ = self.deliver_answer(&route, Err(reason));
+        }
+    }
 }
 
 struct TurnJob {
@@ -490,12 +1080,25 @@ struct TurnJob {
     chat_id: String,
     turn_id: String,
     text: String,
+    origin: TurnOrigin,
     cancel: Option<mpsc::UnboundedReceiver<()>>,
     idle_timeout: Duration,
     capability_grace: Duration,
 }
 
 impl TurnJob {
+    fn runtime(&self) -> Runtime {
+        Runtime {
+            store: Arc::clone(&self.store),
+            chats: Arc::clone(&self.chats),
+            events: self.events.clone(),
+            capabilities: Arc::clone(&self.capabilities),
+            home: self.home.clone(),
+            idle_timeout: self.idle_timeout,
+            capability_grace: self.capability_grace,
+        }
+    }
+
     fn emit(&self, event: Event) {
         let _ = self.events.send(event);
     }
@@ -507,14 +1110,7 @@ impl TurnJob {
         kind: MessageKind,
         body: Value,
     ) -> Result<BotMessage, BotError> {
-        let message = self
-            .store
-            .append_message(&self.chat_id, role, kind, &cap_body(body))?;
-        self.emit(Event::BotChatMessage {
-            chat_id: self.chat_id.clone(),
-            message: message.clone(),
-        });
-        Ok(message)
+        self.runtime().persist(&self.chat_id, role, kind, body)
     }
 }
 
@@ -531,21 +1127,29 @@ impl From<BotError> for TurnFailure {
 
 impl From<AcpError> for TurnFailure {
     fn from(error: AcpError) -> Self {
-        Self::Error(acp_error(error))
+        Self::Error(acp_driver::acp_error(error))
     }
 }
 
 async fn run_turn(mut job: TurnJob) {
     let cancel = job.cancel.take().expect("the turn has a cancel channel");
-    let mut live = take_live(&job.chats, &job.chat_id);
+    let (mut live, session_token) = take_live(&job.chats, &job.chat_id);
     let mut capability: Option<String> = None;
     let mut assistant: Option<(String, String)> = None;
-    let (status, message) =
-        match execute_turn(&job, cancel, &mut live, &mut capability, &mut assistant).await {
-            Ok(()) => (TurnStatus::Done, None),
-            Err(TurnFailure::Cancelled) => (TurnStatus::Cancelled, None),
-            Err(TurnFailure::Error(error)) => (TurnStatus::Error, Some(error.message)),
-        };
+    let (status, message) = match execute_turn(
+        &job,
+        cancel,
+        &mut live,
+        session_token,
+        &mut capability,
+        &mut assistant,
+    )
+    .await
+    {
+        Ok(()) => (TurnStatus::Done, None),
+        Err(TurnFailure::Cancelled) => (TurnStatus::Cancelled, None),
+        Err(TurnFailure::Error(error)) => (TurnStatus::Error, Some(error.message)),
+    };
     finish_turn(job, live, status, message, assistant, capability).await;
 }
 
@@ -553,27 +1157,69 @@ async fn execute_turn(
     job: &TurnJob,
     cancel: mpsc::UnboundedReceiver<()>,
     live: &mut Option<LiveSession>,
+    session_token: Option<String>,
     capability: &mut Option<String>,
     assistant: &mut Option<(String, String)>,
 ) -> Result<(), TurnFailure> {
     // The earlier conversation, read before this turn's user message lands.
     let recent = recent_texts(&job.store, &job.chat_id, CONTEXT_MESSAGES);
-    job.persist(
-        MessageRole::User,
-        MessageKind::Text,
-        json!({ "text": job.text }),
-    )?;
+    let (user_message, block) = match &job.origin {
+        TurnOrigin::Owner => (Some(json!({ "text": job.text })), None),
+        TurnOrigin::Request(turn) => (
+            Some(json!({
+                "text": turn.text,
+                "bot_request": request::marker(
+                    &turn.request_id,
+                    MarkerKind::Request,
+                    &turn.from_bot_name,
+                    &turn.to_bot_name,
+                    turn.purpose,
+                    turn.depth,
+                ),
+            })),
+            Some(request::request_context(
+                &turn.from_bot_name,
+                &turn.to_bot_name,
+                turn.purpose,
+                turn.depth,
+                &turn.text,
+            )),
+        ),
+        TurnOrigin::Answer(turn) => (
+            None,
+            Some(request::answer_context(
+                &turn.from_bot_name,
+                &turn.to_bot_name,
+                turn.purpose,
+                &turn.request_text,
+                turn.outcome
+                    .as_ref()
+                    .map(String::as_str)
+                    .map_err(String::as_str),
+            )),
+        ),
+    };
+    if let Some(body) = user_message {
+        job.persist(MessageRole::User, MessageKind::Text, body)?;
+    }
     job.store.append_message(
         &job.chat_id,
         MessageRole::System,
         MessageKind::Turn,
         &json!({ "turn_id": job.turn_id, "status": TurnStatus::Running.as_str() }),
     )?;
-
-    let token = job
-        .capabilities
-        .issue(&job.bot.id, &job.chat_id, &job.turn_id);
-    *capability = Some(token.clone());
+    if let Some((text, truncated)) = &block {
+        let mut body = json!({ "text": text });
+        if *truncated {
+            body["truncated"] = Value::Bool(true);
+        }
+        job.store.append_message(
+            &job.chat_id,
+            MessageRole::System,
+            MessageKind::Context,
+            &body,
+        )?;
+    }
 
     let home = BotsHome::at(PathBuf::from(&job.bot.home_path))?;
     if !home.root().is_dir() {
@@ -590,52 +1236,78 @@ async fn execute_turn(
     );
     home.write_agent_files(&preamble_text)?;
 
-    let mut spec = app_core::acp::parse_command(&job.bot.agent_command).map_err(|error| {
-        BotError::new(
-            ErrorCode::Internal,
-            format!("the bot's agent command is invalid: {}", error.message),
-        )
-        .with_hint(error.hint.unwrap_or_default())
-    })?;
-    spec.args.extend(job.bot.extra_args.clone());
-    spec.env.extend([
-        ("GOKO_HOME".to_owned(), job.home.display().to_string()),
-        ("GOKO_CLI".to_owned(), cli_path().display().to_string()),
-        ("GOKO_BOT_ID".to_owned(), job.bot.id.clone()),
-        ("GOKO_BOT_CHAT_ID".to_owned(), job.chat_id.clone()),
-        ("GOKO_BOT_TURN_ID".to_owned(), job.turn_id.clone()),
-        ("GOKO_BOT_CAPABILITY".to_owned(), token),
-    ]);
-
-    let mut fresh = live.is_none();
-    if let Some(current) = live.as_ref() {
-        if !current.connection.is_alive() {
-            *live = None;
-            fresh = true;
+    let launch = launch::resolve(&job.bot)?;
+    if live
+        .as_ref()
+        .is_some_and(|current| !current.matches(&job.bot.agent_id, &launch.spec))
+    {
+        job.store.set_chat_session(&job.chat_id, None)?;
+        live.take().unwrap().close().await;
+    } else if live
+        .as_ref()
+        .is_some_and(|current| !current.connection.is_alive())
+    {
+        *live = None;
+    }
+    let mut reused = false;
+    if live.is_some() {
+        match session_token.as_deref() {
+            Some(token) if job.capabilities.rearm(token, &job.turn_id) => {
+                *capability = Some(token.to_owned());
+                reused = true;
+            }
+            _ => {
+                job.store.set_chat_session(&job.chat_id, None)?;
+                live.take().unwrap().close().await;
+            }
         }
     }
-    if live.is_none() {
-        let connection = Connection::connect_in(&spec, home.root()).await?;
-        let stored = job.store.chat_session(&job.chat_id).unwrap_or(None);
-        let (session, loaded) = match stored {
-            Some(session_id) if connection.supports_load_session() => {
-                match connection.load_session(&session_id, home.root()).await {
-                    Ok(session) => (session, true),
-                    Err(_) => (connection.open_session(home.root()).await?, false),
-                }
-            }
-            _ => (connection.open_session(home.root()).await?, false),
-        };
+    let mut fresh = false;
+    if !reused {
+        if let Some(token) = &session_token {
+            job.capabilities.revoke(token);
+        }
+        let token = job
+            .capabilities
+            .issue(&job.bot.id, &job.chat_id, &job.turn_id);
+        *capability = Some(token.clone());
+        let stored = job.store.chat_session(&job.chat_id)?;
+        let (started, is_fresh) = acp_driver::start(
+            &job.bot.agent_id,
+            &launch,
+            home.root(),
+            stored.as_deref(),
+            [
+                ("GOKO_HOME".into(), job.home.display().to_string()),
+                ("GOKO_CLI".into(), cli_path().display().to_string()),
+                ("GOKO_BOT_ID".into(), job.bot.id.clone()),
+                ("GOKO_BOT_CHAT_ID".into(), job.chat_id.clone()),
+                ("GOKO_BOT_TURN_ID".into(), job.turn_id.clone()),
+                ("GOKO_BOT_CAPABILITY".into(), token),
+            ],
+        )
+        .await?;
         job.store
-            .set_chat_session(&job.chat_id, Some(session.session_id()))?;
-        *live = Some(LiveSession {
-            connection,
-            session,
-        });
-        fresh = !loaded;
+            .set_chat_session(&job.chat_id, Some(started.session.session_id()))?;
+        *live = Some(started);
+        fresh = is_fresh;
     }
-    let session = &mut live.as_mut().expect("a live session exists").session;
+    let current = live.as_mut().expect("a live session exists");
+    acp_driver::apply_options(current, &job.bot, launch.mode_value, home.root(), |text| {
+        job.persist(
+            MessageRole::System,
+            MessageKind::Error,
+            json!({ "text": text }),
+        )?;
+        Ok(())
+    })
+    .await?;
+    let session = &mut current.session;
 
+    let body = block
+        .as_ref()
+        .map(|(text, _)| text.as_str())
+        .unwrap_or(&job.text);
     let prompt = if fresh {
         let soul = home.read_soul()?;
         let memory = home.read_memory()?;
@@ -646,22 +1318,40 @@ async fn execute_turn(
             MessageKind::Context,
             &json!({ "text": context }),
         )?;
-        format!("{context}\n\n{}", job.text)
+        format!("{context}\n\n{body}")
     } else {
-        job.text.clone()
+        body.to_owned()
     };
 
     let responder = session.responder();
     let assistant_id = uuid::Uuid::new_v4().to_string();
     let mut text = String::new();
     let mut cancel = cancel;
+    if cancel.try_recv().is_ok() {
+        return Err(TurnFailure::Cancelled);
+    }
     let mut cancel_open = true;
     let mut turn = session.prompt(&prompt)?;
     let stop_reason = loop {
         tokio::select! {
             item = turn.next() => match item {
                 TurnItem::Update(update) => {
-                    handle_update(job, &update, &assistant_id, &mut text)?;
+                    match acp_driver::translate(&update) {
+                        Update::Config => turn.track_config_update(&update),
+                        Update::Usage(usage) => publish_usage(job, usage),
+                        Update::Text(chunk) => {
+                            text.push_str(&chunk);
+                            job.emit(Event::BotChatDelta {
+                                chat_id: job.chat_id.clone(),
+                                message_id: assistant_id.clone(),
+                                text: chunk,
+                            });
+                        }
+                        Update::Message(kind, body) => {
+                            job.persist(MessageRole::Assistant, kind, body)?;
+                        }
+                        Update::Ignore => {}
+                    }
                 }
                 TurnItem::Permission(request) => {
                     handle_permission(job, &request, &responder)?;
@@ -689,55 +1379,17 @@ async fn execute_turn(
     Ok(())
 }
 
-fn handle_update(
-    job: &TurnJob,
-    update: &Value,
-    assistant_id: &str,
-    assistant: &mut String,
-) -> Result<(), TurnFailure> {
-    let kind = update
-        .get("sessionUpdate")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    match kind {
-        "agent_message_chunk" => {
-            if let Some(text) = chunk_text(update) {
-                assistant.push_str(&text);
-                job.emit(Event::BotChatDelta {
-                    chat_id: job.chat_id.clone(),
-                    message_id: assistant_id.to_owned(),
-                    text,
-                });
-            }
-        }
-        "agent_thought_chunk" => {
-            if let Some(text) = chunk_text(update) {
-                job.persist(
-                    MessageRole::Assistant,
-                    MessageKind::Thought,
-                    json!({ "text": text }),
-                )?;
-            }
-        }
-        "tool_call" => {
-            job.persist(
-                MessageRole::Assistant,
-                MessageKind::ToolCall,
-                update.clone(),
-            )?;
-        }
-        "tool_call_update" => {
-            job.persist(
-                MessageRole::Assistant,
-                MessageKind::ToolResult,
-                update.clone(),
-            )?;
-        }
-        _ => {
-            job.persist(MessageRole::Assistant, MessageKind::Unknown, update.clone())?;
+fn publish_usage(job: &TurnJob, usage: BotUsage) {
+    let mut chats = job.chats.lock().unwrap();
+    if let Some(slot) = chats.get_mut(&job.chat_id) {
+        if slot.usage.as_ref() != Some(&usage) {
+            slot.usage = Some(usage.clone());
+            job.emit(Event::BotChatUsage {
+                chat_id: job.chat_id.clone(),
+                usage,
+            });
         }
     }
-    Ok(())
 }
 
 fn handle_permission(
@@ -758,24 +1410,9 @@ fn handle_permission(
         )?;
         return Ok(());
     }
-    match job.bot.permission_mode {
-        PermissionMode::Auto => {
-            responder.respond(&request.request_id, first_allow(request).as_deref());
-        }
-        PermissionMode::ReadOnly => {
-            let kind = request
-                .tool_call
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let option = if matches!(kind, "edit" | "delete" | "move" | "execute") {
-                first_reject(request)
-            } else {
-                first_allow(request)
-            };
-            responder.respond(&request.request_id, option.as_deref());
-        }
-        PermissionMode::Ask => {
+    match acp_driver::answer_mode(job.bot.permission_mode, request) {
+        Permission::Answer(option) => responder.respond(&request.request_id, option),
+        Permission::AskOwner => {
             let request_id = request_id_text(&request.request_id);
             let options: Vec<BotPermissionOption> = request
                 .options
@@ -881,38 +1518,11 @@ fn handle_permission(
     Ok(())
 }
 
-fn first_allow(request: &PermissionRequest) -> Option<String> {
-    request
-        .options
-        .iter()
-        .find(|option| option.kind.starts_with("allow"))
-        .map(|option| option.option_id.clone())
-}
-
-fn first_reject(request: &PermissionRequest) -> Option<String> {
-    request
-        .options
-        .iter()
-        .find(|option| option.kind.starts_with("reject"))
-        .map(|option| option.option_id.clone())
-}
-
 fn request_id_text(id: &Value) -> String {
     match id {
         Value::String(text) => text.clone(),
         other => other.to_string(),
     }
-}
-
-fn chunk_text(update: &Value) -> Option<String> {
-    let content = update.get("content")?;
-    if content.get("type").and_then(Value::as_str) != Some("text") {
-        return None;
-    }
-    content
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
 }
 
 fn recent_texts(store: &BotStore, chat_id: &str, limit: u32) -> Vec<String> {
@@ -937,12 +1547,41 @@ fn recent_texts(store: &BotStore, chat_id: &str, limit: u32) -> Vec<String> {
 
 async fn finish_turn(
     job: TurnJob,
-    live: Option<LiveSession>,
+    mut live: Option<LiveSession>,
     status: TurnStatus,
     message: Option<String>,
     assistant: Option<(String, String)>,
     capability: Option<String>,
 ) {
+    let final_text = assistant
+        .as_ref()
+        .map(|(_, text)| text.clone())
+        .unwrap_or_default();
+    let error_text = message.clone().unwrap_or_default();
+    let answer = match &job.origin {
+        TurnOrigin::Request(turn) => {
+            let outcome = match status {
+                TurnStatus::Done if final_text.is_empty() => Ok(EMPTY_ANSWER.to_owned()),
+                TurnStatus::Done => Ok(final_text.clone()),
+                TurnStatus::Cancelled => Err("the turn was cancelled".to_owned()),
+                TurnStatus::Error => Err(error_text.clone()),
+                _ => Err("the turn ended before an answer".to_owned()),
+            };
+            match job.store.request(&turn.request_id) {
+                Ok(Some(row)) if row.status == BotRequestStatus::Running => {
+                    let marked = match &outcome {
+                        Ok(text) => job.store.mark_request_answered(&turn.request_id, text),
+                        Err(error) => job.store.mark_request_failed(&turn.request_id, error),
+                    };
+                    marked
+                        .ok()
+                        .map(|row| (AnswerRoute::from_turn(turn, &row), outcome))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     if let Some((id, text)) = assistant {
         if !text.is_empty() {
             if let Ok(message) = job.store.append_message_with_id(
@@ -974,71 +1613,50 @@ async fn finish_turn(
         &json!({ "turn_id": job.turn_id, "status": status.as_str() }),
     );
 
-    let (finished, queued) = {
+    let kept = {
         let mut chats = job.chats.lock().unwrap();
-        let slot = chats.get_mut(&job.chat_id);
-        let mut finished = None;
-        let mut queued = None;
-        if let Some(slot) = slot {
-            if let Some(running) = slot.turn.as_ref() {
-                if running.turn.turn_id == job.turn_id {
-                    let mut turn = running.turn.clone();
-                    turn.status = status;
-                    turn.ended_at = Some(now_ms());
-                    finished = Some(turn);
-                    slot.turn = None;
-                }
+        let mut kept = false;
+        if let Some(slot) = chats.get_mut(&job.chat_id) {
+            if std::mem::take(&mut slot.restart) {
+                let _ = job.store.set_chat_session(&job.chat_id, None);
+            } else if live.as_ref().is_some_and(|live| live.connection.is_alive()) {
+                slot.live = live.take();
+                slot.session_token = capability.clone();
+                kept = true;
             }
-            queued = slot.queued.take();
+            if let Some(mut running) = slot.turn.take() {
+                running.turn.status = status;
+                running.turn.ended_at = Some(now_ms());
+                job.emit(Event::BotChatTurn {
+                    chat_id: job.chat_id.clone(),
+                    turn: running.turn,
+                });
+            }
         }
-        (finished, queued)
+        kept
     };
-    if let Some(turn) = finished {
-        let _ = job.events.send(Event::BotChatTurn {
-            chat_id: job.chat_id.clone(),
-            turn,
-        });
-    }
 
     if let Some(token) = capability {
-        job.capabilities.expire_after(&token, job.capability_grace);
-        let capabilities = Arc::clone(&job.capabilities);
-        tokio::spawn(async move {
-            tokio::time::sleep(job.capability_grace).await;
-            capabilities.revoke(&token);
-        });
+        if kept {
+            job.capabilities.expire_after(&token, job.capability_grace);
+        } else {
+            job.capabilities.revoke(&token);
+        }
+    }
+
+    let runtime = job.runtime();
+    if let Some((route, outcome)) = answer {
+        let _ = runtime.deliver_answer(&route, outcome);
+    }
+    if let Ok(Some(bot)) = job.store.bot(&job.bot.id) {
+        runtime.start_next(&bot, &job.chat_id);
     }
 
     if let Some(live) = live {
-        if live.connection.is_alive() {
-            let mut chats = job.chats.lock().unwrap();
-            if let Some(slot) = chats.get_mut(&job.chat_id) {
-                slot.live = Some(live);
-            }
-        } else {
-            live.connection.shutdown().await;
-        }
+        live.close().await;
     }
 
     schedule_idle(&job);
-
-    if let Some(queued) = queued {
-        let mut chats = job.chats.lock().unwrap();
-        start_turn(
-            &job.store,
-            &job.chats,
-            &job.events,
-            &job.capabilities,
-            &job.home,
-            job.idle_timeout,
-            job.capability_grace,
-            job.bot.clone(),
-            job.chat_id.clone(),
-            queued.text,
-            queued.turn_id,
-            &mut chats,
-        );
-    }
 }
 
 /// Close every card still open when the turn ends.
@@ -1077,11 +1695,12 @@ fn schedule_idle(job: &TurnJob) {
         idle.abort();
     }
     let chats = Arc::clone(&job.chats);
+    let capabilities = Arc::clone(&job.capabilities);
     let chat_id = job.chat_id.clone();
     let idle_timeout = job.idle_timeout;
     slot.idle = Some(tokio::spawn(async move {
         tokio::time::sleep(idle_timeout).await;
-        let live = {
+        let (live, token) = {
             let mut chats = chats.lock().unwrap();
             let Some(slot) = chats.get_mut(&chat_id) else {
                 return;
@@ -1089,8 +1708,11 @@ fn schedule_idle(job: &TurnJob) {
             if slot.turn.is_some() || !slot.pending.is_empty() {
                 return;
             }
-            slot.live.take()
+            (slot.live.take(), slot.session_token.take())
         };
+        if let Some(token) = token {
+            capabilities.revoke(&token);
+        }
         if let Some(live) = live {
             live.session.close().await;
             live.connection.shutdown().await;
@@ -1127,23 +1749,6 @@ fn cap_body(value: Value) -> Value {
     }
 }
 
-fn acp_error(error: AcpError) -> BotError {
-    let bridge = app_core::error::BridgeError::from(error);
-    let code = match bridge.code {
-        Code::Daemon(code) => code,
-        Code::DaemonUnavailable => ErrorCode::Internal,
-        Code::DaemonStartFailed => ErrorCode::Internal,
-        Code::Timeout => ErrorCode::Internal,
-        Code::Disconnected => ErrorCode::Internal,
-        Code::Storage => ErrorCode::Internal,
-    };
-    BotError {
-        code,
-        message: bridge.message,
-        hint: bridge.hint,
-    }
-}
-
 /// `gokoc` sits beside the running daemon binary.
 fn cli_path() -> PathBuf {
     std::env::current_exe()
@@ -1162,12 +1767,16 @@ fn now_ms() -> i64 {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{ChatManager, MESSAGE_CAP, TEXT_CAP};
+    use super::{AnswerTurn, ChatManager, RequestTurn, TurnOrigin, MESSAGE_CAP, TEXT_CAP};
     use crate::capability::CapabilityRegistry;
+    use crate::error::BotError;
     use crate::home::BotsHome;
-    use crate::store::{BotChanges, BotRecord, BotStore, NewBot};
+    use crate::store::{BotChanges, BotRecord, BotRequestRecord, BotStore, NewBot, NewBotRequest};
     use app_core::test_support::TempDir;
-    use protocol::bot::{MessageKind, MessageRole, PermissionMode, TurnStatus};
+    use protocol::bot::{
+        BotMessage, BotRequestPurpose, BotRequestReceipt, BotRequestStatus, MessageKind,
+        MessageRole, PermissionMode, TurnStatus,
+    };
     use protocol::message::Event;
     use serde_json::Value;
     use std::path::{Path, PathBuf};
@@ -1181,6 +1790,8 @@ mod tests {
         manager: ChatManager,
         bot: BotRecord,
         log: PathBuf,
+        pid: PathBuf,
+        gate: PathBuf,
     }
 
     impl Harness {
@@ -1191,22 +1802,33 @@ mod tests {
             let root = home.join("bots/scout");
             BotsHome::create(&root, "Scout", "Watch the repo").unwrap();
             let log = home.join("agent.log");
+            let pid = home.join("agent.pid");
+            let gate = home.join("agent.gate");
             let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../app-core/tests/fixtures/fake_acp_agent.py");
             let command = format!(
-                "FAKE_ACP_CASE={case} FAKE_ACP_LOG={} python3 {}",
+                "FAKE_ACP_CASE={case} FAKE_ACP_LOG={} FAKE_ACP_PIDFILE={} FAKE_ACP_GATE={} python3 {}",
                 log.display(),
+                pid.display(),
+                gate.display(),
                 fixture.display()
             );
             let bot = store
                 .create_bot(NewBot {
                     name: "Scout".into(),
                     slug: "scout".into(),
-                    agent_id: "fake".into(),
+                    agent_id: if mode == PermissionMode::ReadOnly {
+                        "claude"
+                    } else {
+                        "codex"
+                    }
+                    .into(),
                     agent_label: "Fake".into(),
                     agent_command: command,
                     extra_args: Vec::new(),
                     permission_mode: mode,
+                    model: None,
+                    effort: None,
                     home_path: root.display().to_string(),
                     created_at: 0,
                 })
@@ -1225,6 +1847,8 @@ mod tests {
                 manager,
                 bot,
                 log,
+                pid,
+                gate,
             }
         }
 
@@ -1232,9 +1856,286 @@ mod tests {
             self.bot.chat_id.clone()
         }
 
+        fn open_gate(&self) {
+            std::fs::write(&self.gate, b"").unwrap();
+        }
+
         fn send(&self, text: &str) -> String {
             self.manager.send(&self.bot, &self.chat(), text).unwrap()
         }
+
+        async fn turn(&self, text: &str) -> TurnStatus {
+            wait_status(&self.store, &self.chat(), &self.send(text)).await
+        }
+
+        fn config(&self) -> Vec<(String, String)> {
+            log_events(&self.log)
+                .iter()
+                .filter(|line| line["event"] == "set_config_option")
+                .map(|line| {
+                    (
+                        line["configId"].as_str().unwrap().to_owned(),
+                        line["value"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        }
+
+        fn apply(&mut self, changes: BotChanges) {
+            self.bot = self.store.update_bot(&self.bot.id, changes).unwrap();
+        }
+    }
+
+    fn configured(case: &str, mode: PermissionMode) -> Harness {
+        let mut h = Harness::new(case, mode, Duration::from_secs(60), Duration::from_secs(1));
+        h.apply(BotChanges {
+            agent_id: Some("claude".into()),
+            ..Default::default()
+        });
+        h
+    }
+
+    #[tokio::test]
+    async fn options_are_set_only_when_different() {
+        let mut h = configured("config", PermissionMode::ReadOnly);
+        h.apply(BotChanges {
+            model: Some("fast".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        });
+        assert_eq!(h.turn("first").await, TurnStatus::Done);
+        assert_eq!(h.turn("second").await, TurnStatus::Done);
+        assert_eq!(
+            h.config(),
+            [
+                ("engine".into(), "fast".into()),
+                ("reasoning".into(), "high".into()),
+                ("access".into(), "plan".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_model_adds_an_error_message_and_continues() {
+        let mut h = configured("config", PermissionMode::Ask);
+        h.apply(BotChanges {
+            model: Some("unknown".into()),
+            ..Default::default()
+        });
+        assert_eq!(h.turn("message").await, TurnStatus::Done);
+        let errors: Vec<_> = messages(&h.store, &h.chat())
+            .into_iter()
+            .filter(|msg| msg.kind == MessageKind::Error)
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0].body["text"],
+            "Fake does not offer model unknown; the agent's default is used."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_mode_fails_closed_without_prompting() {
+        let h = configured("config", PermissionMode::AcceptEdits);
+        assert_eq!(h.turn("message").await, TurnStatus::Error);
+        assert!(log_events(&h.log)
+            .iter()
+            .all(|line| line["event"] != "prompt"));
+        assert!(
+            messages(&h.store, &h.chat())
+                .iter()
+                .any(|msg| msg.body["text"]
+                    == "Could not set Fake to accept-edits; nothing was sent.")
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_codex_read_only_is_not_downgraded() {
+        let mut h = configured("config", PermissionMode::ReadOnly);
+        h.apply(BotChanges {
+            agent_id: Some("codex".into()),
+            ..Default::default()
+        });
+        assert_eq!(h.turn("message").await, TurnStatus::Error);
+        assert!(!h.log.exists(), "no Codex process should start");
+        assert_eq!(
+            h.store.bot(&h.bot.id).unwrap().unwrap().permission_mode,
+            PermissionMode::ReadOnly
+        );
+    }
+
+    #[tokio::test]
+    async fn full_access_skips_the_mode_check() {
+        let h = configured("config", PermissionMode::FullAccess);
+        assert_eq!(h.turn("message").await, TurnStatus::Done);
+    }
+
+    #[tokio::test]
+    async fn read_only_rejects_switch_mode_and_unkinded_requests() {
+        let h = configured("perm_kinds", PermissionMode::ReadOnly);
+        assert_eq!(h.turn("message").await, TurnStatus::Done);
+        let events = log_events(&h.log);
+        let answers = events
+            .iter()
+            .find(|line| line["event"] == "perm_kinds")
+            .unwrap();
+        assert_eq!(
+            answers["answers"],
+            serde_json::json!(["allow", "deny", "deny"])
+        );
+    }
+
+    #[tokio::test]
+    async fn config_option_update_is_tracked_not_persisted() {
+        let h = configured("config", PermissionMode::ReadOnly);
+        assert_eq!(h.turn("change mode").await, TurnStatus::Done);
+        assert_eq!(h.turn("second").await, TurnStatus::Done);
+        assert_eq!(
+            h.config(),
+            [
+                ("access".into(), "plan".into()),
+                ("access".into(), "plan".into())
+            ]
+        );
+        assert!(messages(&h.store, &h.chat())
+            .iter()
+            .all(|msg| msg.kind != MessageKind::Unknown));
+    }
+
+    #[tokio::test]
+    async fn load_without_options_sends_every_set_value() {
+        let mut h = configured("config_noload", PermissionMode::ReadOnly);
+        h.apply(BotChanges {
+            model: Some("fast".into()),
+            effort: Some("low".into()),
+            ..Default::default()
+        });
+        h.store.set_chat_session(&h.chat(), Some("saved")).unwrap();
+        assert_eq!(h.turn("message").await, TurnStatus::Done);
+        assert_eq!(
+            h.config(),
+            [
+                ("engine".into(), "fast".into()),
+                ("reasoning".into(), "low".into()),
+                ("access".into(), "plan".into())
+            ]
+        );
+        assert!(log_events(&h.log)
+            .iter()
+            .any(|line| line["event"] == "prompt" && line["sessionId"] == "saved"));
+    }
+
+    #[tokio::test]
+    async fn usage_is_emitted_and_returned_by_open_chat() {
+        let h = configured("config", PermissionMode::Ask);
+        let mut events = h.manager.events.subscribe();
+        for text in ["first", "second"] {
+            assert_eq!(h.turn(text).await, TurnStatus::Done);
+        }
+        let usage = h.manager.open_chat(&h.bot).unwrap().usage.unwrap();
+        assert_eq!((usage.used, usage.size), (15022, 200000));
+        assert_eq!(usage.cost.as_ref().unwrap().currency, "USD");
+        let mut reported = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Event::BotChatUsage { chat_id, usage } = event {
+                assert_eq!(chat_id, h.chat());
+                reported.push(usage);
+            }
+        }
+        assert_eq!(reported.len(), 2, "duplicate updates are not emitted");
+        assert!(reported[0].cost.is_none());
+        assert_eq!(reported[1], usage);
+    }
+
+    #[tokio::test]
+    async fn a_model_change_keeps_the_process() {
+        let mut h = configured("config", PermissionMode::Ask);
+        assert_eq!(h.turn("first").await, TurnStatus::Done);
+        let pid = std::fs::read_to_string(&h.pid).unwrap();
+        h.apply(BotChanges {
+            model: Some("accurate".into()),
+            ..Default::default()
+        });
+        assert_eq!(h.turn("second").await, TurnStatus::Done);
+        assert_eq!(std::fs::read_to_string(&h.pid).unwrap(), pid);
+        assert_eq!(h.config(), [("engine".into(), "accurate".into())]);
+    }
+
+    #[tokio::test]
+    async fn clearing_an_override_restores_the_session_default() {
+        let mut h = configured("config", PermissionMode::Ask);
+        h.apply(BotChanges {
+            model: Some("fast".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        });
+        assert_eq!(h.turn("first").await, TurnStatus::Done);
+        let pid = std::fs::read_to_string(&h.pid).unwrap();
+        h.apply(BotChanges {
+            model: Some(String::new()),
+            effort: Some(String::new()),
+            ..Default::default()
+        });
+        assert_eq!(h.turn("second").await, TurnStatus::Done);
+        assert_eq!(std::fs::read_to_string(&h.pid).unwrap(), pid);
+        assert_eq!(
+            h.config()[2..],
+            [
+                ("engine".into(), "default-model".into()),
+                ("reasoning".into(), "low".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_change_starts_a_new_process() {
+        let mut h = configured("config", PermissionMode::Ask);
+        assert_eq!(h.turn("first").await, TurnStatus::Done);
+        let pid = std::fs::read_to_string(&h.pid).unwrap();
+        h.apply(BotChanges {
+            agent_command: Some(format!("UPDATED=1 {}", h.bot.agent_command)),
+            ..Default::default()
+        });
+        h.manager.restart_bot(&h.bot).unwrap();
+        assert_eq!(h.turn("second").await, TurnStatus::Done);
+        assert_ne!(std::fs::read_to_string(&h.pid).unwrap(), pid);
+        assert!(log_events(&h.log)
+            .iter()
+            .all(|line| line["event"] != "session_load"));
+    }
+
+    #[tokio::test]
+    async fn a_running_turn_restarts_after_it_ends() {
+        let mut h = Harness::new(
+            "perm_options",
+            PermissionMode::Ask,
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        let first = h.send("first");
+        wait_pending(&h.manager, &h.chat()).await;
+        let pid = std::fs::read_to_string(&h.pid).unwrap();
+        let request = pending_request(&h.store, &h.chat());
+        let queued = h.send("queued");
+        let command = h.bot.agent_command.replace("CASE=perm_options", "CASE=ok");
+        h.apply(BotChanges {
+            agent_command: Some(command),
+            ..Default::default()
+        });
+        h.manager.restart_bot(&h.bot).unwrap();
+        assert_eq!(std::fs::read_to_string(&h.pid).unwrap(), pid);
+        h.manager
+            .answer(&h.bot, &h.chat(), &request, Some("allow"))
+            .unwrap();
+        assert_eq!(
+            wait_status(&h.store, &h.chat(), &first).await,
+            TurnStatus::Done
+        );
+        assert_eq!(
+            wait_status(&h.store, &h.chat(), &queued).await,
+            TurnStatus::Done
+        );
+        assert_ne!(std::fs::read_to_string(&h.pid).unwrap(), pid);
     }
 
     async fn wait_status(store: &BotStore, chat_id: &str, turn_id: &str) -> TurnStatus {
@@ -1681,10 +2582,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_later_turn_of_the_same_session_rearms_the_capability() {
+        let h = Harness::new(
+            "gate",
+            PermissionMode::Ask,
+            Duration::from_secs(60),
+            Duration::from_millis(200),
+        );
+        h.open_gate();
+        let first = h.send("one");
+        assert_eq!(
+            wait_status(&h.store, &h.chat(), &first).await,
+            TurnStatus::Done
+        );
+        let token = log_events(&h.log)
+            .into_iter()
+            .find(|entry| entry["event"].as_str() == Some("env"))
+            .expect("the agent logs its environment")["GOKO_BOT_CAPABILITY"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(h.manager.capabilities().authenticate(&token).is_none());
+
+        std::fs::remove_file(&h.gate).unwrap();
+        let second = h.send("two");
+        wait_prompt(&h.log, "two").await;
+        let caller = h.manager.capabilities().authenticate(&token).unwrap();
+        assert_eq!(caller.bot_id, h.bot.id);
+        assert_eq!(caller.chat_id, h.chat());
+        assert_eq!(caller.turn_id, second);
+        h.open_gate();
+        assert_eq!(
+            wait_status(&h.store, &h.chat(), &second).await,
+            TurnStatus::Done
+        );
+        assert_eq!(
+            log_events(&h.log)
+                .iter()
+                .filter(|entry| entry["event"].as_str() == Some("env"))
+                .count(),
+            1,
+            "the second turn reuses the one process"
+        );
+        h.manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_idle_close_forgets_the_capability() {
+        let h = Harness::new(
+            "ok",
+            PermissionMode::Ask,
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+        );
+        let turn_id = h.send("hello");
+        assert_eq!(
+            wait_status(&h.store, &h.chat(), &turn_id).await,
+            TurnStatus::Done
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(h.manager.capabilities().len(), 0);
+        h.manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_launch_change_issues_a_new_capability() {
+        let mut h = configured("config", PermissionMode::Ask);
+        assert_eq!(h.turn("first").await, TurnStatus::Done);
+        h.apply(BotChanges {
+            agent_command: Some(format!("UPDATED=1 {}", h.bot.agent_command)),
+            ..Default::default()
+        });
+        h.manager.restart_bot(&h.bot).unwrap();
+        assert_eq!(h.turn("second").await, TurnStatus::Done);
+        let tokens: Vec<String> = log_events(&h.log)
+            .into_iter()
+            .filter(|entry| entry["event"].as_str() == Some("env"))
+            .map(|entry| entry["GOKO_BOT_CAPABILITY"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(tokens.len(), 2, "the second turn starts a new process");
+        assert_ne!(tokens[0], tokens[1]);
+        assert!(h.manager.capabilities().authenticate(&tokens[0]).is_none());
+        assert_eq!(h.manager.capabilities().len(), 1);
+        h.manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn auto_answers_without_a_card_and_read_only_denies_an_edit() {
         let auto = Harness::new(
             "perm_options",
-            PermissionMode::Auto,
+            PermissionMode::FullAccess,
             Duration::from_secs(60),
             Duration::from_secs(60),
         );
@@ -1790,5 +2778,662 @@ mod tests {
         assert!(prompts[1].contains("one"));
         assert!(prompts[1].contains("feat: demo"));
         h.manager.shutdown().await;
+    }
+
+    struct TwoBots {
+        _temp: TempDir,
+        home: PathBuf,
+        store: Arc<BotStore>,
+        manager: ChatManager,
+        pm: BotRecord,
+        coder: BotRecord,
+        pm_log: PathBuf,
+        coder_log: PathBuf,
+        pm_gate: PathBuf,
+        coder_gate: PathBuf,
+    }
+
+    impl TwoBots {
+        fn new(pm_case: &str, coder_case: &str) -> Self {
+            let temp = TempDir::new("bot-requests");
+            let home = temp.path().to_path_buf();
+            let store = Arc::new(BotStore::open(&home).unwrap());
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../app-core/tests/fixtures/fake_acp_agent.py");
+            let (pm, pm_log, pm_gate) = create_bot(&store, &home, "PM", "pm", pm_case, &fixture);
+            let (coder, coder_log, coder_gate) =
+                create_bot(&store, &home, "Coder 1", "coder-1", coder_case, &fixture);
+            let (events, _rx) = broadcast::channel::<Event>(256);
+            let manager = ChatManager::new(
+                Arc::clone(&store),
+                home.clone(),
+                events,
+                Arc::new(CapabilityRegistry::new()),
+            )
+            .with_timings(Duration::from_secs(60), Duration::from_secs(1));
+            Self {
+                _temp: temp,
+                home,
+                store,
+                manager,
+                pm,
+                coder,
+                pm_log,
+                coder_log,
+                pm_gate,
+                coder_gate,
+            }
+        }
+
+        fn pm_chat(&self) -> String {
+            self.pm.chat_id.clone()
+        }
+
+        fn coder_chat(&self) -> String {
+            self.coder.chat_id.clone()
+        }
+
+        fn pm_turn(&self, text: &str) -> String {
+            self.manager.send(&self.pm, &self.pm_chat(), text).unwrap()
+        }
+
+        fn coder_turn(&self, text: &str) -> String {
+            self.manager
+                .send(&self.coder, &self.coder_chat(), text)
+                .unwrap()
+        }
+
+        fn request(
+            &self,
+            turn_id: &str,
+            purpose: BotRequestPurpose,
+            text: &str,
+        ) -> Result<BotRequestReceipt, BotError> {
+            self.manager.send_request(
+                &self.pm,
+                &self.pm_chat(),
+                turn_id,
+                &self.coder,
+                purpose,
+                text,
+            )
+        }
+
+        fn open(&self, gate: &Path) {
+            std::fs::write(gate, b"").unwrap();
+        }
+    }
+
+    fn create_bot(
+        store: &BotStore,
+        home: &Path,
+        name: &str,
+        slug: &str,
+        case: &str,
+        fixture: &Path,
+    ) -> (BotRecord, PathBuf, PathBuf) {
+        let root = home.join("bots").join(slug);
+        BotsHome::create(&root, name, "Watch the repo").unwrap();
+        let log = home.join(format!("{slug}.log"));
+        let pid = home.join(format!("{slug}.pid"));
+        let gate = home.join(format!("{slug}.gate"));
+        let command = format!(
+            "FAKE_ACP_CASE={case} FAKE_ACP_LOG={} FAKE_ACP_PIDFILE={} FAKE_ACP_GATE={} python3 {}",
+            log.display(),
+            pid.display(),
+            gate.display(),
+            fixture.display()
+        );
+        let bot = store
+            .create_bot(NewBot {
+                name: name.into(),
+                slug: slug.into(),
+                agent_id: "codex".into(),
+                agent_label: "Fake".into(),
+                agent_command: command,
+                extra_args: Vec::new(),
+                permission_mode: PermissionMode::Ask,
+                model: None,
+                effort: None,
+                home_path: root.display().to_string(),
+                created_at: 0,
+            })
+            .unwrap();
+        (bot, log, gate)
+    }
+
+    async fn wait_request(store: &BotStore, id: &str) -> BotRequestRecord {
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(row) = store.request(id).unwrap() {
+                    if matches!(
+                        row.status,
+                        BotRequestStatus::Answered
+                            | BotRequestStatus::Failed
+                            | BotRequestStatus::Delivered
+                    ) {
+                        return row;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        match result {
+            Ok(row) => row,
+            Err(_) => {
+                let row = store.request(id).unwrap();
+                panic!("the request {id} should finish; the row is {row:?}")
+            }
+        }
+    }
+
+    async fn wait_marked(store: &BotStore, chat_id: &str, kind: &str) -> BotMessage {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(message) = messages(store, chat_id)
+                    .into_iter()
+                    .find(|message| message.body["bot_request"]["kind"] == kind)
+                {
+                    return message;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the {kind} message should arrive"))
+    }
+
+    async fn wait_prompt(path: &Path, needle: &str) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if prompts(path).iter().any(|text| text.contains(needle)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the agent should log a prompt containing {needle}"))
+    }
+
+    fn prompts(path: &Path) -> Vec<String> {
+        log_events(path)
+            .into_iter()
+            .filter(|entry| entry["event"].as_str() == Some("prompt"))
+            .map(|entry| entry["text"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    fn marked(store: &BotStore, chat_id: &str, kind: &str) -> Vec<BotMessage> {
+        messages(store, chat_id)
+            .into_iter()
+            .filter(|message| {
+                message.role == MessageRole::User
+                    && message.kind == MessageKind::Text
+                    && message.body["bot_request"]["kind"] == kind
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_handoff_runs_the_target_and_answers_the_sender() {
+        let h = TwoBots::new("gate", "ok");
+        let turn = h.pm_turn("do it");
+        let receipt = h
+            .request(&turn, BotRequestPurpose::Handoff, "Fix it")
+            .unwrap();
+        assert_eq!(receipt.status, BotRequestStatus::Running);
+        assert_eq!(receipt.to, "Coder 1");
+        assert_eq!(receipt.purpose, BotRequestPurpose::Handoff);
+
+        let row = wait_request(&h.store, &receipt.request_id).await;
+        assert_eq!(row.status, BotRequestStatus::Answered);
+        assert_eq!(row.answer.as_deref(), Some("feat: demo"));
+
+        let coder = messages(&h.store, &h.coder_chat());
+        let users: Vec<_> = coder
+            .iter()
+            .filter(|message| {
+                message.role == MessageRole::User && message.kind == MessageKind::Text
+            })
+            .collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].body["text"], "Fix it");
+        assert_eq!(users[0].body["bot_request"]["kind"], "request");
+        assert_eq!(users[0].body["bot_request"]["from"], "PM");
+        assert!(coder.iter().any(|message| {
+            message.kind == MessageKind::Context
+                && message.body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("<bot-request>"))
+        }));
+        assert!(prompts(&h.coder_log)
+            .iter()
+            .any(|text| text.contains("From: PM") && text.contains("Fix it")));
+
+        let pm = messages(&h.store, &h.pm_chat());
+        assert!(pm.iter().any(|message| {
+            message.role == MessageRole::System
+                && message.kind == MessageKind::Text
+                && message.body["text"] == "PM asked Coder 1 (handoff)"
+        }));
+        let answer = wait_marked(&h.store, &h.pm_chat(), "answer").await;
+        assert_eq!(answer.body["text"], "feat: demo");
+        assert_eq!(marked(&h.store, &h.pm_chat(), "answer").len(), 1);
+
+        h.open(&h.pm_gate);
+        wait_prompt(&h.pm_log, "<bot-request-answer>").await;
+        assert_eq!(marked(&h.store, &h.pm_chat(), "answer").len(), 1);
+
+        h.store
+            .update_bot(
+                &h.pm.id,
+                BotChanges {
+                    name: Some("PM Two".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let answers = marked(&h.store, &h.pm_chat(), "answer");
+        assert_eq!(answers[0].body["bot_request"]["from"], "PM");
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_gets_the_placeholder() {
+        let h = TwoBots::new("gate", "empty");
+        let turn = h.pm_turn("do it");
+        let receipt = h
+            .request(&turn, BotRequestPurpose::Question, "Anything?")
+            .unwrap();
+        let row = wait_request(&h.store, &receipt.request_id).await;
+        assert_eq!(row.status, BotRequestStatus::Answered);
+        assert_eq!(
+            row.answer.as_deref(),
+            Some("The bot finished without an answer.")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_status_is_delivered_without_a_turn() {
+        let h = TwoBots::new("gate", "ok");
+        let turn = h.pm_turn("do it");
+        let receipt = h
+            .request(&turn, BotRequestPurpose::Status, "Heads up")
+            .unwrap();
+        assert_eq!(receipt.status, BotRequestStatus::Delivered);
+        let row = wait_request(&h.store, &receipt.request_id).await;
+        assert_eq!(row.status, BotRequestStatus::Delivered);
+        let status = wait_marked(&h.store, &h.coder_chat(), "status").await;
+        assert_eq!(status.body["text"], "Heads up");
+        assert!(prompts(&h.coder_log).is_empty());
+
+        let busy = TwoBots::new("gate", "gate");
+        let turn = busy.pm_turn("do it");
+        busy.coder_turn("busy");
+        let receipt = busy
+            .request(&turn, BotRequestPurpose::Status, "Heads up")
+            .unwrap();
+        assert_eq!(receipt.status, BotRequestStatus::Delivered);
+        let row = wait_request(&busy.store, &receipt.request_id).await;
+        assert_eq!(row.status, BotRequestStatus::Delivered);
+    }
+
+    #[tokio::test]
+    async fn requests_queue_in_order_and_the_seventeenth_is_refused() {
+        let h = TwoBots::new("gate", "gate");
+        let turn = h.pm_turn("do it");
+        h.coder_turn("busy");
+        let mut receipts = Vec::new();
+        for index in 0..16 {
+            receipts.push(
+                h.request(
+                    &turn,
+                    BotRequestPurpose::Question,
+                    &format!("question {index}"),
+                )
+                .unwrap(),
+            );
+        }
+        for receipt in &receipts {
+            assert_eq!(receipt.status, BotRequestStatus::Queued);
+        }
+        let refused = h
+            .request(&turn, BotRequestPurpose::Question, "one too many")
+            .unwrap_err();
+        assert_eq!(refused.message, "Coder 1 already has 16 requests waiting");
+        h.manager
+            .send(&h.coder, &h.coder_chat(), "owner message")
+            .unwrap();
+        assert!(h
+            .manager
+            .send(&h.coder, &h.coder_chat(), "another owner message")
+            .is_err());
+
+        h.open(&h.coder_gate);
+        let mut answered = Vec::new();
+        for receipt in &receipts {
+            answered.push(wait_request(&h.store, &receipt.request_id).await);
+        }
+        for row in &answered {
+            assert_eq!(row.status, BotRequestStatus::Answered);
+        }
+        let times: Vec<i64> = answered
+            .iter()
+            .map(|row| row.answered_at.unwrap())
+            .collect();
+        assert!(
+            times.windows(2).all(|pair| pair[0] <= pair[1]),
+            "answered in send order: {times:?}"
+        );
+        let asked: Vec<String> = prompts(&h.coder_log)
+            .into_iter()
+            .filter(|text| text.contains("Request:\nquestion "))
+            .collect();
+        assert_eq!(asked.len(), 16);
+        for (index, text) in asked.iter().enumerate() {
+            assert!(
+                text.contains(&format!("Request:\nquestion {index}\n</bot-request>")),
+                "prompt {index}: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_depth_limit_refuses_a_send() {
+        let h = TwoBots::new("gate", "gate");
+        let runtime = h.manager.runtime();
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let origin = TurnOrigin::Request(RequestTurn {
+            request_id: "req-deep".into(),
+            root_request_id: Some("root-1".into()),
+            from_bot_name: "PM".into(),
+            to_bot_name: "PM".into(),
+            purpose: BotRequestPurpose::Question,
+            depth: 3,
+            text: "deep".into(),
+        });
+        {
+            let mut chats = h.manager.chats.lock().unwrap();
+            runtime.start_turn(
+                h.pm.clone(),
+                h.pm_chat(),
+                "deep".into(),
+                turn_id.clone(),
+                origin,
+                &mut chats,
+            );
+        }
+        assert_eq!(
+            h.manager.running_chain(&h.pm_chat(), &turn_id).unwrap(),
+            (3, Some("root-1".to_owned()))
+        );
+        let refused = h
+            .request(&turn_id, BotRequestPurpose::Question, "more")
+            .unwrap_err();
+        assert_eq!(
+            refused.message,
+            "the request chain reached its depth limit of 3"
+        );
+
+        let answer_id = uuid::Uuid::new_v4().to_string();
+        let origin = TurnOrigin::Answer(AnswerTurn {
+            chain_root: "root-2".into(),
+            from_bot_name: "PM".into(),
+            to_bot_name: "Coder 1".into(),
+            purpose: BotRequestPurpose::Question,
+            depth: 1,
+            request_text: "the request".into(),
+            outcome: Ok("the answer".into()),
+        });
+        {
+            let mut chats = h.manager.chats.lock().unwrap();
+            runtime.start_turn(
+                h.coder.clone(),
+                h.coder_chat(),
+                "the answer".into(),
+                answer_id.clone(),
+                origin,
+                &mut chats,
+            );
+        }
+        assert_eq!(
+            h.manager
+                .running_chain(&h.coder_chat(), &answer_id)
+                .unwrap(),
+            (1, Some("root-2".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_is_not_running_cannot_send() {
+        let h = TwoBots::new("ok", "ok");
+        let turn = h.pm_turn("do it");
+        assert_eq!(
+            wait_status(&h.store, &h.pm_chat(), &turn).await,
+            TurnStatus::Done
+        );
+        let error = h
+            .request(&turn, BotRequestPurpose::Question, "more")
+            .unwrap_err();
+        assert_eq!(error.message, "the sending bot's turn is not running");
+        let error = h
+            .request("no-such-turn", BotRequestPurpose::Question, "more")
+            .unwrap_err();
+        assert_eq!(error.message, "the sending bot's turn is not running");
+    }
+
+    #[tokio::test]
+    async fn a_target_paused_before_its_turn_fails_the_request() {
+        let h = TwoBots::new("gate", "gate");
+        let turn = h.pm_turn("do it");
+        h.coder_turn("busy");
+        let receipt = h
+            .request(&turn, BotRequestPurpose::Question, "Can you?")
+            .unwrap();
+        assert_eq!(receipt.status, BotRequestStatus::Queued);
+        h.store
+            .update_bot(
+                &h.coder.id,
+                BotChanges {
+                    paused: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        h.open(&h.coder_gate);
+        let row = wait_request(&h.store, &receipt.request_id).await;
+        assert_eq!(row.status, BotRequestStatus::Failed);
+        assert_eq!(row.error.as_deref(), Some("Coder 1 is paused"));
+        let error = wait_marked(&h.store, &h.pm_chat(), "error").await;
+        assert_eq!(error.body["text"], "Coder 1 is paused");
+        assert_eq!(marked(&h.store, &h.pm_chat(), "error").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_the_target_answers_its_senders() {
+        let h = TwoBots::new("gate", "cancel_once");
+        let turn = h.pm_turn("do it");
+        let running = h
+            .request(&turn, BotRequestPurpose::Question, "first")
+            .unwrap();
+        assert_eq!(running.status, BotRequestStatus::Running);
+        let queued = h
+            .request(&turn, BotRequestPurpose::Question, "second")
+            .unwrap();
+        assert_eq!(queued.status, BotRequestStatus::Queued);
+        h.manager
+            .fail_requests_to(&h.coder.id, "the bot was deleted")
+            .unwrap();
+        h.manager
+            .stop_bot(&h.coder.id, Duration::from_secs(2))
+            .await;
+        for id in [&running.request_id, &queued.request_id] {
+            let row = h.store.request(id).unwrap().unwrap();
+            assert_eq!(row.status, BotRequestStatus::Failed);
+            assert_eq!(row.error.as_deref(), Some("the bot was deleted"));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(marked(&h.store, &h.pm_chat(), "error").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_sender_skips_its_queued_request() {
+        let h = TwoBots::new("gate", "gate");
+        let turn = h.pm_turn("do it");
+        let coder_turn = h.coder_turn("busy");
+        let receipt = h
+            .request(&turn, BotRequestPurpose::Question, "Can you?")
+            .unwrap();
+        assert_eq!(receipt.status, BotRequestStatus::Queued);
+        h.store.delete_bot(&h.pm.id).unwrap();
+        h.open(&h.coder_gate);
+        assert_eq!(
+            wait_status(&h.store, &h.coder_chat(), &coder_turn).await,
+            TurnStatus::Done
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(prompts(&h.coder_log)
+            .iter()
+            .all(|text| !text.contains("<bot-request>")));
+    }
+
+    #[tokio::test]
+    async fn a_paused_sender_gets_the_answer_without_a_turn() {
+        let h = TwoBots::new("gate", "ok");
+        let turn = h.pm_turn("do it");
+        let receipt = h
+            .request(&turn, BotRequestPurpose::Question, "Can you?")
+            .unwrap();
+        let row = wait_request(&h.store, &receipt.request_id).await;
+        assert_eq!(row.status, BotRequestStatus::Answered);
+        wait_marked(&h.store, &h.pm_chat(), "answer").await;
+        h.store
+            .update_bot(
+                &h.pm.id,
+                BotChanges {
+                    paused: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        h.open(&h.pm_gate);
+        assert_eq!(
+            wait_status(&h.store, &h.pm_chat(), &turn).await,
+            TurnStatus::Done
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(prompts(&h.pm_log)
+            .iter()
+            .all(|text| !text.contains("<bot-request-answer>")));
+        assert_eq!(marked(&h.store, &h.pm_chat(), "answer").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_target_turn_fails_the_request() {
+        let h = TwoBots::new("gate", "cancel_once");
+        let turn = h.pm_turn("do it");
+        let receipt = h
+            .request(&turn, BotRequestPurpose::Question, "Can you?")
+            .unwrap();
+        assert_eq!(receipt.status, BotRequestStatus::Running);
+        wait_prompt(&h.coder_log, "Can you?").await;
+        h.open(&h.pm_gate);
+        assert_eq!(
+            wait_status(&h.store, &h.pm_chat(), &turn).await,
+            TurnStatus::Done
+        );
+        h.manager.cancel(&h.coder, &h.coder_chat()).unwrap();
+        let row = wait_request(&h.store, &receipt.request_id).await;
+        assert_eq!(row.status, BotRequestStatus::Failed);
+        assert_eq!(row.error.as_deref(), Some("the turn was cancelled"));
+        wait_prompt(&h.pm_log, "Error:").await;
+    }
+
+    #[tokio::test]
+    async fn a_permission_card_inside_a_request_turn() {
+        let h = TwoBots::new("gate", "perm_options");
+        let turn = h.pm_turn("do it");
+        let receipt = h
+            .request(&turn, BotRequestPurpose::Question, "Edit it")
+            .unwrap();
+        assert_eq!(receipt.status, BotRequestStatus::Running);
+        wait_pending(&h.manager, &h.coder_chat()).await;
+        assert_eq!(
+            h.store
+                .request(&receipt.request_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            BotRequestStatus::Running
+        );
+        let request = pending_request(&h.store, &h.coder_chat());
+        h.manager
+            .answer(&h.coder, &h.coder_chat(), &request, Some("allow"))
+            .unwrap();
+        let row = wait_request(&h.store, &receipt.request_id).await;
+        assert_eq!(row.status, BotRequestStatus::Answered);
+        assert_eq!(row.answer.as_deref(), Some("feat: demo"));
+    }
+
+    #[tokio::test]
+    async fn restart_fails_running_and_resumes_queued() {
+        let h = TwoBots::new("ok", "ok");
+        let running = h
+            .store
+            .create_request(NewBotRequest {
+                from_bot_id: h.pm.id.clone(),
+                from_chat_id: h.pm_chat(),
+                from_turn_id: "turn-1".into(),
+                to_bot_id: h.coder.id.clone(),
+                to_chat_id: h.coder_chat(),
+                purpose: BotRequestPurpose::Question,
+                text: "first".into(),
+                depth: 1,
+                root_request_id: None,
+                status: BotRequestStatus::Running,
+            })
+            .unwrap();
+        let queued = h
+            .store
+            .create_request(NewBotRequest {
+                from_bot_id: h.pm.id.clone(),
+                from_chat_id: h.pm_chat(),
+                from_turn_id: "turn-1".into(),
+                to_bot_id: h.coder.id.clone(),
+                to_chat_id: h.coder_chat(),
+                purpose: BotRequestPurpose::Question,
+                text: "second".into(),
+                depth: 1,
+                root_request_id: None,
+                status: BotRequestStatus::Queued,
+            })
+            .unwrap();
+        let (events, _rx) = broadcast::channel::<Event>(256);
+        let manager = ChatManager::new(
+            Arc::clone(&h.store),
+            h.home.clone(),
+            events,
+            Arc::new(CapabilityRegistry::new()),
+        )
+        .with_timings(Duration::from_secs(60), Duration::from_secs(1));
+        manager.mark_interrupted().unwrap();
+        let failed = h.store.request(&running.id).unwrap().unwrap();
+        assert_eq!(failed.status, BotRequestStatus::Failed);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("the daemon restarted before the bot answered")
+        );
+        assert_eq!(marked(&h.store, &h.pm_chat(), "error").len(), 1);
+        assert_eq!(
+            h.store.request(&queued.id).unwrap().unwrap().status,
+            BotRequestStatus::Queued
+        );
+        manager.resume_requests().unwrap();
+        let row = wait_request(&h.store, &queued.id).await;
+        assert_eq!(row.status, BotRequestStatus::Answered);
+        assert!(prompts(&h.coder_log)
+            .iter()
+            .any(|text| text.contains("<bot-request>")));
     }
 }

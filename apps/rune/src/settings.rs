@@ -439,6 +439,18 @@ impl State {
     /// only the draft would let the next sync recreate the saved row.
     fn reset_acp_agent(&mut self, id: &str) {
         self.settings.acp_drafts.remove(id);
+        if let Some(command) = app_core::acp::preset_command(id) {
+            crate::bots::state::follow_agent_changes(
+                self,
+                &[app_core::acp::AcpOverride {
+                    id: id.to_owned(),
+                    command: command.to_owned(),
+                    // Only the effective command matters to bots.
+                    enabled: true,
+                    prompt: String::new(),
+                }],
+            );
+        }
         self.editor.acp.reset_agent(id);
     }
 }

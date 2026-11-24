@@ -194,6 +194,8 @@ mod tests {
                 agent_command: "python3 fake".into(),
                 extra_args: vec![],
                 permission_mode: PermissionMode::Ask,
+                model: None,
+                effort: None,
                 home_path: root.display().to_string(),
                 created_at: 0,
             })

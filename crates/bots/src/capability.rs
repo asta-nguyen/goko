@@ -1,5 +1,6 @@
-//! Run-scoped capability tokens: `gokoc` authenticates with one instead of
-//! the daemon token, and it dies with its turn.
+//! Session-scoped capability tokens: `gokoc` authenticates with one instead of
+//! the daemon token. A token lives as long as its agent session and is valid
+//! during a turn plus the grace after it.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -62,31 +63,41 @@ impl CapabilityRegistry {
         self.entries.lock().unwrap().remove(token);
     }
 
-    /// Keep the token valid for `grace` from now, then forget it. Called when
-    /// its turn ends, so the bot can still make its last item calls.
+    /// Keep the token valid for `grace` from now; after that it is refused
+    /// until its session re-arms it. Called when its turn ends, so the bot can
+    /// still make its last item calls.
     pub fn expire_after(&self, token: &str, grace: Duration) {
         if let Some(entry) = self.entries.lock().unwrap().get_mut(token) {
             entry.expires_at = Some(Instant::now() + grace);
         }
     }
 
-    /// The caller a live token authorizes. An expired token is removed and
-    /// refused.
+    /// Point a held token at a new turn of its session and clear its expiry.
+    /// Returns `false` when the token is no longer held.
+    pub fn rearm(&self, token: &str, turn_id: &str) -> bool {
+        match self.entries.lock().unwrap().get_mut(token) {
+            Some(entry) => {
+                entry.caller.turn_id = turn_id.to_owned();
+                entry.expires_at = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The caller a live token authorizes. An expired token is refused but
+    /// kept, so a later turn of its session can re-arm it.
     pub fn authenticate(&self, token: &str) -> Option<BotCaller> {
-        let mut entries = self.entries.lock().unwrap();
+        let entries = self.entries.lock().unwrap();
         match entries.get(token) {
             Some(entry) if entry.expires_at.is_none_or(|at| at > Instant::now()) => {
                 Some(entry.caller.clone())
             }
-            Some(_) => {
-                entries.remove(token);
-                None
-            }
-            None => None,
+            _ => None,
         }
     }
 
-    /// How many tokens are held (live or in their grace).
+    /// How many tokens are held, including expired ones awaiting a re-arm.
     pub fn len(&self) -> usize {
         self.entries.lock().unwrap().len()
     }
@@ -126,6 +137,30 @@ mod tests {
         assert!(registry.authenticate(&token).is_some());
         std::thread::sleep(Duration::from_millis(40));
         assert!(registry.authenticate(&token).is_none());
+        assert_eq!(registry.len(), 1);
+    }
+
+    #[test]
+    fn an_expired_token_is_refused_until_rearmed() {
+        let registry = CapabilityRegistry::new();
+        let token = registry.issue("b1", "c1", "t1");
+        registry.expire_after(&token, Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(registry.authenticate(&token).is_none());
+        assert_eq!(registry.len(), 1);
+
+        assert!(registry.rearm(&token, "t2"));
+        let caller = registry.authenticate(&token).unwrap();
+        assert_eq!(caller.turn_id, "t2");
+        assert_eq!(registry.len(), 1);
+    }
+
+    #[test]
+    fn revoke_forgets_a_token() {
+        let registry = CapabilityRegistry::new();
+        let token = registry.issue("b1", "c1", "t1");
+        registry.revoke(&token);
+        assert!(!registry.rearm(&token, "t2"));
         assert_eq!(registry.len(), 0);
     }
 

@@ -82,10 +82,38 @@ list. A bot runs on an ACP agent configured in Settings and acts as you. The
 Bots view (beside Terminal and Editor) lists them, shows their items, and
 streams a chat with tool-call and permission cards. `gokod` owns the state in
 `GOKO_HOME/bot.db` and `GOKO_HOME/bots/`. Inside a turn the agent uses `gokoc`
-(`bot status`, `bot item ...`, `bot memory ...`), which authenticates with a
-run-scoped capability rather than the daemon token. Bots need `gokod` 0.2.0 or
-newer; an older daemon disables the segment. This is Phase 1: automations,
-workers, and GitHub/Linear reach come later.
+(`bot status`, `bot list`, `bot send ...`, `bot item ...`, `bot memory ...`),
+which authenticates with a capability scoped to the agent session (valid during
+a turn and 60 seconds after) rather than the daemon token. Bots need `gokod`
+0.3.0 or newer; an older daemon disables the segment.
+
+Bots can work together on one daemon. Inside a turn a bot runs
+`gokoc bot send --to <name> --type <status|question|handoff> --text <text>`:
+`status` only informs the other bot; `question` asks it and `handoff` gives it
+the job, both as a turn in that bot's Home chat whose final message comes back
+to the sender as a new turn. A request waits in line while the other bot is
+busy (up to 16), a chain stops at three hops, and both chats show every request
+and answer.
+
+Bots use agent-specific ACP launch defaults (Devin, Claude, OpenCode, Gemini,
+or Codex), unless you set a custom command in Settings. In the bot dialog you
+can pick a model and reasoning effort when the agent reports them, or keep
+its defaults. The header shows context use and any cost the agent reports.
+The permission modes offered depend on both the adapter and its reported
+options:
+
+| Agent | Permission modes |
+| --- | --- |
+| Devin | Accept edits, Auto, Full access, Read only |
+| Claude | Ask, Accept edits, Full access, Read only |
+| OpenCode | Ask, Accept edits, Full access, Read only |
+| Gemini | Ask, Accept edits, Full access, Read only |
+| Codex | Ask, Full access (daemon permission requests only) |
+
+Full access allows requests without asking you. Read only uses the agent's
+restricted mode and rejects other requests in the daemon; it is not an OS
+sandbox. Codex Read only is not available with the ACP adapter. Gemini and
+Codex models and agent-side permissions have not been verified end to end.
 
 The terminal engine is built with Zig 0.16 and bindgen (libclang); see Build below.
 No Node or pnpm is needed.

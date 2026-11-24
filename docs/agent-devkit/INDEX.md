@@ -16,9 +16,12 @@
 
 - [Goko Bots](changes/2026-11-23-goko-bots/design.md) ([tasks](changes/2026-11-23-goko-bots/tasks.md))
 
+- [Bot agent launch](changes/2026-11-24-bot-agent-launch/design.md) ([tasks](changes/2026-11-24-bot-agent-launch/tasks.md), [delta](changes/2026-11-24-bot-agent-launch/delta.md))
+
 
 ## Archived changes
 
+- [Bot-to-bot requests: status, question, and handoff](changes/archive/2026-11-24-bot-to-bot/design.md) ([tasks](changes/archive/2026-11-24-bot-to-bot/tasks.md), [delta](changes/archive/2026-11-24-bot-to-bot/delta.md), [decisions](changes/archive/2026-11-24-bot-to-bot/decisions.md))
 - [Terminal agent handoff](changes/archive/claude-account-handoff/design.md) ([tasks](changes/archive/claude-account-handoff/tasks.md), [delta](changes/archive/claude-account-handoff/delta.md))
 
 - [Named Devin CLI accounts](changes/archive/devin-multi-account/design.md) ([tasks](changes/archive/devin-multi-account/tasks.md), [delta](changes/archive/devin-multi-account/delta.md))

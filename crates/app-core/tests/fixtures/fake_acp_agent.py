@@ -6,13 +6,20 @@ FAKE_ACP_CASE environment variable. When FAKE_ACP_LOG names a file, one JSON
 event per line is appended to it (session_new, session_load, prompt with the
 prompt text, session_close, session_cancel, agent_response); FAKE_ACP_PIDFILE
 receives the process id at startup, and FAKE_ACP_CHILD_PIDFILE receives the
-grandchild's pid for the with_grandchild case.
+grandchild's pid for the with_grandchild case. The gate case holds its prompt
+until the file named by FAKE_ACP_GATE exists (it gives up after 30 s). The send
+case runs `gokoc bot send --to $FAKE_ACP_SEND_TO --type $FAKE_ACP_SEND_TYPE
+--text "Please check the build"` with $GOKO_CLI on every prompt that carries
+neither a <bot-request> nor a <bot-request-answer> block, logs the result as a
+gokoc event, and then finishes the prompt normally; FAKE_ACP_SEND_TYPE defaults
+to handoff, and a missing GOKO_CLI file logs code -1.
 """
 
 import json
 import os
 import subprocess
 import sys
+import time
 
 PIDFILE = os.environ.get("FAKE_ACP_PIDFILE")
 if PIDFILE:
@@ -36,6 +43,63 @@ if CASE == "with_grandchild" and CHILD_PIDFILE:
 
 _sessions = 0
 _prompts = 0
+_configs = {}
+CONFIG_CASES = ("config", "config_noload")
+OPTION_CASES = CONFIG_CASES + ("perm_options", "perm_kinds")
+
+
+def choice(value, name):
+    return {"value": value, "name": name}
+
+
+def config_result(session_id):
+    config = _configs.setdefault(
+        session_id, {"engine": "default-model", "reasoning": "low", "access": "default"}
+    )
+    return {
+        "configOptions": [
+            {
+                "type": "select", "id": "engine", "category": "model", "name": "Model",
+                "currentValue": config["engine"],
+                "options": [
+                    choice("default-model", "Default Model"),
+                    {"group": "more", "name": "More", "options": [
+                        choice("fast", "Fast"), choice("accurate", "Accurate"),
+                    ]},
+                    choice("local", "Local"),
+                ],
+            },
+            {
+                "type": "select", "id": "reasoning", "category": "thought_level", "name": "Effort",
+                "currentValue": config["reasoning"],
+                "options": [choice("low", "Low"), choice("high", "High")],
+            },
+            {
+                "type": "select", "id": "access", "category": "mode", "name": "Mode",
+                "currentValue": config["access"],
+                "options": [choice("default", "Default"), choice("plan", "Plan")],
+            },
+            {"type": "boolean", "id": "speed", "name": "Speed", "currentValue": False},
+        ]
+    }
+
+
+def set_config_option(request_id, params):
+    session_id = params.get("sessionId")
+    config_id = params.get("configId")
+    value = params.get("value")
+    log({"event": "set_config_option", "configId": config_id, "value": value})
+    options = next(
+        (option.get("options", []) for option in config_result(session_id)["configOptions"]
+         if option["id"] == config_id),
+        [],
+    )
+    if value not in [item["value"] for group in options for item in group.get("options", [group])]:
+        send({"jsonrpc": "2.0", "id": request_id,
+              "error": {"code": -32602, "message": "unlisted option value"}})
+        return
+    _configs[session_id][config_id] = value
+    send({"jsonrpc": "2.0", "id": request_id, "result": config_result(session_id)})
 
 
 def send(message):
@@ -75,8 +139,10 @@ def initialize(request_id):
         "agentCapabilities": {"sessionCapabilities": {"close": {}}},
         "authMethods": [],
     }
-    if CASE == "load":
+    if CASE == "load" or CASE in CONFIG_CASES:
         result["agentCapabilities"]["loadSession"] = True
+    if CASE in CONFIG_CASES:
+        result["agentCapabilities"]["sessionCapabilities"]["delete"] = {}
     if CASE == "auth_fail":
         result["authMethods"] = [
             {"id": "login", "name": "Login with fake", "description": "fake login"}
@@ -100,7 +166,12 @@ def new_session(request_id, params):
     _sessions += 1
     session_id = "sess-%d" % _sessions
     log({"event": "session_new", "sessionId": session_id, "cwd": params.get("cwd")})
-    send({"jsonrpc": "2.0", "id": request_id, "result": {"sessionId": session_id}})
+    if CASE == "hang_new":
+        return
+    result = {"sessionId": session_id}
+    if CASE in OPTION_CASES:
+        result.update(config_result(session_id))
+    send({"jsonrpc": "2.0", "id": request_id, "result": result})
 
 
 def load_session(request_id, params):
@@ -111,7 +182,8 @@ def load_session(request_id, params):
             "cwd": params.get("cwd"),
         }
     )
-    send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    result = config_result(params.get("sessionId")) if CASE == "config" else {}
+    send({"jsonrpc": "2.0", "id": request_id, "result": result})
 
 
 def chunks_for(case):
@@ -128,20 +200,24 @@ def stop_for(case):
     return "refusal" if case == "refusal" else "end_turn"
 
 
-def update(session_id, text):
+def session_update(session_id, update):
     send(
         {
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
                 "sessionId": session_id,
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": text},
-                },
+                "update": update,
             },
         }
     )
+
+
+def update(session_id, text):
+    session_update(session_id, {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": text},
+    })
 
 
 def finish_prompt(request_id, session_id, case):
@@ -161,6 +237,37 @@ def read_incoming():
         return json.loads(line)
     except ValueError:
         return {}
+
+
+def send_request(text):
+    """The send case: one gokoc bot send per prompt that is not a bot block."""
+    if "<bot-request>" in text or "<bot-request-answer>" in text:
+        return
+    to = os.environ.get("FAKE_ACP_SEND_TO")
+    if not to:
+        return
+    cli = os.environ.get("GOKO_CLI")
+    if not cli or not os.path.exists(cli):
+        log({"event": "gokoc", "code": -1, "stderr": "no GOKO_CLI"})
+        return
+    result = subprocess.run(
+        [
+            cli, "bot", "send", "--to", to,
+            "--type", os.environ.get("FAKE_ACP_SEND_TYPE", "handoff"),
+            "--text", "Please check the build",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    log(
+        {
+            "event": "gokoc",
+            "code": result.returncode,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+        }
+    )
 
 
 def ask_agent(session_id, options):
@@ -217,7 +324,46 @@ def prompt(request_id, params):
         str(part.get("text", "")) for part in params.get("prompt") or []
     )
     log({"event": "prompt", "sessionId": session_id, "text": text})
+    if CASE in CONFIG_CASES:
+        _prompts += 1
+        usage = {"sessionUpdate": "usage_update", "used": 15022, "size": 200000}
+        if _prompts % 2 == 0:
+            usage["cost"] = {"amount": 0.0264, "currency": "USD"}
+        session_update(session_id, usage)
+        session_update(session_id, usage)
+        if text.endswith("change mode"):
+            _configs[session_id]["access"] = "default"
+            session_update(session_id, {"sessionUpdate": "config_option_update", **config_result(session_id)})
+    if CASE == "perm_kinds":
+        options = [
+            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+        ]
+        for request, kind in enumerate(("read", "switch_mode", None), start=9001):
+            tool = {"title": "Permission check"}
+            if kind is not None:
+                tool["kind"] = kind
+            send({"jsonrpc": "2.0", "id": request, "method": "session/request_permission",
+                  "params": {"sessionId": session_id, "toolCall": tool, "options": options}})
+        answers = {}
+        while len(answers) < 3:
+            incoming = read_incoming()
+            if incoming is None:
+                return
+            if "method" not in incoming and "id" in incoming:
+                answers[incoming["id"]] = incoming.get("result", {}).get("outcome", {}).get("optionId")
+        log({"event": "perm_kinds", "answers": [answers[id] for id in sorted(answers)]})
+        finish_prompt(request_id, session_id, "ok")
+        return
     if CASE == "hang_prompt":
+        return
+    if CASE == "gate":
+        gate = os.environ.get("FAKE_ACP_GATE")
+        waited = 0.0
+        while gate and not os.path.exists(gate) and waited < 30:
+            time.sleep(0.02)
+            waited += 0.02
+        finish_prompt(request_id, session_id, "ok")
         return
     if CASE == "perm":
         ask_agent(session_id, [])
@@ -294,6 +440,10 @@ def prompt(request_id, params):
         )
         wait_for_answers(session_id, request_id, params)
         return
+    if CASE == "send":
+        send_request(text)
+        finish_prompt(request_id, session_id, "ok")
+        return
     if CASE == "cancel_once":
         _prompts += 1
         if _prompts == 1:
@@ -345,6 +495,11 @@ def main():
             new_session(request_id, params)
         elif method == "session/load":
             load_session(request_id, params)
+        elif method == "session/set_config_option":
+            set_config_option(request_id, params)
+        elif method == "session/delete":
+            log({"event": "session_delete", "sessionId": params.get("sessionId")})
+            send({"jsonrpc": "2.0", "id": request_id, "result": {}})
         elif method == "session/prompt":
             prompt(request_id, params)
         elif method == "session/close":

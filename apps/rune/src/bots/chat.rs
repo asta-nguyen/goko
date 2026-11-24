@@ -140,6 +140,46 @@ fn banner(text: &str, color: rune::Color) -> El {
 }
 
 fn message_view(s: &State, ink: &Ink, message: &BotMessage) -> Option<El> {
+    if message.kind == MessageKind::Text
+        && let Some(request) = message.body.get("bot_request")
+        && let Some((line, failure)) = request_line(request)
+    {
+        let kind = request
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if kind == "sent" {
+            return Some(
+                row()
+                    .key(format!("bot-request:{}", message.id))
+                    .w_full()
+                    .center()
+                    .child(theme::txt(&line, T11, ink.muted)),
+            );
+        }
+        let field = |name: &str| {
+            request
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        };
+        let name = if matches!(kind, "request" | "status") {
+            field("from")
+        } else {
+            field("to")
+        };
+        let text = body_text(message)?;
+        let color = if failure { ink.danger } else { ink.muted };
+        return Some(
+            col()
+                .key(format!("message:{}", message.id))
+                .w_full()
+                .gap(2.0)
+                .child(row().w_full().center().child(theme::txt(&line, T11, color)))
+                .child(theme::txt(&format!("{name} (bot)"), T11M, ink.muted))
+                .child(theme::txt(&text, T12, ink.text)),
+        );
+    }
     match message.kind {
         MessageKind::Text if message.role == MessageRole::User => {
             let text = body_text(message)?;
@@ -179,6 +219,27 @@ fn body_text(message: &BotMessage) -> Option<String> {
         .get("text")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
+}
+
+fn request_line(marker: &serde_json::Value) -> Option<(String, bool)> {
+    let field = |name: &str| marker.get(name).and_then(serde_json::Value::as_str);
+    let kind = field("kind")?;
+    let from = field("from")?;
+    let to = field("to")?;
+    let purpose = field("purpose")?;
+    match kind {
+        "sent" | "request" if purpose == "status" => {
+            Some((format!("{from} told {to} (status)"), false))
+        }
+        "sent" | "request" => Some((format!("{from} asked {to} ({purpose})"), false)),
+        "status" => Some((format!("{from} told {to} (status)"), false)),
+        "answer" if purpose == "handoff" => {
+            Some((format!("{to} reported back to {from} (handoff)"), false))
+        }
+        "answer" => Some((format!("{to} answered {from} ({purpose})"), false)),
+        "error" => Some((format!("{to} could not answer {from} ({purpose})"), true)),
+        _ => None,
+    }
 }
 
 fn tool_card(s: &State, ink: &Ink, message: &BotMessage) -> El {

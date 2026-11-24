@@ -1,6 +1,6 @@
 //! `gokoc`'s command line: the eight bot-turn commands.
 
-use protocol::bot::ItemStatus;
+use protocol::bot::{BotRequestPurpose, ItemStatus};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
@@ -31,6 +31,15 @@ pub enum Command {
     MemoryForget {
         fact: String,
     },
+    BotList {
+        json: bool,
+    },
+    Send {
+        to: String,
+        purpose: BotRequestPurpose,
+        text: String,
+        json: bool,
+    },
 }
 
 pub const USAGE: &str = "usage:
@@ -41,12 +50,63 @@ pub const USAGE: &str = "usage:
   gokoc bot item set <n> --status <status> [--comment <text>]
   gokoc bot item comment <n> --text <text>
   gokoc bot memory list
-  gokoc bot memory forget --fact <text>";
+  gokoc bot memory forget --fact <text>
+  gokoc bot list [--json]
+  gokoc bot send --to <name> --type <status|question|handoff> --text <text> [--json]";
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["bot", "status"] => Ok(Command::Status),
+        ["bot", "list", rest @ ..] => {
+            let mut json = false;
+            for arg in rest {
+                match *arg {
+                    "--json" => json = true,
+                    other => return Err(format!("unknown argument '{other}'")),
+                }
+            }
+            Ok(Command::BotList { json })
+        }
+        ["bot", "send", rest @ ..] => {
+            let mut to = None;
+            let mut purpose = None;
+            let mut text = None;
+            let mut json = false;
+            let mut index = 0;
+            while index < rest.len() {
+                let flag = rest[index];
+                match flag {
+                    "--json" => {
+                        json = true;
+                        index += 1;
+                    }
+                    "--to" | "--type" | "--text" => {
+                        let value = rest
+                            .get(index + 1)
+                            .ok_or_else(|| format!("{flag} needs a value"))?
+                            .to_string();
+                        match flag {
+                            "--to" => to = Some(value),
+                            "--type" => purpose = Some(value),
+                            _ => text = Some(value),
+                        }
+                        index += 2;
+                    }
+                    other => return Err(format!("unknown argument '{other}'")),
+                }
+            }
+            let to = to.ok_or("--to is required")?;
+            let purpose = purpose.ok_or("--type is required")?;
+            let purpose = BotRequestPurpose::parse(&purpose)
+                .ok_or_else(|| format!("invalid --type '{purpose}'"))?;
+            Ok(Command::Send {
+                to,
+                purpose,
+                text: text.ok_or("--text is required")?,
+                json,
+            })
+        }
         ["bot", "memory", "list"] => Ok(Command::MemoryList),
         ["bot", "memory", "forget", rest @ ..] => {
             let fact = value(rest, "--fact")?.ok_or("--fact is required")?;
@@ -158,7 +218,7 @@ fn value(args: &[&str], flag: &str) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{parse, Command};
-    use protocol::bot::ItemStatus;
+    use protocol::bot::{BotRequestPurpose, ItemStatus};
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_owned).collect()
@@ -215,6 +275,32 @@ mod tests {
                 text: "thanks".into(),
             }
         );
+        assert_eq!(
+            parse(&args("bot list")).unwrap(),
+            Command::BotList { json: false }
+        );
+        assert_eq!(
+            parse(&args("bot list --json")).unwrap(),
+            Command::BotList { json: true }
+        );
+        assert_eq!(
+            parse(&args("bot send --to PM --type handoff --text Fix --json")).unwrap(),
+            Command::Send {
+                to: "PM".into(),
+                purpose: BotRequestPurpose::Handoff,
+                text: "Fix".into(),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse(&args("bot send --json --text Fix --type status --to PM")).unwrap(),
+            Command::Send {
+                to: "PM".into(),
+                purpose: BotRequestPurpose::Status,
+                text: "Fix".into(),
+                json: true,
+            }
+        );
     }
 
     #[test]
@@ -236,5 +322,28 @@ mod tests {
         assert!(parse(&args("bot item comment 1")).is_err());
         assert!(parse(&args("bot item list --wat")).is_err());
         assert!(parse(&args("bot memory forget")).is_err());
+        assert!(parse(&args("bot list --wat")).is_err());
+        assert!(parse(&args("bot send --type status --text hi"))
+            .unwrap_err()
+            .contains("--to is required"));
+        assert!(parse(&args("bot send --to PM --text hi"))
+            .unwrap_err()
+            .contains("--type is required"));
+        assert!(parse(&args("bot send --to PM --type status"))
+            .unwrap_err()
+            .contains("--text is required"));
+        assert!(parse(&args("bot send --to PM --type maybe --text hi"))
+            .unwrap_err()
+            .contains("invalid --type 'maybe'"));
+        assert!(parse(&args("bot send --to"))
+            .unwrap_err()
+            .contains("--to needs a value"));
+        assert!(parse(&args("bot send --to PM --type"))
+            .unwrap_err()
+            .contains("--type needs a value"));
+        assert!(parse(&args("bot send --to PM --type status --text"))
+            .unwrap_err()
+            .contains("--text needs a value"));
+        assert!(parse(&args("bot send --to PM --type status --text hi --wat")).is_err());
     }
 }

@@ -1112,7 +1112,7 @@ fn switch_item(
             crate::yield_focus(s, tx);
         });
     } else {
-        b = b.help("Bots need gokod 0.2.0 or newer");
+        b = b.help("Bots need gokod 0.3.0 or newer");
     }
     b
 }

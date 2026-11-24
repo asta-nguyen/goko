@@ -4,12 +4,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// How the daemon answers ACP permission requests for a bot.
+/// The bot's agent and daemon permission policy.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
     Ask,
+    AcceptEdits,
     Auto,
+    FullAccess,
     ReadOnly,
 }
 
@@ -17,7 +19,9 @@ impl PermissionMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ask => "ask",
+            Self::AcceptEdits => "accept-edits",
             Self::Auto => "auto",
+            Self::FullAccess => "full-access",
             Self::ReadOnly => "read-only",
         }
     }
@@ -25,7 +29,9 @@ impl PermissionMode {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "ask" => Some(Self::Ask),
+            "accept-edits" => Some(Self::AcceptEdits),
             "auto" => Some(Self::Auto),
+            "full-access" => Some(Self::FullAccess),
             "read-only" => Some(Self::ReadOnly),
             _ => None,
         }
@@ -275,6 +281,10 @@ pub struct BotInfo {
     pub agent_label: String,
     pub extra_args: Vec<String>,
     pub permission_mode: PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub paused: bool,
     pub home_path: String,
     pub chat_id: String,
@@ -362,12 +372,140 @@ pub struct BotPermission {
 }
 
 /// An ACP agent a bot can run on: the settings agent's id and label plus the
-/// effective command line.
+/// effective command line (empty uses the bot launch spec).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BotAgent {
     pub id: String,
     pub label: String,
     pub command: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotChoice {
+    pub value: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotAgentOptions {
+    pub agent_id: String,
+    pub models: Vec<BotChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
+    pub efforts: Vec<BotChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_effort: Option<String>,
+    pub permission_modes: Vec<PermissionMode>,
+    pub default_permission_mode: PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Why one bot sends a request to another.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotRequestPurpose {
+    Status,
+    Question,
+    Handoff,
+}
+
+impl BotRequestPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Question => "question",
+            Self::Handoff => "handoff",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "status" => Some(Self::Status),
+            "question" => Some(Self::Question),
+            "handoff" => Some(Self::Handoff),
+            _ => None,
+        }
+    }
+}
+
+/// Where a request stands. A receipt carries `queued`, `running`, or
+/// `delivered`; `answered` and `failed` close the request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotRequestStatus {
+    Queued,
+    Running,
+    Delivered,
+    Answered,
+    Failed,
+}
+
+impl BotRequestStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Delivered => "delivered",
+            Self::Answered => "answered",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "delivered" => Some(Self::Delivered),
+            "answered" => Some(Self::Answered),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// `bot.request.send` result.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotRequestReceipt {
+    pub request_id: String,
+    pub to: String,
+    pub purpose: BotRequestPurpose,
+    pub status: BotRequestStatus,
+}
+
+/// One bot as `gokoc bot list` shows it: no home paths, commands, or tokens.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotCliBot {
+    pub name: String,
+    pub agent_label: String,
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnStatus>,
+    pub needs_you: u32,
+}
+
+/// `bot.cli.list` result.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotCliRoster {
+    pub bots: Vec<BotCliBot>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct BotCost {
+    pub amount: f64,
+    pub currency: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct BotUsage {
+    pub used: u64,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<BotCost>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -377,6 +515,10 @@ pub struct BotCreate {
     pub agent: BotAgent,
     pub extra_args: Vec<String>,
     pub permission_mode: PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -394,6 +536,10 @@ pub struct BotUpdate {
     pub permission_mode: Option<PermissionMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// `bot.list` result.
@@ -409,6 +555,8 @@ pub struct BotChat {
     pub messages: Vec<BotMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn: Option<BotTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<BotUsage>,
 }
 
 /// `bot.chat.history` result.

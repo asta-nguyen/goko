@@ -1,10 +1,10 @@
 //! Create, edit, and delete dialogs for a bot.
 
-use protocol::bot::PermissionMode;
-use rune::{El, col, row};
+use protocol::bot::{BotChoice, PermissionMode};
+use rune::{El, ScrollSpec, Tx, col, row};
 
 use crate::State;
-use crate::bots::state::{self, BotForm, Dialog};
+use crate::bots::state::{self, AgentOptionsState, BotForm, Dialog};
 use crate::theme::{self, Ink, T11, T12, T12M, T14M};
 
 pub fn view(s: &State, ink: &Ink) -> El {
@@ -49,6 +49,7 @@ fn text_field(
 }
 
 fn form_view(s: &State, ink: &Ink, form: &BotForm, editing: Option<&str>) -> El {
+    let mut layer = Vec::new();
     let editing = editing.map(str::to_owned);
     let title = if editing.is_some() {
         "Edit bot"
@@ -61,6 +62,9 @@ fn form_view(s: &State, ink: &Ink, form: &BotForm, editing: Option<&str>) -> El 
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .padding(24.0)
         .gap(10.0)
         .child(theme::txt(title, T14M, ink.text));
@@ -106,12 +110,63 @@ fn form_view(s: &State, ink: &Ink, form: &BotForm, editing: Option<&str>) -> El 
             }
             let choose = id.clone();
             choices = choices.child(button.on_press(move |s: &mut State| {
-                if let Some(form) = s.bots.form_mut() {
-                    form.agent_id = Some(choose.clone());
-                }
+                state::switch_agent(s, &choose);
             }));
         }
         column = column.child(choices);
+    }
+
+    let options = form
+        .agent_id
+        .as_ref()
+        .and_then(|agent| s.bots.options.get(agent));
+    match options {
+        Some(AgentOptionsState::Loading) => {
+            column = column.child(theme::txt("Loading models…", T12, ink.muted));
+        }
+        Some(AgentOptionsState::Failed(options)) => {
+            if let Some(error) = &options.error {
+                column = column.child(theme::txt(error, T12, ink.danger));
+            }
+            if let Some(hint) = &options.hint {
+                column = column.child(theme::txt(hint, T12, ink.muted));
+            }
+            column = column.child(
+                theme::btn_sm("Retry", None, true, ink)
+                    .on_press(|s: &mut State| state::request_agent_options(s, true)),
+            );
+        }
+        Some(AgentOptionsState::Ready(options)) => {
+            if options.models.is_empty() {
+                column = column.child(theme::txt(
+                    "This agent does not report its models; use Extra arguments.",
+                    T12,
+                    ink.muted,
+                ));
+            } else {
+                column = column.child(field_label("Model", ink)).child(option_select(
+                    s,
+                    form,
+                    false,
+                    &options.models,
+                    options.current_model.as_deref(),
+                    &mut layer,
+                ));
+            }
+            if !options.efforts.is_empty() {
+                column = column
+                    .child(field_label("Effort", ink))
+                    .child(option_select(
+                        s,
+                        form,
+                        true,
+                        &options.efforts,
+                        options.current_effort.as_deref(),
+                        &mut layer,
+                    ));
+            }
+        }
+        None => {}
     }
 
     column = column
@@ -121,22 +176,15 @@ fn form_view(s: &State, ink: &Ink, form: &BotForm, editing: Option<&str>) -> El 
             &form.extra_args,
             "--model fast",
             Field::ExtraArgs,
-        ))
-        .child(field_label("Permission mode", ink))
-        .child(permission_row(form.permission_mode, ink));
-    if form.permission_mode == PermissionMode::Auto {
-        column = column.child(theme::txt(
-            "Dangerous: every permission request is allowed without asking you.",
-            T12,
-            ink.danger,
         ));
-    } else if form.permission_mode == PermissionMode::ReadOnly {
-        column = column.child(theme::txt(
-            "The daemon denies edits, deletes, moves, and command execution. This is advisory: \
-             an agent that does not ask for permission can still write.",
-            T12,
-            ink.muted,
-        ));
+    if let Some(options) = options.and_then(AgentOptionsState::options) {
+        column = column
+            .child(field_label("Permission mode", ink))
+            .child(permission_row(
+                form.permission_mode,
+                &options.permission_modes,
+                ink,
+            ));
     }
 
     column = column.child(
@@ -193,20 +241,116 @@ fn form_view(s: &State, ink: &Ink, form: &BotForm, editing: Option<&str>) -> El 
                 }),
             ),
     );
-    column
+    rune_kit::root(column, layer)
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
 }
 
 fn field_label(label: &str, ink: &Ink) -> El {
     theme::txt(label, T12M, ink.text)
 }
 
-fn permission_row(current: PermissionMode, ink: &Ink) -> El {
-    let mut choices = row().gap(6.0);
-    for (mode, label) in [
-        (PermissionMode::Ask, "Ask me"),
-        (PermissionMode::Auto, "Allow everything"),
-        (PermissionMode::ReadOnly, "Read only"),
-    ] {
+fn option_select(
+    s: &State,
+    form: &BotForm,
+    effort: bool,
+    choices: &[BotChoice],
+    default: Option<&str>,
+    layer: &mut Vec<El>,
+) -> El {
+    let name = |value| {
+        choices
+            .iter()
+            .find(|choice| choice.value == value)
+            .map(|choice| choice.name.as_str())
+    };
+    let default_name = default.and_then(name).map_or_else(
+        || "Agent default".into(),
+        |name| format!("Agent default ({name})"),
+    );
+    let mut options = vec![rune_kit::ComboboxOption::new("", &default_name)];
+    options.extend(choices.iter().map(|choice| {
+        let mut option = rune_kit::ComboboxOption::new(&choice.value, &choice.name);
+        option.detail = choice.description.clone().unwrap_or_default();
+        option
+    }));
+    let (key, label, picker, current) = if effort {
+        (
+            "bot-effort",
+            "Effort",
+            &form.effort_picker,
+            form.effort.as_deref(),
+        )
+    } else {
+        (
+            "bot-model",
+            "Model",
+            &form.model_picker,
+            form.model.as_deref(),
+        )
+    };
+    let help = current
+        .map(|value| name(value).unwrap_or(value))
+        .unwrap_or(&default_name);
+    rune_kit::Combobox::new(key, picker, &options, move |s: &mut State| {
+        let form = s.bots.form_mut().expect("a bot form");
+        if effort {
+            &mut form.effort_picker
+        } else {
+            &mut form.model_picker
+        }
+    })
+    .current(Some(current.unwrap_or("")))
+    .placeholder(current.unwrap_or(&default_name))
+    .label(label)
+    .help(help)
+    .search_placeholder(if effort {
+        "Search effort levels"
+    } else {
+        "Search models"
+    })
+    .width(360.0)
+    .popover_width(crate::picker::list_width(360.0))
+    .on_choose(move |s: &mut State, id: &str, _: &mut Tx| {
+        if let Some(form) = s.bots.form_mut() {
+            let value = (!id.is_empty()).then(|| id.to_owned());
+            if effort {
+                form.effort = value;
+            } else {
+                form.model = value;
+            }
+        }
+    })
+    .build(&s.editor.kit, layer)
+}
+
+fn mode_text(mode: PermissionMode) -> (&'static str, &'static str) {
+    match mode {
+        PermissionMode::Ask => ("Ask", "Asks you before edits and commands."),
+        PermissionMode::AcceptEdits => (
+            "Accept edits",
+            "Edits files without asking; asks before commands.",
+        ),
+        PermissionMode::Auto => (
+            "Auto",
+            "The agent's own reviewer approves what it judges safe and asks you about the rest.",
+        ),
+        PermissionMode::FullAccess => (
+            "Full access",
+            "Dangerous: everything is allowed without asking you.",
+        ),
+        PermissionMode::ReadOnly => (
+            "Read only",
+            "The agent runs in its read-only mode, and the daemon refuses anything but reads, searches, and fetches.",
+        ),
+    }
+}
+
+fn permission_row(current: PermissionMode, modes: &[PermissionMode], ink: &Ink) -> El {
+    let mut choices = row().w_full().gap(6.0).wrap();
+    for &mode in modes {
+        let (label, _) = mode_text(mode);
         let active = current == mode;
         let mut button = theme::btn_sm(label, None, !active, ink);
         if active {
@@ -218,7 +362,28 @@ fn permission_row(current: PermissionMode, ink: &Ink) -> El {
             }
         }));
     }
-    choices
+    let (line, color) = if modes.is_empty() {
+        (
+            "This agent reports no supported permission modes.",
+            ink.danger,
+        )
+    } else if !modes.contains(&current) {
+        (
+            "The saved permission mode is unavailable. Choose a supported mode to run this bot.",
+            ink.danger,
+        )
+    } else {
+        let color = if current == PermissionMode::FullAccess {
+            ink.danger
+        } else {
+            ink.muted
+        };
+        (mode_text(current).1, color)
+    };
+    col()
+        .gap(4.0)
+        .child(choices)
+        .child(theme::txt(line, T12, color))
 }
 
 fn delete_view(s: &State, ink: &Ink, bot_id: &str, delete_home: bool) -> El {

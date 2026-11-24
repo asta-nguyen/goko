@@ -3,7 +3,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::bot::{
-    BotAgent, BotInfo, BotItem, BotMessage, BotPermission, BotTurn, ItemStatus, PermissionMode,
+    BotAgent, BotInfo, BotItem, BotMessage, BotPermission, BotRequestPurpose, BotTurn, BotUsage,
+    ItemStatus, PermissionMode,
 };
 use crate::session::{SessionId, SessionInfo};
 
@@ -107,6 +108,10 @@ pub enum Request {
         agent: BotAgent,
         extra_args: Vec<String>,
         permission_mode: PermissionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     #[serde(rename = "bot.update")]
     BotUpdate {
@@ -124,6 +129,17 @@ pub enum Request {
         permission_mode: Option<PermissionMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paused: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    #[serde(rename = "bot.agent.options")]
+    BotAgentOptions {
+        id: u64,
+        agent: BotAgent,
+        #[serde(default)]
+        refresh: bool,
     },
     #[serde(rename = "bot.delete")]
     BotDelete {
@@ -215,6 +231,15 @@ pub enum Request {
     },
     #[serde(rename = "bot.cli.status")]
     BotCliStatus { id: u64 },
+    #[serde(rename = "bot.request.send")]
+    BotRequestSend {
+        id: u64,
+        to: String,
+        purpose: BotRequestPurpose,
+        text: String,
+    },
+    #[serde(rename = "bot.cli.list")]
+    BotCliList { id: u64 },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -308,6 +333,8 @@ pub enum Event {
     },
     #[serde(rename = "bot.chat.turn")]
     BotChatTurn { chat_id: String, turn: BotTurn },
+    #[serde(rename = "bot.chat.usage")]
+    BotChatUsage { chat_id: String, usage: BotUsage },
     #[serde(rename = "bot.permission.request")]
     BotPermissionRequest {
         chat_id: String,
@@ -344,7 +371,9 @@ pub struct ProtoError {
 mod tests {
     use super::{ErrorCode, Event, Hello, HelloOk, ProtoError, Request, Response, ResponseOutcome};
     use crate::bot::{
-        BotAgent, BotInfo, BotItem, BotMessage, BotPermission, BotTurn, ItemStatus, PermissionMode,
+        BotAgent, BotCliBot, BotCliRoster, BotInfo, BotItem, BotMessage, BotPermission,
+        BotRequestPurpose, BotRequestReceipt, BotRequestStatus, BotTurn, BotUsage, ItemStatus,
+        PermissionMode, TurnStatus,
     };
     use crate::session::{SessionId, SessionInfo, SessionState};
     use serde::de::DeserializeOwned;
@@ -448,16 +477,25 @@ mod tests {
                 agent: agent.clone(),
                 extra_args: vec!["--model".into(), "fast".into()],
                 permission_mode: PermissionMode::Ask,
+                model: Some("fast".into()),
+                effort: Some("high".into()),
             },
             Request::BotUpdate {
                 id: 18,
                 bot_id: "b1".into(),
                 name: Some("Scout 2".into()),
                 purpose: Some("Watch more".into()),
-                agent: Some(agent),
+                agent: Some(agent.clone()),
                 extra_args: Some(vec!["--model".into()]),
                 permission_mode: Some(PermissionMode::ReadOnly),
                 paused: Some(true),
+                model: Some(String::new()),
+                effort: None,
+            },
+            Request::BotAgentOptions {
+                id: 33,
+                agent,
+                refresh: true,
             },
             Request::BotDelete {
                 id: 19,
@@ -533,11 +571,69 @@ mod tests {
                 fact: "old fact".into(),
             },
             Request::BotCliStatus { id: 32 },
+            Request::BotRequestSend {
+                id: 34,
+                to: "Scout".into(),
+                purpose: BotRequestPurpose::Handoff,
+                text: "take the CI job".into(),
+            },
+            Request::BotCliList { id: 35 },
         ];
 
         for request in requests {
             assert_round_trip(&request);
         }
+    }
+
+    #[test]
+    fn bot_request_types_round_trip() {
+        for status in [
+            BotRequestStatus::Queued,
+            BotRequestStatus::Running,
+            BotRequestStatus::Delivered,
+            BotRequestStatus::Answered,
+            BotRequestStatus::Failed,
+        ] {
+            assert_round_trip(&BotRequestReceipt {
+                request_id: "q1".into(),
+                to: "Coder 1".into(),
+                purpose: BotRequestPurpose::Question,
+                status,
+            });
+            assert_eq!(BotRequestStatus::parse(status.as_str()), Some(status));
+        }
+        for purpose in [
+            BotRequestPurpose::Status,
+            BotRequestPurpose::Question,
+            BotRequestPurpose::Handoff,
+        ] {
+            assert_eq!(BotRequestPurpose::parse(purpose.as_str()), Some(purpose));
+        }
+        assert_eq!(BotRequestPurpose::parse("other"), None);
+        assert_eq!(BotRequestStatus::parse("other"), None);
+
+        let roster = BotCliRoster {
+            bots: vec![
+                BotCliBot {
+                    name: "Scout".into(),
+                    agent_label: "Claude".into(),
+                    paused: false,
+                    turn: Some(TurnStatus::Running),
+                    needs_you: 2,
+                },
+                BotCliBot {
+                    name: "Coder 1".into(),
+                    agent_label: "Codex".into(),
+                    paused: true,
+                    turn: None,
+                    needs_you: 0,
+                },
+            ],
+        };
+        assert_round_trip(&roster);
+        let value = serde_json::to_value(&roster).unwrap();
+        assert_eq!(value["bots"][0]["turn"], "running");
+        assert!(!value["bots"][1].as_object().unwrap().contains_key("turn"));
     }
 
     #[test]
@@ -671,6 +767,8 @@ mod tests {
             agent_label: "Claude".into(),
             extra_args: Vec::new(),
             permission_mode: PermissionMode::Ask,
+            model: None,
+            effort: None,
             paused: false,
             home_path: "/home/bots/scout".into(),
             chat_id: "c1".into(),
@@ -734,6 +832,25 @@ mod tests {
                 chat_id: "c1".into(),
                 turn,
             },
+            Event::BotChatUsage {
+                chat_id: "c1".into(),
+                usage: BotUsage {
+                    used: 15022,
+                    size: 200000,
+                    cost: None,
+                },
+            },
+            Event::BotChatUsage {
+                chat_id: "c1".into(),
+                usage: BotUsage {
+                    used: 15022,
+                    size: 200000,
+                    cost: Some(crate::bot::BotCost {
+                        amount: 0.03,
+                        currency: "USD".into(),
+                    }),
+                },
+            },
             Event::BotPermissionRequest {
                 chat_id: "c1".into(),
                 request: permission,
@@ -748,6 +865,73 @@ mod tests {
         for event in events {
             assert_round_trip(&event);
         }
+    }
+
+    #[test]
+    fn optional_bot_request_fields_default_when_absent() {
+        use serde_json::{from_value, json};
+        let agent = json!({ "id": "claude", "label": "Claude", "command": "" });
+        assert!(matches!(
+            from_value::<Request>(json!({
+                "type": "bot.agent.options", "id": 1, "agent": agent
+            }))
+            .unwrap(),
+            Request::BotAgentOptions { refresh: false, .. }
+        ));
+        assert!(matches!(
+            from_value::<Request>(json!({
+                "type": "bot.create", "id": 2, "agent": agent, "name": "Scout",
+                "purpose": "", "extra_args": [], "permission_mode": "ask"
+            }))
+            .unwrap(),
+            Request::BotCreate {
+                model: None,
+                effort: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            from_value::<Request>(json!({
+                "type": "bot.update", "id": 3, "bot_id": "b1"
+            }))
+            .unwrap(),
+            Request::BotUpdate {
+                model: None,
+                effort: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn permission_modes_use_the_same_wire_and_storage_values() {
+        for (mode, text) in [
+            (PermissionMode::Ask, "ask"),
+            (PermissionMode::AcceptEdits, "accept-edits"),
+            (PermissionMode::Auto, "auto"),
+            (PermissionMode::FullAccess, "full-access"),
+            (PermissionMode::ReadOnly, "read-only"),
+        ] {
+            assert_eq!(mode.as_str(), text);
+            assert_eq!(PermissionMode::parse(text), Some(mode));
+            assert_eq!(serde_json::to_value(mode).unwrap(), text);
+            assert_round_trip(&mode);
+        }
+    }
+
+    #[test]
+    fn chat_usage_round_trips_and_old_chats_still_parse() {
+        let mut data = serde_json::json!({
+            "chat": { "id": "c1", "bot_id": "b1", "title": "Home", "kind": "home",
+                "created_at": 1, "updated_at": 1 },
+            "messages": []
+        });
+        let chat: crate::bot::BotChat = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(chat.usage, None);
+        data["usage"] = serde_json::json!({"used": 12, "size": 100});
+        let chat: crate::bot::BotChat = serde_json::from_value(data).unwrap();
+        assert_eq!(chat.usage.as_ref().unwrap().used, 12);
+        assert_round_trip(&chat);
     }
 
     #[test]

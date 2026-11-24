@@ -421,6 +421,8 @@ impl Client<'_> {
                 agent,
                 extra_args,
                 permission_mode,
+                model,
+                effort,
                 ..
             } => self.bots().and_then(|bots| {
                 bots.create(BotCreate {
@@ -429,6 +431,8 @@ impl Client<'_> {
                     agent,
                     extra_args,
                     permission_mode,
+                    model,
+                    effort,
                 })
                 .map(|bot| json!(bot))
                 .map_err(Into::into)
@@ -441,6 +445,8 @@ impl Client<'_> {
                 extra_args,
                 permission_mode,
                 paused,
+                model,
+                effort,
                 ..
             } => self.bots().and_then(|bots| {
                 bots.update(BotUpdate {
@@ -451,10 +457,33 @@ impl Client<'_> {
                     extra_args,
                     permission_mode,
                     paused,
+                    model,
+                    effort,
                 })
                 .map(|bot| json!(bot))
                 .map_err(Into::into)
             }),
+            Request::BotAgentOptions { id, agent, refresh } => match self.bots() {
+                Ok(bots) => {
+                    // A probe can run for a minute. Keep processing other owner requests.
+                    let outgoing = self.outgoing.clone();
+                    tokio::spawn(async move {
+                        let outcome = match bots.agent_options(agent, refresh).await {
+                            Ok(options) => ResponseOutcome::Result {
+                                result: json!(options),
+                            },
+                            Err(error) => ResponseOutcome::Error {
+                                error: error.into(),
+                            },
+                        };
+                        if let Ok(frame) = encode_control(&Response { id, outcome }) {
+                            let _ = send_queued(&outgoing, frame).await;
+                        }
+                    });
+                    return (None, None, false);
+                }
+                Err(error) => Err(error),
+            },
             Request::BotDelete {
                 bot_id,
                 delete_home,
@@ -603,6 +632,30 @@ impl Client<'_> {
                 Caller::Owner => Err(proto_error(
                     ErrorCode::InvalidArgument,
                     "only a bot turn can ask for bot.cli.status",
+                )),
+            },
+            Request::BotRequestSend {
+                to, purpose, text, ..
+            } => match &self.caller {
+                Caller::Bot(caller) => self.bots().and_then(|bots| {
+                    bots.request_send(caller, &to, purpose, &text)
+                        .map(|receipt| json!(receipt))
+                        .map_err(Into::into)
+                }),
+                Caller::Owner => Err(proto_error(
+                    ErrorCode::InvalidArgument,
+                    "only a bot turn can send a bot request",
+                )),
+            },
+            Request::BotCliList { .. } => match &self.caller {
+                Caller::Bot(_) => self.bots().and_then(|bots| {
+                    bots.cli_roster()
+                        .map(|roster| json!(roster))
+                        .map_err(Into::into)
+                }),
+                Caller::Owner => Err(proto_error(
+                    ErrorCode::InvalidArgument,
+                    "only a bot turn can ask for bot.cli.list",
                 )),
             },
             Request::SessionCreate {
@@ -897,6 +950,8 @@ fn bot_request_allowed(request: &Request) -> bool {
     matches!(
         request,
         Request::BotCliStatus { .. }
+            | Request::BotRequestSend { .. }
+            | Request::BotCliList { .. }
             | Request::BotItemList { .. }
             | Request::BotItemGet { .. }
             | Request::BotItemAdd { .. }

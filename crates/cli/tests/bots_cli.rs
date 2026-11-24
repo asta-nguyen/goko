@@ -185,6 +185,29 @@ fn default_reply(request: &Value) -> Value {
         "bot.item.add" | "bot.item.set" | "bot.item.comment" => item(1),
         "bot.memory.list" => json!({"text": "first fact\n"}),
         "bot.memory.forget" => json!({"removed": "first fact"}),
+        "bot.cli.list" => json!({
+            "bots": [
+                {
+                    "name": "PM",
+                    "agent_label": "Claude",
+                    "paused": false,
+                    "turn": "running",
+                    "needs_you": 2,
+                },
+                {
+                    "name": "Coder 1",
+                    "agent_label": "Codex",
+                    "paused": true,
+                    "needs_you": 0,
+                },
+            ],
+        }),
+        "bot.request.send" => json!({
+            "request_id": "r1",
+            "to": "Coder 1",
+            "purpose": "handoff",
+            "status": "queued",
+        }),
         other => json!({"error": {"code": "internal", "message": format!("unexpected {other}")}}),
     }
 }
@@ -338,10 +361,77 @@ fn run_bare(args: &[&str]) -> Output {
 }
 
 #[test]
+fn bot_list_prints_each_bot_and_json_prints_the_result() {
+    let daemon = FakeDaemon::start(default_reply);
+    let output = daemon.run(&["bot", "list"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0], "PM (Claude) [running] needs you: 2");
+    assert_eq!(lines[1], "Coder 1 (Codex) paused");
+    assert_eq!(daemon.requests()[0]["type"], "bot.cli.list");
+
+    let daemon = FakeDaemon::start(default_reply);
+    let output = daemon.run(&["bot", "list", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("\"bots\""));
+    assert_eq!(text.matches("\"name\"").count(), 2);
+}
+
+#[test]
+fn bot_send_sends_the_request_and_prints_the_receipt() {
+    let daemon = FakeDaemon::start(default_reply);
+    let output = daemon.run(&[
+        "bot", "send", "--to", "Coder 1", "--type", "handoff", "--text", "Fix it",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output).trim(),
+        "request r1 to Coder 1 (handoff) queued"
+    );
+    let requests = daemon.requests();
+    assert_eq!(requests[0]["type"], "bot.request.send");
+    assert_eq!(requests[0]["to"], "Coder 1");
+    assert_eq!(requests[0]["purpose"], "handoff");
+    assert_eq!(requests[0]["text"], "Fix it");
+}
+
+#[test]
+fn bot_send_refusal_exits_1() {
+    let daemon = FakeDaemon::start(|request| {
+        if request["type"] == "bot.request.send" {
+            json!({"error": {
+                "code": "invalid_argument",
+                "message": "a bot cannot send a request to itself",
+            }})
+        } else {
+            default_reply(request)
+        }
+    });
+    let output = daemon.run(&[
+        "bot", "send", "--to", "PM", "--type", "status", "--text", "hi",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("a bot cannot send a request to itself"));
+}
+
+#[test]
 fn missing_arguments_and_unknown_commands_exit_2() {
     let output = run_bare(&["bot", "item", "add"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("--title"));
+
+    let output = run_bare(&["bot", "send", "--to", "PM", "--type", "status"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--text"));
+
+    let output = run_bare(&[
+        "bot", "send", "--to", "PM", "--type", "maybe", "--text", "hi",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("invalid --type 'maybe'"));
 
     let output = run_bare(&["bot", "wat"]);
     assert_eq!(output.status.code(), Some(2));

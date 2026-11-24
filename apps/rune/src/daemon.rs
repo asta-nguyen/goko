@@ -363,7 +363,7 @@ impl Daemon {
     /// True when the daemon owns the bot store and serves `bot.*`.
     pub fn supports_bots(&self) -> bool {
         self.daemon_version()
-            .is_some_and(|version| version_at_least(&version, (0, 2, 0)))
+            .is_some_and(|version| version_at_least(&version, (0, 3, 0)))
     }
 
     fn send(&self, cmd: Cmd) -> bool {
@@ -775,7 +775,7 @@ fn route_control(shared: &Shared, payload: &[u8], event_tx: &mpsc::Sender<UiEven
             }
         }
         Incoming::Event(event) => {
-            push_event(event_tx, wake, UiEvent::Event(event));
+            push_event(event_tx, wake, UiEvent::Event(*event));
         }
     }
 }
@@ -873,7 +873,7 @@ async fn handshake(stream: &mut net::Stream, token: String) -> Result<String, Br
 #[serde(untagged)]
 enum Incoming {
     Response(Response),
-    Event(Event),
+    Event(Box<Event>),
 }
 
 async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Frame> {

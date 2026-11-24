@@ -96,7 +96,12 @@ async fn run() -> io::Result<ExitCode> {
     // Bots are a second, optional service: a bot.db that cannot be opened
     // leaves terminals working and reports bots unavailable.
     let bots = match BotService::open(paths.dir()) {
-        Ok(service) => Some(Arc::new(service)),
+        Ok(service) => {
+            if let Err(error) = service.resume_requests() {
+                tracing::warn!("could not resume bot requests: {error}");
+            }
+            Some(Arc::new(service))
+        }
         Err(error) => {
             tracing::warn!("bots unavailable: {error}");
             None
