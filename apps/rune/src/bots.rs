@@ -8,6 +8,8 @@ pub mod home;
 pub mod list;
 pub mod project_runs;
 pub mod state;
+pub(crate) mod team_chat;
+pub(crate) mod team_chat_start;
 pub(crate) mod team_form;
 pub(crate) mod team_presets;
 pub(crate) mod team_runs;

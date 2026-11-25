@@ -19,7 +19,7 @@ const TOOL_LINES: usize = 20;
 /// ...and this many bytes, until Show more.
 const TOOL_BYTES: usize = 8 * 1024;
 /// The journal and the composer are at most this wide.
-const CHAT_WIDTH: f32 = 760.0;
+pub(super) const CHAT_WIDTH: f32 = 760.0;
 
 /// One row of the journal: a message, a run of thought chunks, or a tool
 /// call merged with its updates.
@@ -259,7 +259,7 @@ pub(super) fn transcript(s: &State, ink: &Ink, compose: bool) -> El {
         }
     }
     for permission in &chat.permissions {
-        thread = thread.child(permission_card(s, ink, permission));
+        thread = thread.child(permission_card(s, ink, permission, None));
     }
 
     let messages = col()
@@ -376,7 +376,7 @@ fn composer(s: &State, ink: &Ink, bot_id: &str, name: &str, queued: bool, live: 
         .child(actions)
 }
 
-fn banner(text: &str, color: rune::Color) -> El {
+pub(super) fn banner(text: &str, color: rune::Color) -> El {
     theme::txt(text, T12, color)
         .w_full()
         .wrap()
@@ -675,7 +675,12 @@ fn truncate_tool(text: &str) -> String {
     shown
 }
 
-fn permission_card(s: &State, ink: &Ink, request: &protocol::bot::BotPermission) -> El {
+pub(super) fn permission_card(
+    s: &State,
+    ink: &Ink,
+    request: &protocol::bot::BotPermission,
+    bot_id: Option<&str>,
+) -> El {
     let kit = &s.editor.kit;
     let title = request
         .tool_call
@@ -729,11 +734,20 @@ fn permission_card(s: &State, ink: &Ink, request: &protocol::bot::BotPermission)
         };
         let request_id = request.request_id.clone();
         let option_id = option.option_id.clone();
+        let answer_bot = bot_id.map(str::to_owned);
+        let chat_id = request.chat_id.clone();
         actions = actions.child(
             Button::new(&option.name)
                 .variant(variant)
-                .on_press(move |s: &mut State| {
-                    state::answer_permission(s, &request_id, Some(&option_id));
+                .on_press(move |s: &mut State| match &answer_bot {
+                    Some(bot_id) => state::answer_permission_for(
+                        s,
+                        bot_id,
+                        &chat_id,
+                        &request_id,
+                        Some(&option_id),
+                    ),
+                    None => state::answer_permission(s, &request_id, Some(&option_id)),
                 })
                 .build(kit),
         );
@@ -744,11 +758,16 @@ fn permission_card(s: &State, ink: &Ink, request: &protocol::bot::BotPermission)
         .any(|option| option.kind.starts_with("reject"))
     {
         let request_id = request.request_id.clone();
+        let answer_bot = bot_id.map(str::to_owned);
+        let chat_id = request.chat_id.clone();
         actions = actions.child(
             Button::new("Deny")
                 .variant(ButtonVariant::Outline)
-                .on_press(move |s: &mut State| {
-                    state::answer_permission(s, &request_id, None);
+                .on_press(move |s: &mut State| match &answer_bot {
+                    Some(bot_id) => {
+                        state::answer_permission_for(s, bot_id, &chat_id, &request_id, None)
+                    }
+                    None => state::answer_permission(s, &request_id, None),
                 })
                 .build(kit),
         );

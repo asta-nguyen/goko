@@ -199,6 +199,7 @@ pub(crate) fn open_new(s: &mut State) {
     s.bots.teams.form = Some(TeamDraft::new());
     s.bots.teams.open = true;
     s.bots.teams.error = None;
+    s.bots.teams.thread.start = None;
     s.bots.dialog = None;
     s.bots.dialog_error = None;
 }
@@ -207,6 +208,7 @@ pub(crate) fn open_edit(s: &mut State, preset: &TeamPreset) {
     s.bots.teams.form = Some(TeamDraft::from_preset(preset));
     s.bots.teams.open = true;
     s.bots.teams.error = None;
+    s.bots.teams.thread.start = None;
     s.bots.dialog = None;
     s.bots.dialog_error = None;
 }
@@ -388,6 +390,13 @@ pub(super) fn on_saved(s: &mut State, preset: &TeamPreset) {
     s.bots.selected = None;
     s.bots.dialog = None;
     s.bots.dialog_error = None;
+    s.bots.teams.pane = super::team_runs::TeamPane::Chat;
+    if s.daemon.supports_teams() && s.data.connected {
+        super::team_chat::select_team(s, &preset.id);
+    } else {
+        super::team_chat::reset(s);
+        s.bots.teams.thread.team_id = Some(preset.id.clone());
+    }
 }
 
 pub(super) fn on_removed(s: &mut State, preset_id: &str) {
@@ -402,6 +411,7 @@ pub(super) fn on_removed(s: &mut State, preset_id: &str) {
     if s.bots.teams.selected_team.as_deref() == Some(preset_id) {
         s.bots.teams.selected_team = None;
         s.bots.teams.open = false;
+        super::team_chat::reset(s);
     }
     if !s.bots.teams.open {
         s.bots.ensure_selection();
@@ -578,19 +588,21 @@ fn members_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) -> 
         };
         add = add.child(theme::txt(text, T11, ink.muted).grow(1.0).min_w(0.0));
     } else {
-        add = add.child(
-            Combobox::new(
-                "team-add-member",
-                &form.add_picker,
-                &choices,
-                |s: &mut State| &mut s.bots.teams.form.as_mut().unwrap().add_picker,
-            )
-            .label("Add a bot")
-            .current(None)
-            .width(260.0)
-            .on_choose(|s: &mut State, id: &str, _: &mut Tx| add_member(s, id))
-            .build(kit, layer),
-        );
+        add = add
+            .child(theme::txt("Add a bot", T12M, ink.text).w(150.0))
+            .child(
+                Combobox::new(
+                    "team-add-member",
+                    &form.add_picker,
+                    &choices,
+                    |s: &mut State| &mut s.bots.teams.form.as_mut().unwrap().add_picker,
+                )
+                .label("Add a bot")
+                .current(None)
+                .width(260.0)
+                .on_choose(|s: &mut State, id: &str, _: &mut Tx| add_member(s, id))
+                .build(kit, layer),
+            );
     }
     members = members.child(
         add.child(
@@ -712,7 +724,7 @@ fn danger_view(s: &State, ink: &Ink, form: &TeamDraft) -> El {
                     ))
                     .child(busy_button(
                         Button::new("Keep team")
-                            .variant(ButtonVariant::Ghost)
+                            .variant(ButtonVariant::Outline)
                             .on_press(cancel_delete),
                         busy,
                         kit,
@@ -779,7 +791,7 @@ fn footer(s: &State, ink: &Ink, form: &TeamDraft) -> El {
         .child(note.grow(1.0).min_w(0.0).wrap())
         .child(busy_button(
             Button::new("Cancel")
-                .variant(ButtonVariant::Ghost)
+                .variant(ButtonVariant::Outline)
                 .on_press(close),
             s.bots.teams.presets.busy(),
             kit,

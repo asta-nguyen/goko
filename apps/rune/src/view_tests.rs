@@ -6397,6 +6397,711 @@ fn bots_team_export_reports_the_omitted_team_fields() {
     ));
 }
 
+fn team_thread(
+    id: &str,
+    team_id: &str,
+    title: &str,
+    updated_at: i64,
+) -> protocol::team::TeamThread {
+    protocol::team::TeamThread {
+        id: id.into(),
+        team_id: team_id.into(),
+        title: title.into(),
+        created_at: updated_at,
+        updated_at,
+        last_seq: 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn team_post(
+    id: &str,
+    thread_id: &str,
+    seq: i64,
+    kind: protocol::team::TeamPostKind,
+    bot_id: Option<&str>,
+    name: &str,
+    text: &str,
+    status: protocol::team::TeamPostStatus,
+) -> protocol::team::TeamPost {
+    protocol::team::TeamPost {
+        id: id.into(),
+        thread_id: thread_id.into(),
+        seq,
+        kind,
+        bot_id: bot_id.map(str::to_owned),
+        name: name.into(),
+        text: text.into(),
+        chat_id: None,
+        status,
+        created_at: seq,
+        run_id: None,
+        task_brief: None,
+    }
+}
+
+fn team_run(
+    id: &str,
+    status: protocol::team::TeamRunStatus,
+    thread_id: &str,
+) -> protocol::team::BotTeamRun {
+    protocol::team::BotTeamRun {
+        id: id.into(),
+        revision: 2,
+        status,
+        project_id: "p1".into(),
+        base_ref: "refs/heads/main".into(),
+        base_sha: "abc1234".into(),
+        roles: protocol::team::TeamRoles {
+            pm: team_role("b1", "Scout"),
+            dev: team_role("b2", "Dev"),
+            qa: team_role("b3", "QA"),
+        },
+        preset: Some(protocol::team::TeamPresetSource {
+            id: "t1".into(),
+            name: "Alpha".into(),
+            revision: 3,
+        }),
+        question: None,
+        candidate: None,
+        can_continue: false,
+        note: None,
+        thread_id: Some(thread_id.into()),
+    }
+}
+
+fn team_detail(
+    thread: protocol::team::TeamThread,
+    posts: Vec<protocol::team::TeamPost>,
+    runs: Vec<protocol::team::BotTeamRun>,
+    active_run: Option<&str>,
+) -> protocol::team::TeamThreadDetail {
+    protocol::team::TeamThreadDetail {
+        thread,
+        posts,
+        has_more: false,
+        waiting: Vec::new(),
+        runs,
+        active_run: active_run.map(str::to_owned),
+    }
+}
+
+fn feed_thread_list(
+    s: &mut State,
+    team_id: &str,
+    threads: Vec<protocol::team::TeamThread>,
+    next: Option<i64>,
+) {
+    bots::state::feed_chat(
+        s,
+        bots::team_chat::Pending::Threads {
+            team_id: team_id.into(),
+            before: None,
+        },
+        serde_json::json!({ "threads": threads, "next": next }),
+    );
+}
+
+fn feed_thread(s: &mut State, detail: protocol::team::TeamThreadDetail) {
+    let thread_id = detail.thread.id.clone();
+    bots::state::feed_chat(
+        s,
+        bots::team_chat::Pending::Thread {
+            thread_id,
+            before: None,
+        },
+        serde_json::to_value(detail).unwrap(),
+    );
+}
+
+/// A team page with a team, one thread and the thread's detail.
+fn team_chat_scene(
+    preset: protocol::team::TeamPreset,
+    detail: protocol::team::TeamThreadDetail,
+) -> Runtime<State> {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.5.0");
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "Dev", None, 0),
+        bot_entry("b3", "QA", None, 0),
+    ];
+    let team_id = preset.id.clone();
+    feed_team_list(&mut s, vec![(preset, Vec::new())]);
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    rt.frame(0.1);
+    feed_thread_list(&mut rt.state, &team_id, vec![detail.thread.clone()], None);
+    feed_thread(&mut rt.state, detail);
+    rt.invalidate();
+    settle(&mut rt);
+    rt
+}
+
+fn alpha_team() -> protocol::team::TeamPreset {
+    let mut preset = team_preset(
+        "t1",
+        "Alpha",
+        &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+    );
+    preset.members[1].role = "backend".into();
+    preset
+}
+
+#[test]
+fn bots_team_chat_lists_threads_opens_one_and_renders_posts() {
+    let thread = team_thread("th1", "t1", "Please fix the checkout", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.posts = vec![
+        team_post(
+            "p1",
+            "th1",
+            1,
+            protocol::team::TeamPostKind::Owner,
+            None,
+            "You",
+            "Please fix the checkout",
+            protocol::team::TeamPostStatus::Done,
+        ),
+        team_post(
+            "p2",
+            "th1",
+            2,
+            protocol::team::TeamPostKind::Member,
+            Some("b2"),
+            "Dev",
+            "On it.",
+            protocol::team::TeamPostStatus::Done,
+        ),
+        team_post(
+            "p3",
+            "th1",
+            3,
+            protocol::team::TeamPostKind::System,
+            None,
+            "",
+            "Task started: Fix the checkout",
+            protocol::team::TeamPostStatus::Done,
+        ),
+    ];
+    let second = team_thread("th2", "t1", "Second thread", 90);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamThreadOpen { thread_id, .. }) if thread_id == "th1"
+    ));
+    assert!(
+        bot_has(&rt, "Please fix the checkout"),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Dev"));
+    assert!(bot_has(&rt, "backend"));
+    assert!(bot_has(&rt, "Task started: Fix the checkout"));
+    assert_no_horizontal_overflow(&rt, 1400.0);
+
+    feed_thread_list(
+        &mut rt.state,
+        "t1",
+        vec![
+            second.clone(),
+            team_thread("th1", "t1", "Please fix the checkout", 100),
+        ],
+        None,
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    click_label(&mut rt, "Second thread");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamThreadOpen { thread_id, .. }) if thread_id == "th2"
+    ));
+    let _ = second;
+}
+
+#[test]
+fn bots_team_chat_composer_shows_the_audience_and_member_chips_insert_mentions() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), Vec::new(), None),
+    );
+    let lines = |rt: &Runtime<State>| texts_on(rt);
+    assert!(lines(&rt).iter().any(|text| text == "To Scout (lead)"));
+
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("@Dev hi");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        lines(&rt).iter().any(|text| text == "To Dev"),
+        "{:?}",
+        lines(&rt)
+    );
+
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("@Ghost hi");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        lines(&rt)
+            .iter()
+            .any(|text| text == "@Ghost isn't in this team"),
+        "{:?}",
+        lines(&rt)
+    );
+
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("`@Dev` hi");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(lines(&rt).iter().any(|text| text == "To Scout (lead)"));
+
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("");
+    rt.invalidate();
+    settle(&mut rt);
+    click_label(&mut rt, "Mention Dev");
+    assert_eq!(rt.state.bots.teams.thread.draft.text, "@Dev ");
+}
+
+#[test]
+fn bots_team_chat_enter_sends_and_a_retry_reuses_the_message_id() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), Vec::new(), None),
+    );
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("hello");
+    let enter = KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    };
+    assert!(bots::team_chat::composer_key(&mut rt.state, &enter));
+    let first = match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadPost {
+            message_id, text, ..
+        }) => {
+            assert_eq!(text, "hello");
+            message_id.clone()
+        }
+        other => panic!("expected bot.team_thread.post, got {other:?}"),
+    };
+    bots::state::feed_chat_error(
+        &mut rt.state,
+        bots::team_chat::Pending::Post {
+            message_id: first.clone(),
+        },
+        app_core::error::BridgeError::new(
+            app_core::error::Code::Daemon(protocol::message::ErrorCode::InvalidArgument),
+            "the daemon refused the post",
+        ),
+    );
+    assert_eq!(rt.state.bots.teams.thread.draft.text, "hello");
+    assert!(bots::team_chat::composer_key(&mut rt.state, &enter));
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadPost { message_id, .. }) => {
+            assert_eq!(
+                message_id, &first,
+                "a retry of the same draft reuses its UUID"
+            );
+        }
+        other => panic!("expected bot.team_thread.post, got {other:?}"),
+    }
+    assert_eq!(
+        rt.state
+            .bots
+            .sent
+            .iter()
+            .filter(|request| matches!(
+                request,
+                protocol::message::Request::BotTeamThreadPost { .. }
+            ))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn bots_team_chat_pm_question_routes_send_to_the_run_answer() {
+    let thread = team_thread("th1", "t1", "Clarify the checkout", 100);
+    let mut run = team_run("r1", protocol::team::TeamRunStatus::NeedsYou, "th1");
+    run.question = Some(protocol::team::TeamQuestion {
+        id: "q1".into(),
+        questions: vec!["Which total?".into()],
+    });
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), vec![run], Some("r1")),
+    );
+    assert!(bot_has(&rt, "PM asks: Which total?"), "{:?}", texts_on(&rt));
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("Only merchandise.");
+    let enter = KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    };
+    assert!(bots::team_chat::composer_key(&mut rt.state, &enter));
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamRunAct {
+            run_id,
+            revision,
+            action,
+            ..
+        }) => {
+            assert_eq!(run_id, "r1");
+            assert_eq!(*revision, 2);
+            assert_eq!(
+                action,
+                &protocol::team::TeamRunAction::Answer {
+                    question_id: "q1".into(),
+                    text: "Only merchandise.".into(),
+                }
+            );
+        }
+        other => panic!("expected bot.team_run.act, got {other:?}"),
+    }
+    assert!(!rt.state.bots.sent.iter().any(|request| matches!(
+        request,
+        protocol::message::Request::BotTeamThreadPost { .. }
+    )));
+}
+
+#[test]
+fn bots_team_chat_start_is_disabled_without_dev_qa_or_with_a_task() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let rt = team_chat_scene(
+        team_without_dev("t1", "Alpha", &[("b1", "Scout"), ("b3", "QA")]),
+        team_detail(thread.clone(), Vec::new(), Vec::new(), None),
+    );
+    assert!(
+        !button_enabled(&rt, "Start task"),
+        "a team without Dev cannot start code work"
+    );
+
+    let run = team_run("r1", protocol::team::TeamRunStatus::Running, "th1");
+    let rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), vec![run], Some("r1")),
+    );
+    assert!(
+        !button_enabled(&rt, "Start task"),
+        "a thread with an active task cannot start another"
+    );
+}
+
+#[test]
+fn bots_team_chat_start_sheet_prefills_from_start_settings_and_requires_trust() {
+    let dir = app_core::test_support::TempDir::new("team-start-sheet");
+    std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let thread = team_thread("th1", "t1", "Fix the checkout", 100);
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), Vec::new(), None),
+    );
+    rt.state.editor.projects = vec![project("p1", "web", dir.path().to_str().unwrap())];
+    rt.invalidate();
+    settle(&mut rt);
+    click_label(&mut rt, "Start task");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Start code task"));
+    rt.state.bots.teams.thread.start.as_mut().unwrap().brief =
+        rune::edit::TextEdit::new("Fix the checkout");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamThreadStartSettings {
+            project_id: None,
+            ..
+        })
+    ));
+    bots::state::feed_start(
+        &mut rt.state,
+        bots::team_chat_start::Pending::Settings { project_id: None },
+        serde_json::json!({
+            "project_id": "p1",
+            "base_ref": "refs/heads/main",
+            "checks": [{"program": "cargo", "args": ["test"]}],
+            "suggested": true,
+        }),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Suggested from Cargo.toml"),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "I trust this project to run this command"));
+    assert!(
+        !button_enabled(&rt, "Start"),
+        "a suggested command needs the trust confirmation"
+    );
+
+    rt.state.bots.teams.thread.start.as_mut().unwrap().trust = true;
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(button_enabled(&rt, "Start"));
+    bots::team_chat_start::submit(&mut rt.state);
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamRunStart { input, .. }) => {
+            assert_eq!(input.thread_id.as_deref(), Some("th1"));
+            assert_eq!(
+                input.checks,
+                vec![protocol::team::TeamCheck {
+                    program: "cargo".into(),
+                    args: vec!["test".into()],
+                }]
+            );
+            assert_eq!(input.project_id, "p1");
+            assert_eq!(input.base_ref, "refs/heads/main");
+            assert!(matches!(
+                &input.team,
+                protocol::team::TeamSelection::Preset { preset_id, revision }
+                    if preset_id == "t1" && *revision == 3
+            ));
+        }
+        other => panic!("expected bot.team_run.start, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_chat_a_task_brief_card_opens_the_sheet_with_that_brief() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b1"),
+        "Scout",
+        "Here is the plan.",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.task_brief = Some("Fix the checkout total".into());
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![post], Vec::new(), None),
+    );
+    assert!(bot_has(&rt, "Code task"), "{:?}", texts_on(&rt));
+    assert!(bot_has(&rt, "Review and start"));
+    click_label(&mut rt, "Review and start");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .bots
+            .teams
+            .thread
+            .start
+            .as_ref()
+            .expect("the Start sheet opens")
+            .brief
+            .text,
+        "Fix the checkout total"
+    );
+}
+
+#[test]
+fn bots_team_chat_a_review_card_approves_the_candidate_sha() {
+    let thread = team_thread("th1", "t1", "Fix the checkout", 100);
+    let mut run = team_run("r1", protocol::team::TeamRunStatus::ReadyForReview, "th1");
+    run.candidate = Some(protocol::team::TeamCandidate {
+        sha: "9d98cf1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e".into(),
+        branch: "goko/team-1".into(),
+        path: "/work/checkout".into(),
+    });
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        "Task started: Fix the checkout",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.run_id = Some("r1".into());
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![post], vec![run], Some("r1")),
+    );
+    for label in ["Review diff", "Open code", "Approve"] {
+        assert!(bot_has(&rt, label), "missing {label}: {:?}", texts_on(&rt));
+    }
+    click_label(&mut rt, "Approve");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamRunAct { action, .. }) => {
+            assert_eq!(
+                action,
+                &protocol::team::TeamRunAction::Accept {
+                    sha: "9d98cf1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e".into(),
+                }
+            );
+        }
+        other => panic!("expected bot.team_run.act, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_chat_a_running_member_shows_thinking_and_stop_stops_the_thread() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b2"),
+        "Dev",
+        "",
+        protocol::team::TeamPostStatus::Running,
+    );
+    post.chat_id = Some("c1".into());
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![post], Vec::new(), None),
+    );
+    assert!(bot_has(&rt, "Thinking…"), "{:?}", texts_on(&rt));
+    click_label(&mut rt, "Stop");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadStop { thread_id, .. }) => {
+            assert_eq!(thread_id, "th1");
+        }
+        other => panic!("expected bot.team_thread.stop, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_chat_new_thread_and_task_history_switch_the_page() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), Vec::new(), None),
+    );
+    click_label(&mut rt, "New thread");
+    assert!(rt.state.bots.teams.thread.selected_thread.is_none());
+    assert!(rt.state.bots.teams.thread.new_thread);
+    assert!(rt.state.bots.teams.thread.draft.focused);
+
+    click_label(&mut rt, "Task history");
+    assert_eq!(rt.state.bots.teams.pane, bots::team_runs::TeamPane::History);
+    assert!(bot_has(&rt, "Back to chat"), "{:?}", texts_on(&rt));
+    click_label(&mut rt, "Back to chat");
+    assert_eq!(rt.state.bots.teams.pane, bots::team_runs::TeamPane::Chat);
+}
+
+#[test]
+fn bots_team_chat_show_work_opens_the_worker_transcript() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b2"),
+        "Dev",
+        "The change is in.",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.chat_id = Some("c1".into());
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![post], Vec::new(), None),
+    );
+    click_label(&mut rt, "Show work");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotChatHistory {
+            bot_id, chat_id, ..
+        }) => {
+            assert_eq!(bot_id, "b2");
+            assert_eq!(chat_id, "c1");
+        }
+        other => panic!("expected bot.chat.history, got {other:?}"),
+    }
+    assert!(bot_has(&rt, "Back to thread"));
+    bots::state::feed_chat(
+        &mut rt.state,
+        bots::team_chat::Pending::WorkHistory {
+            chat_id: "c1".into(),
+        },
+        serde_json::json!({
+            "messages": [{
+                "id": "m1",
+                "seq": 1,
+                "role": "assistant",
+                "kind": "text",
+                "body": {"text": "I changed the total."},
+                "created_at": 1,
+            }],
+            "has_more": false,
+        }),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "I changed the total."), "{:?}", texts_on(&rt));
+}
+
+#[test]
+fn team_mention_parser_matches_the_daemon_rules() {
+    let members = vec![
+        protocol::team::TeamMember {
+            bot_id: "b1".into(),
+            name: "Dev".into(),
+            role: String::new(),
+        },
+        protocol::team::TeamMember {
+            bot_id: "b2".into(),
+            name: "Dev Two".into(),
+            role: String::new(),
+        },
+    ];
+    assert_eq!(
+        bots::team_chat::mentions("@Dev Two please", &members).resolved,
+        vec![1],
+        "the longest member name wins"
+    );
+    assert_eq!(
+        bots::team_chat::mentions("@dev hi", &members).resolved,
+        vec![0],
+        "names match case-insensitively"
+    );
+    let boundary = bots::team_chat::mentions("@Developer hi", &members);
+    assert!(boundary.resolved.is_empty());
+    assert_eq!(boundary.unresolved, vec!["Developer".to_owned()]);
+    assert!(bots::team_chat::mentions("@all hi", &members).all);
+    for text in ["`@Dev`", "```\n@Dev\n```", "> @Dev", "\"@Dev\""] {
+        let found = bots::team_chat::mentions(text, &members);
+        assert!(!found.attempted, "{text}");
+        assert!(found.resolved.is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn team_command_line_parses_checks_and_quotes() {
+    use bots::team_chat_start::parse_command_line;
+    use protocol::team::TeamCheck;
+    assert_eq!(
+        parse_command_line("cargo test").unwrap(),
+        vec![TeamCheck {
+            program: "cargo".into(),
+            args: vec!["test".into()],
+        }]
+    );
+    assert_eq!(
+        parse_command_line("python3 -m unittest -v").unwrap(),
+        vec![TeamCheck {
+            program: "python3".into(),
+            args: vec!["-m".into(), "unittest".into(), "-v".into()],
+        }]
+    );
+    assert_eq!(
+        parse_command_line("npm run \"test:unit\"").unwrap(),
+        vec![TeamCheck {
+            program: "npm".into(),
+            args: vec!["run".into(), "test:unit".into()],
+        }]
+    );
+    assert!(parse_command_line("").is_err());
+    assert!(
+        parse_command_line("a\nb\nc\nd\ne\nf").is_err(),
+        "six lines are more than five checks"
+    );
+}
+
 fn bot_agent_options(agent: &str) -> protocol::bot::BotAgentOptions {
     use protocol::bot::{BotAgentOptions, BotChoice, PermissionMode};
     BotAgentOptions {

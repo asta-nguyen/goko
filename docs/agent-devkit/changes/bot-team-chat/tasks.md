@@ -58,8 +58,8 @@ Files: `apps/rune/src/bots/list.rs::panel`, new `apps/rune/src/bots/team_chat.rs
 Interfaces: consumes Tasks 1–3 requests and events.
 Change: Teams section above the bot list with each team and **+ New team**; team form with members (pick or Create bot), lead/Dev/QA, instructions and member roles; team view with thread list, posts with avatars, composer with unresolved-mention hint, Stop, Start task and Start card (brief, project, branch, test command line with first-use confirmation), live run card, PM question answered from the composer, review card with Review diff, Open code and Approve. Replace the Runs/Presets screens and the ad hoc form; keep import/export inside the team form and the New team menu; list team runs and Older runs. Gate on `gokod` 0.5.0.
 Verify: `cargo test -p goko-rune bots` adds: Teams and New team render in the sidebar with a 0.5.0 daemon and not with 0.4.1; selecting a team sends `bot.team_thread.open`; a draft with an unknown `@Name` shows the hint; Start is disabled without Dev, QA or a confirmed command; a pending PM question routes the composer to `bot.team_run.act` answer; review card Approve sends accept with the candidate SHA.
-Progress: todo
-Result: none
+Progress: done
+Result: `cargo test -p goko-rune` — 1150 passed, covering the Teams sidebar and 0.5.0 gate, team form validation and Create bot round-trip, thread list and posts, audience line and mention chips, send with UUID reuse, PM answer from the composer, Start sheet prefill/trust/parsed checks, task brief card, review card Approve, Stop. Headless `goko-rune --snap` against a 0.5.0 daemon checked the sidebar, team form, chat and Start sheet visually; spacing, labels, pluralization and sheet centering were fixed after review. The sidebar team status dot is omitted (no cheap per-team data); Start task needs an existing thread.
 
 ### Task 5 — Verify end to end and document
 

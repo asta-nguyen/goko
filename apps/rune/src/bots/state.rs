@@ -108,7 +108,10 @@ impl ChatState {
     }
 }
 
-fn permissions_from(messages: &[BotMessage], chat_id: &str) -> Vec<protocol::bot::BotPermission> {
+pub(super) fn permissions_from(
+    messages: &[BotMessage],
+    chat_id: &str,
+) -> Vec<protocol::bot::BotPermission> {
     let mut pending: HashMap<String, protocol::bot::BotPermission> = HashMap::new();
     for message in messages {
         if message.kind != MessageKind::Permission {
@@ -720,6 +723,8 @@ pub fn select_bot(s: &mut State, bot_id: &str) {
     s.bots.teams.open = false;
     s.bots.teams.selected_team = None;
     s.bots.teams.form = None;
+    s.bots.teams.pane = super::team_runs::TeamPane::Chat;
+    s.bots.teams.thread = Default::default();
     if !leaving_team && s.bots.selected.as_deref() == Some(bot_id) {
         return;
     }
@@ -750,6 +755,24 @@ pub fn select_bot(s: &mut State, bot_id: &str) {
 #[cfg(test)]
 pub(crate) fn feed_teams(s: &mut State, kind: super::team_runs::Pending, value: Value) {
     super::team_runs::reply(s, kind, Ok(value));
+}
+
+/// Test hook: apply one team chat reply without a live daemon.
+#[cfg(test)]
+pub(crate) fn feed_chat(s: &mut State, kind: super::team_chat::Pending, value: Value) {
+    super::team_runs::reply(s, super::team_runs::Pending::Chat(kind), Ok(value));
+}
+
+/// Test hook: apply one team chat error without a live daemon.
+#[cfg(test)]
+pub(crate) fn feed_chat_error(s: &mut State, kind: super::team_chat::Pending, error: BridgeError) {
+    super::team_runs::reply(s, super::team_runs::Pending::Chat(kind), Err(error));
+}
+
+/// Test hook: apply one Start sheet reply without a live daemon.
+#[cfg(test)]
+pub(crate) fn feed_start(s: &mut State, kind: super::team_chat_start::Pending, value: Value) {
+    super::team_runs::reply(s, super::team_runs::Pending::Start(kind), Ok(value));
 }
 
 /// Poll the pending bot replies. Returns whether anything changed.
@@ -986,6 +1009,11 @@ pub fn apply_event(s: &mut State, event: protocol::message::Event) {
         Event::BotTeamRunChanged { run_id, revision } => {
             super::team_runs::event(s, &run_id, revision)
         }
+        Event::BotTeamThreadChanged {
+            thread_id,
+            team_id,
+            seq: _,
+        } => super::team_chat::thread_event(s, &thread_id, &team_id),
         Event::BotProjectRunChanged { run } => super::project_runs::apply_event(s, run),
         Event::BotChatUsage { chat_id, usage } => {
             s.bots.usage.insert(chat_id, usage);
@@ -1084,6 +1112,7 @@ pub fn apply_event(s: &mut State, event: protocol::message::Event) {
             }
         }
         Event::BotPermissionRequest { chat_id, request } => {
+            super::team_chat::permission_requested(s, &chat_id, &request);
             if let Some(chat) = s.bots.chat_mut(&chat_id)
                 && chat.chat_id == chat_id
                 && !chat
@@ -1100,6 +1129,7 @@ pub fn apply_event(s: &mut State, event: protocol::message::Event) {
             chat_id,
             request_id,
         } => {
+            super::team_chat::permission_closed(s, &chat_id, &request_id);
             if let Some(chat) = s.bots.chat_mut(&chat_id)
                 && chat.chat_id == chat_id
             {
@@ -1223,6 +1253,19 @@ pub fn answer_permission(s: &mut State, request_id: &str, option_id: Option<&str
         return;
     };
     let chat_id = chat.chat_id.clone();
+    answer_permission_for(s, &bot_id, &chat_id, request_id, option_id);
+}
+
+/// Answer a permission card in `chat_id`, whichever view renders it.
+pub fn answer_permission_for(
+    s: &mut State,
+    bot_id: &str,
+    chat_id: &str,
+    request_id: &str,
+    option_id: Option<&str>,
+) {
+    let bot_id = bot_id.to_owned();
+    let chat_id = chat_id.to_owned();
     let request_id = request_id.to_owned();
     let option_id = option_id.map(str::to_owned);
     call(s, PendingKind::Answer, move |id| {

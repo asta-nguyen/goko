@@ -1,7 +1,7 @@
-//! The team page: its task list and the reused task detail. The daemon is
-//! authoritative for transitions.
+//! The team page: its header, thread chat body, task history and the reused
+//! task detail. The daemon is authoritative for transitions.
 
-use super::{chat, state, team_form, team_presets};
+use super::{chat, state, team_chat, team_chat_start, team_form, team_presets};
 use app_core::error::BridgeError;
 use protocol::message::Request;
 use protocol::team::*;
@@ -19,7 +19,10 @@ use crate::theme::{self, Ink, T11, T12, T12M, T14M};
 #[derive(Clone, Debug)]
 pub enum Pending {
     List(Option<i64>),
-    Detail(String),
+    Detail {
+        id: String,
+        diff: bool,
+    },
     Act,
     Evidence {
         id: String,
@@ -31,6 +34,18 @@ pub enum Pending {
         sha: String,
     },
     Preset(team_presets::Pending),
+    Chat(team_chat::Pending),
+    Start(team_chat_start::Pending),
+}
+
+/// Which view fills the team page's right column.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TeamPane {
+    #[default]
+    Chat,
+    History,
+    RunDetail,
+    Work,
 }
 
 #[derive(Default)]
@@ -53,6 +68,8 @@ pub struct TeamsState {
     pending: bool,
     submitted_action: Option<(String, String, u64, TeamRunAction)>,
     pub(super) error: Option<String>,
+    pub(crate) pane: TeamPane,
+    pub(crate) thread: team_chat::TeamChatState,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +93,7 @@ pub(super) fn refresh(s: &mut State) {
     if let Some(id) = s.bots.teams.selected.clone() {
         load_run(s, &id);
     }
+    team_chat::refresh(s);
 }
 
 pub(crate) fn select_team(s: &mut State, team_id: &str) {
@@ -92,11 +110,16 @@ pub(crate) fn select_team(s: &mut State, team_id: &str) {
     teams.answer = TextEdit::new("");
     teams.form = None;
     teams.error = None;
+    teams.pane = TeamPane::Chat;
     s.bots.selected = None;
     s.bots.dialog = None;
     s.bots.dialog_error = None;
     if s.daemon.supports_teams() && s.data.connected {
         load(s, None);
+        team_chat::select_team(s, team_id);
+    } else {
+        team_chat::reset(s);
+        s.bots.teams.thread.team_id = Some(team_id.to_owned());
     }
 }
 
@@ -108,21 +131,29 @@ fn load(s: &mut State, before: Option<i64>) {
 
 fn load_run(s: &mut State, run_id: &str) {
     let run_id = run_id.to_owned();
-    request(s, Pending::Detail(run_id.clone()), move |id| {
-        Request::BotTeamRunOpen {
+    request(
+        s,
+        Pending::Detail {
+            id: run_id.clone(),
+            diff: false,
+        },
+        move |id| Request::BotTeamRunOpen {
             id,
             run_id: run_id.clone(),
             attempt_id: None,
             before_seq: None,
             check_index: None,
             diff: false,
-        }
-    });
+        },
+    );
 }
 
-fn select_run(s: &mut State, run_id: &str) {
+/// Open a run's detail in place, optionally straight to its pinned diff.
+pub(super) fn open_run(s: &mut State, run_id: &str, diff: bool) {
+    let run_id = run_id.to_owned();
     let teams = &mut s.bots.teams;
-    teams.selected = Some(run_id.to_owned());
+    teams.pane = TeamPane::RunDetail;
+    teams.selected = Some(run_id.clone());
     teams.detail = None;
     teams.evidence = None;
     teams.selected_attempt = None;
@@ -130,7 +161,72 @@ fn select_run(s: &mut State, run_id: &str) {
     teams.chat_bot = None;
     teams.diff = None;
     teams.answer = TextEdit::new("");
-    load_run(s, run_id);
+    teams.thread.start = None;
+    if diff {
+        let key = run_id.clone();
+        request(
+            s,
+            Pending::Detail {
+                id: run_id.clone(),
+                diff: true,
+            },
+            move |id| Request::BotTeamRunOpen {
+                id,
+                run_id: key.clone(),
+                attempt_id: None,
+                before_seq: None,
+                check_index: None,
+                diff: false,
+            },
+        );
+    } else {
+        load_run(s, &run_id);
+    }
+}
+
+/// Reload an open run detail after an action changed it.
+pub(super) fn reload_detail(s: &mut State, run_id: &str) {
+    if s.bots.teams.selected.as_deref() == Some(run_id) {
+        load_run(s, run_id);
+    }
+}
+
+fn select_run(s: &mut State, run_id: &str) {
+    open_run(s, run_id, false);
+}
+
+pub(super) fn open_history(s: &mut State) {
+    s.bots.teams.pane = TeamPane::History;
+    s.bots.teams.thread.start = None;
+    load(s, None);
+}
+
+pub(super) fn back_to_thread(s: &mut State) {
+    s.bots.teams.pane = TeamPane::Chat;
+    s.bots.teams.selected = None;
+    s.bots.teams.detail = None;
+    s.bots.teams.evidence = None;
+    s.bots.teams.selected_attempt = None;
+    s.bots.teams.chat = None;
+    s.bots.teams.chat_bot = None;
+    s.bots.teams.diff = None;
+    s.bots.teams.answer = TextEdit::new("");
+    team_chat::back_to_chat(s);
+}
+
+pub(super) fn selected_preset(s: &State) -> Option<&TeamPreset> {
+    let id = s.bots.teams.selected_team.as_deref()?;
+    s.bots.teams.presets.find(id).map(|row| &row.preset)
+}
+
+impl TeamsState {
+    /// The newest linked run that still occupies a thread, for its status dot.
+    pub(super) fn thread_status(&self, thread_id: &str) -> Option<TeamRunStatus> {
+        self.runs
+            .iter()
+            .find(|run| run.thread_id.as_deref() == Some(thread_id) && run.status.occupies_thread())
+            .map(|run| run.status)
+    }
 }
 
 fn act(s: &mut State, run_id: &str, revision: u64, action: TeamRunAction) {
@@ -204,7 +300,30 @@ pub(super) fn older_history(s: &mut State) {
         if before.is_some() {
             evidence(s, &attempt, before, 0);
         }
+        return;
     }
+    if s.bots.teams.pane != TeamPane::Work {
+        return;
+    }
+    let Some(bot_id) = s.bots.teams.chat_bot.clone() else {
+        return;
+    };
+    let Some(chat) = s.bots.teams.chat.as_ref() else {
+        return;
+    };
+    let Some(before_seq) = chat.messages.first().map(|message| message.seq) else {
+        return;
+    };
+    let chat_id = chat.chat_id.clone();
+    state::call(s, state::PendingKind::History(chat_id.clone()), move |id| {
+        Request::BotChatHistory {
+            id,
+            bot_id: bot_id.clone(),
+            chat_id: chat_id.clone(),
+            before_seq: Some(before_seq),
+            limit: Some(100),
+        }
+    });
 }
 
 fn open_diff(s: &mut State) {
@@ -247,6 +366,7 @@ pub(super) fn event(s: &mut State, run_id: &str, revision: u64) {
     {
         load_run(s, run_id);
     }
+    team_chat::run_event(s, run_id);
     if !s
         .bots
         .pending
@@ -263,9 +383,20 @@ fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
 }
 
 pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, BridgeError>) {
-    if let Pending::Preset(kind) = kind {
-        team_presets::reply(s, kind, response);
-        return;
+    match &kind {
+        Pending::Preset(kind) => {
+            team_presets::reply(s, kind.clone(), response);
+            return;
+        }
+        Pending::Chat(kind) => {
+            team_chat::reply(s, kind.clone(), response);
+            return;
+        }
+        Pending::Start(kind) => {
+            team_chat_start::reply(s, kind.clone(), response);
+            return;
+        }
+        _ => {}
     }
     if matches!(kind, Pending::Act) {
         s.bots.teams.pending = false;
@@ -294,6 +425,7 @@ pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, Bridge
 
 fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
     let teams = &mut s.bots.teams;
+    let mut want_diff = false;
     match kind {
         Pending::List(before) => {
             let page: RunsPage = parse(value)?;
@@ -311,7 +443,7 @@ fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
             }
             teams.next = page.next;
         }
-        Pending::Detail(id) if teams.selected.as_ref() == Some(&id) => {
+        Pending::Detail { id, diff } if teams.selected.as_ref() == Some(&id) => {
             let detail: BotTeamRunDetail = parse(value)?;
             if teams
                 .detail
@@ -337,13 +469,15 @@ fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
                     .and_then(|detail| detail.attempts.last())
                     .is_some_and(|last| &last.id == id)
             });
+            let candidate = detail.run.candidate.is_some();
             teams.detail = Some(detail);
+            want_diff = diff && candidate;
             let selected = if follow && teams.diff.is_none() {
                 latest
             } else {
                 teams.selected_attempt.clone()
             };
-            if let Some(attempt) = selected {
+            if !want_diff && let Some(attempt) = selected {
                 let index = if teams.selected_attempt.as_ref() == Some(&attempt) {
                     teams.check_index
                 } else {
@@ -428,6 +562,9 @@ fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
         }
         _ => {}
     }
+    if want_diff {
+        open_diff(s);
+    }
     Ok(())
 }
 
@@ -455,8 +592,10 @@ pub(super) fn field(
         .key(key)
 }
 
-/// The Start sheet (part B) loads a project's branches here.
-pub(crate) fn on_branches(_s: &mut State, _project: &str, _result: &Result<ReplyData, String>) {}
+/// The Start sheet loads a project's branches here.
+pub(crate) fn on_branches(s: &mut State, project: &str, result: &Result<ReplyData, String>) {
+    team_chat_start::on_branches(s, project, result);
+}
 
 pub(super) fn view(s: &State, ink: &Ink) -> El {
     let mut layer = Vec::new();
@@ -516,28 +655,23 @@ pub(super) fn view(s: &State, ink: &Ink) -> El {
     if let Some(notice) = s.bots.teams.presets.notice() {
         page = page.child(theme::txt(notice, T12, ink.muted).w_full().padding(8.0));
     }
-    if let Some(detail) = &s.bots.teams.detail {
-        page.child(detail_view(s, ink, detail))
-    } else {
-        page.child(team_page(s, ink))
-    }
-}
-
-fn team_page(s: &State, ink: &Ink) -> El {
     let Some(team_id) = s.bots.teams.selected_team.clone() else {
-        return empty_team(s, ink);
+        return page.child(empty_team(s, ink));
     };
     let Some(row) = s.bots.teams.presets.find(&team_id) else {
-        return missing_team(s, ink);
+        return page.child(missing_team(s, ink));
     };
-    col()
-        .key("team-page")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(team_header(s, ink, &row.preset, row))
-        .child(el().w_full().h(1.0).fill(ink.border))
-        .child(run_list(s, ink, &team_id))
+    page.child(
+        col()
+            .key("team-page")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(team_header(s, ink, &row.preset, row))
+            .child(el().w_full().h(1.0).fill(ink.border))
+            .child(team_chat::body(s, ink, &mut layer)),
+    )
+    .children(layer)
 }
 
 fn team_header(
@@ -600,8 +734,7 @@ fn team_header(
                             Button::new("New thread")
                                 .variant(ButtonVariant::Outline)
                                 .icon(&theme::PLUS)
-                                .disabled(true)
-                                .help("Team chat arrives in a later update.")
+                                .on_press(|s: &mut State| team_chat::new_thread(s))
                                 .build(&s.editor.kit),
                         )
                         .child(
@@ -629,8 +762,12 @@ fn team_header(
     header
 }
 
-fn run_list(s: &State, ink: &Ink, team_id: &str) -> El {
+/// The team's tasks, with the existing run detail behind each row.
+pub(super) fn history_view(s: &State, ink: &Ink) -> El {
     let teams = &s.bots.teams;
+    let Some(team_id) = teams.selected_team.as_deref() else {
+        return col().key("team-history").grow(1.0).min_h(0.0);
+    };
     let runs: Vec<&BotTeamRun> = teams
         .runs
         .iter()
@@ -641,7 +778,7 @@ fn run_list(s: &State, ink: &Ink, team_id: &str) -> El {
         })
         .collect();
     let mut list = col()
-        .key("team-tasks")
+        .key("team-history")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -649,7 +786,14 @@ fn run_list(s: &State, ink: &Ink, team_id: &str) -> El {
         .padding(20.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        });
+        })
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(button(s, "Back to chat", back_to_thread))
+                .child(theme::txt("Task history", T14M, ink.text)),
+        );
     if runs.is_empty() {
         list = list
             .child(theme::txt("No tasks yet.", T14M, ink.text))
@@ -657,12 +801,6 @@ fn run_list(s: &State, ink: &Ink, team_id: &str) -> El {
                 theme::txt("Tasks start from a team thread.", T12, ink.muted)
                     .w_full()
                     .wrap(),
-            )
-            .child(
-                Button::new("Team settings")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut State| team_form::open_selected(s))
-                    .build(&s.editor.kit),
             );
     } else {
         list = list.child(theme::txt("Tasks", T12M, ink.text));
@@ -746,7 +884,7 @@ fn status(status: TeamRunStatus) -> &'static str {
     }
 }
 
-fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El {
+pub(super) fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El {
     let run = &detail.run;
     let revision = run.revision;
     let teams = &s.bots.teams;
@@ -760,15 +898,7 @@ fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El {
             row()
                 .gap(8.0)
                 .items_center()
-                .child(button(s, "Back to team", |s| {
-                    s.bots.teams.selected = None;
-                    s.bots.teams.detail = None;
-                    s.bots.teams.evidence = None;
-                    s.bots.teams.selected_attempt = None;
-                    s.bots.teams.chat = None;
-                    s.bots.teams.chat_bot = None;
-                    load(s, None);
-                }))
+                .child(button(s, "Back to thread", back_to_thread))
                 .child(theme::txt(status(run.status), T14M, ink.text)),
         )
         .child(
@@ -862,6 +992,7 @@ fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El {
         let path = candidate.path.clone();
         actions = actions.child(
             Button::new("Open code")
+                .variant(ButtonVariant::Outline)
                 .on_press_tx(move |s, tx| {
                     crate::editor::navigation::navigate(
                         s,
@@ -876,9 +1007,15 @@ fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El {
         );
         if run.status == TeamRunStatus::ReadyForReview && !teams.pending {
             let id = run.id.clone();
-            actions = actions.child(button(s, "Approve", move |s| {
-                act(s, &id, revision, TeamRunAction::Accept { sha: sha.clone() })
-            }));
+            actions = actions.child(
+                Button::new("Approve")
+                    .variant(ButtonVariant::Submit)
+                    .help("Records approval of this exact commit. Does not merge or push.")
+                    .on_press(move |s| {
+                        act(s, &id, revision, TeamRunAction::Accept { sha: sha.clone() })
+                    })
+                    .build(&s.editor.kit),
+            );
         }
         panel = panel.child(
             theme::txt(&format!("Candidate {}", candidate.sha), T11, ink.muted).wrap_anywhere(),
