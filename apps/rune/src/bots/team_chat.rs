@@ -661,6 +661,7 @@ fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
             sync_worker(s);
             ensure_run_details(s);
             prune_run_permissions(s);
+            refresh_run_permissions(s);
             let dirty = std::mem::take(&mut s.bots.teams.thread.dirty);
             if dirty {
                 open_thread(s, &thread_id, None);
@@ -996,6 +997,27 @@ fn prune_run_permissions(s: &mut State) {
         .thread
         .run_permissions
         .retain(|chat_id, _| running.contains(chat_id));
+}
+
+/// Re-ask for the pending permission cards of every running attempt the thread
+/// has no answer for, such as after leaving the thread and coming back.
+fn refresh_run_permissions(s: &mut State) {
+    let Some(detail) = s.bots.teams.thread.detail.as_ref() else {
+        return;
+    };
+    let wanted: Vec<String> = detail
+        .runs
+        .iter()
+        .filter(|run| {
+            running_attempt(run, s.bots.teams.thread.run_details.get(&run.id))
+                .and_then(|attempt| attempt.chat_id.as_ref())
+                .is_some_and(|chat_id| !s.bots.teams.thread.run_permissions.contains_key(chat_id))
+        })
+        .map(|run| run.id.clone())
+        .collect();
+    for run_id in wanted {
+        request_run_permissions(s, &run_id);
+    }
 }
 
 /// Ask the daemon for a running attempt's pending permission cards.
