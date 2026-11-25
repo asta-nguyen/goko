@@ -578,6 +578,35 @@ impl Client<'_> {
                 Ok(bots) => bots.act_on_team_preset(*action).await.map_err(Into::into),
                 Err(error) => Err(error),
             },
+            Request::BotTeamThreadList {
+                team_id, before, ..
+            } => self
+                .bots()
+                .and_then(|bots| bots.team_threads(&team_id, before).map_err(Into::into)),
+            Request::BotTeamThreadOpen {
+                thread_id,
+                before_seq,
+                ..
+            } => self.bots().and_then(|bots| {
+                bots.team_thread(&thread_id, before_seq)
+                    .map(|detail| json!(detail))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamThreadPost {
+                team_id,
+                thread_id,
+                message_id,
+                text,
+                ..
+            } => self.bots().and_then(|bots| {
+                bots.team_thread_post(&team_id, thread_id.as_deref(), &message_id, &text)
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamThreadStop { thread_id, .. } => self.bots().and_then(|bots| {
+                bots.team_thread_stop(&thread_id)
+                    .map(|()| json!({}))
+                    .map_err(Into::into)
+            }),
             Request::BotChatHistory {
                 bot_id,
                 chat_id,

@@ -10,6 +10,7 @@ use crate::launch;
 use crate::options::OptionsProbe;
 use crate::project_runs::ProjectRuns;
 use crate::store::{BotChanges, BotRecord, BotStore, NewBot};
+use crate::team_chat::TeamChat;
 use crate::team_presets::TeamPresets;
 use crate::team_runs::TeamRuns;
 use protocol::bot::{
@@ -39,6 +40,7 @@ pub struct BotService {
     capabilities: Arc<CapabilityRegistry>,
     events: broadcast::Sender<Event>,
     pub(crate) chats: ChatManager,
+    pub(crate) team_chat: TeamChat,
     options: OptionsProbe,
 }
 
@@ -84,11 +86,13 @@ impl BotService {
             capabilities,
             events,
             chats,
+            team_chat: TeamChat::new(),
             options: OptionsProbe::default(),
         };
         service.chats.mark_interrupted()?;
         ProjectRuns::recover(&service.store)?;
         TeamRuns::recover(&service.store)?;
+        TeamChat::recover(&service.store)?;
         Ok(service)
     }
 
@@ -496,6 +500,36 @@ impl BotService {
         let _names = self.name_admission.lock().unwrap();
         self.check_team_shutdown()?;
         TeamPresets::act(self, action)
+    }
+
+    pub fn team_threads(
+        &self,
+        team_id: &str,
+        before: Option<i64>,
+    ) -> Result<serde_json::Value, BotError> {
+        TeamChat::list(&self.store, team_id, before)
+    }
+
+    pub fn team_thread(
+        &self,
+        thread_id: &str,
+        before_seq: Option<i64>,
+    ) -> Result<TeamThreadDetail, BotError> {
+        self.team_chat.open(&self.store, thread_id, before_seq)
+    }
+
+    pub fn team_thread_post(
+        self: &Arc<Self>,
+        team_id: &str,
+        thread_id: Option<&str>,
+        message_id: &str,
+        text: &str,
+    ) -> Result<serde_json::Value, BotError> {
+        TeamChat::post(self, team_id, thread_id, message_id, text)
+    }
+
+    pub fn team_thread_stop(self: &Arc<Self>, thread_id: &str) -> Result<(), BotError> {
+        TeamChat::stop(self, thread_id)
     }
 
     pub fn project_run(&self, bot_id: &str, id: &str) -> Result<BotProjectRunDetail, BotError> {

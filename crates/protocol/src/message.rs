@@ -193,6 +193,28 @@ pub enum Request {
         id: u64,
         action: Box<TeamPresetAction>,
     },
+    #[serde(rename = "bot.team_thread.list")]
+    BotTeamThreadList {
+        id: u64,
+        team_id: String,
+        before: Option<i64>,
+    },
+    #[serde(rename = "bot.team_thread.open")]
+    BotTeamThreadOpen {
+        id: u64,
+        thread_id: String,
+        before_seq: Option<i64>,
+    },
+    #[serde(rename = "bot.team_thread.post")]
+    BotTeamThreadPost {
+        id: u64,
+        team_id: String,
+        thread_id: Option<String>,
+        message_id: String,
+        text: String,
+    },
+    #[serde(rename = "bot.team_thread.stop")]
+    BotTeamThreadStop { id: u64, thread_id: String },
     #[serde(rename = "bot.chat.history")]
     BotChatHistory {
         id: u64,
@@ -390,6 +412,12 @@ pub enum Event {
     BotProjectRunChanged { run: BotProjectRun },
     #[serde(rename = "bot.team_run.changed")]
     BotTeamRunChanged { run_id: String, revision: u64 },
+    #[serde(rename = "bot.team_thread.changed")]
+    BotTeamThreadChanged {
+        thread_id: String,
+        team_id: String,
+        seq: i64,
+    },
     #[serde(rename = "bot.item.updated")]
     BotItemUpdated { item: BotItem },
 }

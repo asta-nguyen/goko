@@ -147,7 +147,7 @@ fn used_names(service: &BotService) -> Result<(HashSet<String>, HashSet<String>)
 }
 
 impl TeamPresets {
-    pub(crate) fn read(store: &BotStore, id: &str, revision: u64) -> Result<TeamPreset, BotError> {
+    pub(crate) fn load(store: &BotStore, id: &str) -> Result<TeamPreset, BotError> {
         let raw: String = store
             .lock()?
             .query_row(
@@ -157,13 +157,17 @@ impl TeamPresets {
             )
             .optional()?
             .ok_or_else(|| BotError::not_found("team preset not found"))?;
-        let preset: TeamPreset = serde_json::from_str(&raw).map_err(json_error)?;
+        Ok(normalized(serde_json::from_str(&raw).map_err(json_error)?))
+    }
+
+    pub(crate) fn read(store: &BotStore, id: &str, revision: u64) -> Result<TeamPreset, BotError> {
+        let preset = Self::load(store, id)?;
         if preset.revision != revision {
             return Err(BotError::invalid(
                 "the preset changed; reload it and try again",
             ));
         }
-        Ok(normalized(preset))
+        Ok(preset)
     }
 
     pub(crate) fn list(service: &BotService, before: Option<i64>) -> Result<Value, BotError> {

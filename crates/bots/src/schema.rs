@@ -151,6 +151,29 @@ CREATE TABLE bot_team_imports (
     input TEXT NOT NULL,
     receipt TEXT NOT NULL
 );
+", "
+CREATE TABLE bot_team_threads (
+    id TEXT PRIMARY KEY,
+    team_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX bot_team_threads_team ON bot_team_threads(team_id);
+CREATE TABLE bot_team_posts (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES bot_team_threads(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('owner','member','system')),
+    bot_id TEXT,
+    name TEXT NOT NULL,
+    text TEXT NOT NULL,
+    chat_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('done','running','error','interrupted','cancelled')),
+    message_id TEXT UNIQUE,
+    created_at INTEGER NOT NULL,
+    UNIQUE (thread_id, seq)
+);
 "];
 
 /// Apply every migration the database has not seen. Reopening an up-to-date
@@ -167,4 +190,40 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), BotError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{migrate, MIGRATIONS};
+    use app_core::test_support::TempDir;
+    use rusqlite::Connection;
+
+    #[test]
+    fn a_fresh_database_has_every_migration_and_the_team_thread_tables() {
+        let temp = TempDir::new("bot-schema");
+        let mut conn = Connection::open(temp.path().join("bot.db")).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as i64);
+        conn.execute(
+            "INSERT INTO bot_team_threads VALUES ('thread','team','Title',1,1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bot_team_posts (id,thread_id,seq,kind,name,text,status,created_at)
+             VALUES ('post','thread',1,'owner','You','hi','done',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM bot_team_threads WHERE id='thread'", [])
+            .unwrap();
+        let posts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bot_team_posts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(posts, 0);
+    }
 }

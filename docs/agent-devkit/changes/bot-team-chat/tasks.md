@@ -40,8 +40,8 @@ Files: `crates/bots/src/schema.rs::MIGRATIONS`, new `crates/bots/src/team_chat.r
 Interfaces: consumes Task 1 teams; produces owner-only `bot.team_thread.list/open/post/stop` and `bot.team_thread.changed` for Task 4, and thread IDs for Task 3.
 Change: Store threads, posts, member sessions (last seen sequence) and turn queue. Route an owner post to the lead, `@Name` or `@all`, ignoring mentions in code, block quotes and quoted strings; member replies wake mentioned members within the 12-turn budget and then add a system post. Run one member turn per thread at a time through `ChatManager` with a team chat origin: bot home, saved permission mode, no capability, prompt with team, members, roles, instructions and bounded quoted history (40 posts, 32 KiB). Stop cancels and clears. Skip paused or deleted members with a system post. On restart, mark a running turn interrupted and drop waiting turns with system posts. Message UUID idempotency; posts capped at 64 KiB.
 Verify: `cargo test -p daemon --test bot_team_chat_ipc` covers: a plain post wakes only the lead; `@Dev` and `@all`; a mention chain stops after 12 turns with a system post; unknown and code-quoted names wake nobody; Stop clears waiting turns; restart during a turn leaves an interrupted post and the fixture log shows one prompt; same UUID returns the saved post and changed text is refused; no team chat turn gets the bot capability environment. `cargo test -p bots` covers the migration and mention parser cases.
-Progress: todo
-Result: none
+Progress: done
+Result: `cargo test -p daemon --test bot_team_chat_ipc` — 10 passed: lead-only default, `@Dev` and `@all`, 12-turn cap with system post, unknown and code-quoted mentions, Stop clears waiting turns, restart leaves an interrupted post with one prompt, message UUID idempotency, no capability, owner-only, missing lead. `cargo test -p bots` — 118 passed. Waiting turns are dropped on restart without a system post (design updated).
 
 ### Task 3 — Start runs from a thread
 

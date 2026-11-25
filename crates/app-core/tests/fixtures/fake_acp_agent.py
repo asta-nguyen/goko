@@ -45,7 +45,7 @@ _sessions = 0
 _prompts = 0
 _configs = {}
 CONFIG_CASES = ("config", "config_noload")
-OPTION_CASES = CONFIG_CASES + ("perm_options", "perm_kinds", "team_pm", "team_dev", "team_qa")
+OPTION_CASES = CONFIG_CASES + ("perm_options", "perm_kinds", "team_pm", "team_dev", "team_qa", "team_chat")
 
 
 def choice(value, name):
@@ -352,6 +352,24 @@ def prompt(request_id, params):
         else:
             response = 'Fixture summary.\n\n```json\n{"verdict":"pass","rationale":"Fixture verdict (not test evidence)."}\n```'
         update(session_id, response if isinstance(response, str) else json.dumps(response))
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if CASE == "team_chat":
+        gate = os.environ.get("FAKE_ACP_GATE")
+        waited = 0.0
+        while gate and not os.path.exists(gate) and waited < 30:
+            time.sleep(0.02)
+            waited += 0.02
+        line = ""
+        for candidate in reversed(text.splitlines()):
+            if candidate.startswith("[owner]") or candidate.startswith("[member]"):
+                line = candidate
+                break
+        response = "%s heard: %s" % (os.environ.get("FAKE_ACP_NAME", "bot"), line)
+        mention = os.environ.get("FAKE_ACP_MENTION")
+        if mention:
+            response += " @" + mention
+        update(session_id, response)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return
     if CASE in ("project_edit", "project_permission"):

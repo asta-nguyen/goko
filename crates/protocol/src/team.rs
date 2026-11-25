@@ -248,6 +248,111 @@ pub struct PortableRole {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamThread {
+    pub id: String,
+    pub team_id: String,
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_seq: i64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamPostKind {
+    Owner,
+    Member,
+    System,
+}
+
+impl TeamPostKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Member => "member",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "owner" => Some(Self::Owner),
+            "member" => Some(Self::Member),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamPostStatus {
+    Done,
+    Running,
+    Error,
+    Interrupted,
+    Cancelled,
+}
+
+impl TeamPostStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Running => "running",
+            Self::Error => "error",
+            Self::Interrupted => "interrupted",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "done" => Some(Self::Done),
+            "running" => Some(Self::Running),
+            "error" => Some(Self::Error),
+            "interrupted" => Some(Self::Interrupted),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+impl From<TurnStatus> for TeamPostStatus {
+    fn from(status: TurnStatus) -> Self {
+        match status {
+            TurnStatus::Done | TurnStatus::WaitingPermission => Self::Done,
+            TurnStatus::Cancelled => Self::Cancelled,
+            TurnStatus::Error => Self::Error,
+            TurnStatus::Interrupted => Self::Interrupted,
+            TurnStatus::Running => Self::Running,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamPost {
+    pub id: String,
+    pub thread_id: String,
+    pub seq: i64,
+    pub kind: TeamPostKind,
+    pub bot_id: Option<String>,
+    pub name: String,
+    pub text: String,
+    pub chat_id: Option<String>,
+    pub status: TeamPostStatus,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamThreadDetail {
+    pub thread: TeamThread,
+    pub posts: Vec<TeamPost>,
+    pub has_more: bool,
+    /// Member names queued for a turn in this thread right now.
+    pub waiting: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TeamPresetAction {
     Save {

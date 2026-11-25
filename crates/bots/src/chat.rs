@@ -54,7 +54,7 @@ enum TurnOrigin {
 
 #[derive(Clone, Debug)]
 struct TeamWorker {
-    run_id: String,
+    run_id: Option<String>,
     cwd: PathBuf,
     outcome: Arc<Mutex<Option<oneshot::Sender<TeamTurnResult>>>>,
 }
@@ -396,7 +396,7 @@ impl ChatManager {
     pub(crate) fn start_team(
         &self,
         bot: BotRecord,
-        run_id: String,
+        run_id: Option<String>,
         turn_id: String,
         chat_id: String,
         cwd: PathBuf,
@@ -1532,8 +1532,10 @@ async fn execute_turn(
                   job.emit(Event::BotProjectRunChanged { run });
               }
               if let Some(team) = awaiting_team.take().filter(|_| !matches!(&item, TurnItem::Finished(Err(_)))) {
-                  if let Some(run) = TeamRuns::mark_running(&job.store, &team.run_id, &job.turn_id)? {
-                      job.emit(Event::BotTeamRunChanged { run_id: run.id, revision: run.revision });
+                  if let Some(run_id) = &team.run_id {
+                      if let Some(run) = TeamRuns::mark_running(&job.store, run_id, &job.turn_id)? {
+                          job.emit(Event::BotTeamRunChanged { run_id: run.id, revision: run.revision });
+                      }
                   }
               }
               match item {

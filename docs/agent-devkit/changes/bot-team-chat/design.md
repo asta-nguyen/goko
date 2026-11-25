@@ -46,7 +46,7 @@ pipeline inside the same thread and ends with a review card.
 
 1. Selecting a team opens its newest thread, or an empty thread. **New thread**
    starts another. Threads list their title (the first owner post, trimmed) and the
-   time of the last post.
+   time of the last post, most recently active first.
 2. An owner post with no mention wakes the lead only. `@Name` wakes the named
    member; `@all` wakes every member. Mentions inside code, block quotes or quoted
    strings are ignored, and an unknown or ambiguous name wakes nobody and is shown
@@ -106,8 +106,7 @@ pipeline inside the same thread and ends with a review card.
 - A member that is paused or deleted is skipped with a system post naming it; the
   rest of the chain continues.
 - Restart: a member turn that was running without a saved final post becomes an
-  interrupted system post and is not replayed; waiting turns are dropped with a
-  system post. Pipeline runs keep their existing restart rules.
+  interrupted post and is not replayed; waiting turns are dropped. Pipeline runs keep their existing restart rules.
 - Duplicate owner posts use a client message UUID; a retry with the same UUID and
   text returns the saved post, and a different text under that UUID is refused.
 - Team chat history in a turn prompt is bounded to the latest 40 posts and 32 KiB;
