@@ -20,6 +20,8 @@
 
 - [Bots UI/UX: tabs, Settings form, and chat](changes/bots-uiux/delta.md)
 
+- [Bot team runs and presets](changes/bot-team-runs/design.md) ([tasks](changes/bot-team-runs/tasks.md), [delta](changes/bot-team-runs/delta.md))
+
 - [Bot project runs](changes/bot-project-runs/design.md) ([tasks](changes/bot-project-runs/tasks.md), [delta](changes/bot-project-runs/delta.md))
 
 ## Archived changes

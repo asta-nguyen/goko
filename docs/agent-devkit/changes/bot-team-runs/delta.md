@@ -1,5 +1,7 @@
 # Delta
 
+Merged into docs/llm/: 2026-11-25
+
 ## ADDED Requirements
 
 ### BOT-team-runs
