@@ -226,6 +226,13 @@ stroke_icon!(
 );
 stroke_icon!(CHECK, "check", "<path d=\"M20 6 9 17l-5-5\"/>");
 stroke_icon!(
+    USERS,
+    "users",
+    "<path d=\"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2\"/>",
+    "<circle cx=\"9\" cy=\"7\" r=\"4\"/>",
+    "<path d=\"M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75\"/>"
+);
+stroke_icon!(
     PLUS,
     "plus",
     "<path d=\"M5 12h14\"/>",
@@ -350,6 +357,18 @@ stroke_icon!(
     "<path d=\"M14 2v6h6\"/>",
     "<path d=\"M12 18v-6\"/>",
     "<path d=\"M9 15h6\"/>"
+);
+stroke_icon!(
+    FILE_UP,
+    "file-up",
+    "<path d=\"M20 12V8l-6-6H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8z\"/>",
+    "<path d=\"M14 2v6h6M12 19v-7m-3 3 3-3 3 3\"/>"
+);
+stroke_icon!(
+    FILE_DOWN,
+    "file-down",
+    "<path d=\"M20 12V8l-6-6H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8z\"/>",
+    "<path d=\"M14 2v6h6M12 12v7m-3-3 3 3 3-3\"/>"
 );
 stroke_icon!(
     REFRESH,

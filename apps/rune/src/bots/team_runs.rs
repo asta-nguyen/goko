@@ -6,7 +6,9 @@ use protocol::message::Request;
 use protocol::team::*;
 use rune::edit::TextEdit;
 use rune::{El, ScrollSpec, Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, TextArea};
+use rune_kit::{
+    Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, SegmentedControl, TextArea,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -592,16 +594,32 @@ pub(super) fn view(s: &State, ink: &Ink) -> El {
             row()
                 .items_center()
                 .gap(8.0)
+                .wrap()
                 .child(theme::txt("Teams", T14M, ink.text).grow(1.0))
-                .child(button(s, "Runs", |s| {
-                    s.bots.teams.presets_view = false;
-                    load(s, None);
-                }))
-                .child(button(s, "Presets", |s| {
-                    s.bots.teams.presets_view = true;
-                    team_presets::load(s, None);
-                }))
-                .child(button(s, "Refresh", refresh)),
+                .child(
+                    SegmentedControl::new(
+                        &["Runs", "Presets"],
+                        Some(usize::from(teams.presets_view)),
+                    )
+                    .label("Teams view")
+                    .width(Some(168.0))
+                    .on_pick(|s: &mut State, index, _| {
+                        s.bots.teams.presets_view = index == 1;
+                        if s.bots.teams.presets_view {
+                            team_presets::load(s, None);
+                        } else {
+                            load(s, None);
+                        }
+                    })
+                    .build(&s.editor.kit),
+                )
+                .child(
+                    Button::new("Refresh")
+                        .icon(&theme::REFRESH)
+                        .variant(ButtonVariant::Outline)
+                        .on_press(refresh)
+                        .build(&s.editor.kit),
+                ),
         );
     if let Some(error) = &teams.error {
         body = body.child(theme::txt(error, T12, ink.danger).wrap());
@@ -619,9 +637,15 @@ pub(super) fn view(s: &State, ink: &Ink) -> El {
 
 fn run_list(s: &State, ink: &Ink) -> El {
     let teams = &s.bots.teams;
-    let mut list = col()
-        .gap(8.0)
-        .child(button(s, "New team run", |s| begin(s, None)));
+    let mut list = col().gap(8.0).child(
+        row().child(
+            Button::new("New team run")
+                .icon(&theme::PLUS)
+                .variant(ButtonVariant::Submit)
+                .on_press(|s| begin(s, None))
+                .build(&s.editor.kit),
+        ),
+    );
     if teams.runs.is_empty() {
         list = list.child(
             theme::txt(

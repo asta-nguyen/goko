@@ -532,6 +532,7 @@ pub(super) fn view(s: &State, ink: &Ink) -> El {
                     .gap(8.0)
                     .child(
                         Button::new("Save JSON")
+                            .icon(&theme::FILE_DOWN)
                             .variant(ButtonVariant::Submit)
                             .on_press_tx(save_export)
                             .build(&s.editor.kit),
@@ -690,9 +691,18 @@ fn preset_list(s: &State, ink: &Ink) -> El {
     let mut body = col().gap(10.0).child(
         row()
             .gap(8.0)
-            .child(button(s, "New preset", |s| editor(s, None)))
+            .wrap()
+            .child(
+                Button::new("New preset")
+                    .icon(&theme::PLUS)
+                    .variant(ButtonVariant::Submit)
+                    .on_press(|s| editor(s, None))
+                    .build(&s.editor.kit),
+            )
             .child(
                 Button::new("Import JSON")
+                    .icon(&theme::FILE_UP)
+                    .variant(ButtonVariant::Outline)
                     .disabled(panel.busy)
                     .on_press_tx(pick_import)
                     .build(&s.editor.kit),
@@ -719,18 +729,25 @@ fn preset_list(s: &State, ink: &Ink) -> El {
                 .child(button(s, "Run with preset", move |s| {
                     team_runs::begin(s, Some(copy.clone()))
                 }))
+                .child(
+                    Button::new("Export JSON")
+                        .icon(&theme::FILE_DOWN)
+                        .variant(ButtonVariant::Outline)
+                        .disabled(panel.busy)
+                        .on_press(move |s| {
+                            act(
+                                s,
+                                Pending::Export,
+                                TeamPresetAction::Export {
+                                    preset_id: id.clone(),
+                                    revision,
+                                },
+                            )
+                        })
+                        .build(&s.editor.kit),
+                )
                 .child(button(s, "Check setup", move |s| {
                     setup(s, setup_preset.clone())
-                }))
-                .child(button(s, "Export JSON", move |s| {
-                    act(
-                        s,
-                        Pending::Export,
-                        TeamPresetAction::Export {
-                            preset_id: id.clone(),
-                            revision,
-                        },
-                    )
                 }));
         }
         let edit_preset = preset.clone();

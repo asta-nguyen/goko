@@ -2,9 +2,10 @@
 //! Needs-you badge.
 
 use rune::{El, ScrollSpec, col, row};
+use rune_kit::{Button, ButtonVariant, ControlSize};
 
 use crate::State;
-use crate::bots::state;
+use crate::bots::{state, team_runs};
 use crate::theme::{self, Ink, T11, T11M_LH, T12, T12M, T14M};
 
 pub fn panel(s: &State, ink: &Ink) -> El {
@@ -28,6 +29,29 @@ pub fn panel(s: &State, ink: &Ink) -> El {
                     .on_press(|s: &mut State| state::open_new(s)),
             ),
     );
+    if s.daemon.supports_teams() {
+        let open = s.bots.teams.open;
+        column = column.child(
+            Button::new(if open { "Back to bots" } else { "Teams" })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::ExtraLarge)
+                .icon(&theme::USERS)
+                .help(if open {
+                    "Return to the selected bot"
+                } else {
+                    "Open team runs and presets"
+                })
+                .on_press(team_runs::toggle)
+                .build(&s.editor.kit)
+                .key("bots-teams")
+                .w_full()
+                .fill(if open {
+                    ink.accent.alpha(0.16)
+                } else {
+                    ink.text.alpha(0.08)
+                }),
+        );
+    }
     if let Some(error) = &s.bots.error {
         column = column.child(theme::txt(error, T11, ink.danger).w_full().wrap_anywhere());
     }
