@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use app_core::error::{BridgeError, Code};
-use protocol::bot::{BotChatHistory, BotMessage, BotPermission};
+use protocol::bot::{BotChatHistory, BotMessage, BotPermission, TurnStatus};
 use protocol::message::Request;
 use protocol::team::*;
 use rune::edit::TextEdit;
@@ -49,6 +49,10 @@ pub(crate) enum Pending {
     RunDetail {
         run_id: String,
         revision: u64,
+    },
+    RunPermissions {
+        chat_id: String,
+        attempt_id: String,
     },
     Act {
         run_id: String,
@@ -98,7 +102,10 @@ pub(crate) struct TeamChatState {
     worker: Option<Worker>,
     worker_pending: Option<String>,
     pub(crate) run_details: HashMap<String, BotTeamRunDetail>,
+    /// Pending permission cards of the running attempts, by chat.
+    pub(crate) run_permissions: HashMap<String, Vec<BotPermission>>,
     run_pending: HashSet<String>,
+    run_permission_pending: HashSet<String>,
     act_pending: bool,
     submitted_action: Option<(String, String, u64, TeamRunAction)>,
     pub(crate) start: Option<super::team_chat_start::StartSheet>,
@@ -125,11 +132,29 @@ impl Default for TeamChatState {
             worker: None,
             worker_pending: None,
             run_details: HashMap::new(),
+            run_permissions: HashMap::new(),
             run_pending: HashSet::new(),
+            run_permission_pending: HashSet::new(),
             act_pending: false,
             submitted_action: None,
             start: None,
         }
+    }
+}
+
+impl TeamChatState {
+    /// Whether a run linked to `thread_id` has a permission card waiting.
+    pub(super) fn has_pending_permission(&self, thread_id: &str) -> bool {
+        self.run_details.values().any(|detail| {
+            detail.run.thread_id.as_deref() == Some(thread_id)
+                && detail.attempts.iter().any(|attempt| {
+                    attempt.chat_id.as_ref().is_some_and(|chat_id| {
+                        self.run_permissions
+                            .get(chat_id)
+                            .is_some_and(|permissions| !permissions.is_empty())
+                    })
+                })
+        })
     }
 }
 
@@ -227,6 +252,8 @@ pub(super) fn select_thread(s: &mut State, thread_id: &str) {
         chat.error = None;
         chat.start = None;
         chat.worker = None;
+        chat.run_permissions.clear();
+        chat.run_permission_pending.clear();
     }
     s.bots.teams.pane = TeamPane::Chat;
     open_thread(s, thread_id, None);
@@ -242,6 +269,8 @@ pub(super) fn new_thread(s: &mut State) {
     chat.error = None;
     chat.start = None;
     chat.worker = None;
+    chat.run_permissions.clear();
+    chat.run_permission_pending.clear();
     chat.draft.focused = true;
     s.bots.teams.pane = TeamPane::Chat;
 }
@@ -409,6 +438,21 @@ pub(super) fn run_event(s: &mut State, run_id: &str) {
 }
 
 pub(super) fn permission_requested(s: &mut State, chat_id: &str, request: &BotPermission) {
+    if is_running_attempt_chat(s, chat_id) {
+        let permissions = s
+            .bots
+            .teams
+            .thread
+            .run_permissions
+            .entry(chat_id.to_owned())
+            .or_default();
+        if !permissions
+            .iter()
+            .any(|known| known.request_id == request.request_id)
+        {
+            permissions.push(request.clone());
+        }
+    }
     let chat = &mut s.bots.teams.thread;
     let Some(worker) = chat
         .worker
@@ -427,6 +471,9 @@ pub(super) fn permission_requested(s: &mut State, chat_id: &str, request: &BotPe
 }
 
 pub(super) fn permission_closed(s: &mut State, chat_id: &str, request_id: &str) {
+    if let Some(permissions) = s.bots.teams.thread.run_permissions.get_mut(chat_id) {
+        permissions.retain(|request| request.request_id != request_id);
+    }
     let chat = &mut s.bots.teams.thread;
     let Some(worker) = chat
         .worker
@@ -502,6 +549,13 @@ pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, Bridge
         {
             s.bots.teams.thread.worker_pending = None;
         }
+        Pending::RunPermissions { attempt_id, .. } => {
+            s.bots
+                .teams
+                .thread
+                .run_permission_pending
+                .remove(attempt_id);
+        }
         _ => {}
     }
     let value = match response {
@@ -516,6 +570,9 @@ pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, Bridge
             }
             if let Pending::RunDetail { run_id, .. } = &kind {
                 s.bots.teams.thread.run_pending.remove(run_id);
+            }
+            if matches!(kind, Pending::RunPermissions { .. }) {
+                return;
             }
             if let Pending::Worker { chat_id } = &kind
                 && s.bots
@@ -603,6 +660,7 @@ fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
             }
             sync_worker(s);
             ensure_run_details(s);
+            prune_run_permissions(s);
             let dirty = std::mem::take(&mut s.bots.teams.thread.dirty);
             if dirty {
                 open_thread(s, &thread_id, None);
@@ -708,21 +766,53 @@ fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
         }
         Pending::RunDetail { run_id, revision } => {
             let detail: BotTeamRunDetail = parse(value)?;
-            let chat = &mut s.bots.teams.thread;
-            chat.run_pending.remove(&run_id);
-            if chat
-                .detail
-                .as_ref()
-                .is_none_or(|thread| !thread.runs.iter().any(|run| run.id == run_id))
-            {
-                return Ok(());
-            }
-            let newer = chat
-                .run_details
-                .get(&run_id)
-                .is_none_or(|known| known.run.revision < revision);
+            let newer = {
+                let chat = &mut s.bots.teams.thread;
+                chat.run_pending.remove(&run_id);
+                if chat
+                    .detail
+                    .as_ref()
+                    .is_none_or(|thread| !thread.runs.iter().any(|run| run.id == run_id))
+                {
+                    return Ok(());
+                }
+                let newer = chat
+                    .run_details
+                    .get(&run_id)
+                    .is_none_or(|known| known.run.revision < revision);
+                if newer {
+                    chat.run_details.insert(run_id.clone(), detail);
+                }
+                newer
+            };
             if newer {
-                chat.run_details.insert(run_id, detail);
+                prune_run_permissions(s);
+                request_run_permissions(s, &run_id);
+            }
+        }
+        Pending::RunPermissions {
+            chat_id,
+            attempt_id,
+        } => {
+            let evidence: TeamAttemptEvidence = parse(value)?;
+            let still_running = matches!(
+                evidence.attempt.status,
+                TurnStatus::Running | TurnStatus::WaitingPermission
+            ) && s.bots.teams.thread.detail.as_ref().is_some_and(|detail| {
+                detail.runs.iter().any(|run| {
+                    running_attempt(run, s.bots.teams.thread.run_details.get(&run.id)).is_some_and(
+                        |attempt| {
+                            attempt.id == attempt_id
+                                && attempt.chat_id.as_deref() == Some(chat_id.as_str())
+                        },
+                    )
+                })
+            });
+            let chat = &mut s.bots.teams.thread;
+            if still_running {
+                chat.run_permissions.insert(chat_id, evidence.permissions);
+            } else {
+                chat.run_permissions.remove(&chat_id);
             }
         }
         Pending::Act {
@@ -848,6 +938,106 @@ fn ensure_run_details(s: &mut State) {
             },
         );
     }
+}
+
+/// The attempt a run is working in right now.
+fn running_attempt<'a>(
+    run: &BotTeamRun,
+    detail: Option<&'a BotTeamRunDetail>,
+) -> Option<&'a TeamAttempt> {
+    if !matches!(
+        run.status,
+        TeamRunStatus::Preparing | TeamRunStatus::Running
+    ) {
+        return None;
+    }
+    detail
+        .filter(|detail| detail.run.id == run.id)
+        .and_then(|detail| {
+            detail.attempts.iter().rev().find(|attempt| {
+                matches!(
+                    attempt.status,
+                    TurnStatus::Running | TurnStatus::WaitingPermission
+                )
+            })
+        })
+}
+
+/// Whether `chat_id` is a running attempt of a run in the open thread.
+fn is_running_attempt_chat(s: &State, chat_id: &str) -> bool {
+    if !s.bots.teams.open {
+        return false;
+    }
+    let Some(detail) = s.bots.teams.thread.detail.as_ref() else {
+        return false;
+    };
+    detail.runs.iter().any(|run| {
+        running_attempt(run, s.bots.teams.thread.run_details.get(&run.id))
+            .is_some_and(|attempt| attempt.chat_id.as_deref() == Some(chat_id))
+    })
+}
+
+/// Forget permission cards of attempts that are no longer running.
+fn prune_run_permissions(s: &mut State) {
+    let Some(detail) = s.bots.teams.thread.detail.as_ref() else {
+        s.bots.teams.thread.run_permissions.clear();
+        return;
+    };
+    let running: HashSet<String> = detail
+        .runs
+        .iter()
+        .filter_map(|run| {
+            running_attempt(run, s.bots.teams.thread.run_details.get(&run.id))
+                .and_then(|attempt| attempt.chat_id.clone())
+        })
+        .collect();
+    s.bots
+        .teams
+        .thread
+        .run_permissions
+        .retain(|chat_id, _| running.contains(chat_id));
+}
+
+/// Ask the daemon for a running attempt's pending permission cards.
+fn request_run_permissions(s: &mut State, run_id: &str) {
+    let Some(detail) = s.bots.teams.thread.detail.as_ref() else {
+        return;
+    };
+    let Some(run) = detail.runs.iter().find(|run| run.id == run_id) else {
+        return;
+    };
+    let Some(attempt) = running_attempt(run, s.bots.teams.thread.run_details.get(run_id)) else {
+        return;
+    };
+    let Some(chat_id) = attempt.chat_id.clone() else {
+        return;
+    };
+    let attempt_id = attempt.id.clone();
+    if !s
+        .bots
+        .teams
+        .thread
+        .run_permission_pending
+        .insert(attempt_id.clone())
+    {
+        return;
+    }
+    let run_id = run_id.to_owned();
+    state::call(
+        s,
+        PendingKind::Teams(RunsPending::Chat(Pending::RunPermissions {
+            chat_id,
+            attempt_id: attempt_id.clone(),
+        })),
+        move |id| Request::BotTeamRunOpen {
+            id,
+            run_id: run_id.clone(),
+            attempt_id: Some(attempt_id.clone()),
+            before_seq: None,
+            check_index: None,
+            diff: false,
+        },
+    );
 }
 
 fn selected_preset(s: &State) -> Option<&TeamPreset> {
@@ -990,6 +1180,9 @@ fn relative_time(epoch_ms: i64, now_ms: i64) -> String {
 }
 
 fn thread_dot(s: &State, ink: &Ink, thread_id: &str) -> Option<El> {
+    if s.bots.teams.thread.has_pending_permission(thread_id) {
+        return Some(el().size(6.0, 6.0).radius(3.0).fill(ink.warning));
+    }
     let status = s.bots.teams.thread_status(thread_id)?;
     let color = match status {
         TeamRunStatus::Preparing | TeamRunStatus::Running | TeamRunStatus::Stopping => ink.accent,
@@ -1457,6 +1650,11 @@ fn task_card(s: &State, ink: &Ink, preset: &TeamPreset, brief: &str) -> El {
 
 fn run_card(s: &State, ink: &Ink, run: &BotTeamRun) -> El {
     let detail = s.bots.teams.thread.run_details.get(&run.id);
+    let attempt = running_attempt(run, detail);
+    let permissions = attempt
+        .and_then(|attempt| attempt.chat_id.as_deref())
+        .and_then(|chat_id| s.bots.teams.thread.run_permissions.get(chat_id));
+    let needs_you = permissions.is_some_and(|permissions| !permissions.is_empty());
     let mut card = col()
         .key(format!("task:{}", run.id))
         .w_full()
@@ -1471,8 +1669,16 @@ fn run_card(s: &State, ink: &Ink, run: &BotTeamRun) -> El {
                 .items_center()
                 .child(theme::txt("Task", T12M, ink.text).grow(1.0).min_w(0.0))
                 .child(super::chip(
-                    status_text(run.status),
-                    status_color(run.status, ink),
+                    if needs_you {
+                        "Needs you"
+                    } else {
+                        status_text(run.status)
+                    },
+                    if needs_you {
+                        ink.warning
+                    } else {
+                        status_color(run.status, ink)
+                    },
                 )),
         )
         .child(theme::txt(
@@ -1487,6 +1693,22 @@ fn run_card(s: &State, ink: &Ink, run: &BotTeamRun) -> El {
         .child(stage_stepper(ink, run, detail));
     if let Some(note) = &run.note {
         card = card.child(theme::txt(note, T12, ink.muted).w_full().wrap());
+    }
+    if let (Some(attempt), Some(permissions)) = (attempt, permissions.filter(|p| !p.is_empty())) {
+        let name = stage_member(run, attempt.stage).unwrap_or("The bot");
+        card = card.child(theme::txt(
+            &format!("{name} is waiting for your permission."),
+            T12,
+            ink.warning,
+        ));
+        for permission in permissions {
+            card = card.child(chat::permission_card(
+                s,
+                ink,
+                permission,
+                Some(&attempt.bot_id),
+            ));
+        }
     }
     match run.status {
         TeamRunStatus::Preparing | TeamRunStatus::Running => {
@@ -1526,6 +1748,16 @@ fn run_card(s: &State, ink: &Ink, run: &BotTeamRun) -> El {
         TeamRunStatus::Cancelled => {}
     }
     card
+}
+
+fn stage_member(run: &BotTeamRun, stage: TeamStage) -> Option<&str> {
+    let role = match stage {
+        TeamStage::Pm => &run.roles.pm,
+        TeamStage::Dev => &run.roles.dev,
+        TeamStage::Qa => &run.roles.qa,
+        TeamStage::Checks => return None,
+    };
+    (!role.name.is_empty()).then_some(role.name.as_str())
 }
 
 fn stage_stepper(ink: &Ink, run: &BotTeamRun, detail: Option<&BotTeamRunDetail>) -> El {

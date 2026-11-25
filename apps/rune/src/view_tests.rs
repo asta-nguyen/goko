@@ -6514,6 +6514,117 @@ fn feed_thread(s: &mut State, detail: protocol::team::TeamThreadDetail) {
     );
 }
 
+fn team_attempt(
+    id: &str,
+    stage: protocol::team::TeamStage,
+    bot_id: &str,
+    chat_id: Option<&str>,
+    status: protocol::bot::TurnStatus,
+) -> protocol::team::TeamAttempt {
+    protocol::team::TeamAttempt {
+        id: id.into(),
+        stage,
+        bot_id: bot_id.into(),
+        chat_id: chat_id.map(str::to_owned),
+        status,
+        path: "/work/checkout".into(),
+        sha: None,
+        note: None,
+    }
+}
+
+fn team_run_detail(
+    run: protocol::team::BotTeamRun,
+    attempts: Vec<protocol::team::TeamAttempt>,
+) -> protocol::team::BotTeamRunDetail {
+    protocol::team::BotTeamRunDetail {
+        run,
+        brief: "Fix the checkout".into(),
+        checks: Vec::new(),
+        attempts,
+        plan: None,
+        answers: Vec::new(),
+    }
+}
+
+fn feed_run_detail(s: &mut State, detail: protocol::team::BotTeamRunDetail) {
+    let run_id = detail.run.id.clone();
+    let revision = detail.run.revision;
+    bots::state::feed_chat(
+        s,
+        bots::team_chat::Pending::RunDetail { run_id, revision },
+        serde_json::to_value(detail).unwrap(),
+    );
+}
+
+fn team_permission(request_id: &str, chat_id: &str, title: &str) -> protocol::bot::BotPermission {
+    protocol::bot::BotPermission {
+        request_id: request_id.into(),
+        chat_id: chat_id.into(),
+        tool_call: serde_json::json!({ "title": title }),
+        options: vec![protocol::bot::BotPermissionOption {
+            option_id: "allow-once".into(),
+            name: "Allow".into(),
+            kind: "allow_once".into(),
+        }],
+    }
+}
+
+fn feed_run_permissions(
+    s: &mut State,
+    attempt: protocol::team::TeamAttempt,
+    permissions: Vec<protocol::bot::BotPermission>,
+) {
+    let chat_id = attempt.chat_id.clone().unwrap_or_default();
+    let attempt_id = attempt.id.clone();
+    bots::state::feed_chat(
+        s,
+        bots::team_chat::Pending::RunPermissions {
+            chat_id,
+            attempt_id,
+        },
+        serde_json::to_value(protocol::team::TeamAttemptEvidence {
+            attempt,
+            history: None,
+            check: None,
+            more_checks: false,
+            turn: None,
+            permissions,
+        })
+        .unwrap(),
+    );
+}
+
+/// A thread whose run has a running Dev attempt in chat "c1".
+fn running_dev_attempt_scene() -> (Runtime<State>, protocol::team::TeamAttempt) {
+    let thread = team_thread("th1", "t1", "Fix the checkout", 100);
+    let run = team_run("r1", protocol::team::TeamRunStatus::Running, "th1");
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        "Task started: Fix the checkout",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.run_id = Some("r1".into());
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![post], vec![run.clone()], Some("r1")),
+    );
+    let attempt = team_attempt(
+        "a1",
+        protocol::team::TeamStage::Dev,
+        "b2",
+        Some("c1"),
+        protocol::bot::TurnStatus::Running,
+    );
+    feed_run_detail(&mut rt.state, team_run_detail(run, vec![attempt.clone()]));
+    (rt, attempt)
+}
+
 /// A team page with a team, one thread and the thread's detail.
 fn team_chat_scene(
     preset: protocol::team::TeamPreset,
@@ -7033,6 +7144,158 @@ fn bots_team_chat_show_work_opens_the_worker_transcript() {
     rt.invalidate();
     settle(&mut rt);
     assert!(bot_has(&rt, "I changed the total."), "{:?}", texts_on(&rt));
+}
+
+#[test]
+fn bots_team_chat_a_running_attempt_loads_and_shows_its_permission() {
+    let thread = team_thread("th1", "t1", "Fix the checkout", 100);
+    let run = team_run("r1", protocol::team::TeamRunStatus::Running, "th1");
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        "Task started: Fix the checkout",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.run_id = Some("r1".into());
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![post], vec![run.clone()], Some("r1")),
+    );
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamRunOpen {
+            run_id,
+            attempt_id: None,
+            ..
+        }) if run_id == "r1"
+    ));
+    let attempt = team_attempt(
+        "a1",
+        protocol::team::TeamStage::Dev,
+        "b2",
+        Some("c1"),
+        protocol::bot::TurnStatus::Running,
+    );
+    feed_run_detail(&mut rt.state, team_run_detail(run, vec![attempt.clone()]));
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamRunOpen {
+            run_id,
+            attempt_id: Some(attempt_id),
+            ..
+        }) if run_id == "r1" && attempt_id == "a1"
+    ));
+    feed_run_permissions(
+        &mut rt.state,
+        attempt,
+        vec![team_permission("perm1", "c1", "Run the tests")],
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Dev is waiting for your permission."),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Allow"), "{:?}", texts_on(&rt));
+    assert!(bot_has(&rt, "Needs you"), "{:?}", texts_on(&rt));
+}
+
+#[test]
+fn bots_team_chat_answering_a_run_permission_uses_the_attempt_bot_and_chat() {
+    let (mut rt, attempt) = running_dev_attempt_scene();
+    feed_run_permissions(
+        &mut rt.state,
+        attempt,
+        vec![team_permission("perm1", "c1", "Run the tests")],
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    click_label(&mut rt, "Allow");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotPermissionAnswer {
+            bot_id,
+            chat_id,
+            request_id,
+            option_id,
+            ..
+        }) => {
+            assert_eq!(bot_id, "b2");
+            assert_eq!(chat_id, "c1");
+            assert_eq!(request_id, "perm1");
+            assert_eq!(option_id.as_deref(), Some("allow-once"));
+        }
+        other => panic!("expected bot.permission.answer, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_chat_permission_events_update_the_task_card() {
+    let (mut rt, attempt) = running_dev_attempt_scene();
+    feed_run_permissions(&mut rt.state, attempt, Vec::new());
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Running"), "{:?}", texts_on(&rt));
+
+    bots::state::apply_event(
+        &mut rt.state,
+        protocol::message::Event::BotPermissionRequest {
+            chat_id: "c1".into(),
+            request: team_permission("perm1", "c1", "Run the tests"),
+        },
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Dev is waiting for your permission."),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Allow"), "{:?}", texts_on(&rt));
+    assert!(bot_has(&rt, "Needs you"), "{:?}", texts_on(&rt));
+
+    bots::state::apply_event(
+        &mut rt.state,
+        protocol::message::Event::BotPermissionClosed {
+            chat_id: "c1".into(),
+            request_id: "perm1".into(),
+        },
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!bot_has(&rt, "Dev is waiting for your permission."));
+    assert!(!bot_has(&rt, "Allow"));
+    assert!(bot_has(&rt, "Running"), "{:?}", texts_on(&rt));
+}
+
+#[test]
+fn bots_team_chat_a_permission_event_for_another_chat_does_not_reach_the_task() {
+    let (mut rt, attempt) = running_dev_attempt_scene();
+    feed_run_permissions(&mut rt.state, attempt, Vec::new());
+    bots::state::apply_event(
+        &mut rt.state,
+        protocol::message::Event::BotPermissionRequest {
+            chat_id: "c9".into(),
+            request: team_permission("perm9", "c9", "Run something else"),
+        },
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!bot_has(&rt, "Dev is waiting for your permission."));
+    assert!(!bot_has(&rt, "Allow"));
+    assert!(
+        !rt.state
+            .bots
+            .teams
+            .thread
+            .run_permissions
+            .contains_key("c9")
+    );
+    assert!(bot_has(&rt, "Running"), "{:?}", texts_on(&rt));
 }
 
 #[test]
