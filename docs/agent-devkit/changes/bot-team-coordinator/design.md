@@ -83,9 +83,13 @@ pipeline's exact-commit verification survives as a tool the lead calls.
 ### Workers and dispatches
 
 6. `gokoc team worker start --member <name> (--task <id> | --spec <text>|--spec-file
-   <path>) [--retry-of <worker>]` takes a `ready` task (or creates one from `--spec`),
-   and creates a worker: a worktree and branch from the base SHA pinned at that
-   moment, a first dispatch for the task, and a turn for the member in it. It returns
+   <path>) [--from <worker>] [--retry-of <worker>]` takes a `ready` task (or creates one
+   from `--spec`), and creates a worker: a worktree and branch from the base SHA pinned
+   at that moment, a first dispatch for the task, and a turn for the member in it. With
+   `--from` the worktree starts instead at the current HEAD of another worker of the
+   thread, which must be settled with a clean worktree and at least one commit beyond
+   its own start, so a task that depends on earlier work builds on it; the new worker's
+   diff is taken from that commit. It returns
    worker and task IDs at once. It is refused when the member is the lead, not on the
    team, paused, busy in a team run, project run or other worker, has Auto or Full
    access, when four workers are active in the thread, when the task is not `ready`,
