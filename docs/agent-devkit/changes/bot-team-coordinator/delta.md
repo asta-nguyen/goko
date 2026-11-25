@@ -123,7 +123,7 @@ Replacement:
 ````md
 ### BOT-capability
 
-The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hello`, never the daemon token, issue it when a bot's Home chat agent process starts or for a team lead's thread turn when its team lets the lead run workers, keep it in memory keyed to the bot, the chat, the current turn and, for a lead, the thread, re-arm it with the new turn id at each turn of that session, refuse it once 60 seconds have passed after a turn ends until the next turn, forget it when the session closes, and allow a Home chat capability only `bot.cli.status`, `bot.cli.list`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, `bot.memory.forget`, and `bot.request.send`, and a team lead capability only `bot.cli.status` and the `bot.team_worker.start`, `bot.team_worker.follow_up`, `bot.team_worker.list`, `bot.team_worker.show`, `bot.team_worker.stop` and `bot.team_worker.verify` requests for its own thread, resolving an empty `bot_id` from the capability and refusing another bot's id.
+The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hello`, never the daemon token, issue it when a bot's Home chat agent process starts or for a team lead's thread turn when its team lets the lead run workers, keep it in memory keyed to the bot, the chat, the current turn and, for a lead, the thread, re-arm it with the new turn id at each turn of that session, refuse it once 60 seconds have passed after a turn ends until the next turn, forget it when the session closes, and allow a Home chat capability only `bot.cli.status`, `bot.cli.list`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, `bot.memory.forget`, and `bot.request.send`, and a team lead capability only `bot.cli.status` and the `bot.team_worker.start`, `bot.team_worker.follow_up`, `bot.team_worker.list`, `bot.team_worker.show`, `bot.team_worker.read`, `bot.team_worker.stop` and `bot.team_worker.verify` requests for its own thread, resolving an empty `bot_id` from the capability and refusing another bot's id.
 
 #### Scenario: A bot capability asks for items
 
@@ -176,7 +176,7 @@ Requirement:
 ````md
 ### BOT-team-workers
 
-The system SHALL let a team lead whose thread is enabled and bound start team member bots as workers in separate worktrees and branches of the bound project, report their outcome and Goko-observed commit state in the thread, wake the lead, continue a worker on request, run only the owner-approved test commands against a worker's exact clean commit, ask the owner for every worker permission prompt, and record owner acceptance only for an unchanged clean commit, without pushing, merging or replaying uncertain work.
+The system SHALL let a team lead whose thread is enabled and bound start team member bots as workers in separate worktrees and branches of the bound project, report their outcome and Goko-observed commit state in the thread, wake the lead, continue a worker on request including a queued message for a running worker, mark a worker stopped only when its stop is observed, run only the owner-approved test commands against a worker's exact clean commit, ask the owner for every worker permission prompt, and record owner acceptance only for an unchanged clean commit, without pushing, merging or replaying uncertain work.
 
 #### Scenario: The lead starts a worker
 
@@ -189,6 +189,18 @@ The system SHALL let a team lead whose thread is enabled and bound start team me
 - GIVEN the member is the lead, busy, paused, set to Auto or Full access, or four workers are already active
 - WHEN the lead tries to start it
 - THEN Goko refuses with a reason and creates no worktree
+
+#### Scenario: The lead steers a running worker
+
+- GIVEN a worker whose turn is running
+- WHEN the lead sends a follow-up message
+- THEN Goko queues it and delivers it as the next turn when the current turn ends, refuses a second message until then, and refuses any follow-up for an interrupted worker
+
+#### Scenario: A stop cannot be confirmed
+
+- GIVEN the owner or the lead stops a running worker
+- WHEN neither the end of its turn nor the exit of its process is observed within thirty seconds
+- THEN the worker is Interrupted with a note that the stop could not be confirmed, its worktree is kept, and it is not reported as Failed or retried automatically
 
 #### Scenario: Checks run on the exact commit
 

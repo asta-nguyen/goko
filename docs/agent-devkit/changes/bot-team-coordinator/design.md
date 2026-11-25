@@ -23,16 +23,21 @@ pipeline's exact-commit verification survives as a tool the lead calls.
   branch. Reports and Goko-observed facts (branch, commit, clean or dirty, changed
   files) post to the thread and wake the lead.
 - Worker cards in the thread with owner actions Review diff, Open code, Run checks,
-  Stop and Accept. Permission prompts pinned above the composer, with Allow for this
-  worker.
+  Stop and Accept, and a worker tray above the composer that counts workers, shows
+  the ones waiting on the owner, and clears settled failures. Permission prompts
+  pinned above the composer, with Allow for this worker.
 - Remove from the app: the Start task button and sheet, the lead's `goko-task` block
   and its Code task card. The daemon stops asking for that block.
 - Keep: `bot.team_run.*` requests and the Task history view, so existing runs stay
   readable. No new run can be started from the app.
 - Out of scope: the lead answering worker permission prompts, push, merge or deleting
-  worktrees, nested coordinators, workers that are not team members, remote hosts,
-  worker questions as a separate channel (a worker states its question in its report
-  and the lead answers with a follow-up), a lead choosing a different project.
+  worktrees, nested coordinators, workers that are not team members, remote hosts, a
+  lead choosing a different project, task graphs with dependencies, decision gates,
+  group addresses such as `@idle`, and a capability for workers. These are deliberate
+  differences from the coordination reference: the lead sequences work itself by
+  waiting for wakes, a worker states its question at the end of its report instead of
+  calling a command (Goko reads the turn's end, so a worker cannot misreport its
+  outcome), and the lead's only way to steer a worker is a follow-up message.
 
 ## Behavior
 
@@ -82,10 +87,21 @@ pipeline's exact-commit verification survives as a tool the lead calls.
    clean or dirty and changed file count. It then queues one lead turn, coalescing
    several finished workers into one, unless the owner stopped the worker or the
    budget is spent. The lead sees the posts as quoted history.
-8. `follow-up <worker> --message <text>` starts another turn for the same worker in
-   the same worktree when no turn is running. The prompt carries the original brief,
-   the previous report and the message. `list` and `show` return the thread's workers
-   and their last report and observed facts. `stop` cancels the active turn.
+8. `follow-up <worker> --message <text>` works in any state. For a worker whose turn
+   settled (done, failed or stopped), it starts another turn in the same worktree; the
+   prompt carries the original brief, the previous report and the message. For a
+   running worker it queues the message, one at a time, and delivers it as the next
+   turn when the current turn ends; a second message is refused until the first is
+   delivered. An interrupted worker (a restart, or a stop Goko could not confirm)
+   takes no follow-up: the lead starts a new worker or tells the owner. `list` and
+   `show` return the thread's workers, their status, last report and observed facts.
+   `read <worker>` returns the worker's recent output, at most 8 KiB, so the lead can
+   look at a running worker without steering it.
+8a. `stop <worker>` cancels the active turn and kills its process group. The worker is
+   Stopping, and its member stays claimed, until the turn's end or the process exit
+   is observed; then it is Stopped, never Failed. If neither is observed within 30
+   seconds it becomes Interrupted with the note "Could not confirm the process
+   stopped", keeps its worktree, and the lead must not retry it automatically.
 9. `verify <worker>` queues Goko's checks of the worker's current commit: the worktree
    must be clean with at least one commit beyond its base. Goko creates a detached
    checkout of that exact commit, runs the thread's approved commands there (the same
@@ -98,8 +114,13 @@ pipeline's exact-commit verification survives as a tool the lead calls.
 ### Worker cards and owner actions
 
 10. Each worker appears as a card in the thread: member name and avatar, status
-    (Running, Waiting for you, Done, Failed, Stopped, Interrupted), brief, last report
-    excerpt, observed commit and clean state, and check evidence for that commit.
+    (Running, Waiting for you, Stopping, Done, Failed, Stopped, Interrupted), brief,
+    last report excerpt, observed commit and clean state, and check evidence for that
+    commit. Above the composer a worker tray shows "N workers" with one row per active
+    worker (avatar, name, status, Stop), a badge "N waiting on you" while permission
+    prompts are open, and Clear failed, which hides settled failed, stopped and
+    interrupted workers from the tray and the thread header (their cards and
+    transcripts stay).
     Actions: Review diff (base to the worker's pinned HEAD), Open code, Run checks
     (same as `verify`), Stop, and Accept. Accept records the owner's approval of that
     exact commit only if the worktree is clean and HEAD is unchanged; it never pushes
@@ -130,10 +151,11 @@ pipeline's exact-commit verification survives as a tool the lead calls.
 - A member removed from the team, deleted or paused while a worker runs: the worker
   continues, the card keeps the saved member name, and the bot cannot be deleted while
   a worker is active.
-- Restart: a running worker turn becomes Interrupted with its worktree, branch and
+- Restart: a running worker turn (and a queued follow-up for it, which is dropped)
+  becomes Interrupted with its worktree, branch and
   transcript kept and is never replayed; a running verification becomes Interrupted;
-  nothing wakes the lead automatically. The owner can stop reading and tell the lead
-  to follow up.
+  nothing wakes the lead automatically. An interrupted worker takes no follow-up;
+  the owner can open its code and tell the lead to start a new worker.
 - Two workers may edit the same files. Goko never merges; resolving overlap is the
   lead's and the owner's job.
 - Worktrees and branches are retained; the owner removes them in the existing
@@ -155,21 +177,22 @@ pipeline's exact-commit verification survives as a tool the lead calls.
   false). `TeamThread` gains `target` (`project_id`, `base_ref`, `checks`).
   `TeamThreadDetail` gains `workers`. `TeamPost` gains `worker_id`. New owner-only
   requests `bot.team_thread.set_target`, `bot.team_worker.open` (transcript page,
-  diff, evidence) and `bot.team_worker.act` (`stop`, `verify`, `accept`). New lead
-  capability requests `bot.team_worker.start`, `follow_up`, `list`, `show`, `stop` and
-  `verify`, resolved from the capability's thread. `bot.permission.answer` gains an
+  diff, evidence) and `bot.team_worker.act` (`stop`, `verify`, `accept`, `clear`). New
+  lead capability requests `bot.team_worker.start`, `follow_up`, `list`, `show`,
+  `read`, `stop` and `verify`, resolved from the capability's thread. `bot.permission.answer` gains an
   optional `for_worker`. `bot.team_thread.changed` also fires for worker changes.
 - Capability: `BotCaller` gains a scope, Home or Team lead (thread ID). The daemon
   allows a team-lead capability only `bot.cli.status` and the lead worker requests
   for its own thread.
 - Store: a migration adds team workers, worker turns, worker check results, thread
   targets, and the `worker_id` post column.
-- `gokoc`: `gokoc team worker start|follow-up|list|show|stop|verify`.
+- `gokoc`: `gokoc team worker start|follow-up|list|show|read|stop|verify`.
 - Bots crate: a private Team Workers module owns start, settle, follow-up, verify,
   budgets and recovery, and reuses the team chat queue, `ChatManager` worker turns,
   worktree creation without hooks, and the check runner.
-- Rune: target sheet and chip, Team settings toggle, worker cards, pinned permission
-  cards; the Start sheet, Code task card and `goko-task` handling are removed.
+- Rune: target sheet and chip, Team settings toggle, worker cards, worker tray,
+  pinned permission cards; the Start sheet, Code task card and `goko-task` handling
+  are removed.
 - `gokod` 0.6.0 implements this contract; the app shows Teams only with 0.6.0 or
   newer.
 
@@ -178,15 +201,19 @@ pipeline's exact-commit verification survives as a tool the lead calls.
 - Daemon IPC tests with the fake ACP agent and a temporary Git repository: the lead
   starts a worker through `gokoc` using its capability and the worker commits; the
   report posts with the observed commit; the lead wakes once for two workers finished
-  together; follow-up reuses the worktree; `verify` runs only the saved commands on
-  the exact commit and refuses a dirty tree; Accept refuses a moved commit; every
+  together; follow-up reuses the worktree, a follow-up to a running worker is queued
+  and delivered after its turn and a second one is refused, and an interrupted worker
+  refuses one; `read` returns bounded recent output; Stop ends Stopped when the end is
+  observed and Interrupted with the note when it is not, without a lead retry;
+  `verify` runs only the saved commands on the exact commit and refuses a dirty tree; Accept refuses a moved commit; every
   refusal in item 5; commands refused without the mode or target; a capability of
   another thread or a non-lead member is refused; budgets stop wakes after 12 and
   restart gives 6; restart interrupts a running worker without replay; Stop cancels
   the worker and a running verification; request ID retries return the first receipt.
 - Rune view tests: target sheet and chip, trust checkbox, mode toggle, worker card
-  states and actions, pinned permission cards and Allow for this worker, removal of
-  the Start task controls.
+  states and actions, the worker tray (count, waiting badge, Stop, Clear failed),
+  pinned permission cards and Allow for this worker, removal of the Start task
+  controls.
 - Workspace build, fmt, Clippy and tests, and wiki validation.
 - Real smoke in an isolated Goko Dev home with Devin ACP and `deepseek-v4-flash-high`:
   bind a project, ask the lead to fix the checkout coupon, observe the lead start the
