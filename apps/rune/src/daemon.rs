@@ -373,7 +373,7 @@ impl Daemon {
 
     pub fn supports_teams(&self) -> bool {
         self.daemon_version()
-            .is_some_and(|version| version_at_least(&version, (0, 4, 1)))
+            .is_some_and(|version| version_at_least(&version, (0, 5, 0)))
     }
 
     fn send(&self, cmd: Cmd) -> bool {

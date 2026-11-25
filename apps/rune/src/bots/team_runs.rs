@@ -1,27 +1,25 @@
-//! Teams navigation and run controls. The daemon is authoritative for transitions.
+//! The team page: its task list and the reused task detail. The daemon is
+//! authoritative for transitions.
 
-use super::{chat, state, team_presets};
+use super::{chat, state, team_form, team_presets};
 use app_core::error::BridgeError;
 use protocol::message::Request;
 use protocol::team::*;
 use rune::edit::TextEdit;
-use rune::{El, ScrollSpec, Tx, col, row};
-use rune_kit::{
-    Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, SegmentedControl, TextArea,
-};
+use rune::{El, ScrollSpec, col, el, row};
+use rune_kit::{Button, ButtonVariant};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 
 use crate::State;
-use crate::editor::backend::{Job, ReplyData, Req};
+use crate::editor::backend::ReplyData;
 use crate::theme::{self, Ink, T11, T12, T12M, T14M};
 
 #[derive(Clone, Debug)]
 pub enum Pending {
     List(Option<i64>),
     Detail(String),
-    Start,
     Act,
     Evidence {
         id: String,
@@ -38,15 +36,15 @@ pub enum Pending {
 #[derive(Default)]
 pub struct TeamsState {
     pub open: bool,
-    presets_view: bool,
+    pub(crate) selected_team: Option<String>,
     pub(super) presets: team_presets::PresetsState,
+    pub(crate) form: Option<team_form::TeamDraft>,
     runs: Vec<BotTeamRun>,
     next: Option<i64>,
-    selected: Option<String>,
-    detail: Option<BotTeamRunDetail>,
-    form: Option<RunForm>,
-    evidence: Option<TeamAttemptEvidence>,
-    selected_attempt: Option<String>,
+    pub(super) selected: Option<String>,
+    pub(super) detail: Option<BotTeamRunDetail>,
+    pub(super) evidence: Option<TeamAttemptEvidence>,
+    pub(super) selected_attempt: Option<String>,
     pub(super) chat: Option<state::ChatState>,
     pub(super) chat_bot: Option<String>,
     check_index: u32,
@@ -57,23 +55,11 @@ pub struct TeamsState {
     pub(super) error: Option<String>,
 }
 
-#[derive(Default)]
-struct RunForm {
-    preset: Option<TeamPreset>,
-    roster: team_presets::RosterForm,
-    project: Option<String>,
-    base: Option<String>,
-    refs: Vec<ComboboxOption>,
-    project_picker: ComboboxState,
-    base_picker: ComboboxState,
-    task: TextEdit,
-    checks: TextEdit,
-    submitted: Option<BotTeamRunInput>,
-}
-
 #[derive(Deserialize)]
 struct RunsPage {
+    #[serde(default)]
     runs: Vec<BotTeamRun>,
+    #[serde(default)]
     next: Option<i64>,
 }
 
@@ -81,18 +67,36 @@ fn request(s: &mut State, kind: Pending, build: impl Fn(u64) -> Request + Send +
     state::call(s, state::PendingKind::Teams(kind), build);
 }
 
-pub fn toggle(s: &mut State) {
-    s.bots.teams.open = !s.bots.teams.open;
-    if s.bots.teams.open {
-        refresh(s);
-    }
-}
-
 pub(super) fn refresh(s: &mut State) {
-    team_presets::load(s, None);
+    team_presets::refresh(s);
+    if !s.daemon.supports_teams() || !s.data.connected {
+        return;
+    }
     load(s, None);
     if let Some(id) = s.bots.teams.selected.clone() {
         load_run(s, &id);
+    }
+}
+
+pub(crate) fn select_team(s: &mut State, team_id: &str) {
+    let teams = &mut s.bots.teams;
+    teams.open = true;
+    teams.selected_team = Some(team_id.to_owned());
+    teams.selected = None;
+    teams.detail = None;
+    teams.evidence = None;
+    teams.selected_attempt = None;
+    teams.chat = None;
+    teams.chat_bot = None;
+    teams.diff = None;
+    teams.answer = TextEdit::new("");
+    teams.form = None;
+    teams.error = None;
+    s.bots.selected = None;
+    s.bots.dialog = None;
+    s.bots.dialog_error = None;
+    if s.daemon.supports_teams() && s.data.connected {
+        load(s, None);
     }
 }
 
@@ -118,9 +122,7 @@ fn load_run(s: &mut State, run_id: &str) {
 
 fn select_run(s: &mut State, run_id: &str) {
     let teams = &mut s.bots.teams;
-    teams.presets_view = false;
     teams.selected = Some(run_id.to_owned());
-    teams.form = None;
     teams.detail = None;
     teams.evidence = None;
     teams.selected_attempt = None;
@@ -129,123 +131,6 @@ fn select_run(s: &mut State, run_id: &str) {
     teams.diff = None;
     teams.answer = TextEdit::new("");
     load_run(s, run_id);
-}
-
-pub(super) fn begin(s: &mut State, preset: Option<TeamPreset>) {
-    let teams = &mut s.bots.teams;
-    teams.presets_view = false;
-    teams.selected = None;
-    teams.detail = None;
-    teams.error = None;
-    teams.form = Some(RunForm {
-        preset,
-        checks: TextEdit::new(r#"[{"program":"cargo","args":["test"]}]"#),
-        ..RunForm::default()
-    });
-    s.editor.refresh_projects();
-}
-
-fn choose_project(s: &mut State, project: &str) {
-    let Some(form) = s.bots.teams.form.as_mut() else {
-        return;
-    };
-    form.project = Some(project.into());
-    form.base = None;
-    form.refs.clear();
-    form.base_picker = ComboboxState::default();
-    if !s.editor.backend.send(Job::project(Req::WorktreeBranches {
-        project_id: project.into(),
-    })) {
-        s.bots.teams.error = Some("Could not load branches. Select the project again.".into());
-    }
-}
-
-pub(crate) fn on_branches(s: &mut State, project: &str, result: &Result<ReplyData, String>) {
-    let Some(form) = s
-        .bots
-        .teams
-        .form
-        .as_mut()
-        .filter(|f| f.project.as_deref() == Some(project))
-    else {
-        return;
-    };
-    match result {
-        Ok(ReplyData::WorktreeBranches(refs)) => {
-            form.refs = refs
-                .bases
-                .iter()
-                .map(|branch| {
-                    let ns = if branch.kind == "local" {
-                        "heads"
-                    } else {
-                        "remotes"
-                    };
-                    ComboboxOption::new(format!("refs/{ns}/{}", branch.name), &branch.name)
-                })
-                .collect();
-        }
-        Err(error) => s.bots.teams.error = Some(error.clone()),
-        _ => {}
-    }
-}
-
-fn submit(s: &mut State) {
-    if s.bots.teams.pending {
-        return;
-    }
-    let Some(form) = &mut s.bots.teams.form else {
-        return;
-    };
-    let input = if let Some(input) = &form.submitted {
-        input.clone()
-    } else {
-        let (Some(project_id), Some(base_ref)) = (form.project.clone(), form.base.clone()) else {
-            return;
-        };
-        let team = if let Some(preset) = &form.preset {
-            TeamSelection::Preset {
-                preset_id: preset.id.clone(),
-                revision: preset.revision,
-            }
-        } else if let Some(roles) = form.roster.roles() {
-            TeamSelection::AdHoc {
-                bots: TeamRoles {
-                    pm: roles.pm.bot_id,
-                    dev: roles.dev.bot_id,
-                    qa: roles.qa.bot_id,
-                },
-            }
-        } else {
-            s.bots.teams.error = Some("Choose PM, Dev and QA.".into());
-            return;
-        };
-        let checks = match serde_json::from_str::<Vec<TeamCheck>>(&form.checks.text) {
-            Ok(checks) if !checks.is_empty() => checks,
-            _ => {
-                s.bots.teams.error = Some("Enter at least one check as JSON: [{\"program\":\"cargo\",\"args\":[\"test\"]}].".into());
-                return;
-            }
-        };
-        if form.task.text.trim().is_empty() {
-            return;
-        }
-        BotTeamRunInput {
-            request_id: uuid::Uuid::new_v4().to_string(),
-            project_id,
-            base_ref,
-            team,
-            brief: form.task.text.clone(),
-            checks,
-            thread_id: None,
-        }
-    };
-    form.submitted = Some(input.clone());
-    s.bots.teams.pending = true;
-    request(s, Pending::Start, move |id| Request::BotTeamRunStart {
-        id,
-        input: input.clone(),
-    });
 }
 
 fn act(s: &mut State, run_id: &str, revision: u64, action: TeamRunAction) {
@@ -382,7 +267,7 @@ pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, Bridge
         team_presets::reply(s, kind, response);
         return;
     }
-    if matches!(kind, Pending::Start | Pending::Act) {
+    if matches!(kind, Pending::Act) {
         s.bots.teams.pending = false;
     }
     let value = match response {
@@ -393,17 +278,10 @@ pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, Bridge
                 app_core::error::Code::Disconnected | app_core::error::Code::Timeout
             );
             s.bots.teams.error = Some(error.message);
-            if !uncertain {
-                if matches!(kind, Pending::Start)
-                    && let Some(form) = &mut s.bots.teams.form
-                {
-                    form.submitted = None;
-                }
-                if matches!(kind, Pending::Act) {
-                    s.bots.teams.submitted_action = None;
-                    if let Some(id) = s.bots.teams.selected.clone() {
-                        load_run(s, &id);
-                    }
+            if !uncertain && matches!(kind, Pending::Act) {
+                s.bots.teams.submitted_action = None;
+                if let Some(id) = s.bots.teams.selected.clone() {
+                    load_run(s, &id);
                 }
             }
             return;
@@ -474,17 +352,12 @@ fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
                 evidence(s, &attempt, None, index);
             }
         }
-        Pending::Start | Pending::Act => {
+        Pending::Act => {
             let run: BotTeamRun = parse(value)?;
-            let start = matches!(kind, Pending::Start);
             teams.error = None;
             teams.answer = TextEdit::new("");
             teams.submitted_action = None;
-            if start {
-                select_run(s, &run.id);
-            } else {
-                load_run(s, &run.id);
-            }
+            load_run(s, &run.id);
             load(s, None);
         }
         Pending::Evidence { id, before, index }
@@ -573,7 +446,7 @@ pub(super) fn field(
     lines: usize,
     get: impl Fn(&mut State) -> &mut TextEdit + 'static,
 ) -> El {
-    TextArea::new(text)
+    rune_kit::TextArea::new(text)
         .placeholder(placeholder)
         .width(None)
         .auto_grow(lines, lines + 4)
@@ -582,100 +455,274 @@ pub(super) fn field(
         .key(key)
 }
 
+/// The Start sheet (part B) loads a project's branches here.
+pub(crate) fn on_branches(_s: &mut State, _project: &str, _result: &Result<ReplyData, String>) {}
+
 pub(super) fn view(s: &State, ink: &Ink) -> El {
-    let teams = &s.bots.teams;
-    let mut body = col()
-        .w_full()
+    let mut layer = Vec::new();
+    if let Some(overlay) = team_presets::overlay(s, ink, &mut layer) {
+        let mut page = col()
+            .key("team-overlay")
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .padding(24.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(overlay);
+        if let Some(error) = &s.bots.teams.error {
+            page = page.child(theme::txt(error, T12, ink.danger).wrap());
+        }
+        return col()
+            .key("team-view")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(page)
+            .children(layer);
+    }
+    if let Some(form) = &s.bots.teams.form {
+        return team_form::view(s, ink, form, &mut layer);
+    }
+    let mut page = col()
+        .key("team-view")
+        .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .grow(1.0)
-        .gap(12.0)
-        .padding(16.0)
-        .child(
+        .w_full();
+    if let Some(error) = &s.bots.teams.error {
+        page = page.child(
             row()
-                .items_center()
+                .w_full()
+                .padding(8.0)
                 .gap(8.0)
-                .wrap()
-                .child(theme::txt("Teams", T14M, ink.text).grow(1.0))
+                .items_center()
                 .child(
-                    SegmentedControl::new(
-                        &["Runs", "Presets"],
-                        Some(usize::from(teams.presets_view)),
-                    )
-                    .label("Teams view")
-                    .width(Some(168.0))
-                    .on_pick(|s: &mut State, index, _| {
-                        s.bots.teams.presets_view = index == 1;
-                        if s.bots.teams.presets_view {
-                            team_presets::load(s, None);
-                        } else {
-                            load(s, None);
-                        }
-                    })
-                    .build(&s.editor.kit),
+                    theme::txt(error, T12, ink.danger)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
                 )
                 .child(
-                    Button::new("Refresh")
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Ghost)
                         .icon(&theme::REFRESH)
-                        .variant(ButtonVariant::Outline)
                         .on_press(refresh)
                         .build(&s.editor.kit),
                 ),
         );
-    if let Some(error) = &teams.error {
-        body = body.child(theme::txt(error, T12, ink.danger).wrap());
     }
-    body.child(if teams.presets_view {
-        team_presets::view(s, ink)
-    } else if let Some(form) = &teams.form {
-        form_view(s, ink, form)
-    } else if let Some(detail) = &teams.detail {
-        detail_view(s, ink, detail)
+    if let Some(notice) = s.bots.teams.presets.notice() {
+        page = page.child(theme::txt(notice, T12, ink.muted).w_full().padding(8.0));
+    }
+    if let Some(detail) = &s.bots.teams.detail {
+        page.child(detail_view(s, ink, detail))
     } else {
-        run_list(s, ink)
-    })
+        page.child(team_page(s, ink))
+    }
 }
 
-fn run_list(s: &State, ink: &Ink) -> El {
-    let teams = &s.bots.teams;
-    let mut list = col().gap(8.0).child(
-        row().child(
-            Button::new("New team run")
-                .icon(&theme::PLUS)
-                .variant(ButtonVariant::Submit)
-                .on_press(|s| begin(s, None))
-                .build(&s.editor.kit),
-        ),
+fn team_page(s: &State, ink: &Ink) -> El {
+    let Some(team_id) = s.bots.teams.selected_team.clone() else {
+        return empty_team(s, ink);
+    };
+    let Some(row) = s.bots.teams.presets.find(&team_id) else {
+        return missing_team(s, ink);
+    };
+    col()
+        .key("team-page")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(team_header(s, ink, &row.preset, row))
+        .child(el().w_full().h(1.0).fill(ink.border))
+        .child(run_list(s, ink, &team_id))
+}
+
+fn team_header(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    row_info: &team_presets::PresetRow,
+) -> El {
+    let members = super::list::team_members(preset);
+    let name = |role: TeamRole, snapshot: &TeamRoleSnapshot| {
+        if snapshot.bot_id.is_empty() || row_info.missing.contains(&role) {
+            return "—".to_owned();
+        }
+        if !snapshot.name.is_empty() {
+            return snapshot.name.clone();
+        }
+        members
+            .iter()
+            .find(|member| member.bot_id == snapshot.bot_id)
+            .map_or_else(|| snapshot.bot_id.clone(), |member| member.name.clone())
+    };
+    let line = format!(
+        "Lead {} · Dev {} · QA {} · {}",
+        name(TeamRole::Pm, &preset.roles.pm),
+        name(TeamRole::Dev, &preset.roles.dev),
+        name(TeamRole::Qa, &preset.roles.qa),
+        super::list::member_count(members.len())
     );
-    if teams.runs.is_empty() {
-        list = list.child(
-            theme::txt(
-                "No team runs yet. Choose a preset or start with three local bots.",
-                T12,
-                ink.muted,
-            )
-            .wrap(),
+    let missing = preset.roles.dev.bot_id.is_empty()
+        || preset.roles.qa.bot_id.is_empty()
+        || row_info.missing.contains(&TeamRole::Dev)
+        || row_info.missing.contains(&TeamRole::Qa);
+    let edit = preset.clone();
+    let mut header = col()
+        .key("team-header")
+        .w_full()
+        .px(20.0)
+        .pt(14.0)
+        .pb(12.0)
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(super::list::member_stack(ink, &members, 24.0, 14.0))
+                        .child(theme::txt(&preset.name, T14M, ink.text).truncate()),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            Button::new("New thread")
+                                .variant(ButtonVariant::Outline)
+                                .icon(&theme::PLUS)
+                                .disabled(true)
+                                .help("Team chat arrives in a later update.")
+                                .build(&s.editor.kit),
+                        )
+                        .child(
+                            Button::new("Team settings")
+                                .variant(ButtonVariant::Ghost)
+                                .icon(&theme::SETTINGS)
+                                .on_press(move |s: &mut State| team_form::open_edit(s, &edit))
+                                .build(&s.editor.kit),
+                        ),
+                ),
+        )
+        .child(theme::txt(&line, T12, ink.muted));
+    if missing {
+        header = header.child(
+            row().child(
+                super::chip("Code tasks need Dev and QA", ink.warning)
+                    .role("button")
+                    .label("Code tasks need Dev and QA")
+                    .hover(ink.text.alpha(0.06))
+                    .press(ink.text.alpha(0.10))
+                    .on_press(|s: &mut State| team_form::open_selected(s)),
+            ),
         );
     }
-    for run in &teams.runs {
-        let id = run.id.clone();
-        let name = run
-            .preset
-            .as_ref()
-            .map_or("Ad hoc team", |preset| preset.name.as_str());
-        let project = project_name(s, &run.project_id);
-        list = list.child(button(
-            s,
-            &format!("{name} / {project} - {}", status(run.status)),
-            move |s| select_run(s, &id),
-        ));
+    header
+}
+
+fn run_list(s: &State, ink: &Ink, team_id: &str) -> El {
+    let teams = &s.bots.teams;
+    let runs: Vec<&BotTeamRun> = teams
+        .runs
+        .iter()
+        .filter(|run| {
+            run.preset
+                .as_ref()
+                .is_some_and(|preset| preset.id == team_id)
+        })
+        .collect();
+    let mut list = col()
+        .key("team-tasks")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .padding(20.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if runs.is_empty() {
+        list = list
+            .child(theme::txt("No tasks yet.", T14M, ink.text))
+            .child(
+                theme::txt("Tasks start from a team thread.", T12, ink.muted)
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                Button::new("Team settings")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| team_form::open_selected(s))
+                    .build(&s.editor.kit),
+            );
+    } else {
+        list = list.child(theme::txt("Tasks", T12M, ink.text));
+        for run in runs {
+            let id = run.id.clone();
+            let project = project_name(s, &run.project_id);
+            list = list.child(button(
+                s,
+                &format!("{project} · {}", status(run.status)),
+                move |s| select_run(s, &id),
+            ));
+        }
     }
     if let Some(before) = teams.next {
-        list = list.child(button(s, "Older runs", move |s| load(s, Some(before))));
+        list = list.child(button(s, "Older tasks", move |s| load(s, Some(before))));
     }
-    list.grow(1.0).min_h(0.0).scroll(ScrollSpec {
-        stick_bottom: false,
-    })
+    list
+}
+
+fn empty_team(s: &State, ink: &Ink) -> El {
+    col()
+        .key("team-empty")
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .gap(8.0)
+        .child(theme::ic(&theme::USERS, 28.0, ink.muted))
+        .child(theme::txt("Select a team", T14M, ink.text))
+        .child(theme::txt(
+            "Choose a team in the sidebar, or create one.",
+            T12,
+            ink.muted,
+        ))
+        .child(
+            Button::new("New team")
+                .variant(ButtonVariant::Submit)
+                .icon(&theme::PLUS)
+                .on_press(|s: &mut State| team_form::open_new(s))
+                .build(&s.editor.kit),
+        )
+}
+
+fn missing_team(s: &State, ink: &Ink) -> El {
+    col()
+        .key("team-missing")
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .gap(8.0)
+        .child(theme::txt("This team is no longer here.", T14M, ink.text))
+        .child(
+            Button::new("Back to bots")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| {
+                    s.bots.teams.open = false;
+                    s.bots.teams.selected_team = None;
+                    s.bots.ensure_selection();
+                })
+                .build(&s.editor.kit),
+        )
 }
 
 fn project_name<'a>(s: &'a State, project_id: &'a str) -> &'a str {
@@ -686,132 +733,6 @@ fn project_name<'a>(s: &'a State, project_id: &'a str) -> &'a str {
         .map_or(project_id, |p| p.project.name.as_str())
 }
 
-fn form_view(s: &State, ink: &Ink, form: &RunForm) -> El {
-    let mut layer = Vec::new();
-    let kit = &s.editor.kit;
-    let projects: Vec<_> = s
-        .editor
-        .projects
-        .iter()
-        .filter(|p| !p.missing)
-        .map(|p| ComboboxOption::new(&p.project.id, &p.project.name))
-        .collect();
-    let mut content = col().gap(10.0).w_full()
-        .child(theme::txt("Start a team run", T14M, ink.text))
-        .child(theme::txt("Checks run candidate code on this machine. Only run against trusted projects. Worktrees are not sandboxes.", T12, ink.warning).wrap());
-    if form.submitted.is_none() {
-        content = content.child(if let Some(preset) = &form.preset {
-            theme::txt(
-                &format!(
-                    "{}: {} / {} / {}",
-                    preset.name, preset.roles.pm.name, preset.roles.dev.name, preset.roles.qa.name
-                ),
-                T12M,
-                ink.text,
-            )
-            .wrap()
-        } else {
-            team_presets::roster_view(
-                s,
-                ink,
-                &form.roster,
-                |s| &mut s.bots.teams.form.as_mut().unwrap().roster,
-                &mut layer,
-            )
-        });
-        if form.preset.is_none()
-            && let Some(roles) = form.roster.roles()
-        {
-            content = content.child(button(s, "Save as preset", move |s| {
-                s.bots.teams.presets_view = true;
-                team_presets::from_roster(s, &roles);
-            }));
-        }
-        content = content
-            .child(
-                Combobox::new(
-                    "team-project",
-                    &form.project_picker,
-                    &projects,
-                    |s: &mut State| &mut s.bots.teams.form.as_mut().unwrap().project_picker,
-                )
-                .label("Project")
-                .current(form.project.as_deref())
-                .width(340.0)
-                .on_choose(|s: &mut State, id: &str, _tx: &mut Tx| choose_project(s, id))
-                .build(kit, &mut layer),
-            )
-            .child(
-                Combobox::new(
-                    "team-base",
-                    &form.base_picker,
-                    &form.refs,
-                    |s: &mut State| &mut s.bots.teams.form.as_mut().unwrap().base_picker,
-                )
-                .label("Base branch")
-                .current(form.base.as_deref())
-                .width(340.0)
-                .on_choose(|s: &mut State, id: &str, _tx: &mut Tx| {
-                    s.bots.teams.form.as_mut().unwrap().base = Some(id.into())
-                })
-                .build(kit, &mut layer),
-            )
-            .child(theme::txt("Task and acceptance criteria", T12M, ink.text))
-            .child(field(
-                s,
-                "team-brief",
-                &form.task,
-                "What should change? What must be true when it is done?",
-                3,
-                |s| &mut s.bots.teams.form.as_mut().unwrap().task,
-            ))
-            .child(theme::txt("Approved checks (argv JSON)", T12M, ink.text))
-            .child(field(
-                s,
-                "team-checks",
-                &form.checks,
-                r#"[{"program":"cargo","args":["test"]}]"#,
-                2,
-                |s| &mut s.bots.teams.form.as_mut().unwrap().checks,
-            ));
-    }
-    content = content.child(
-        row()
-            .gap(8.0)
-            .child(
-                Button::new(if form.submitted.is_some() {
-                    "Retry start"
-                } else {
-                    "Run team and approved checks"
-                })
-                .variant(ButtonVariant::Submit)
-                .disabled(
-                    s.bots.teams.pending
-                        || form.project.is_none()
-                        || form.base.is_none()
-                        || form.task.text.trim().is_empty(),
-                )
-                .on_press(submit)
-                .build(kit),
-            )
-            .child(
-                Button::new("Back")
-                    .disabled(s.bots.teams.pending)
-                    .on_press(|s: &mut State| s.bots.teams.form = None)
-                    .build(kit),
-            ),
-    );
-    col()
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full()
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(content)
-        .children(layer)
-}
-
 fn status(status: TeamRunStatus) -> &'static str {
     match status {
         TeamRunStatus::Preparing => "Preparing",
@@ -820,7 +741,7 @@ fn status(status: TeamRunStatus) -> &'static str {
         TeamRunStatus::Stopping => "Stopping",
         TeamRunStatus::Interrupted => "Interrupted",
         TeamRunStatus::ReadyForReview => "Ready for review",
-        TeamRunStatus::Accepted => "Accepted",
+        TeamRunStatus::Accepted => "Approved",
         TeamRunStatus::Cancelled => "Stopped",
     }
 }
@@ -834,13 +755,18 @@ fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El {
         .min_h(0.0)
         .grow(1.0)
         .w_full()
+        .padding(20.0)
         .child(
             row()
                 .gap(8.0)
                 .items_center()
-                .child(button(s, "All runs", |s| {
+                .child(button(s, "Back to team", |s| {
                     s.bots.teams.selected = None;
                     s.bots.teams.detail = None;
+                    s.bots.teams.evidence = None;
+                    s.bots.teams.selected_attempt = None;
+                    s.bots.teams.chat = None;
+                    s.bots.teams.chat_bot = None;
                     load(s, None);
                 }))
                 .child(theme::txt(status(run.status), T14M, ink.text)),
@@ -878,6 +804,26 @@ fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El {
         }
         let id = q.id.clone();
         let run_id = run.id.clone();
+        let empty = teams.answer.text.trim().is_empty();
+        let mut answer = Button::new("Answer PM")
+            .variant(ButtonVariant::Submit)
+            .disabled(teams.pending || empty)
+            .on_press(move |s: &mut State| {
+                act(
+                    s,
+                    &run_id,
+                    revision,
+                    TeamRunAction::Answer {
+                        question_id: id.clone(),
+                        text: s.bots.teams.answer.text.clone(),
+                    },
+                )
+            });
+        if teams.pending {
+            answer = answer.help("Wait for the current task action to finish");
+        } else if empty {
+            answer = answer.help("Write an answer first");
+        }
         panel = panel
             .child(field(
                 s,
@@ -887,23 +833,7 @@ fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El {
                 2,
                 |s| &mut s.bots.teams.answer,
             ))
-            .child(
-                Button::new("Answer PM")
-                    .variant(ButtonVariant::Submit)
-                    .disabled(teams.pending || teams.answer.text.trim().is_empty())
-                    .on_press(move |s: &mut State| {
-                        act(
-                            s,
-                            &run_id,
-                            revision,
-                            TeamRunAction::Answer {
-                                question_id: id.clone(),
-                                text: s.bots.teams.answer.text.clone(),
-                            },
-                        )
-                    })
-                    .build(&s.editor.kit),
-            );
+            .child(answer.build(&s.editor.kit));
     }
     let mut actions = row().gap(8.0).wrap();
     if run.can_continue && !teams.pending {
@@ -921,7 +851,7 @@ fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El {
     ) && !teams.pending
     {
         let id = run.id.clone();
-        actions = actions.child(button(s, "Stop run", move |s| {
+        actions = actions.child(button(s, "Stop task", move |s| {
             act(s, &id, revision, TeamRunAction::Stop)
         }));
     }
@@ -931,7 +861,7 @@ fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El {
         let project = run.project_id.clone();
         let path = candidate.path.clone();
         actions = actions.child(
-            Button::new("Open Dev worktree")
+            Button::new("Open code")
                 .on_press_tx(move |s, tx| {
                     crate::editor::navigation::navigate(
                         s,
@@ -946,7 +876,7 @@ fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El {
         );
         if run.status == TeamRunStatus::ReadyForReview && !teams.pending {
             let id = run.id.clone();
-            actions = actions.child(button(s, "Accept verified SHA", move |s| {
+            actions = actions.child(button(s, "Approve", move |s| {
                 act(s, &id, revision, TeamRunAction::Accept { sha: sha.clone() })
             }));
         }

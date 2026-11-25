@@ -423,6 +423,9 @@ impl BotsState {
     }
 
     pub fn ensure_selection(&mut self) {
+        if self.teams.open {
+            return;
+        }
         let valid = self
             .selected
             .as_deref()
@@ -543,6 +546,9 @@ pub fn set_tab(s: &mut State, tab: BotTab) {
 
 /// With the Settings tab showing and no form open, load the selected bot.
 pub fn sync_settings(s: &mut State) {
+    if s.bots.teams.open {
+        return;
+    }
     if s.bots.tab == BotTab::Settings
         && s.bots.dialog.is_none()
         && let Some(bot) = s.bots.selected_entry().map(|entry| entry.bot.clone())
@@ -553,8 +559,12 @@ pub fn sync_settings(s: &mut State) {
 
 /// Cancel the open form or delete confirmation.
 pub fn close_dialog(s: &mut State) {
+    let created = matches!(s.bots.dialog, Some(Dialog::Create(_)));
     s.bots.dialog = None;
     s.bots.dialog_error = None;
+    if created {
+        super::team_form::cancel_create(s);
+    }
     sync_settings(s);
 }
 
@@ -693,7 +703,7 @@ pub fn on_connected(s: &mut State) {
         return;
     }
     request_list(s);
-    if s.bots.teams.open && s.daemon.supports_teams() {
+    if s.daemon.supports_teams() {
         super::team_runs::refresh(s);
     }
     if let Some(bot_id) = s.bots.selected.clone() {
@@ -706,8 +716,11 @@ pub fn on_connected(s: &mut State) {
 }
 
 pub fn select_bot(s: &mut State, bot_id: &str) {
+    let leaving_team = s.bots.teams.open;
     s.bots.teams.open = false;
-    if s.bots.selected.as_deref() == Some(bot_id) {
+    s.bots.teams.selected_team = None;
+    s.bots.teams.form = None;
+    if !leaving_team && s.bots.selected.as_deref() == Some(bot_id) {
         return;
     }
     s.bots.selected = Some(bot_id.to_owned());
@@ -733,8 +746,15 @@ pub fn select_bot(s: &mut State, bot_id: &str) {
     sync_settings(s);
 }
 
+/// Test hook: apply one Teams reply without a live daemon.
+#[cfg(test)]
+pub(crate) fn feed_teams(s: &mut State, kind: super::team_runs::Pending, value: Value) {
+    super::team_runs::reply(s, kind, Ok(value));
+}
+
 /// Poll the pending bot replies. Returns whether anything changed.
 pub fn poll(s: &mut State) -> bool {
+    super::team_presets::ensure_loaded(s);
     if s.bots.pending.is_empty() {
         return false;
     }
@@ -798,15 +818,19 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
         },
         PendingKind::Create => match parse::<BotInfo>(value) {
             Some(bot) => {
-                s.bots.dialog = None;
-                s.bots.dialog_error = None;
-                s.bots.selected = Some(bot.id.clone());
-                s.bots.saved_selection = Some(bot.id.clone());
-                s.bots.tab = BotTab::Chat;
-                s.bots.chat = None;
-                request_list(s);
-                request_open_chat(s, &bot.id);
-                request_items(s, &bot.id);
+                if super::team_form::take_created_bot(s, &bot) {
+                    request_list(s);
+                } else {
+                    s.bots.dialog = None;
+                    s.bots.dialog_error = None;
+                    s.bots.selected = Some(bot.id.clone());
+                    s.bots.saved_selection = Some(bot.id.clone());
+                    s.bots.tab = BotTab::Chat;
+                    s.bots.chat = None;
+                    request_list(s);
+                    request_open_chat(s, &bot.id);
+                    request_items(s, &bot.id);
+                }
             }
             None => s.bots.dialog_error = Some(malformed()),
         },
@@ -842,6 +866,7 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
                 s.bots.item_detail = None;
             }
             request_list(s);
+            super::team_presets::refresh(s);
         }
         PendingKind::OpenChat(bot_id) => match parse::<BotChat>(value) {
             Some(chat) => {
@@ -976,6 +1001,7 @@ pub fn apply_event(s: &mut State, event: protocol::message::Event) {
                 }),
             }
             s.bots.ensure_selection();
+            super::team_presets::refresh(s);
         }
         Event::BotChatMessage { chat_id, message } => {
             let Some(chat) = s.bots.chat_mut(&chat_id) else {

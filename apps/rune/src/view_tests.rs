@@ -5760,6 +5760,78 @@ fn bot_has(rt: &Runtime<State>, wanted: &str) -> bool {
     })
 }
 
+fn button_enabled(rt: &Runtime<State>, label: &str) -> bool {
+    els(rt)
+        .into_iter()
+        .find(|element| element.label.as_deref() == Some(label))
+        .is_some_and(|element| element.focusable)
+}
+
+fn team_role(bot_id: &str, name: &str) -> protocol::team::TeamRoleSnapshot {
+    protocol::team::TeamRoleSnapshot {
+        bot_id: bot_id.into(),
+        name: name.into(),
+        guidance: String::new(),
+    }
+}
+
+fn empty_role() -> protocol::team::TeamRoleSnapshot {
+    team_role("", "")
+}
+
+fn team_preset(id: &str, name: &str, members: &[(&str, &str)]) -> protocol::team::TeamPreset {
+    let members: Vec<protocol::team::TeamMember> = members
+        .iter()
+        .map(|(bot_id, name)| protocol::team::TeamMember {
+            bot_id: (*bot_id).into(),
+            name: (*name).into(),
+            role: String::new(),
+        })
+        .collect();
+    let role = |index: usize| {
+        members
+            .get(index)
+            .map_or_else(empty_role, |member| team_role(&member.bot_id, &member.name))
+    };
+    protocol::team::TeamPreset {
+        id: id.into(),
+        revision: 3,
+        name: name.into(),
+        roles: protocol::team::TeamRoles {
+            pm: role(0),
+            dev: role(1),
+            qa: role(2),
+        },
+        members,
+        instructions: String::new(),
+    }
+}
+
+fn team_without_dev(id: &str, name: &str, members: &[(&str, &str)]) -> protocol::team::TeamPreset {
+    let mut preset = team_preset(id, name, members);
+    preset.roles.dev = empty_role();
+    preset.roles.qa = preset
+        .members
+        .get(1)
+        .map_or_else(empty_role, |member| team_role(&member.bot_id, &member.name));
+    preset
+}
+
+fn feed_team_list(
+    s: &mut State,
+    rows: Vec<(protocol::team::TeamPreset, Vec<protocol::team::TeamRole>)>,
+) {
+    let presets: Vec<_> = rows
+        .into_iter()
+        .map(|(preset, missing)| serde_json::json!({ "preset": preset, "missing": missing }))
+        .collect();
+    bots::state::feed_teams(
+        s,
+        bots::team_runs::Pending::Preset(bots::team_presets::Pending::List(None)),
+        serde_json::json!({ "presets": presets, "next": null }),
+    );
+}
+
 #[test]
 fn bots_view_switch_shows_three_segments() {
     let s = State::new(test_handle());
@@ -5983,30 +6055,346 @@ fn bots_project_runs_require_a_new_daemon_and_start_with_no_target() {
 }
 
 #[test]
-fn bots_teams_is_accessible_without_any_bots_on_a_current_daemon() {
-    let mut s = State::new(test_handle());
-    s.view = View::Bots;
-    s.daemon.set_version("0.4.0");
+fn bots_teams_are_gated_on_0_5_0() {
+    let s = bots_scene();
+    s.daemon.set_version("0.4.1");
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
     rt.frame(0.0);
     assert!(!bot_has(&rt, "Teams"));
+    assert!(!bot_has(&rt, "New team"));
+    assert!(bot_has(&rt, "Bots"));
+    assert!(bot_has(&rt, "New bot"));
 
-    rt.state.daemon.set_version("0.4.1");
+    let mut s = bots_scene();
+    s.daemon.set_version("0.5.0");
+    feed_team_list(&mut s, Vec::new());
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Teams"));
+    assert!(bot_has(&rt, "New team"));
+}
+
+#[test]
+fn bots_teams_sidebar_lists_each_team_and_its_member_count() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.5.0");
+    feed_team_list(
+        &mut s,
+        vec![(
+            team_preset(
+                "t1",
+                "Alpha",
+                &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+            ),
+            Vec::new(),
+        )],
+    );
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Teams"));
+    assert!(bot_has(&rt, "New team"));
+    assert!(bot_has(&rt, "Alpha"));
+    assert!(bot_has(&rt, "3 members"));
+}
+
+#[test]
+fn bots_teams_empty_section_offers_the_header_button() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.5.0");
+    feed_team_list(&mut s, Vec::new());
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(
+        &rt,
+        "No teams yet. Create one to chat with several bots at once."
+    ));
+}
+
+#[test]
+fn bots_selecting_a_team_opens_its_header_and_missing_dev_warns() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.5.0");
+    feed_team_list(
+        &mut s,
+        vec![
+            (
+                team_preset(
+                    "t1",
+                    "Alpha",
+                    &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+                ),
+                Vec::new(),
+            ),
+            (
+                team_without_dev("t2", "Beta", &[("b1", "Scout"), ("b3", "QA")]),
+                Vec::new(),
+            ),
+        ],
+    );
+    let mut rt = Runtime::new(s, view, (1260.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    rt.frame(0.1);
+    assert!(bot_has(&rt, "Lead Scout · Dev Dev · QA QA · 3 members"));
+    assert!(!bot_has(&rt, "Code tasks need Dev and QA"));
+
+    click_label(&mut rt, "Beta");
+    rt.frame(0.1);
+    assert!(
+        bot_has(&rt, "Lead Scout · Dev — · QA QA · 2 members"),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Code tasks need Dev and QA"));
+    click_label(&mut rt, "Code tasks need Dev and QA");
+    rt.frame(0.1);
+    assert!(bot_has(&rt, "Beta settings"));
+}
+
+#[test]
+fn bots_new_team_requires_name_member_and_lead_then_saves_members_and_roles() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.5.0");
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "PM", None, 0),
+        bot_entry("b3", "QA", None, 0),
+    ];
+    feed_team_list(&mut s, Vec::new());
+    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "New team");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Create team"));
+    assert!(!button_enabled(&rt, "Create team"));
+
+    rt.state.bots.teams.form.as_mut().unwrap().name = rune::edit::TextEdit::new("Alpha");
     rt.invalidate();
     rt.frame(0.1);
-    click_label(&mut rt, "Teams");
-    rt.frame(0.2);
-    click_label(&mut rt, "Presets");
-    rt.frame(0.3);
-    assert!(bot_has(&rt, "Import JSON"));
-    assert!(bot_has(&rt, "New preset"));
     assert!(
-        !rt.state
-            .bots
-            .sent
-            .iter()
-            .any(|request| matches!(request, protocol::message::Request::BotTeamRunStart { .. }))
+        !button_enabled(&rt, "Create team"),
+        "a name alone is not enough"
     );
+
+    bots::team_form::add_member(&mut rt.state, "b1");
+    bots::team_form::add_member(&mut rt.state, "b2");
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Pm, Some("b1"));
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(button_enabled(&rt, "Create team"));
+
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Dev, Some("b1"));
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(
+        !button_enabled(&rt, "Create team"),
+        "Lead and Dev must be different members"
+    );
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Dev, Some("b2"));
+
+    let long = "x".repeat(2049);
+    rt.state.bots.teams.form.as_mut().unwrap().instructions.text = long;
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!button_enabled(&rt, "Create team"));
+    let counter = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("2049/2048"))
+        .expect("the byte counter");
+    assert_eq!(
+        counter.text_color,
+        Some(rt.state.ink.danger),
+        "{counter:?} / danger {:?}",
+        rt.state.ink.danger
+    );
+
+    rt.state.bots.teams.form.as_mut().unwrap().instructions.text = String::new();
+    rt.invalidate();
+    rt.frame(0.1);
+    click_label(&mut rt, "Create team");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::Save {
+                    preset_id,
+                    revision,
+                    name,
+                    roles,
+                    members,
+                    instructions,
+                } => {
+                    assert_eq!(*preset_id, None);
+                    assert_eq!(*revision, None);
+                    assert_eq!(name, "Alpha");
+                    assert_eq!(roles.pm.bot_id, "b1");
+                    assert_eq!(roles.pm.name, "Scout");
+                    assert_eq!(roles.dev.bot_id, "b2");
+                    assert_eq!(roles.dev.name, "PM");
+                    assert_eq!(roles.qa.bot_id, "");
+                    assert_eq!(
+                        members
+                            .iter()
+                            .map(|member| member.bot_id.as_str())
+                            .collect::<Vec<_>>(),
+                        vec!["b1", "b2"]
+                    );
+                    assert!(instructions.is_empty());
+                }
+                other => panic!("expected a save action, got {other:?}"),
+            }
+        }
+        other => panic!("expected bot.team_preset.act, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_settings_prefills_fields_and_deletes_with_the_revision() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.5.0");
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "Dev", None, 0),
+        bot_entry("b3", "QA", None, 0),
+    ];
+    let mut preset = team_preset(
+        "t1",
+        "Alpha",
+        &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+    );
+    preset.revision = 7;
+    feed_team_list(&mut s, vec![(preset, Vec::new())]);
+    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    settle(&mut rt);
+    click_label(&mut rt, "Team settings");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Alpha settings"));
+    {
+        let form = rt.state.bots.teams.form.as_ref().unwrap();
+        assert_eq!(form.name.text, "Alpha");
+        assert_eq!(form.lead.as_deref(), Some("b1"));
+        assert_eq!(form.dev.as_deref(), Some("b2"));
+        assert_eq!(form.qa.as_deref(), Some("b3"));
+        assert_eq!(form.members.len(), 3);
+    }
+    assert!(!button_enabled(&rt, "Save"), "nothing changed yet");
+
+    rt.state.bots.teams.form.as_mut().unwrap().name = rune::edit::TextEdit::new("Alpha 2");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(button_enabled(&rt, "Save"));
+
+    click_label(&mut rt, "Delete team");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Delete Alpha? Bots and their chats are kept."));
+    click_label(&mut rt, "Delete team");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::Remove {
+                    preset_id,
+                    revision,
+                } => {
+                    assert_eq!(preset_id, "t1");
+                    assert_eq!(*revision, 7);
+                }
+                other => panic!("expected a remove action, got {other:?}"),
+            }
+        }
+        other => panic!("expected bot.team_preset.act, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_form_create_bot_returns_to_the_draft_with_the_new_member() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.5.0");
+    feed_team_list(&mut s, Vec::new());
+    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "New team");
+    settle(&mut rt);
+    click_label(&mut rt, "Create bot");
+    settle(&mut rt);
+    assert!(
+        bot_has(
+            &rt,
+            "Give it a name, a purpose, and an agent. You can change all of it later in Settings."
+        ),
+        "the existing new-bot form opens"
+    );
+
+    let mut ada = bot_info("b9", "Ada");
+    ada.agent_label = "OpenCode".into();
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(serde_json::to_value(ada).unwrap())).unwrap();
+    rt.state
+        .bots
+        .pending
+        .push((bots::state::PendingKind::Create, rx));
+    bots::state::poll(&mut rt.state);
+    rt.invalidate();
+    settle(&mut rt);
+
+    assert!(rt.state.bots.dialog.is_none());
+    let form = rt.state.bots.teams.form.as_ref().expect("the draft stays");
+    assert!(!form.pending_member);
+    assert!(
+        form.members
+            .iter()
+            .any(|member| member.bot_id == "b9" && member.name == "Ada")
+    );
+    assert!(bot_has(&rt, "Ada"));
+    assert!(!bot_has(
+        &rt,
+        "Give it a name, a purpose, and an agent. You can change all of it later in Settings."
+    ));
+}
+
+#[test]
+fn bots_team_export_reports_the_omitted_team_fields() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.5.0");
+    feed_team_list(
+        &mut s,
+        vec![(
+            team_preset(
+                "t1",
+                "Alpha",
+                &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+            ),
+            Vec::new(),
+        )],
+    );
+    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    settle(&mut rt);
+    click_label(&mut rt, "Team settings");
+    settle(&mut rt);
+    click_label(&mut rt, "Export team file");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. })
+            if matches!(action.as_ref(), protocol::team::TeamPresetAction::Export { .. })
+    ));
+    bots::state::feed_teams(
+        &mut rt.state,
+        bots::team_runs::Pending::Preset(bots::team_presets::Pending::Export),
+        serde_json::json!({
+            "name": "Alpha",
+            "text": "{}",
+            "omitted_launch": false,
+            "omitted_team_fields": true,
+        }),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(
+        &rt,
+        "Extra members, member roles and team instructions are not included in the file."
+    ));
 }
 
 fn bot_agent_options(agent: &str) -> protocol::bot::BotAgentOptions {

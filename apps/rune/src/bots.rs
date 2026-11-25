@@ -1,5 +1,6 @@
-//! The Bots view: the bot list beside the selected bot's header and its Home,
-//! Chat, and Settings tabs, or the new-bot form and the delete confirmation.
+//! The Bots view: the Teams and bots list beside the selected team's page, or
+//! the selected bot's header and Home, Chat, and Settings tabs, with the team
+//! and bot forms and the delete confirmations.
 
 pub mod chat;
 pub mod create;
@@ -7,7 +8,8 @@ pub mod home;
 pub mod list;
 pub mod project_runs;
 pub mod state;
-mod team_presets;
+pub(crate) mod team_form;
+pub(crate) mod team_presets;
 pub(crate) mod team_runs;
 
 pub use state::BotsState;
@@ -50,11 +52,19 @@ pub fn workspace(s: &State, ink: &Ink) -> El {
         .min_h(0.0)
         .child(list::panel(s, ink))
         .child(el().w(1.0).h_full().fill(ink.border))
-        .child(if s.bots.teams.open && s.daemon.supports_teams() {
-            team_runs::view(s, ink)
-        } else {
-            main_panel(s, ink)
-        })
+        .child(
+            if s.bots.teams.open
+                && s.daemon.supports_teams()
+                && !matches!(
+                    s.bots.dialog,
+                    Some(state::Dialog::Create(_) | state::Dialog::Delete { .. })
+                )
+            {
+                team_runs::view(s, ink)
+            } else {
+                main_panel(s, ink)
+            },
+        )
 }
 
 fn main_panel(s: &State, ink: &Ink) -> El {
