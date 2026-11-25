@@ -175,7 +175,16 @@ pub(super) fn transcript(s: &State, ink: &Ink, compose: bool) -> El {
             .child(theme::working_spinner(14.0, ink, kit))
             .child(theme::txt("Opening chat…", T12, ink.muted));
     };
-    let bot = s.bots.selected_entry().map(|entry| &entry.bot);
+    let bot = if s.bots.teams.open {
+        s.bots
+            .teams
+            .chat_bot
+            .as_deref()
+            .and_then(|id| s.bots.entry(id))
+    } else {
+        s.bots.selected_entry()
+    }
+    .map(|entry| &entry.bot);
     let name = bot.map_or("the bot", |bot| bot.name.as_str());
     let live = chat.turn.as_ref().is_some_and(|turn| {
         matches!(
@@ -196,7 +205,13 @@ pub(super) fn transcript(s: &State, ink: &Ink, compose: bool) -> El {
             row().w_full().justify_center().child(
                 Button::new("Load earlier")
                     .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut State| state::load_history(s))
+                    .on_press(|s: &mut State| {
+                        if s.bots.teams.open {
+                            super::team_runs::older_history(s);
+                        } else {
+                            state::load_history(s);
+                        }
+                    })
                     .build(kit),
             ),
         );
@@ -666,6 +681,12 @@ fn permission_card(s: &State, ink: &Ink, request: &protocol::bot::BotPermission)
         .tool_call
         .get("title")
         .and_then(Value::as_str)
+        .or_else(|| {
+            request
+                .tool_call
+                .pointer("/_meta/cognition.ai~1editableCommand")
+                .and_then(Value::as_str)
+        })
         .unwrap_or("Permission needed");
     let mut card = col()
         .key(format!("permission:{}", request.request_id))

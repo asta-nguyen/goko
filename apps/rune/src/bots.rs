@@ -7,6 +7,8 @@ pub mod home;
 pub mod list;
 pub mod project_runs;
 pub mod state;
+mod team_presets;
+pub(crate) mod team_runs;
 
 pub use state::BotsState;
 
@@ -46,9 +48,29 @@ pub fn workspace(s: &State, ink: &Ink) -> El {
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .child(list::panel(s, ink))
+        .child(if s.daemon.supports_teams() {
+            col()
+                .h_full()
+                .min_h(0.0)
+                .child(
+                    rune_kit::Button::new(if s.bots.teams.open {
+                        "Back to bots"
+                    } else {
+                        "Teams"
+                    })
+                    .on_press(team_runs::toggle)
+                    .build(&s.editor.kit),
+                )
+                .child(list::panel(s, ink))
+        } else {
+            list::panel(s, ink)
+        })
         .child(el().w(1.0).h_full().fill(ink.border))
-        .child(main_panel(s, ink))
+        .child(if s.bots.teams.open && s.daemon.supports_teams() {
+            team_runs::view(s, ink)
+        } else {
+            main_panel(s, ink)
+        })
 }
 
 fn main_panel(s: &State, ink: &Ink) -> El {

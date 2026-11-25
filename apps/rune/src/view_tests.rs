@@ -5982,6 +5982,33 @@ fn bots_project_runs_require_a_new_daemon_and_start_with_no_target() {
     )));
 }
 
+#[test]
+fn bots_teams_is_accessible_without_any_bots_on_a_current_daemon() {
+    let mut s = State::new(test_handle());
+    s.view = View::Bots;
+    s.daemon.set_version("0.4.0");
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(!bot_has(&rt, "Teams"));
+
+    rt.state.daemon.set_version("0.4.1");
+    rt.invalidate();
+    rt.frame(0.1);
+    click_label(&mut rt, "Teams");
+    rt.frame(0.2);
+    click_label(&mut rt, "Presets");
+    rt.frame(0.3);
+    assert!(bot_has(&rt, "Import JSON"));
+    assert!(bot_has(&rt, "New preset"));
+    assert!(
+        !rt.state
+            .bots
+            .sent
+            .iter()
+            .any(|request| matches!(request, protocol::message::Request::BotTeamRunStart { .. }))
+    );
+}
+
 fn bot_agent_options(agent: &str) -> protocol::bot::BotAgentOptions {
     use protocol::bot::{BotAgentOptions, BotChoice, PermissionMode};
     BotAgentOptions {

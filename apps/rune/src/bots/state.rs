@@ -44,6 +44,7 @@ pub enum PendingKind {
     ProjectRunStart(String),
     ProjectRunList(String),
     ProjectRunOpen(String),
+    Teams(super::team_runs::Pending),
     Send,
     Cancel,
     Answer,
@@ -292,6 +293,7 @@ pub struct BotsState {
     pub drafts: HashMap<String, rune::edit::TextEdit>,
     pub chat: Option<ChatState>,
     pub project_runs: super::project_runs::ProjectRunsState,
+    pub teams: super::team_runs::TeamsState,
     pub options: HashMap<String, AgentOptionsState>,
     pub usage: HashMap<String, BotUsage>,
     pub items: Vec<BotItem>,
@@ -311,7 +313,9 @@ pub struct BotsState {
 
 impl BotsState {
     pub(super) fn visible_chat(&self) -> Option<&ChatState> {
-        if self.tab == BotTab::ProjectRuns {
+        if self.teams.open {
+            self.teams.chat.as_ref()
+        } else if self.tab == BotTab::ProjectRuns {
             self.project_runs.chat.as_ref()
         } else {
             self.chat.as_ref()
@@ -319,7 +323,9 @@ impl BotsState {
     }
 
     fn visible_chat_mut(&mut self) -> Option<&mut ChatState> {
-        if self.tab == BotTab::ProjectRuns {
+        if self.teams.open {
+            self.teams.chat.as_mut()
+        } else if self.tab == BotTab::ProjectRuns {
             self.project_runs.chat.as_mut()
         } else {
             self.chat.as_mut()
@@ -327,7 +333,14 @@ impl BotsState {
     }
 
     fn chat_mut(&mut self, id: &str) -> Option<&mut ChatState> {
-        if self.chat.as_ref().is_some_and(|chat| chat.chat_id == id) {
+        if self
+            .teams
+            .chat
+            .as_ref()
+            .is_some_and(|chat| chat.chat_id == id)
+        {
+            self.teams.chat.as_mut()
+        } else if self.chat.as_ref().is_some_and(|chat| chat.chat_id == id) {
             self.chat.as_mut()
         } else {
             self.project_runs
@@ -448,6 +461,17 @@ pub(super) fn call(
         }
         if kind.is_project_run() {
             super::project_runs::apply_reply(
+                s,
+                kind,
+                Err(BridgeError::new(
+                    Code::Disconnected,
+                    "The daemon is not reachable.",
+                )),
+            );
+            return;
+        }
+        if let PendingKind::Teams(kind) = kind {
+            super::team_runs::reply(
                 s,
                 kind,
                 Err(BridgeError::new(
@@ -669,6 +693,9 @@ pub fn on_connected(s: &mut State) {
         return;
     }
     request_list(s);
+    if s.bots.teams.open && s.daemon.supports_teams() {
+        super::team_runs::refresh(s);
+    }
     if let Some(bot_id) = s.bots.selected.clone() {
         request_open_chat(s, &bot_id);
         request_items(s, &bot_id);
@@ -679,6 +706,7 @@ pub fn on_connected(s: &mut State) {
 }
 
 pub fn select_bot(s: &mut State, bot_id: &str) {
+    s.bots.teams.open = false;
     if s.bots.selected.as_deref() == Some(bot_id) {
         return;
     }
@@ -738,6 +766,10 @@ pub fn poll(s: &mut State) -> bool {
 }
 
 fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeError>) {
+    if let PendingKind::Teams(kind) = kind {
+        super::team_runs::reply(s, kind, result);
+        return;
+    }
     if kind.is_project_run() {
         super::project_runs::apply_reply(s, kind, result);
         return;
@@ -855,6 +887,7 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
         PendingKind::ProjectRunStart(_)
         | PendingKind::ProjectRunList(_)
         | PendingKind::ProjectRunOpen(_) => unreachable!("project run replies handled above"),
+        PendingKind::Teams(_) => unreachable!("team replies handled above"),
         PendingKind::Items(bot_id) => {
             #[derive(serde::Deserialize)]
             struct Items {
@@ -925,6 +958,9 @@ fn malformed() -> String {
 pub fn apply_event(s: &mut State, event: protocol::message::Event) {
     use protocol::message::Event;
     match event {
+        Event::BotTeamRunChanged { run_id, revision } => {
+            super::team_runs::event(s, &run_id, revision)
+        }
         Event::BotProjectRunChanged { run } => super::project_runs::apply_event(s, run),
         Event::BotChatUsage { chat_id, usage } => {
             s.bots.usage.insert(chat_id, usage);
@@ -1152,7 +1188,12 @@ pub fn cancel_turn(s: &mut State) {
 }
 
 pub fn answer_permission(s: &mut State, request_id: &str, option_id: Option<&str>) {
-    let (Some(bot_id), Some(chat)) = (s.bots.selected.clone(), s.bots.visible_chat()) else {
+    let bot_id = if s.bots.teams.open {
+        s.bots.teams.chat_bot.clone()
+    } else {
+        s.bots.selected.clone()
+    };
+    let (Some(bot_id), Some(chat)) = (bot_id, s.bots.visible_chat()) else {
         return;
     };
     let chat_id = chat.chat_id.clone();

@@ -371,6 +371,11 @@ impl Daemon {
             .is_some_and(|version| version_at_least(&version, (0, 4, 0)))
     }
 
+    pub fn supports_teams(&self) -> bool {
+        self.daemon_version()
+            .is_some_and(|version| version_at_least(&version, (0, 4, 1)))
+    }
+
     fn send(&self, cmd: Cmd) -> bool {
         match &self.tx {
             Some(tx) if !tx.is_closed() => tx.send(cmd).is_ok(),

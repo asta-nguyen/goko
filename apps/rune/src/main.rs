@@ -770,6 +770,7 @@ impl State {
     pub fn apply_reply(&mut self, reply: backend::Reply) {
         if let backend::Req::WorktreeBranches { project_id } = &reply.req {
             bots::project_runs::on_branches(self, project_id, &reply.result);
+            bots::team_runs::on_branches(self, project_id, &reply.result);
         }
         // A Push reply ends the passphrase prompt that push was waiting on.
         if matches!(&reply.req, backend::Req::Push) {
