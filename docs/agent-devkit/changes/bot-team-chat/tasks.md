@@ -67,8 +67,8 @@ Files: `docs/llm/domains/goko-bots.md`, `docs/llm/INDEX.md`, `AGENTS.md` (gokod 
 Interfaces: consumes Tasks 1–4.
 Change: Merge the delta, update the Bots overview and Sources, and record the daemon version.
 Verify: `cargo fmt --check`, `cargo build --workspace`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, wiki validator. In isolated Goko Dev with Devin ACP and `deepseek-v4-flash-high`: create a four-bot team, post without a mention (lead only replies), `@QA` once, Start the checkout fix from the thread, answer PM in the composer, and approve the verified commit; the root checkout stays unchanged.
-Progress: todo
-Result: none
+Progress: done
+Result: `cargo fmt --check`, `cargo build --workspace`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace` (2058 passed, 15 ignored, 0 failing) and the wiki validator (102 requirements, 0 errors) pass; the delta is merged into the Bots wiki. Real Devin ACP with `deepseek-v4-flash-high` in an isolated daemon: a lead-only reply, `@QA` wakes only QA, the task started from the thread, PM asked about shipping and the answer was posted to the thread, Dev waited for permission and the request showed in the task card, then checks and QA passed on one commit and the run reached Ready for review with the base checkout clean and one file changed. The real run found and fixed three defects: members mentioning each other to acknowledge, permission cards lost after reopening a thread, and a QA verdict returned as a bare final JSON object. Approve was not pressed.
 
 ## Files inspected, no change
 

@@ -7144,7 +7144,10 @@ fn bots_team_chat_a_blocked_task_card_shows_why_instead_of_the_button() {
         team_detail(thread, vec![briefed()], vec![run], Some("r1")),
     );
     assert!(
-        bot_has(&rt, "A task is already running in this thread."),
+        bot_has(
+            &rt,
+            "Finish, approve or stop the current task in this thread first."
+        ),
         "{:?}",
         texts_on(&rt)
     );

@@ -1692,9 +1692,13 @@ fn task_card(s: &State, ink: &Ink, preset: &TeamPreset, brief: &str) -> El {
     }
     if active {
         return card.child(
-            theme::txt("A task is already running in this thread.", T11, ink.muted)
-                .w_full()
-                .wrap(),
+            theme::txt(
+                "Finish, approve or stop the current task in this thread first.",
+                T11,
+                ink.muted,
+            )
+            .w_full()
+            .wrap(),
         );
     }
     let brief = brief.to_owned();
