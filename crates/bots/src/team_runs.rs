@@ -63,6 +63,27 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, BotError> {
     serde_json::from_str(text).map_err(|e| BotError::internal(e.to_string()))
 }
 
+/// One final fenced `json` block after an optional rationale; neither prose
+/// after it nor a second block is a decision.
+fn fenced_decision<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    let mut blocks = text.split("```");
+    let prefix = blocks.next()?;
+    let block = blocks.next()?;
+    let suffix = blocks.next()?;
+    if !suffix.trim().is_empty()
+        || blocks.next().is_some()
+        || (!prefix.is_empty() && !prefix.ends_with('\n'))
+    {
+        return None;
+    }
+    serde_json::from_str(
+        block
+            .strip_prefix("json\n")
+            .or_else(|| block.strip_prefix("json\r\n"))?,
+    )
+    .ok()
+}
+
 fn decision<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, BotError> {
     if text.len() > 16 * 1024 {
         return Err(BotError::invalid("the role decision exceeds 16 KiB"));
@@ -72,25 +93,27 @@ fn decision<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, BotError> {
     if let Ok(value) = serde_json::from_str(text) {
         return Ok(value);
     }
-    // The agent may journal a rationale before one final fenced JSON object.
-    // Neither prose nor multiple blocks are decisions.
-    let mut blocks = text.split("```");
-    let prefix = blocks.next().ok_or_else(invalid)?;
-    let block = blocks.next().ok_or_else(invalid)?;
-    let suffix = blocks.next().ok_or_else(invalid)?;
-    if !suffix.trim().is_empty()
-        || blocks.next().is_some()
-        || (!prefix.is_empty() && !prefix.ends_with('\n'))
-    {
-        return Err(invalid());
+    if let Some(value) = fenced_decision(text) {
+        return Ok(value);
     }
-    serde_json::from_str(
-        block
-            .strip_prefix("json\n")
-            .or_else(|| block.strip_prefix("json\r\n"))
-            .ok_or_else(invalid)?,
-    )
-    .map_err(|_| invalid())
+    // The agent may also journal a transcript and end with a bare JSON object
+    // on its own line. Only a tail that starts at a line start and runs to the
+    // end of the reply is the decision; everything before it is transcript.
+    for start in text
+        .match_indices('\n')
+        .map(|(index, _)| index + 1)
+        .rev()
+        .chain([0])
+    {
+        let tail = &text[start..];
+        if !tail.starts_with('{') {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str(tail) {
+            return Ok(value);
+        }
+    }
+    Err(invalid())
 }
 
 #[cfg(test)]
@@ -117,6 +140,76 @@ mod decision_tests {
             format!("```json\n{pass},\n```"),
         ] {
             assert!(decision::<Review>(&reply).is_err(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn accepts_a_bare_final_json_verdict_after_a_transcript() {
+        let pass = r#"{"verdict":"pass","rationale":"Checks passed."}"#;
+        for reply in [
+            format!("Recorded check at sha ba48ade: exit 0, all 3 tests OK.\n\n{pass}"),
+            format!("Recorded check at sha ba48ade: exit 0.\r\n\r\n{pass}\r\n"),
+            format!("Line one.\n{pass}"),
+        ] {
+            assert!(matches!(
+                decision::<Review>(&reply).unwrap().verdict,
+                Verdict::Pass
+            ));
+        }
+    }
+
+    #[test]
+    fn a_quoted_code_block_in_the_transcript_does_not_hide_a_bare_final_verdict() {
+        let reply = "The diff changes:\n```python\nreturn a + b\n```\nChecks passed.\n\n{\"verdict\":\"pass\",\"rationale\":\"ok\"}";
+        assert!(matches!(
+            decision::<Review>(reply).unwrap().verdict,
+            Verdict::Pass
+        ));
+    }
+
+    #[test]
+    fn accepts_a_bare_final_pretty_printed_json_verdict() {
+        let reply = r#"Reviewed the diff.
+
+{
+  "verdict": "changes_requested",
+  "rationale": "The coupon also applies to shipping."
+}"#;
+        assert!(matches!(
+            decision::<Review>(reply).unwrap().verdict,
+            Verdict::ChangesRequested
+        ));
+    }
+
+    #[test]
+    fn rejects_a_bare_json_object_that_is_not_the_end_of_the_reply() {
+        let pass = r#"{"verdict":"pass","rationale":"Checks passed."}"#;
+        for reply in [
+            format!("{pass}\n\nActually, checks were blocked."),
+            format!("Verdict: {pass}"),
+            format!("The verdict is:\nVerdict: {pass}"),
+            format!("Checks passed.\n\n{{\"verdict\":\"pass\",}}"),
+        ] {
+            assert!(decision::<Review>(&reply).is_err(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn accepts_a_pm_plan_as_a_bare_or_fenced_final_object() {
+        let ready = r#"{"decision":"ready","brief":"Apply the coupon","criteria":["All 3 tests pass"],"use_cases":[],"assumptions":[]}"#;
+        for reply in [
+            format!("The brief is testable.\n\n{ready}"),
+            format!("The brief is testable.\n\n```json\n{ready}\n```\n"),
+        ] {
+            match decision::<Plan>(&reply).unwrap() {
+                Plan::Ready(brief) => assert_eq!(brief.brief, "Apply the coupon"),
+                _ => panic!("expected a ready plan"),
+            }
+        }
+        let clarify = r#"{"decision":"clarify","questions":["Which files?"]}"#;
+        match decision::<Plan>(&format!("One question.\n\n{clarify}")).unwrap() {
+            Plan::Clarify { questions } => assert_eq!(questions, ["Which files?"]),
+            _ => panic!("expected a clarify plan"),
         }
     }
 }
@@ -1007,7 +1100,7 @@ async fn try_execute(service: &BotService, stage: &Stage) -> Result<Step, BotErr
     }
     let (instruction, context) = match stage.row.stage {
         TeamStage::Pm => (
-            r#"You are PM. Do not use tools or claim to have seen the repo. Ask only questions that materially affect implementation or validation. Otherwise turn the task into a testable brief. Reply with exactly one JSON object: {"decision":"clarify","questions":["question"]} or {"decision":"ready","brief":"task","criteria":["observable outcome"],"use_cases":[],"assumptions":[]}."#,
+            r#"You are PM. Do not use tools or claim to have seen the repo. Ask only questions that materially affect implementation or validation. Otherwise turn the task into a testable brief. End your reply with the JSON object in one ```json code block and write nothing after it: {"decision":"clarify","questions":["question"]} or {"decision":"ready","brief":"task","criteria":["observable outcome"],"use_cases":[],"assumptions":[]}."#,
             json!({"brief": stage.input.brief, "project": stage.input.project_id, "base": stage.input.base_ref,
                 "checks": stage.input.checks, "answers": stage.state.answers, "guidance": stage.state.run.roles.pm.guidance}),
         ),
@@ -1016,7 +1109,7 @@ async fn try_execute(service: &BotService, stage: &Stage) -> Result<Step, BotErr
             json!({"brief": stage.state.brief, "repair": stage.state.repair, "guidance": stage.state.run.roles.dev.guidance}),
         ),
         TeamStage::Qa => (
-            r#"You are QA, read only. Evaluate the criteria, diff and recorded check results. Do not edit files, substitute tests or claim that a failed check passed. Request changes for an implementation failure, or block for an environment problem. Reply with one JSON object: {"verdict":"pass|changes_requested|blocked","rationale":"why"}."#,
+            r#"You are QA, read only. Evaluate the criteria, diff and recorded check results. Do not edit files, substitute tests or claim that a failed check passed. Request changes for an implementation failure, or block for an environment problem. End your reply with the JSON object in one ```json code block and write nothing after it: {"verdict":"pass|changes_requested|blocked","rationale":"why"}."#,
             {
                 team_checks::verify(&path, sha, None)?;
                 let diff = git_view::commit_range_diff(&path, &stage.state.run.base_sha, sha).map_err(bridge)?;
