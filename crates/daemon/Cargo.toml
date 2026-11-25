@@ -1,6 +1,6 @@
 [package]
 name = "daemon"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 
@@ -17,6 +17,9 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 vt = { path = "../vt" }
+
+[dev-dependencies]
+app-core = { path = "../app-core" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

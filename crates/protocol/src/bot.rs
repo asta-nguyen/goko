@@ -566,6 +566,53 @@ pub struct BotChatHistory {
     pub has_more: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotProjectRunInput {
+    pub request_id: String,
+    pub bot_id: String,
+    pub project_id: String,
+    pub base_ref: String,
+    pub brief: String,
+    pub done_means: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotProjectRunStatus {
+    Preparing,
+    Running,
+    ReadyForReview,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl BotProjectRunStatus {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Preparing | Self::Running)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotProjectRun {
+    pub id: String,
+    pub bot_id: String,
+    pub chat_id: String,
+    pub project_id: String,
+    pub base_ref: String,
+    pub base_sha: String,
+    pub branch: String,
+    pub path: String,
+    pub status: BotProjectRunStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct BotProjectRunDetail {
+    pub run: BotProjectRun,
+    pub chat: BotChat,
+}
+
 /// `bot.item.get` result.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BotItemDetail {

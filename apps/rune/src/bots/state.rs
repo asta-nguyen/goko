@@ -27,6 +27,8 @@ pub enum BotTab {
     #[default]
     Home,
     Chat,
+    ProjectRuns,
+    Settings,
 }
 
 #[derive(Clone, Debug)]
@@ -38,7 +40,10 @@ pub enum PendingKind {
     AgentOptions(String),
     Delete(String),
     OpenChat(String),
-    History,
+    History(String),
+    ProjectRunStart(String),
+    ProjectRunList(String),
+    ProjectRunOpen(String),
     Send,
     Cancel,
     Answer,
@@ -47,6 +52,15 @@ pub enum PendingKind {
     AddItem,
     SetItem,
     Comment,
+}
+
+impl PendingKind {
+    fn is_project_run(&self) -> bool {
+        matches!(
+            self,
+            Self::ProjectRunStart(_) | Self::ProjectRunList(_) | Self::ProjectRunOpen(_)
+        )
+    }
 }
 
 pub struct ChatState {
@@ -59,12 +73,14 @@ pub struct ChatState {
     pub has_more: bool,
     pub sending: bool,
     pub queued: bool,
-    /// Tool cards the user expanded ("Show more").
+    /// Tool rows and thoughts the user opened, by their first message id.
     pub expanded: std::collections::HashSet<String>,
+    /// Open tool rows the user asked to show in full ("Show more").
+    pub full: std::collections::HashSet<String>,
 }
 
 impl ChatState {
-    fn new(chat: &BotChat) -> Self {
+    pub(super) fn new(chat: &BotChat) -> Self {
         Self {
             chat_id: chat.chat.id.clone(),
             messages: chat.messages.clone(),
@@ -75,6 +91,7 @@ impl ChatState {
             sending: false,
             queued: false,
             expanded: std::collections::HashSet::new(),
+            full: std::collections::HashSet::new(),
         }
     }
 
@@ -158,6 +175,10 @@ pub struct BotForm {
     use_offered_default: bool,
     pending_mode: Option<PermissionMode>,
     pub paused: bool,
+    /// Whether the Advanced section (extra arguments) is open.
+    pub advanced_open: bool,
+    /// The saved bot an edit form started from.
+    original: Option<BotInfo>,
 }
 
 impl BotForm {
@@ -175,6 +196,8 @@ impl BotForm {
             use_offered_default: true,
             pending_mode: None,
             paused: false,
+            advanced_open: false,
+            original: None,
         }
     }
 
@@ -192,7 +215,25 @@ impl BotForm {
             use_offered_default: false,
             pending_mode: None,
             paused: bot.paused,
+            advanced_open: !bot.extra_args.is_empty(),
+            original: Some(bot.clone()),
         }
+    }
+
+    /// Whether saving an edit form would change the saved bot; a new form
+    /// always counts as changed.
+    pub fn changed(&self) -> bool {
+        let Some(bot) = &self.original else {
+            return true;
+        };
+        self.name.text.trim() != bot.name
+            || self.purpose.text.trim() != bot.purpose
+            || self.extra_args.text.trim() != bot.extra_args.join(" ")
+            || self.agent_id.as_deref() != Some(bot.agent_id.as_str())
+            || self.permission_mode != bot.permission_mode
+            || self.model != bot.model
+            || self.effort != bot.effort
+            || self.paused != bot.paused
     }
 }
 
@@ -250,6 +291,7 @@ pub struct BotsState {
     pub tab: BotTab,
     pub drafts: HashMap<String, rune::edit::TextEdit>,
     pub chat: Option<ChatState>,
+    pub project_runs: super::project_runs::ProjectRunsState,
     pub options: HashMap<String, AgentOptionsState>,
     pub usage: HashMap<String, BotUsage>,
     pub items: Vec<BotItem>,
@@ -268,6 +310,32 @@ pub struct BotsState {
 }
 
 impl BotsState {
+    pub(super) fn visible_chat(&self) -> Option<&ChatState> {
+        if self.tab == BotTab::ProjectRuns {
+            self.project_runs.chat.as_ref()
+        } else {
+            self.chat.as_ref()
+        }
+    }
+
+    fn visible_chat_mut(&mut self) -> Option<&mut ChatState> {
+        if self.tab == BotTab::ProjectRuns {
+            self.project_runs.chat.as_mut()
+        } else {
+            self.chat.as_mut()
+        }
+    }
+
+    fn chat_mut(&mut self, id: &str) -> Option<&mut ChatState> {
+        if self.chat.as_ref().is_some_and(|chat| chat.chat_id == id) {
+            self.chat.as_mut()
+        } else {
+            self.project_runs
+                .chat
+                .as_mut()
+                .filter(|chat| chat.chat_id == id)
+        }
+    }
     pub fn entry(&self, bot_id: &str) -> Option<&BotListEntry> {
         self.list.iter().find(|entry| entry.bot.id == bot_id)
     }
@@ -314,12 +382,21 @@ impl BotsState {
         }
     }
 
-    /// Expand or collapse one tool card.
+    /// Open or close one tool row or thought.
     pub fn toggle_expanded(&mut self, message_id: &str) {
-        if let Some(chat) = &mut self.chat
+        if let Some(chat) = self.visible_chat_mut()
             && !chat.expanded.remove(message_id)
         {
             chat.expanded.insert(message_id.to_owned());
+        }
+    }
+
+    /// Show an open tool row in full, or truncate it again.
+    pub fn toggle_full(&mut self, message_id: &str) {
+        if let Some(chat) = self.visible_chat_mut()
+            && !chat.full.remove(message_id)
+        {
+            chat.full.insert(message_id.to_owned());
         }
     }
 
@@ -350,7 +427,11 @@ impl BotsState {
     }
 }
 
-fn call(s: &mut State, kind: PendingKind, build: impl Fn(u64) -> Request + Send + 'static) {
+pub(super) fn call(
+    s: &mut State,
+    kind: PendingKind,
+    build: impl Fn(u64) -> Request + Send + 'static,
+) {
     #[cfg(test)]
     let record = build(0);
     let Some(reply) = s.daemon.call_json::<Value>(build) else {
@@ -358,6 +439,17 @@ fn call(s: &mut State, kind: PendingKind, build: impl Fn(u64) -> Request + Send 
             finish_options(
                 s,
                 agent_id,
+                Err(BridgeError::new(
+                    Code::Disconnected,
+                    "The daemon is not reachable.",
+                )),
+            );
+            return;
+        }
+        if kind.is_project_run() {
+            super::project_runs::apply_reply(
+                s,
+                kind,
                 Err(BridgeError::new(
                     Code::Disconnected,
                     "The daemon is not reachable.",
@@ -373,6 +465,18 @@ fn call(s: &mut State, kind: PendingKind, build: impl Fn(u64) -> Request + Send 
     s.bots.pending.push((kind, reply));
 }
 
+/// New bot: the form with the first enabled ACP agent chosen.
+pub fn open_new(s: &mut State) {
+    let agent = s
+        .editor
+        .acp
+        .agents
+        .iter()
+        .find(|agent| agent.enabled)
+        .map(|agent| agent.id.clone());
+    open_create(s, agent);
+}
+
 pub fn open_create(s: &mut State, agent: Option<String>) {
     s.bots.dialog = Some(Dialog::Create(BotForm::new(agent)));
     s.bots.dialog_error = None;
@@ -386,6 +490,57 @@ pub fn open_edit(s: &mut State, bot: &BotInfo) {
     });
     s.bots.dialog_error = None;
     request_agent_options(s, false);
+}
+
+/// Switch the selected bot's tab: Chat opens the chat, Settings loads the
+/// bot into the edit form, and leaving Settings drops the unsaved form.
+pub fn set_tab(s: &mut State, tab: BotTab) {
+    s.bots.tab = tab;
+    if tab != BotTab::Settings
+        && matches!(
+            s.bots.dialog,
+            Some(Dialog::Edit { .. } | Dialog::Delete { .. })
+        )
+    {
+        s.bots.dialog = None;
+        s.bots.dialog_error = None;
+    }
+    if tab == BotTab::ProjectRuns {
+        super::project_runs::refresh(s);
+    }
+    if tab == BotTab::Chat
+        && s.bots.chat.is_none()
+        && let Some(bot_id) = s.bots.selected.clone()
+    {
+        request_open_chat(s, &bot_id);
+    }
+    sync_settings(s);
+}
+
+/// With the Settings tab showing and no form open, load the selected bot.
+pub fn sync_settings(s: &mut State) {
+    if s.bots.tab == BotTab::Settings
+        && s.bots.dialog.is_none()
+        && let Some(bot) = s.bots.selected_entry().map(|entry| entry.bot.clone())
+    {
+        open_edit(s, &bot);
+    }
+}
+
+/// Cancel the open form or delete confirmation.
+pub fn close_dialog(s: &mut State) {
+    s.bots.dialog = None;
+    s.bots.dialog_error = None;
+    sync_settings(s);
+}
+
+pub fn open_delete(s: &mut State, bot_id: &str) {
+    super::project_runs::refresh_list(s);
+    s.bots.dialog = Some(Dialog::Delete {
+        bot_id: bot_id.to_owned(),
+        delete_home: false,
+    });
+    s.bots.dialog_error = None;
 }
 
 pub fn switch_agent(s: &mut State, agent: &str) {
@@ -518,6 +673,9 @@ pub fn on_connected(s: &mut State) {
         request_open_chat(s, &bot_id);
         request_items(s, &bot_id);
     }
+    if s.bots.tab == BotTab::ProjectRuns {
+        super::project_runs::refresh(s);
+    }
 }
 
 pub fn select_bot(s: &mut State, bot_id: &str) {
@@ -526,6 +684,7 @@ pub fn select_bot(s: &mut State, bot_id: &str) {
     }
     s.bots.selected = Some(bot_id.to_owned());
     s.bots.chat = None;
+    s.bots.project_runs.select_other_bot();
     s.bots.items.clear();
     s.bots.item_detail = None;
     s.bots.selected_item = None;
@@ -540,6 +699,10 @@ pub fn select_bot(s: &mut State, bot_id: &str) {
     );
     request_open_chat(s, bot_id);
     request_items(s, bot_id);
+    if s.bots.tab == BotTab::ProjectRuns {
+        super::project_runs::refresh(s);
+    }
+    sync_settings(s);
 }
 
 /// Poll the pending bot replies. Returns whether anything changed.
@@ -575,6 +738,10 @@ pub fn poll(s: &mut State) -> bool {
 }
 
 fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeError>) {
+    if kind.is_project_run() {
+        super::project_runs::apply_reply(s, kind, result);
+        return;
+    }
     if let PendingKind::AgentOptions(agent_id) = kind {
         finish_options(s, agent_id, result);
         return;
@@ -603,6 +770,8 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
                 s.bots.dialog_error = None;
                 s.bots.selected = Some(bot.id.clone());
                 s.bots.saved_selection = Some(bot.id.clone());
+                s.bots.tab = BotTab::Chat;
+                s.bots.chat = None;
                 request_list(s);
                 request_open_chat(s, &bot.id);
                 request_items(s, &bot.id);
@@ -615,6 +784,11 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
                 if matches!(kind, PendingKind::Update) {
                     s.bots.dialog = None;
                     s.bots.dialog_error = None;
+                    if s.bots.tab == BotTab::Settings
+                        && s.bots.selected.as_deref() == Some(bot.id.as_str())
+                    {
+                        open_edit(s, &bot);
+                    }
                 }
                 request_list(s);
                 if s.bots.selected.as_deref() == Some(bot.id.as_str()) {
@@ -630,6 +804,7 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
             if s.bots.selected.as_deref() == Some(bot_id.as_str()) {
                 s.bots.selected = None;
                 s.bots.saved_selection = None;
+                s.bots.tab = BotTab::Home;
                 s.bots.chat = None;
                 s.bots.items.clear();
                 s.bots.item_detail = None;
@@ -649,9 +824,9 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
             }
             None => s.bots.error = Some(malformed()),
         },
-        PendingKind::History => match parse::<BotChatHistory>(value) {
+        PendingKind::History(chat_id) => match parse::<BotChatHistory>(value) {
             Some(history) => {
-                if let Some(chat) = &mut s.bots.chat {
+                if let Some(chat) = s.bots.chat_mut(&chat_id) {
                     let mut older = history.messages;
                     older.extend(std::mem::take(&mut chat.messages));
                     let mut seen = std::collections::HashSet::new();
@@ -677,6 +852,9 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
             }
         }
         PendingKind::Cancel | PendingKind::Answer => {}
+        PendingKind::ProjectRunStart(_)
+        | PendingKind::ProjectRunList(_)
+        | PendingKind::ProjectRunOpen(_) => unreachable!("project run replies handled above"),
         PendingKind::Items(bot_id) => {
             #[derive(serde::Deserialize)]
             struct Items {
@@ -747,6 +925,7 @@ fn malformed() -> String {
 pub fn apply_event(s: &mut State, event: protocol::message::Event) {
     use protocol::message::Event;
     match event {
+        Event::BotProjectRunChanged { run } => super::project_runs::apply_event(s, run),
         Event::BotChatUsage { chat_id, usage } => {
             s.bots.usage.insert(chat_id, usage);
         }
@@ -763,7 +942,7 @@ pub fn apply_event(s: &mut State, event: protocol::message::Event) {
             s.bots.ensure_selection();
         }
         Event::BotChatMessage { chat_id, message } => {
-            let Some(chat) = &mut s.bots.chat else {
+            let Some(chat) = s.bots.chat_mut(&chat_id) else {
                 return;
             };
             if chat.chat_id != chat_id {
@@ -806,7 +985,7 @@ pub fn apply_event(s: &mut State, event: protocol::message::Event) {
             message_id,
             text,
         } => {
-            let Some(chat) = &mut s.bots.chat else {
+            let Some(chat) = s.bots.chat_mut(&chat_id) else {
                 return;
             };
             if chat.chat_id != chat_id {
@@ -818,12 +997,6 @@ pub fn apply_event(s: &mut State, event: protocol::message::Event) {
             }
         }
         Event::BotChatTurn { chat_id, turn } => {
-            let Some(chat) = &mut s.bots.chat else {
-                return;
-            };
-            if chat.chat_id != chat_id {
-                return;
-            }
             let ended = matches!(
                 turn.status,
                 protocol::bot::TurnStatus::Done
@@ -839,6 +1012,9 @@ pub fn apply_event(s: &mut State, event: protocol::message::Event) {
             {
                 entry.turn = Some(turn.clone());
             }
+            let Some(chat) = s.bots.chat_mut(&chat_id) else {
+                return;
+            };
             chat.turn = Some(turn);
             if ended {
                 chat.streaming = None;
@@ -846,7 +1022,7 @@ pub fn apply_event(s: &mut State, event: protocol::message::Event) {
             }
         }
         Event::BotPermissionRequest { chat_id, request } => {
-            if let Some(chat) = &mut s.bots.chat
+            if let Some(chat) = s.bots.chat_mut(&chat_id)
                 && chat.chat_id == chat_id
                 && !chat
                     .permissions
@@ -862,7 +1038,7 @@ pub fn apply_event(s: &mut State, event: protocol::message::Event) {
             chat_id,
             request_id,
         } => {
-            if let Some(chat) = &mut s.bots.chat
+            if let Some(chat) = s.bots.chat_mut(&chat_id)
                 && chat.chat_id == chat_id
             {
                 chat.permissions
@@ -905,7 +1081,7 @@ pub fn open_item(s: &mut State, number: i64) {
 }
 
 pub fn load_history(s: &mut State) {
-    let (Some(bot_id), Some(chat)) = (s.bots.selected.clone(), &s.bots.chat) else {
+    let (Some(bot_id), Some(chat)) = (s.bots.selected.clone(), s.bots.visible_chat()) else {
         return;
     };
     let Some(first) = chat.messages.first() else {
@@ -913,12 +1089,14 @@ pub fn load_history(s: &mut State) {
     };
     let chat_id = chat.chat_id.clone();
     let before_seq = first.seq;
-    call(s, PendingKind::History, move |id| Request::BotChatHistory {
-        id,
-        bot_id: bot_id.clone(),
-        chat_id: chat_id.clone(),
-        before_seq: Some(before_seq),
-        limit: Some(100),
+    call(s, PendingKind::History(chat_id.clone()), move |id| {
+        Request::BotChatHistory {
+            id,
+            bot_id: bot_id.clone(),
+            chat_id: chat_id.clone(),
+            before_seq: Some(before_seq),
+            limit: Some(100),
+        }
     });
 }
 
@@ -962,7 +1140,7 @@ pub fn composer_key(s: &mut State, bot_id: &str, key: &rune::KeyEvent) -> bool {
 }
 
 pub fn cancel_turn(s: &mut State) {
-    let (Some(bot_id), Some(chat)) = (s.bots.selected.clone(), &s.bots.chat) else {
+    let (Some(bot_id), Some(chat)) = (s.bots.selected.clone(), s.bots.visible_chat()) else {
         return;
     };
     let chat_id = chat.chat_id.clone();
@@ -974,7 +1152,7 @@ pub fn cancel_turn(s: &mut State) {
 }
 
 pub fn answer_permission(s: &mut State, request_id: &str, option_id: Option<&str>) {
-    let (Some(bot_id), Some(chat)) = (s.bots.selected.clone(), &s.bots.chat) else {
+    let (Some(bot_id), Some(chat)) = (s.bots.selected.clone(), s.bots.visible_chat()) else {
         return;
     };
     let chat_id = chat.chat_id.clone();

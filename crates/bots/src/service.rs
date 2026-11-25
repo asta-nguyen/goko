@@ -8,14 +8,17 @@ use crate::home::{self, BotsHome};
 use crate::item;
 use crate::launch;
 use crate::options::OptionsProbe;
+use crate::project_runs::ProjectRuns;
 use crate::store::{BotChanges, BotRecord, BotStore, NewBot};
 use protocol::bot::{
     Author, BotAgent, BotAgentOptions, BotChat, BotChatHistory, BotCliBot, BotCliRoster,
     BotCliStatus, BotCreate, BotInfo, BotItem, BotItemDetail, BotListEntry, BotRequestPurpose,
     BotRequestReceipt, BotUpdate, ItemStatus,
 };
+use protocol::bot::{BotProjectRun, BotProjectRunDetail, BotProjectRunInput, BotProjectRunStatus};
 use protocol::message::Event;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -24,6 +27,9 @@ use tokio::sync::broadcast;
 const DELETE_WAIT: Duration = Duration::from_secs(5);
 
 pub struct BotService {
+    home: PathBuf,
+    project_admission: tokio::sync::Mutex<()>,
+    shutting_down: AtomicBool,
     bots_root: PathBuf,
     store: Arc<BotStore>,
     capabilities: Arc<CapabilityRegistry>,
@@ -65,6 +71,9 @@ impl BotService {
         )
         .with_timings(idle_timeout, capability_grace);
         let service = Self {
+            home: home.to_owned(),
+            project_admission: tokio::sync::Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
             bots_root,
             store,
             capabilities,
@@ -73,6 +82,7 @@ impl BotService {
             options: OptionsProbe::default(),
         };
         service.chats.mark_interrupted()?;
+        ProjectRuns::recover(&service.store)?;
         Ok(service)
     }
 
@@ -269,7 +279,16 @@ impl BotService {
     /// record. A failed home removal keeps the record so the delete can be
     /// retried.
     pub async fn delete(&self, bot_id: &str, delete_home: bool) -> Result<(), BotError> {
+        let _admission = self.project_admission.lock().await;
         let record = self.bot(bot_id)?;
+        if ProjectRuns::by_bot(&self.store, bot_id)?
+            .iter()
+            .any(|run| run.status.active())
+        {
+            return Err(BotError::invalid(
+                "stop the active project run before deleting this bot",
+            ));
+        }
         self.chats.fail_requests_to(bot_id, "the bot was deleted")?;
         self.chats.stop_bot(bot_id, DELETE_WAIT).await;
         if delete_home {
@@ -283,6 +302,78 @@ impl BotService {
     pub fn chat_open(&self, bot_id: &str) -> Result<BotChat, BotError> {
         let bot = self.bot(bot_id)?;
         self.chats.open_chat(&bot)
+    }
+
+    pub async fn start_project_run(
+        self: &Arc<Self>,
+        input: BotProjectRunInput,
+    ) -> Result<BotProjectRun, BotError> {
+        let _admission = self.project_admission.lock().await;
+        if let Some(run) = ProjectRuns::replay(&self.store, &input)? {
+            return Ok(run);
+        }
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(BotError::internal("the daemon is shutting down"));
+        }
+        let bot = ProjectRuns::effective_bot(self.bot(&input.bot_id)?)?;
+        if bot.paused {
+            return Err(BotError::invalid("the bot is paused"));
+        }
+        let home = self.home.clone();
+        let target = input.clone();
+        let checkout = tokio::task::spawn_blocking(move || ProjectRuns::resolve(&home, &target))
+            .await
+            .map_err(|e| BotError::internal(e.to_string()))??;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(BotError::internal("the daemon is shutting down"));
+        }
+        let run = ProjectRuns::reserve(&self.store, &self.home, &input, &checkout.base_sha)?;
+        self.emit(Event::BotProjectRunChanged { run: run.clone() });
+        let worker_run = run.clone();
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let setup_run = worker_run.clone();
+            let home = service.home.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                ProjectRuns::create_checkout(&home, &checkout, &setup_run)
+            })
+            .await
+            .map_err(|e| BotError::internal(e.to_string()))
+            .and_then(|result| result);
+            let _admission = service.project_admission.lock().await;
+            if service.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let started = prepared.and_then(|()| {
+                service.chats.start_project(
+                    bot,
+                    worker_run.clone(),
+                    format!("{}\n\nDone means: {}", input.brief, input.done_means),
+                )
+            });
+            if let Err(error) = started {
+                if let Ok(run) = ProjectRuns::transition(
+                    &service.store,
+                    &worker_run,
+                    BotProjectRunStatus::Failed,
+                    Some(error.message),
+                ) {
+                    service.emit(Event::BotProjectRunChanged { run });
+                }
+            }
+        });
+        Ok(run)
+    }
+
+    pub fn project_runs(&self, bot_id: &str) -> Result<Vec<BotProjectRun>, BotError> {
+        self.bot(bot_id)?;
+        ProjectRuns::by_bot(&self.store, bot_id)
+    }
+
+    pub fn project_run(&self, bot_id: &str, id: &str) -> Result<BotProjectRunDetail, BotError> {
+        let run = ProjectRuns::read(&self.store, bot_id, id)?;
+        let chat = self.chats.open_chat_at(&self.bot(bot_id)?, &run.chat_id)?;
+        Ok(BotProjectRunDetail { run, chat })
     }
 
     pub fn chat_history(
@@ -455,6 +546,8 @@ impl BotService {
     }
 
     pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        drop(self.project_admission.lock().await);
         self.options.shutdown().await;
         self.chats.shutdown().await;
     }

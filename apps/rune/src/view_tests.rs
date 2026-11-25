@@ -5731,6 +5731,7 @@ fn chat_state(chat_id: &str) -> bots::state::ChatState {
         sending: false,
         queued: false,
         expanded: std::collections::HashSet::new(),
+        full: std::collections::HashSet::new(),
     }
 }
 
@@ -5921,8 +5922,12 @@ fn bots_delete_asks_about_the_home_and_sends_bot_delete() {
     });
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    assert!(bot_has(&rt, "Keep the home folder"));
+    assert!(bot_has(&rt, "Also delete the home folder"));
     assert!(bot_has(&rt, "Delete bot"));
+    assert!(
+        bot_has(&rt, "Scout"),
+        "the bot list stays beside the confirmation"
+    );
     bots::state::delete_bot(&mut rt.state, true);
     match rt.state.bots.sent.last() {
         Some(protocol::message::Request::BotDelete {
@@ -5951,6 +5956,30 @@ fn bots_gate_on_0_3_0() {
     ));
     rt.state.daemon.set_version("0.3.0");
     assert!(rt.state.daemon.supports_bots());
+}
+
+#[test]
+fn bots_project_runs_require_a_new_daemon_and_start_with_no_target() {
+    let s = bots_scene();
+    let mut rt = Runtime::new(s, view, (1260.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(!bot_has(&rt, "Project runs"));
+    assert!(bot_has(&rt, "Chat"));
+
+    rt.state.daemon.set_version("0.4.0");
+    rt.invalidate();
+    rt.frame(0.1);
+    click_label(&mut rt, "Project runs");
+    rt.frame(0.2);
+    click_label(&mut rt, "Run on project");
+    rt.frame(0.3);
+    assert!(bot_has(&rt, "Project"));
+    assert!(bot_has(&rt, "Base branch"));
+    assert!(bot_has(&rt, "Done means"));
+    assert!(!rt.state.bots.sent.iter().any(|request| matches!(
+        request,
+        protocol::message::Request::BotProjectRunStart { .. }
+    )));
 }
 
 fn bot_agent_options(agent: &str) -> protocol::bot::BotAgentOptions {
@@ -6064,7 +6093,8 @@ fn bots_dialog(options: protocol::bot::BotAgentOptions) -> Runtime<State> {
         bots::state::AgentOptionsState::Ready(options)
     };
     s.bots.options.insert(id.clone(), state);
-    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    // Tall enough that the whole form, down to Permissions, is on screen.
+    let mut rt = Runtime::new(s, view, (1100.0, 1200.0), Env::new(true, 2.0));
     rt.frame(0.0);
     rt
 }
@@ -6108,7 +6138,12 @@ fn bots_options_error_shows_hint_and_retry() {
     options.error = Some("Missing API key".into());
     options.hint = Some("Sign in and retry.".into());
     let mut rt = bots_dialog(options);
-    for text in ["Missing API key", "Sign in and retry.", "Retry", "Save"] {
+    for text in [
+        "Missing API key",
+        "Sign in and retry.",
+        "Retry",
+        "Create bot",
+    ] {
         assert!(bot_has(&rt, text), "missing {text}");
     }
     bots::state::request_agent_options(&mut rt.state, true);
@@ -6352,11 +6387,175 @@ fn bots_chat_large_tool_card_collapses_to_show_more() {
     s.bots.tab = bots::state::BotTab::Chat;
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    assert!(bot_has(&rt, "Show more"));
+    assert!(bot_has(&rt, "Read a big file"));
+    assert!(
+        !bot_has(&rt, "Show more"),
+        "a closed tool row shows no output"
+    );
     rt.state.bots.toggle_expanded("m1");
+    rt.invalidate();
     assert!(rt.state.bots.chat.as_ref().unwrap().expanded.contains("m1"));
     rt.frame(1.0 / 60.0);
-    assert!(bot_has(&rt, "Read a big file"));
+    assert!(bot_has(&rt, "Show more"));
+    rt.state.bots.toggle_full("m1");
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    assert!(bot_has(&rt, "Show less"));
+}
+
+#[test]
+fn bots_chat_merges_a_tool_call_with_its_updates() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::ToolCall,
+        serde_json::json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Read README.md",
+            "kind": "read",
+            "status": "pending",
+        }),
+    ));
+    chat.messages.push(bot_message(
+        "m2",
+        2,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::ToolResult,
+        serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "in_progress",
+        }),
+    ));
+    chat.messages.push(bot_message(
+        "m3",
+        3,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::ToolResult,
+        serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "# Goko readme"}}],
+        }),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let rows: Vec<_> = els(&rt)
+        .into_iter()
+        .filter(|element| {
+            element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("tool:"))
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "one row per toolCallId");
+    assert!(bot_has(&rt, "Read README.md"));
+    assert!(!bot_has(&rt, "# Goko readme"), "the row starts closed");
+    rt.state.bots.toggle_expanded("m1");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(bot_has(&rt, "# Goko readme"));
+    assert!(
+        !els(&rt).iter().any(|element| element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("sessionUpdate"))),
+        "the text replaces the JSON body"
+    );
+}
+
+#[test]
+fn bots_chat_collapses_consecutive_thoughts_into_one_row() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    for (id, seq, text) in [("t1", 1, "Let me "), ("t2", 2, "check the tests.")] {
+        chat.messages.push(bot_message(
+            id,
+            seq,
+            protocol::bot::MessageRole::Assistant,
+            protocol::bot::MessageKind::Thought,
+            serde_json::json!({ "text": text }),
+        ));
+    }
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let thinking = els(&rt)
+        .into_iter()
+        .filter(|element| element.text.as_deref() == Some("Thinking"))
+        .count();
+    assert_eq!(thinking, 1);
+    rt.state.bots.toggle_expanded("t1");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(bot_has(&rt, "Let me check the tests."));
+}
+
+#[test]
+fn bots_chat_empty_shows_the_greeting_with_the_purpose() {
+    let mut s = bots_scene();
+    s.bots.list[0].bot.purpose = "Watches CI".into();
+    s.bots.chat = Some(chat_state("chat-b1"));
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Chat with Scout"));
+    assert!(bot_has(&rt, "Watches CI"));
+    assert!(bot_has(&rt, "Enter to send · Shift+Enter for a new line"));
+}
+
+#[test]
+fn bots_settings_tab_edits_beside_the_list_and_tracks_changes() {
+    let mut s = bots_scene();
+    bots::state::set_tab(&mut s, bots::state::BotTab::Settings);
+    assert!(matches!(
+        &s.bots.dialog,
+        Some(bots::state::Dialog::Edit { bot_id, .. }) if bot_id == "b1"
+    ));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|element| element.key.as_deref() == Some("bots-list")),
+        "the bot list stays visible"
+    );
+    assert!(bot_has(&rt, "Pause this bot"));
+    assert!(bot_has(&rt, "Save"));
+    assert!(!rt.state.bots.form_mut().unwrap().changed());
+    assert!(!bot_has(&rt, "Unsaved changes"));
+    rt.state.bots.form_mut().unwrap().name = rune::edit::TextEdit::new("Scout 2");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.bots.form_mut().unwrap().changed());
+    assert!(bot_has(&rt, "Unsaved changes"));
+    bots::state::set_tab(&mut rt.state, bots::state::BotTab::Home);
+    assert!(
+        rt.state.bots.dialog.is_none(),
+        "leaving Settings drops the form"
+    );
+}
+
+#[test]
+fn bots_new_bot_form_has_no_pause_switch() {
+    let rt = bots_dialog(bot_agent_options("opencode"));
+    assert!(bot_has(&rt, "New bot"));
+    assert!(!bot_has(&rt, "Pause this bot"));
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|element| element.key.as_deref() == Some("bots-list")),
+        "the bot list stays beside the form"
+    );
 }
 
 #[test]
@@ -6453,7 +6652,10 @@ fn bots_chat_loading_earlier_prepends_without_duplicates() {
         "has_more": false,
     })))
     .unwrap();
-    s.bots.pending.push((bots::state::PendingKind::History, rx));
+    let chat_id = s.bots.chat.as_ref().unwrap().chat_id.clone();
+    s.bots
+        .pending
+        .push((bots::state::PendingKind::History(chat_id), rx));
     bots::state::poll(&mut s);
     let messages = &s.bots.chat.as_ref().unwrap().messages;
     assert_eq!(messages.len(), 2);
@@ -6525,6 +6727,65 @@ fn bot_request_body(text: &str, kind: &str, purpose: &str) -> serde_json::Value 
             "depth": 1,
         },
     })
+}
+
+#[test]
+fn bots_avatar_matches_the_roster_in_the_header_and_chat() {
+    use protocol::bot::{MessageKind, MessageRole};
+
+    let mut s = bots_scene();
+    s.bots.list.push(bot_entry("b2", "PM", None, 0));
+    let mut chat = chat_state("chat-b1");
+    chat.messages = vec![
+        bot_message(
+            "incoming",
+            1,
+            MessageRole::User,
+            MessageKind::Text,
+            bot_request_body("Check it", "request", "handoff"),
+        ),
+        bot_message(
+            "reply",
+            2,
+            MessageRole::Assistant,
+            MessageKind::Text,
+            serde_json::json!({ "text": "Checked." }),
+        ),
+    ];
+    chat.streaming = Some(("stream".into(), "One more thing".into()));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 900.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    let elements = els(&rt);
+    let avatar_in = |key: &str, initial: &str| {
+        let (index, avatar) = elements
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| el.key.as_deref() == Some("bot-avatar"))
+            .find(|(_, el)| {
+                std::iter::successors(el.parent, |&parent| elements[parent].parent)
+                    .any(|parent| elements[parent].key.as_deref() == Some(key))
+            })
+            .unwrap_or_else(|| panic!("missing avatar in {key}"));
+        assert!(
+            elements
+                .iter()
+                .any(|el| { el.parent == Some(index) && el.text.as_deref() == Some(initial) })
+        );
+        avatar.fill
+    };
+    let scout = avatar_in("bot:b1", "S");
+    let pm = avatar_in("bot:b2", "P");
+    assert_ne!(
+        scout, pm,
+        "these two bots share a provider, not an identity"
+    );
+    assert_eq!(scout, avatar_in("bots-header", "S"));
+    assert_eq!(scout, avatar_in("message:reply", "S"));
+    assert_eq!(scout, avatar_in("message:stream", "S"));
+    assert_eq!(pm, avatar_in("message:incoming", "P"));
 }
 
 #[test]

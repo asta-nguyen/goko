@@ -20,6 +20,8 @@
 
 - [Bots UI/UX: tabs, Settings form, and chat](changes/bots-uiux/delta.md)
 
+- [Bot project runs](changes/bot-project-runs/design.md) ([tasks](changes/bot-project-runs/tasks.md), [delta](changes/bot-project-runs/delta.md))
+
 ## Archived changes
 
 - [Bot-to-bot requests: status, question, and handoff](changes/archive/2026-11-24-bot-to-bot/design.md) ([tasks](changes/archive/2026-11-24-bot-to-bot/tasks.md), [delta](changes/archive/2026-11-24-bot-to-bot/delta.md), [decisions](changes/archive/2026-11-24-bot-to-bot/decisions.md))

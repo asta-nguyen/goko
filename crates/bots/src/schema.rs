@@ -103,6 +103,16 @@ CREATE TABLE bot_requests (
 );
 CREATE INDEX bot_requests_queue ON bot_requests(to_chat_id, status, created_at);
 CREATE INDEX bot_requests_sender ON bot_requests(from_chat_id, created_at);
+", "
+CREATE TABLE bot_project_runs (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    chat_id TEXT NOT NULL UNIQUE REFERENCES bot_chats(id) ON DELETE CASCADE,
+    input TEXT NOT NULL,
+    run TEXT NOT NULL,
+    active INTEGER NOT NULL CHECK (active IN (0,1))
+);
+CREATE UNIQUE INDEX one_active_project_run ON bot_project_runs(bot_id) WHERE active = 1;
 "];
 
 /// Apply every migration the database has not seen. Reopening an up-to-date

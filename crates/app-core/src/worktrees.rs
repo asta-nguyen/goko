@@ -382,14 +382,10 @@ pub fn branches(root: &Path) -> Result<WorktreeBranches, BridgeError> {
 }
 
 fn ref_names(root: &Path, namespace: &str) -> Result<Vec<String>, BridgeError> {
-    let namespace_arg = namespace;
-    let output = git(
-        root,
-        &["for-each-ref", "--format=%(refname:short)", namespace_arg],
-    )?;
+    let output = git(root, &["for-each-ref", "--format=%(refname)", namespace])?;
     Ok(String::from_utf8_lossy(&output)
         .lines()
-        .filter(|line| !line.is_empty())
+        .filter_map(|line| line.strip_prefix(namespace)?.strip_prefix('/'))
         .map(str::to_owned)
         .collect())
 }
@@ -400,6 +396,30 @@ pub fn create(
     mode: &str,
     branch: &str,
     base: Option<&str>,
+) -> Result<WorktreeInfo, BridgeError> {
+    create_inner(root, path, mode, branch, base, None)
+}
+
+pub fn create_without_hooks(
+    root: &Path,
+    path: &str,
+    branch: &str,
+    base: &str,
+    empty_hooks: &Path,
+) -> Result<WorktreeInfo, BridgeError> {
+    let hooks = empty_hooks
+        .to_str()
+        .ok_or_else(|| invalid("hook path must be UTF-8"))?;
+    create_inner(root, path, "new", branch, Some(base), Some(hooks))
+}
+
+fn create_inner(
+    root: &Path,
+    path: &str,
+    mode: &str,
+    branch: &str,
+    base: Option<&str>,
+    hooks: Option<&str>,
 ) -> Result<WorktreeInfo, BridgeError> {
     let listed = list(root)?;
     if !listed.repo {
@@ -524,7 +544,13 @@ pub fn create(
     if let Some(base_arg) = &base_arg {
         args.push(base_arg);
     }
-    git(&root, &args)?;
+    if let Some(hooks) = hooks {
+        let config = format!("core.hooksPath={hooks}");
+        args.splice(0..0, ["-c", config.as_str()]);
+        git(&root, &args)?;
+    } else {
+        git(&root, &args)?;
+    }
     let created = list(&root)?;
     created
         .worktrees

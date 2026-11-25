@@ -1,23 +1,35 @@
-//! Create, edit, and delete dialogs for a bot.
+//! The bot form (New bot in the main panel, Settings tab when editing) and
+//! the delete confirmation.
 
 use protocol::bot::{BotChoice, PermissionMode};
-use rune::{El, ScrollSpec, Tx, col, row};
+use rune::{El, ScrollSpec, Tx, col, el, row};
+use rune_kit::{Button, ButtonVariant};
 
 use crate::State;
 use crate::bots::state::{self, AgentOptionsState, BotForm, Dialog};
-use crate::theme::{self, Ink, T11, T12, T12M, T14M};
+use crate::settings::field;
+use crate::theme::{self, Ink, T11ST, T12, T12M, T14M};
 
-pub fn view(s: &State, ink: &Ink) -> El {
-    let Some(dialog) = &s.bots.dialog else {
-        return col();
-    };
-    match dialog {
-        Dialog::Create(form) => form_view(s, ink, form, None),
-        Dialog::Edit { bot_id, form } => form_view(s, ink, form, Some(bot_id)),
-        Dialog::Delete {
-            bot_id,
-            delete_home,
-        } => delete_view(s, ink, bot_id, *delete_home),
+/// The form's content column is at most this wide.
+const FORM_WIDTH: f32 = 640.0;
+
+/// New bot: the form in the main panel, beside the list.
+pub fn form_view(s: &State, ink: &Ink, form: &BotForm) -> El {
+    form_layout(s, ink, form, None)
+}
+
+/// The Settings tab: the selected bot in the edit form.
+pub fn settings_view(s: &State, ink: &Ink) -> El {
+    match &s.bots.dialog {
+        Some(Dialog::Edit { bot_id, form }) if s.bots.selected.as_deref() == Some(bot_id) => {
+            form_layout(s, ink, form, Some(bot_id))
+        }
+        _ => col()
+            .key("bots-form")
+            .grow(1.0)
+            .min_h(0.0)
+            .center()
+            .child(theme::txt("Loading settings…", T12, ink.muted)),
     }
 }
 
@@ -28,6 +40,15 @@ enum Field {
     ExtraArgs,
 }
 
+fn form_text(s: &mut State, which: Field) -> &mut rune::edit::TextEdit {
+    let form = s.bots.form_mut().expect("a bot form");
+    match which {
+        Field::Name => &mut form.name,
+        Field::Purpose => &mut form.purpose,
+        Field::ExtraArgs => &mut form.extra_args,
+    }
+}
+
 fn text_field(
     s: &State,
     edit: &rune::edit::TextEdit,
@@ -36,51 +57,177 @@ fn text_field(
 ) -> El {
     rune_kit::TextInput::new(edit)
         .placeholder(placeholder)
-        .width(Some(440.0))
-        .on_edit(move |s: &mut State| {
-            let form = s.bots.form_mut().expect("a bot form");
-            match which {
-                Field::Name => &mut form.name,
-                Field::Purpose => &mut form.purpose,
-                Field::ExtraArgs => &mut form.extra_args,
-            }
-        })
+        .width(Some(360.0))
+        .on_edit(move |s: &mut State| form_text(s, which))
         .build(&s.editor.kit)
 }
 
-fn form_view(s: &State, ink: &Ink, form: &BotForm, editing: Option<&str>) -> El {
+/// A titled group of fields on a card.
+fn section(title: &str, ink: &Ink, body: El) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(theme::txt(&title.to_uppercase(), T11ST, ink.muted))
+        .child(
+            body.w_full()
+                .padding(16.0)
+                .radius(8.0)
+                .border(1.0, ink.border)
+                .fill(ink.panel),
+        )
+}
+
+fn form_layout(s: &State, ink: &Ink, form: &BotForm, editing: Option<&str>) -> El {
+    let kit = &s.editor.kit;
     let mut layer = Vec::new();
-    let editing = editing.map(str::to_owned);
-    let title = if editing.is_some() {
-        "Edit bot"
-    } else {
-        "New bot"
-    };
-    let mut column = col()
+    let mut content = col().w_full().max_w(FORM_WIDTH).gap(20.0);
+    if editing.is_none() {
+        content = content.child(
+            col()
+                .gap(4.0)
+                .child(theme::txt("New bot", T14M, ink.text))
+                .child(theme::txt(
+                    "Give it a name, a purpose, and an agent. You can change all of it later in \
+                 Settings.",
+                    T12,
+                    ink.muted,
+                )),
+        );
+    }
+
+    content = content.child(section(
+        "Identity",
+        ink,
+        col()
+            .gap(14.0)
+            .child(field(
+                "Name",
+                "Shown in the bot list and in requests between bots.",
+                text_field(s, &form.name, "Scout", Field::Name),
+                ink,
+            ))
+            .child(field(
+                "Purpose",
+                "What this bot is for. It is saved in the bot's SOUL.md.",
+                rune_kit::TextArea::new(&form.purpose)
+                    .placeholder("What this bot is for")
+                    .width(None)
+                    .auto_grow(2, 6)
+                    .on_edit(|s: &mut State| form_text(s, Field::Purpose))
+                    .build(kit),
+                ink,
+            )),
+    ));
+
+    let options = form
+        .agent_id
+        .as_ref()
+        .and_then(|agent| s.bots.options.get(agent));
+    content = content.child(section(
+        "Agent and model",
+        ink,
+        agent_body(s, ink, form, options, &mut layer),
+    ));
+    content = content.child(section(
+        "Permissions",
+        ink,
+        permissions_body(ink, form, options),
+    ));
+    if editing.is_some() {
+        content = content.child(section(
+            "Status",
+            ink,
+            col().child(
+                rune_kit::Switch::new(form.paused)
+                    .label("Pause this bot")
+                    .description("A paused bot refuses new turns until you resume it.")
+                    .on_toggle(|s: &mut State| {
+                        if let Some(form) = s.bots.form_mut() {
+                            form.paused = !form.paused;
+                        }
+                    })
+                    .build(kit),
+            ),
+        ));
+    }
+    content = content.child(
+        rune_kit::Collapsible::new("Advanced", form.advanced_open)
+            .on_toggle(|s: &mut State| {
+                if let Some(form) = s.bots.form_mut() {
+                    form.advanced_open = !form.advanced_open;
+                }
+            })
+            .child(field(
+                "Extra arguments",
+                "Added to the agent's command line, split like a shell would.",
+                text_field(s, &form.extra_args, "--model fast", Field::ExtraArgs),
+                ink,
+            ))
+            .build(kit),
+    );
+    if let Some(bot_id) = editing {
+        let bot_id = bot_id.to_owned();
+        content = content.child(section(
+            "Danger zone",
+            ink,
+            row()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(theme::txt("Delete this bot", T12M, ink.text))
+                        .child(theme::txt(
+                            "Removes its record, chats, and items. You choose whether to keep \
+                             its home folder.",
+                            T12,
+                            ink.muted,
+                        )),
+                )
+                .child(
+                    Button::new("Delete bot…")
+                        .variant(ButtonVariant::Danger)
+                        .on_press(move |s: &mut State| state::open_delete(s, &bot_id))
+                        .build(kit),
+                ),
+        ));
+    }
+
+    let scroller = col()
         .key("bots-form")
         .grow(1.0)
-        .min_w(0.0)
-        .h_full()
+        .w_full()
         .min_h(0.0)
+        .padding(24.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .padding(24.0)
-        .gap(10.0)
-        .child(theme::txt(title, T14M, ink.text));
+        .child(content);
+    rune_kit::root(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(scroller)
+            .child(footer(s, ink, form, editing.is_some())),
+        layer,
+    )
+    .grow(1.0)
+    .min_w(0.0)
+    .min_h(0.0)
+}
 
-    column = column
-        .child(field_label("Name", ink))
-        .child(text_field(s, &form.name, "Scout", Field::Name))
-        .child(field_label("Purpose", ink))
-        .child(text_field(
-            s,
-            &form.purpose,
-            "What this bot is for",
-            Field::Purpose,
-        ));
-
-    column = column.child(field_label("Agent", ink));
+fn agent_body(
+    s: &State,
+    ink: &Ink,
+    form: &BotForm,
+    options: Option<&AgentOptionsState>,
+    layer: &mut Vec<El>,
+) -> El {
+    let mut body = col().gap(14.0);
     let agents: Vec<(String, String, bool)> = s
         .editor
         .acp
@@ -89,166 +236,175 @@ fn form_view(s: &State, ink: &Ink, form: &BotForm, editing: Option<&str>) -> El 
         .filter(|agent| agent.enabled)
         .map(|agent| (agent.id.clone(), agent.label.clone(), agent.available))
         .collect();
-    if agents.is_empty() {
-        column = column.child(theme::txt(
-            "No ACP agent is enabled in Settings.",
-            T12,
-            ink.muted,
-        ));
+    let choices = if agents.is_empty() {
+        theme::txt("No ACP agent is enabled in Settings.", T12, ink.muted)
     } else {
         let mut choices = row().w_full().gap(6.0).wrap();
         for (id, label, available) in agents {
             let active = form.agent_id.as_deref() == Some(id.as_str());
+            let (glyph, _) = theme::agent_glyph(Some(&id), ink);
             let mut button = theme::btn_sm(
                 &format!("{label}{}", if available { "" } else { " (missing)" }),
-                None,
-                !active,
+                Some((glyph, 14.0)),
+                true,
                 ink,
             );
             if active {
-                button = button.fill(ink.accent.alpha(0.18));
+                button = button.fill(ink.accent.alpha(0.18)).border(1.0, ink.accent);
             }
-            let choose = id.clone();
             choices = choices.child(button.on_press(move |s: &mut State| {
-                state::switch_agent(s, &choose);
+                state::switch_agent(s, &id);
             }));
         }
-        column = column.child(choices);
-    }
-
-    let options = form
-        .agent_id
-        .as_ref()
-        .and_then(|agent| s.bots.options.get(agent));
+        choices
+    };
+    body = body.child(field(
+        "Agent",
+        "The ACP agent this bot runs on. Enable more in Settings → ACP agents.",
+        choices,
+        ink,
+    ));
     match options {
         Some(AgentOptionsState::Loading) => {
-            column = column.child(theme::txt("Loading models…", T12, ink.muted));
+            body = body.child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(theme::working_spinner(12.0, ink, &s.editor.kit))
+                    .child(theme::txt("Loading models…", T12, ink.muted)),
+            );
         }
         Some(AgentOptionsState::Failed(options)) => {
+            let mut failed = col().gap(6.0);
             if let Some(error) = &options.error {
-                column = column.child(theme::txt(error, T12, ink.danger));
+                failed = failed.child(theme::txt(error, T12, ink.danger));
             }
             if let Some(hint) = &options.hint {
-                column = column.child(theme::txt(hint, T12, ink.muted));
+                failed = failed.child(theme::txt(hint, T12, ink.muted));
             }
-            column = column.child(
-                theme::btn_sm("Retry", None, true, ink)
-                    .on_press(|s: &mut State| state::request_agent_options(s, true)),
+            body = body.child(
+                failed.child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut State| state::request_agent_options(s, true))
+                        .build(&s.editor.kit),
+                ),
             );
         }
         Some(AgentOptionsState::Ready(options)) => {
             if options.models.is_empty() {
-                column = column.child(theme::txt(
+                body = body.child(theme::txt(
                     "This agent does not report its models; use Extra arguments.",
                     T12,
                     ink.muted,
                 ));
             } else {
-                column = column.child(field_label("Model", ink)).child(option_select(
-                    s,
-                    form,
-                    false,
-                    &options.models,
-                    options.current_model.as_deref(),
-                    &mut layer,
+                body = body.child(field(
+                    "Model",
+                    "Agent default uses whatever model the agent picks.",
+                    option_select(
+                        s,
+                        form,
+                        false,
+                        &options.models,
+                        options.current_model.as_deref(),
+                        layer,
+                    ),
+                    ink,
                 ));
             }
             if !options.efforts.is_empty() {
-                column = column
-                    .child(field_label("Effort", ink))
-                    .child(option_select(
+                body = body.child(field(
+                    "Effort",
+                    "How hard the model thinks before it answers.",
+                    option_select(
                         s,
                         form,
                         true,
                         &options.efforts,
                         options.current_effort.as_deref(),
-                        &mut layer,
-                    ));
+                        layer,
+                    ),
+                    ink,
+                ));
             }
         }
         None => {}
     }
-
-    column = column
-        .child(field_label("Extra arguments", ink))
-        .child(text_field(
-            s,
-            &form.extra_args,
-            "--model fast",
-            Field::ExtraArgs,
-        ));
-    if let Some(options) = options.and_then(AgentOptionsState::options) {
-        column = column
-            .child(field_label("Permission mode", ink))
-            .child(permission_row(
-                form.permission_mode,
-                &options.permission_modes,
-                ink,
-            ));
-    }
-
-    column = column.child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(8.0)
-            .child(
-                theme::btn_sm(
-                    if form.paused { "Paused" } else { "Running" },
-                    None,
-                    true,
-                    ink,
-                )
-                .on_press(|s: &mut State| {
-                    if let Some(form) = s.bots.form_mut() {
-                        form.paused = !form.paused;
-                    }
-                }),
-            )
-            .child(theme::txt(
-                "A paused bot refuses new turns.",
-                T11,
-                ink.muted,
-            )),
-    );
-
-    column = column.child(theme::txt(
-        "This bot acts as you: it can read your files, use your accounts, and run commands.",
-        T12,
-        ink.warning,
-    ));
-    if let Some(error) = &s.bots.dialog_error {
-        column = column.child(theme::txt(error, T12, ink.danger));
-    }
-    column = column.child(
-        row()
-            .gap(8.0)
-            .child(
-                theme::btn_sm("Save", None, false, ink)
-                    .fill(ink.primary)
-                    .on_press(move |s: &mut State| {
-                        if editing.is_some() {
-                            state::update_bot(s);
-                        } else {
-                            state::create_bot(s);
-                        }
-                    }),
-            )
-            .child(
-                theme::btn_sm("Cancel", None, true, ink).on_press(|s: &mut State| {
-                    s.bots.dialog = None;
-                    s.bots.dialog_error = None;
-                }),
-            ),
-    );
-    rune_kit::root(column, layer)
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
+    body
 }
 
-fn field_label(label: &str, ink: &Ink) -> El {
-    theme::txt(label, T12M, ink.text)
+fn permissions_body(ink: &Ink, form: &BotForm, options: Option<&AgentOptionsState>) -> El {
+    let mut body = col().gap(14.0);
+    body = match options.and_then(AgentOptionsState::options) {
+        Some(options) => body.child(field(
+            "Permission mode",
+            "What the bot may do without asking you.",
+            permission_row(form.permission_mode, &options.permission_modes, ink),
+            ink,
+        )),
+        None => body.child(theme::txt(
+            "The permission modes load with the agent's options.",
+            T12,
+            ink.muted,
+        )),
+    };
+    body.child(
+        row()
+            .gap(6.0)
+            .items_center()
+            .child(theme::ic(&theme::TRIANGLE_ALERT, 14.0, ink.warning))
+            .child(theme::txt(
+                "This bot acts as you: it can read your files, use your accounts, and run \
+                 commands.",
+                T12,
+                ink.muted,
+            )),
+    )
+}
+
+fn footer(s: &State, ink: &Ink, form: &BotForm, editing: bool) -> El {
+    let kit = &s.editor.kit;
+    let changed = form.changed();
+    let mut bar = row()
+        .key("bots-form-footer")
+        .w_full()
+        .px(24.0)
+        .py(12.0)
+        .gap(8.0)
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], ink.border);
+    let note = match &s.bots.dialog_error {
+        Some(error) => theme::txt(error, T12, ink.danger),
+        None if editing && changed => theme::txt("Unsaved changes", T12, ink.muted),
+        None => el(),
+    };
+    bar = bar.child(note.grow(1.0).min_w(0.0));
+    let (cancel, primary) = if editing {
+        ("Revert", "Save")
+    } else {
+        ("Cancel", "Create bot")
+    };
+    bar.child(
+        Button::new(cancel)
+            .variant(ButtonVariant::Outline)
+            .disabled(editing && !changed)
+            .on_press(|s: &mut State| state::close_dialog(s))
+            .build(kit),
+    )
+    .child(
+        Button::new(primary)
+            .variant(ButtonVariant::Submit)
+            .disabled(!changed || form.name.text.trim().is_empty())
+            .on_press(move |s: &mut State| {
+                if editing {
+                    state::update_bot(s);
+                } else {
+                    state::create_bot(s);
+                }
+            })
+            .build(kit),
+    )
 }
 
 fn option_select(
@@ -352,9 +508,14 @@ fn permission_row(current: PermissionMode, modes: &[PermissionMode], ink: &Ink) 
     for &mode in modes {
         let (label, _) = mode_text(mode);
         let active = current == mode;
-        let mut button = theme::btn_sm(label, None, !active, ink);
+        let tone = if mode == PermissionMode::FullAccess {
+            ink.danger
+        } else {
+            ink.accent
+        };
+        let mut button = theme::btn_sm(label, None, true, ink);
         if active {
-            button = button.fill(ink.accent.alpha(0.18));
+            button = button.fill(tone.alpha(0.18)).border(1.0, tone);
         }
         choices = choices.child(button.on_press(move |s: &mut State| {
             if let Some(form) = s.bots.form_mut() {
@@ -381,70 +542,81 @@ fn permission_row(current: PermissionMode, modes: &[PermissionMode], ink: &Ink) 
         (mode_text(current).1, color)
     };
     col()
-        .gap(4.0)
+        .w_full()
+        .gap(6.0)
         .child(choices)
         .child(theme::txt(line, T12, color))
 }
 
-fn delete_view(s: &State, ink: &Ink, bot_id: &str, delete_home: bool) -> El {
+/// The delete confirmation, in the main panel.
+pub fn delete_view(s: &State, ink: &Ink, bot_id: &str, delete_home: bool) -> El {
+    let kit = &s.editor.kit;
     let name = s
         .bots
         .entry(bot_id)
         .map(|entry| entry.bot.name.clone())
         .unwrap_or_else(|| "this bot".to_owned());
-    let mut column = col()
+    let mut card = col()
         .key("bots-delete")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .padding(24.0)
-        .gap(10.0)
+        .role("dialog")
+        .label("Delete bot")
+        .w_full()
+        .max_w(520.0)
+        .padding(20.0)
+        .gap(14.0)
+        .radius(10.0)
+        .border(1.0, ink.danger.alpha(0.4))
+        .fill(ink.panel)
         .child(theme::txt(&format!("Delete {name}?"), T14M, ink.text))
         .child(theme::txt(
-            "The bot's record, chats, and items are removed. Its Home chat stops first.",
+            "The bot's record, chats, and items are removed. Its Home chat stops first. This \
+             cannot be undone.",
             T12,
             ink.muted,
         ))
         .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    theme::btn_sm(
-                        if delete_home {
-                            "Delete the home folder too"
-                        } else {
-                            "Keep the home folder"
-                        },
-                        None,
-                        true,
-                        ink,
-                    )
-                    .on_press(|s: &mut State| s.bots.toggle_delete_home()),
-                )
-                .child(theme::txt(
-                    "The folder holds SOUL.md, MEMORY.md, and memory/.",
-                    T11,
-                    ink.muted,
-                )),
+            rune_kit::Checkbox::new(delete_home)
+                .label("Also delete the home folder")
+                .description("The folder holds SOUL.md, MEMORY.md, and memory/.")
+                .on_toggle(|s: &mut State| s.bots.toggle_delete_home())
+                .build(kit),
         );
     if let Some(error) = &s.bots.dialog_error {
-        column = column.child(theme::txt(error, T12, ink.danger));
+        card = card.child(theme::txt(error, T12, ink.danger));
     }
-    column.child(
+    if s.bots.project_runs.has_runs() {
+        card = card.child(
+            theme::txt(
+                "Project run history will be removed. Git worktrees and branches will be kept.",
+                T12,
+                ink.muted,
+            )
+            .wrap(),
+        );
+    }
+    card = card.child(
         row()
+            .w_full()
+            .justify_end()
             .gap(8.0)
             .child(
-                theme::btn_sm("Delete bot", None, false, ink)
-                    .fill(ink.danger.alpha(0.25))
-                    .on_press(move |s: &mut State| state::delete_bot(s, delete_home)),
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut State| state::close_dialog(s))
+                    .build(kit),
             )
             .child(
-                theme::btn_sm("Cancel", None, true, ink).on_press(|s: &mut State| {
-                    s.bots.dialog = None;
-                    s.bots.dialog_error = None;
-                }),
+                Button::new("Delete bot")
+                    .variant(ButtonVariant::Danger)
+                    .disabled(s.bots.project_runs.active())
+                    .on_press(move |s: &mut State| state::delete_bot(s, delete_home))
+                    .build(kit),
             ),
-    )
+    );
+    col()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(24.0)
+        .items_center()
+        .child(card)
 }

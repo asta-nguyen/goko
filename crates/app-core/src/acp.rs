@@ -127,6 +127,14 @@ impl Connection {
         Self::connect_at(spec, INIT_TIMEOUT, cwd, None, false).await
     }
 
+    /// Open a project worker without inheriting or injecting Goko bot capabilities.
+    pub async fn connect_project_worker(
+        spec: &AcpSpec,
+        cwd: &Path,
+    ) -> Result<Connection, AcpError> {
+        Self::connect_at(spec, INIT_TIMEOUT, cwd, None, true).await
+    }
+
     /// A disposable bot options probe never inherits or sets bot capabilities.
     pub async fn probe_session(spec: &AcpSpec) -> Result<(Connection, SessionHandle), AcpError> {
         let dir = fresh_dir()?;

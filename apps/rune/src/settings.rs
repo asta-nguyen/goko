@@ -552,7 +552,7 @@ fn section_body(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
 
 /// A labelled field row: the desktop's `<Field>` — label, control, muted
 /// description underneath.
-fn field(label: &str, description: &str, control: El, ink: &Ink) -> El {
+pub fn field(label: &str, description: &str, control: El, ink: &Ink) -> El {
     col()
         .w_full()
         .gap(4.0)

@@ -501,6 +501,34 @@ impl Client<'_> {
                     .map(|chat| json!(chat))
                     .map_err(Into::into)
             }),
+            Request::BotProjectRunStart { id, input } => match self.bots() {
+                Ok(bots) => {
+                    let outgoing = self.outgoing.clone();
+                    tokio::spawn(async move {
+                        let outcome = match bots.start_project_run(input).await {
+                            Ok(run) => ResponseOutcome::Result { result: json!(run) },
+                            Err(error) => ResponseOutcome::Error {
+                                error: error.into(),
+                            },
+                        };
+                        if let Ok(frame) = encode_control(&Response { id, outcome }) {
+                            let _ = send_queued(&outgoing, frame).await;
+                        }
+                    });
+                    return (None, None, false);
+                }
+                Err(error) => Err(error),
+            },
+            Request::BotProjectRunList { bot_id, .. } => self.bots().and_then(|bots| {
+                bots.project_runs(&bot_id)
+                    .map(|runs| json!({ "runs": runs }))
+                    .map_err(Into::into)
+            }),
+            Request::BotProjectRunOpen { bot_id, run_id, .. } => self.bots().and_then(|bots| {
+                bots.project_run(&bot_id, &run_id)
+                    .map(|detail| json!(detail))
+                    .map_err(Into::into)
+            }),
             Request::BotChatHistory {
                 bot_id,
                 chat_id,

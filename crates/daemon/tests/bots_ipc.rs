@@ -12,6 +12,344 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[tokio::test]
+async fn project_run_rejects_unregistered_projects_before_execution() {
+    let home = TempDir::new("bot-run-missing");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let bot = create_bot_with(&mut owner, "Worker", "python3 fake").await;
+    let reply = owner
+        .request(json!({
+            "type": "bot.project_run.start", "bot_id": bot["id"],
+            "request_id": "749127d8-a6e9-440f-a68a-a30d4304f700",
+            "project_id": "missing", "base_ref": "refs/heads/main",
+            "brief": "Fix checkout", "done_means": "The regression passes"
+        }))
+        .await;
+    assert_eq!(reply["error"]["code"], "not_found", "{reply}");
+    assert!(!home.path().join("bot-worktrees").exists());
+    let listed = owner
+        .request(json!({"type": "bot.project_run.list", "bot_id": bot["id"]}))
+        .await;
+    assert_eq!(listed["result"]["runs"], json!([]));
+}
+
+fn project_repo(home: &TempDir, name: &str) -> app_core::projects::ProjectView {
+    use std::{fs, process::Command};
+    let root = home.path().join(name);
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("checkout.txt"), "72\n").unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "checkout.txt"],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-m",
+            "Initial",
+        ],
+    ] {
+        let out = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let registry = app_core::store::Store::open(home.path()).unwrap();
+    app_core::projects::add_project(
+        &registry,
+        root.to_str().unwrap(),
+        app_core::store::DEFAULT_WORKSPACE_ID,
+    )
+    .unwrap()
+}
+
+async fn await_project_run(owner: &mut Client, bot: &Value, run: &Value, status: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let detail = owner
+            .request(json!({
+                "type": "bot.project_run.open", "bot_id": bot["id"], "run_id": run["id"],
+            }))
+            .await;
+        if detail["result"]["run"]["status"] == status {
+            return detail["result"].clone();
+        }
+        assert!(Instant::now() < deadline, "expected {status}, got {detail}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn project_run_uses_a_pinned_checkout_once_and_preserves_it_after_restart() {
+    use std::fs;
+    let home = TempDir::new("bot-run-edit");
+    let a = project_repo(&home, "a");
+    let b = project_repo(&home, "b");
+    let root = Path::new(&a.project.root);
+    use std::os::unix::fs::PermissionsExt;
+    let hook = root.join(".git/hooks/post-checkout");
+    fs::write(&hook, "#!/bin/sh\nprintf 'hook ran' > hook-ran\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = Paths::at(home.path()).unwrap();
+    let daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let log = home.path().join("worker.log");
+    let bot = create_bot_with(
+        &mut owner,
+        "Worker",
+        &fake_agent("project_edit", &log, None),
+    )
+    .await;
+    let input = json!({
+        "type": "bot.project_run.start", "bot_id": bot["id"],
+        "request_id": "205ca835-ce1e-4b41-ba40-d53dd2c5e827",
+        "project_id": a.project.id, "base_ref": "refs/heads/main",
+        "brief": "Fix checkout", "done_means": "Correct total is 74"
+    });
+    let reply = owner.request(input.clone()).await;
+    assert!(reply.get("result").is_some(), "{reply}");
+    let run = &reply["result"];
+    let result = await_project_run(&mut owner, &bot, run, "ready_for_review").await;
+    let checkout = Path::new(run["path"].as_str().unwrap());
+    let base = app_core::worktrees::git(root, &["rev-parse", "refs/heads/main"]).unwrap();
+    assert_eq!(run["base_sha"], String::from_utf8_lossy(&base).trim());
+    assert_eq!(
+        app_core::worktrees::git(checkout, &["rev-parse", "HEAD"]).unwrap(),
+        base
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("checkout.txt")).unwrap(),
+        "74\n"
+    );
+    for root in [root, Path::new(&b.project.root)] {
+        assert_eq!(
+            fs::read_to_string(root.join("checkout.txt")).unwrap(),
+            "72\n"
+        );
+    }
+    assert!(!checkout.join("hook-ran").exists());
+    assert!(!checkout.join("AGENTS.md").exists());
+    assert!(result["chat"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["body"]["text"] == "Fix checkout\n\nDone means: Correct total is 74"));
+    let replay = owner.request(input.clone()).await;
+    assert_eq!(replay["result"]["id"], run["id"]);
+    let mut changed = input;
+    changed["brief"] = json!("A different task");
+    assert_eq!(
+        owner.request(changed).await["error"]["code"],
+        "invalid_argument"
+    );
+    assert_eq!(
+        log_events(&log)
+            .iter()
+            .filter(|e| e["event"] == "prompt")
+            .count(),
+        1
+    );
+    assert!(log_events(&log)
+        .iter()
+        .any(|e| e["event"] == "env" && e["GOKO_BOT_CAPABILITY"].is_null()));
+    let follow_up = owner.request(json!({"type":"bot.chat.send","bot_id":bot["id"],"chat_id":run["chat_id"],"text":"Again"})).await;
+    assert_eq!(follow_up["error"]["code"], "invalid_argument");
+    drop(daemon);
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let reopened = await_project_run(&mut owner, &bot, run, "ready_for_review").await;
+    assert_eq!(reopened["chat"]["messages"], result["chat"]["messages"]);
+    assert_eq!(
+        fs::read_to_string(checkout.join("checkout.txt")).unwrap(),
+        "74\n"
+    );
+}
+
+#[tokio::test]
+async fn project_run_serializes_starts_and_distinguishes_stop_from_a_crash() {
+    let home = TempDir::new("bot-run-stop");
+    let project = project_repo(&home, "target");
+    let paths = Paths::at(home.path()).unwrap();
+    let daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let log = home.path().join("worker.log");
+    let bot = create_bot_with(
+        &mut owner,
+        "Worker",
+        &fake_agent("project_permission", &log, None),
+    )
+    .await;
+    let mut input = json!({
+        "type": "bot.project_run.start", "bot_id": bot["id"],
+        "request_id": "9629f97d-9a0b-4fff-8888-3d9d1f52baf4",
+        "project_id": project.project.id, "base_ref": "refs/heads/main",
+        "brief": "Fix checkout", "done_means": "Correct total is 74"
+    });
+    let changed = owner
+        .request(json!({
+            "type": "bot.update", "bot_id": bot["id"], "paused": true,
+        }))
+        .await;
+    assert!(changed.get("result").is_some(), "{changed}");
+    assert_eq!(
+        owner.request(input.clone()).await["error"]["code"],
+        "invalid_argument"
+    );
+    let _ = owner
+        .request(json!({"type": "bot.update", "bot_id": bot["id"], "paused": false}))
+        .await;
+    let first = owner.request(input.clone()).await["result"].clone();
+    await_project_run(&mut owner, &bot, &first, "running").await;
+    input["request_id"] = json!("9fcdf0bf-7e5a-4b74-89de-b6a3a5b0034e");
+    let blocked = owner.request(input.clone()).await;
+    assert_eq!(blocked["error"]["code"], "invalid_argument", "{blocked}");
+    let deletion = owner
+        .request(json!({"type":"bot.delete","bot_id":bot["id"],"delete_home":true}))
+        .await;
+    assert_eq!(deletion["error"]["code"], "invalid_argument");
+    let cancelled = owner
+        .request(json!({"type":"bot.chat.cancel","bot_id":bot["id"],"chat_id":first["chat_id"]}))
+        .await;
+    assert!(cancelled.get("result").is_some(), "{cancelled}");
+    await_project_run(&mut owner, &bot, &first, "cancelled").await;
+    let second = owner.request(input.clone()).await["result"].clone();
+    await_project_run(&mut owner, &bot, &second, "running").await;
+    drop(daemon);
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let restored = await_project_run(&mut owner, &bot, &second, "interrupted").await;
+    assert_eq!(restored["chat"]["turn"], Value::Null);
+    assert_eq!(
+        owner.request(input).await["result"]["status"],
+        "interrupted"
+    );
+    let checkout = Path::new(second["path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("checkout.txt")).unwrap(),
+        "74\n"
+    );
+    assert_eq!(
+        log_events(&log)
+            .iter()
+            .filter(|e| e["event"] == "prompt")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn project_run_launch_failure_keeps_the_checkout_without_falling_back() {
+    let home = TempDir::new("bot-run-launch");
+    let project = project_repo(&home, "target");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let bot = create_bot_with(
+        &mut owner,
+        "Worker",
+        "goko-test-executable-that-does-not-exist",
+    )
+    .await;
+    let reply = owner
+        .request(json!({
+            "type": "bot.project_run.start", "bot_id": bot["id"],
+            "request_id": "3bf42b31-c487-4e1f-a23d-5933606ae050",
+            "project_id": project.project.id, "base_ref": "refs/heads/main",
+            "brief": "Fix checkout", "done_means": "Correct total is 74"
+        }))
+        .await;
+    assert!(reply.get("result").is_some(), "{reply}");
+    let run = &reply["result"];
+    let detail = await_project_run(&mut owner, &bot, run, "failed").await;
+    assert!(detail["run"]["error"].is_string(), "{detail}");
+    assert!(Path::new(run["path"].as_str().unwrap())
+        .join("checkout.txt")
+        .is_file());
+}
+
+#[tokio::test]
+async fn project_run_restart_during_startup_does_not_send_the_prompt() {
+    let home = TempDir::new("bot-run-startup");
+    let project = project_repo(&home, "target");
+    let paths = Paths::at(home.path()).unwrap();
+    let daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let log = home.path().join("worker.log");
+    let bot = create_bot_with(&mut owner, "Worker", &fake_agent("hang_new", &log, None)).await;
+    let input = json!({
+        "type": "bot.project_run.start", "bot_id": bot["id"],
+        "request_id": "12e10466-8791-42ca-985f-3d9ba8e42b3b",
+        "project_id": project.project.id, "base_ref": "refs/heads/main",
+        "brief": "Fix checkout", "done_means": "Correct total is 74"
+    });
+    let reply = owner.request(input.clone()).await;
+    assert!(reply.get("result").is_some(), "{reply}");
+    let run = &reply["result"];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !log_events(&log).iter().any(|e| e["event"] == "session_new") {
+        assert!(
+            Instant::now() < deadline,
+            "worker never started its ACP session"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    await_project_run(&mut owner, &bot, run, "preparing").await;
+    drop(daemon);
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let restored = await_project_run(&mut owner, &bot, run, "interrupted").await;
+    assert!(restored["chat"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "user"));
+    assert!(Path::new(run["path"].as_str().unwrap()).is_dir());
+    assert_eq!(
+        owner.request(input).await["result"]["status"],
+        "interrupted"
+    );
+    assert!(!log_events(&log).iter().any(|e| e["event"] == "prompt"));
+}
+
+#[tokio::test]
+async fn project_run_capability_cannot_admit_or_list_runs() {
+    let server = TestServer::start_with_bots();
+    let mut owner = server.authenticated().await;
+    let bot = create_bot(&mut owner, "Scout").await;
+    let token = server.bots.as_ref().unwrap().issue_capability(
+        bot["id"].as_str().unwrap(),
+        bot["chat_id"].as_str().unwrap(),
+        "test-turn",
+    );
+    let mut caller = capability_client(&server.paths.socket(), &token).await;
+    for request in [
+        json!({
+            "type": "bot.project_run.start", "bot_id": bot["id"],
+            "request_id": "12e10466-8791-42ca-985f-3d9ba8e42b3b",
+            "project_id": "unused", "base_ref": "refs/heads/main",
+            "brief": "Fix checkout", "done_means": "Correct total is 74"
+        }),
+        json!({"type": "bot.project_run.list", "bot_id": bot["id"]}),
+    ] {
+        let reply = caller.request(request).await;
+        assert_eq!(reply["error"]["code"], "invalid_argument");
+        assert!(reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("capability"));
+    }
+}
+
 async fn capability_client(socket: &Path, token: &str) -> Client {
     let mut client = Client::connect(socket).await;
     client.hello(PROTOCOL_VERSION, token).await;

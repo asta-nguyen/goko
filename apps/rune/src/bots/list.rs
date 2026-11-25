@@ -1,4 +1,4 @@
-//! The Bots view's left column: every bot with its agent, status dot, and
+//! The Bots view's left column: every bot with its avatar, agent, status dot, and
 //! Needs-you badge.
 
 use rune::{El, ScrollSpec, col, row};
@@ -24,16 +24,8 @@ pub fn panel(s: &State, ink: &Ink) -> El {
             .padding(4.0)
             .child(theme::txt("Bots", T12M, ink.text))
             .child(
-                theme::btn_sm("New bot", None, true, ink).on_press(|s: &mut State| {
-                    let agent = s
-                        .editor
-                        .acp
-                        .agents
-                        .iter()
-                        .find(|agent| agent.enabled)
-                        .map(|agent| agent.id.clone());
-                    state::open_create(s, agent);
-                }),
+                theme::btn_sm("New bot", Some((&theme::PLUS, 14.0)), true, ink)
+                    .on_press(|s: &mut State| state::open_new(s)),
             ),
     );
     if let Some(error) = &s.bots.error {
@@ -78,7 +70,7 @@ pub fn panel(s: &State, ink: &Ink) -> El {
         if active {
             item = item.fill(ink.text.alpha(0.08));
         }
-        item = item.child(crate::bots::status_dot(entry, ink)).child(
+        item = item.child(super::roster_avatar(entry, ink)).child(
             col()
                 .grow(1.0)
                 .min_w(0.0)

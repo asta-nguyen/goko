@@ -9,7 +9,7 @@
 //! navigation, matching the desktop store's semantics.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rune::Tx;
 
@@ -36,6 +36,10 @@ pub enum PendingNav {
     },
     /// Switch project+checkout (validated before use).
     SelectCheckout {
+        project_id: String,
+        checkout: PathBuf,
+    },
+    OpenProjectRunCheckout {
         project_id: String,
         checkout: PathBuf,
     },
@@ -310,6 +314,28 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             checkout,
         } => {
             select_checkout(s, project_id, checkout);
+        }
+        PendingNav::OpenProjectRunCheckout {
+            project_id,
+            checkout,
+        } => {
+            let validated = s
+                .editor
+                .projects
+                .iter()
+                .find(|p| p.project.id == project_id)
+                .and_then(|p| {
+                    app_core::projects::project_checkout(&p.project.root, checkout.to_str()?).ok()
+                })
+                .is_some_and(|path| Path::new(&path) == checkout);
+            if validated {
+                select_checkout(s, project_id, checkout);
+                s.view = View::Editor;
+                set_section(s, Section::Changes);
+            } else {
+                s.notice =
+                    Some("The project run worktree is no longer registered or available.".into());
+            }
         }
         PendingNav::SelectProject { project_id } => {
             select_project(s, project_id);

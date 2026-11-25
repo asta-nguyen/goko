@@ -7,6 +7,7 @@ use crate::error::BotError;
 use crate::home::{truncate, BotsHome};
 use crate::launch;
 use crate::preamble;
+use crate::project_runs::ProjectRuns;
 use crate::request::{self, MarkerKind};
 use crate::store::{BotRecord, BotRequestRecord, BotStore, NewBotRequest};
 use app_core::acp::{AcpError, PermissionRequest, PermissionResponder, TurnItem};
@@ -15,6 +16,7 @@ use protocol::bot::{
     BotPermissionOption, BotRequestPurpose, BotRequestReceipt, BotRequestStatus, BotTurn, BotUsage,
     MessageKind, MessageRole, TurnStatus,
 };
+use protocol::bot::{BotProjectRun, BotProjectRunStatus, ChatKind};
 use protocol::message::Event;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -43,6 +45,7 @@ const EMPTY_ANSWER: &str = "The bot finished without an answer.";
 #[derive(Clone, Debug)]
 enum TurnOrigin {
     Owner,
+    Project(Box<BotProjectRun>),
     Request(RequestTurn),
     Answer(AnswerTurn),
 }
@@ -140,6 +143,7 @@ struct ChatSlot {
     session_token: Option<String>,
     idle: Option<tokio::task::JoinHandle<()>>,
     restart: bool,
+    shutting_down: bool,
     usage: Option<BotUsage>,
 }
 
@@ -154,6 +158,7 @@ impl ChatSlot {
             session_token: None,
             idle: None,
             restart: false,
+            shutting_down: false,
             usage: None,
         }
     }
@@ -289,6 +294,11 @@ impl ChatManager {
             .store
             .home_chat(&bot.id)?
             .ok_or_else(|| BotError::not_found("the bot has no Home chat"))?;
+        self.open_chat_at(bot, &chat.id)
+    }
+
+    pub(crate) fn open_chat_at(&self, bot: &BotRecord, chat_id: &str) -> Result<BotChat, BotError> {
+        let chat = self.chat_of(bot, chat_id)?;
         let (messages, _) = self.store.messages(&chat.id, None, HISTORY_LIMIT)?;
         let slots = self.chats.lock().unwrap();
         let slot = slots.get(&chat.id);
@@ -331,6 +341,26 @@ impl ChatManager {
             .unwrap_or(0)
     }
 
+    pub(crate) fn start_project(
+        &self,
+        bot: BotRecord,
+        run: BotProjectRun,
+        text: String,
+    ) -> Result<(), BotError> {
+        self.chat_of(&bot, &run.chat_id)?;
+        let chat_id = run.chat_id.clone();
+        let mut slots = self.chats.lock().unwrap();
+        self.runtime().start_turn(
+            bot,
+            chat_id,
+            text,
+            run.id.clone(),
+            TurnOrigin::Project(Box::new(run)),
+            &mut slots,
+        );
+        Ok(())
+    }
+
     /// Start a turn, or queue one while a turn runs. A third send is refused.
     pub fn send(&self, bot: &BotRecord, chat_id: &str, text: &str) -> Result<String, BotError> {
         if bot.paused {
@@ -342,7 +372,9 @@ impl ChatManager {
         if text.len() > TEXT_CAP {
             return Err(BotError::invalid("the message is longer than 64 KiB"));
         }
-        self.chat_of(bot, chat_id)?;
+        if self.chat_of(bot, chat_id)?.kind != ChatKind::Home {
+            return Err(BotError::invalid("only Home chat accepts owner messages"));
+        }
         let mut chats = self.chats.lock().unwrap();
         let slot = slot_mut(&mut chats, &bot.id, chat_id);
         if slot.bot_id != bot.id {
@@ -400,6 +432,9 @@ impl ChatManager {
             {
                 match &running.origin {
                     TurnOrigin::Owner => Ok((0, None)),
+                    TurnOrigin::Project(_) => Err(BotError::invalid(
+                        "a project worker cannot send bot requests",
+                    )),
                     TurnOrigin::Request(turn) => Ok((turn.depth, Some(turn.chain_root()))),
                     TurnOrigin::Answer(turn) => Ok((turn.depth, Some(turn.chain_root.clone()))),
                 }
@@ -758,6 +793,7 @@ impl ChatManager {
             // Queued requests stay `queued` in bot.db and resume on the next open.
             for slot in chats.values_mut() {
                 slot.queued.clear();
+                slot.shutting_down = true;
             }
             chats.keys().cloned().collect()
         };
@@ -1019,6 +1055,7 @@ impl Runtime {
                         );
                         break;
                     }
+                    TurnOrigin::Project(_) => unreachable!("project workers are never queued"),
                     TurnOrigin::Answer(turn) => {
                         if bot.paused {
                             continue;
@@ -1165,6 +1202,7 @@ async fn execute_turn(
     let recent = recent_texts(&job.store, &job.chat_id, CONTEXT_MESSAGES);
     let (user_message, block) = match &job.origin {
         TurnOrigin::Owner => (Some(json!({ "text": job.text })), None),
+        TurnOrigin::Project(_) => (None, None),
         TurnOrigin::Request(turn) => (
             Some(json!({
                 "text": turn.text,
@@ -1229,12 +1267,19 @@ async fn execute_turn(
         ))
         .into());
     }
-    let preamble_text = preamble::compose(
-        &job.bot.name,
-        &home.read_purpose()?,
-        job.bot.permission_mode,
-    );
-    home.write_agent_files(&preamble_text)?;
+    let worker = match &job.origin {
+        TurnOrigin::Project(run) => Some(run.as_ref()),
+        _ => None,
+    };
+    let cwd = worker.map_or(home.root(), |run| std::path::Path::new(&run.path));
+    if worker.is_none() {
+        let preamble_text = preamble::compose(
+            &job.bot.name,
+            &home.read_purpose()?,
+            job.bot.permission_mode,
+        );
+        home.write_agent_files(&preamble_text)?;
+    }
 
     let launch = launch::resolve(&job.bot)?;
     if live
@@ -1267,16 +1312,11 @@ async fn execute_turn(
         if let Some(token) = &session_token {
             job.capabilities.revoke(token);
         }
-        let token = job
-            .capabilities
-            .issue(&job.bot.id, &job.chat_id, &job.turn_id);
-        *capability = Some(token.clone());
-        let stored = job.store.chat_session(&job.chat_id)?;
-        let (started, is_fresh) = acp_driver::start(
-            &job.bot.agent_id,
-            &launch,
-            home.root(),
-            stored.as_deref(),
+        let env = worker.is_none().then(|| {
+            let token = job
+                .capabilities
+                .issue(&job.bot.id, &job.chat_id, &job.turn_id);
+            *capability = Some(token.clone());
             [
                 ("GOKO_HOME".into(), job.home.display().to_string()),
                 ("GOKO_CLI".into(), cli_path().display().to_string()),
@@ -1284,16 +1324,18 @@ async fn execute_turn(
                 ("GOKO_BOT_CHAT_ID".into(), job.chat_id.clone()),
                 ("GOKO_BOT_TURN_ID".into(), job.turn_id.clone()),
                 ("GOKO_BOT_CAPABILITY".into(), token),
-            ],
-        )
-        .await?;
+            ]
+        });
+        let stored = job.store.chat_session(&job.chat_id)?;
+        let (started, is_fresh) =
+            acp_driver::start(&job.bot.agent_id, &launch, cwd, stored.as_deref(), env).await?;
         job.store
             .set_chat_session(&job.chat_id, Some(started.session.session_id()))?;
         *live = Some(started);
         fresh = is_fresh;
     }
     let current = live.as_mut().expect("a live session exists");
-    acp_driver::apply_options(current, &job.bot, launch.mode_value, home.root(), |text| {
+    acp_driver::apply_options(current, &job.bot, launch.mode_value, cwd, |text| {
         job.persist(
             MessageRole::System,
             MessageKind::Error,
@@ -1308,7 +1350,16 @@ async fn execute_turn(
         .as_ref()
         .map(|(text, _)| text.as_str())
         .unwrap_or(&job.text);
-    let prompt = if fresh {
+    let prompt = if worker.is_some() {
+        let context = format!("You are {}, a Goko project worker. Purpose: {}\nWork only in the assigned checkout. Do not commit, push, merge, or write outside this checkout. Report the changes and checks performed.", job.bot.name, home.read_purpose()?);
+        job.store.append_message(
+            &job.chat_id,
+            MessageRole::System,
+            MessageKind::Context,
+            &json!({"text": context}),
+        )?;
+        format!("{context}\n\n{body}")
+    } else if fresh {
         let soul = home.read_soul()?;
         let memory = home.read_memory()?;
         let context = preamble::compose_context(&soul, &memory, &recent);
@@ -1332,9 +1383,15 @@ async fn execute_turn(
     }
     let mut cancel_open = true;
     let mut turn = session.prompt(&prompt)?;
+    let mut awaiting_worker = worker;
     let stop_reason = loop {
         tokio::select! {
-            item = turn.next() => match item {
+            item = turn.next() => {
+              if let Some(run) = awaiting_worker.take().filter(|_| !matches!(&item, TurnItem::Finished(Err(_)))) {
+                  let run = ProjectRuns::transition(&job.store, run, BotProjectRunStatus::Running, None)?;
+                  job.emit(Event::BotProjectRunChanged { run });
+              }
+              match item {
                 TurnItem::Update(update) => {
                     match acp_driver::translate(&update) {
                         Update::Config => turn.track_config_update(&update),
@@ -1357,7 +1414,8 @@ async fn execute_turn(
                     handle_permission(job, &request, &responder)?;
                 }
                 TurnItem::Finished(result) => break result?.stop_reason,
-            },
+              }
+            }
             signal = cancel.recv(), if cancel_open => {
                 if signal.is_none() {
                     cancel_open = false;
@@ -1553,6 +1611,20 @@ async fn finish_turn(
     assistant: Option<(String, String)>,
     capability: Option<String>,
 ) {
+    let worker = matches!(job.origin, TurnOrigin::Project(_));
+    let status = if worker
+        && status == TurnStatus::Cancelled
+        && job
+            .chats
+            .lock()
+            .unwrap()
+            .get(&job.chat_id)
+            .is_some_and(|slot| slot.shutting_down)
+    {
+        TurnStatus::Interrupted
+    } else {
+        status
+    };
     let final_text = assistant
         .as_ref()
         .map(|(_, text)| text.clone())
@@ -1606,11 +1678,15 @@ async fn finish_turn(
         );
     }
     close_permissions(&job);
-    let _ = job.store.append_message(
+    let mut terminal = json!({ "turn_id": job.turn_id, "status": status.as_str() });
+    if worker && !error_text.is_empty() {
+        terminal["error"] = json!(error_text);
+    }
+    let written = job.store.append_message(
         &job.chat_id,
         MessageRole::System,
         MessageKind::Turn,
-        &json!({ "turn_id": job.turn_id, "status": status.as_str() }),
+        &terminal,
     );
 
     let kept = {
@@ -1619,7 +1695,7 @@ async fn finish_turn(
         if let Some(slot) = chats.get_mut(&job.chat_id) {
             if std::mem::take(&mut slot.restart) {
                 let _ = job.store.set_chat_session(&job.chat_id, None);
-            } else if live.as_ref().is_some_and(|live| live.connection.is_alive()) {
+            } else if !worker && live.as_ref().is_some_and(|live| live.connection.is_alive()) {
                 slot.live = live.take();
                 slot.session_token = capability.clone();
                 kept = true;
@@ -1654,6 +1730,24 @@ async fn finish_turn(
 
     if let Some(live) = live {
         live.close().await;
+    }
+
+    if let TurnOrigin::Project(run) = &job.origin {
+        let (outcome, error) = match written {
+            Ok(_) => (
+                ProjectRuns::outcome(status),
+                (!error_text.is_empty()).then_some(error_text),
+            ),
+            Err(error) => (
+                BotProjectRunStatus::Failed,
+                Some(format!("Could not persist the worker outcome: {error}")),
+            ),
+        };
+        if let Ok(run) = ProjectRuns::transition(&job.store, run, outcome, error) {
+            job.emit(Event::BotProjectRunChanged { run });
+        }
+        job.chats.lock().unwrap().remove(&job.chat_id);
+        return;
     }
 
     schedule_idle(&job);
@@ -2458,7 +2552,7 @@ mod tests {
             Duration::from_secs(60),
         );
         let first = h.send("one");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_log(&h.log, "prompt").await;
         let second = h.send("two");
         assert_ne!(first, second);
         let busy = h.manager.send(&h.bot, &h.chat(), "three").unwrap_err();

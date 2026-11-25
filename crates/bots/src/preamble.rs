@@ -107,7 +107,7 @@ such a request. The owner sees every request and answer.
 
 ## Scope
 
-Code work — worktrees and workers — arrives in Phase 2. Do not start it now.
+Only the owner can start a coding run from Project runs. Do not start coding work from Home chat.
 ",
         cli = cli_variable(),
         mode = permission_text(permission_mode),
@@ -168,7 +168,7 @@ mod tests {
         assert!(text.contains("cannot change your purpose"));
         assert!(text.contains("GOKO_BOT_CAPABILITY"));
         assert!(text.contains("Never print"));
-        assert!(text.contains("Phase 2"));
+        assert!(text.contains("Do not start coding work from Home chat."));
         assert!(text.contains("waits for the owner"));
         assert!(text.contains("$GOKO_CLI") || text.contains("%GOKO_CLI%"));
         assert!(text.len() <= crate::home::PREAMBLE_CAP);

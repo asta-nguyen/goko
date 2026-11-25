@@ -768,6 +768,9 @@ impl State {
     /// Apply one backend reply: the app-level kinds land here, the editor's
     /// own kinds in the editor state.
     pub fn apply_reply(&mut self, reply: backend::Reply) {
+        if let backend::Req::WorktreeBranches { project_id } = &reply.req {
+            bots::project_runs::on_branches(self, project_id, &reply.result);
+        }
         // A Push reply ends the passphrase prompt that push was waiting on.
         if matches!(&reply.req, backend::Req::Push) {
             self.askpass = None;

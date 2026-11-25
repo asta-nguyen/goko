@@ -3,8 +3,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::bot::{
-    BotAgent, BotInfo, BotItem, BotMessage, BotPermission, BotRequestPurpose, BotTurn, BotUsage,
-    ItemStatus, PermissionMode,
+    BotAgent, BotInfo, BotItem, BotMessage, BotPermission, BotProjectRun, BotProjectRunInput,
+    BotRequestPurpose, BotTurn, BotUsage, ItemStatus, PermissionMode,
 };
 use crate::session::{SessionId, SessionInfo};
 
@@ -149,6 +149,20 @@ pub enum Request {
     },
     #[serde(rename = "bot.chat.open")]
     BotChatOpen { id: u64, bot_id: String },
+    #[serde(rename = "bot.project_run.start")]
+    BotProjectRunStart {
+        id: u64,
+        #[serde(flatten)]
+        input: BotProjectRunInput,
+    },
+    #[serde(rename = "bot.project_run.list")]
+    BotProjectRunList { id: u64, bot_id: String },
+    #[serde(rename = "bot.project_run.open")]
+    BotProjectRunOpen {
+        id: u64,
+        bot_id: String,
+        run_id: String,
+    },
     #[serde(rename = "bot.chat.history")]
     BotChatHistory {
         id: u64,
@@ -342,6 +356,8 @@ pub enum Event {
     },
     #[serde(rename = "bot.permission.closed")]
     BotPermissionClosed { chat_id: String, request_id: String },
+    #[serde(rename = "bot.project_run.changed")]
+    BotProjectRunChanged { run: BotProjectRun },
     #[serde(rename = "bot.item.updated")]
     BotItemUpdated { item: BotItem },
 }

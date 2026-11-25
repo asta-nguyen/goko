@@ -324,6 +324,19 @@ def prompt(request_id, params):
         str(part.get("text", "")) for part in params.get("prompt") or []
     )
     log({"event": "prompt", "sessionId": session_id, "text": text})
+    if CASE in ("project_edit", "project_permission"):
+        with open("checkout.txt", "w", encoding="utf-8") as target:
+            target.write("74\n")
+    if CASE == "project_permission":
+        ask_agent(session_id, [])
+        while True:
+            incoming = read_incoming()
+            if incoming is None:
+                return
+            if incoming.get("method") == "session/cancel":
+                send({"jsonrpc": "2.0", "id": request_id,
+                      "result": {"stopReason": "cancelled"}})
+                return
     if CASE in CONFIG_CASES:
         _prompts += 1
         usage = {"sessionUpdate": "usage_update", "used": 15022, "size": 200000}

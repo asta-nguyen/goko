@@ -2,26 +2,34 @@
 
 A bot is a named agent with a home folder, a purpose (`SOUL.md`), a memory
 (`MEMORY.md` and `memory/`), a Home chat, and an item list. It runs on one of
-the ACP agents configured in Settings, in its own home, and acts as the owner.
+the ACP agents configured in Settings, and acts as the owner. Home chat runs
+in the bot's own home.
 `gokod` owns the bot store, homes, and chat runtime; the app renders the Bots
 view and never opens `bot.db`.
 
-Settings can override the agent's built-in bot launch command. The create and
-edit dialogs probe the selected agent for available models, effort levels, and
-permission modes. Chat shows the last reported context usage and cost. The
+Settings can override the agent's built-in bot launch command. The new-bot
+form and the bot's Settings tab probe the selected agent for available models,
+effort levels, and permission modes. Chat shows the last reported context usage and cost. The
 Codex ACP adapter offers daemon-side Ask and Full access only; Read only is
 not offered with that adapter.
 
 A bot turn can send another bot on the same daemon a `status`, `question`, or
 `handoff` request with `gokoc bot send`; a question or handoff runs as a turn in
 the target's Home chat and its final text comes back to the sender as a new turn.
-The capability lives as long as the agent session and is re-armed for each turn.
+The Home chat capability lives as long as the agent session and is re-armed for
+each turn.
+
+With `gokod` 0.4.0 or newer, **Project runs** lets the owner run a one-turn
+coding task in a separate Git worktree. The owner selects a registered local
+project and a base branch; the project currently open in the editor is not the
+execution target. A worktree is not a sandbox. A project worker gets no bot
+capability, and finishing a turn makes its work ready for review, not accepted.
 
 ## Requirements
 
 ### BOT-capability
 
-The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hello`, never the daemon token, issue it when a bot's agent process starts, keep it in memory keyed to the bot, the chat, and the current turn, re-arm it with the new turn id at each turn of that session, refuse it once 60 seconds have passed after a turn ends until the next turn, forget it when the session closes, and allow it only `bot.cli.status`, `bot.cli.list`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, `bot.memory.forget`, and `bot.request.send`, resolving an empty `bot_id` from the capability and refusing another bot's id.
+The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hello`, never the daemon token, issue it when a bot's Home chat agent process starts, keep it in memory keyed to the bot, the chat, and the current turn, re-arm it with the new turn id at each turn of that session, refuse it once 60 seconds have passed after a turn ends until the next turn, forget it when the session closes, and allow it only `bot.cli.status`, `bot.cli.list`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, `bot.memory.forget`, and `bot.request.send`, resolving an empty `bot_id` from the capability and refusing another bot's id.
 
 #### Scenario: A bot capability asks for items
 
@@ -57,7 +65,7 @@ Evidence: `crates/bots/src/capability.rs`, `crates/bots/src/chat.rs`, `crates/da
 
 ### BOT-chat
 
-The system SHALL run one ACP turn at a time per chat in the bot home, persist the user message before prompting, stream `agent_message_chunk` text as `bot.chat.delta`, persist tool calls, tool results, thoughts, and the final text, cap every message body at 1 MiB with a `truncated` marker, queue one owner send while a turn runs and refuse a third owner send with `busy`, queue up to 16 bot requests in arrival order, run a request turn with its hidden request block and one marked user message, run an answer turn with its hidden answer block without appending a second user message, cancel with `session/cancel`, and close an idle session after 30 minutes without a turn or an open permission request.
+The system SHALL run one ACP turn at a time per chat, use the bot home for all Home chat turns, persist the user message before prompting, stream `agent_message_chunk` text as `bot.chat.delta`, persist tool calls, tool results, thoughts, and the final text, cap every message body at 1 MiB with a `truncated` marker, queue one owner send to a running Home chat and refuse a third owner send with `busy`, queue up to 16 bot requests to a Home chat in arrival order, run a request turn with its hidden request block and one marked user message, run an answer turn with its hidden answer block without appending a second user message, cancel with `session/cancel`, and close an idle session after 30 minutes without a turn or an open permission request.
 
 #### Scenario: A streaming turn
 
@@ -73,7 +81,7 @@ The system SHALL run one ACP turn at a time per chat in the bot home, persist th
 
 #### Scenario: A queued send
 
-- GIVEN a running turn
+- GIVEN a running Home chat turn
 - WHEN the owner sends once more and then a third time
 - THEN the second message waits and the third is refused with `busy`
 
@@ -217,6 +225,36 @@ The system SHALL apply the bot's permission mode (`ask`, `accept-edits`, `auto`,
 
 Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/launch.rs`, `crates/bots/src/chat.rs`
 
+### BOT-project-runs
+
+The system SHALL let the owner start a single-turn project run for a bot by selecting a registered local Git project and base ref and submitting a brief and acceptance criteria; record the resolved base commit, request identity, and worker chat before creating a dedicated worktree; run the worker in that checkout without issuing a bot capability; show the target, status, and transcript; and retain the checkout and persisted output on failure, cancellation, or interruption without automatically resending work or accepting a result.
+
+#### Scenario: Another project is open
+
+- GIVEN project B is open in the editor and registered project A has a valid selected base
+- WHEN the owner starts a run in A
+- THEN the worker runs in a new worktree for A at the recorded base commit, and neither root checkout receives the task's edits
+
+#### Scenario: The start request is repeated
+
+- GIVEN a start request already has a persisted run
+- WHEN the owner repeats its ID with identical inputs or changes the inputs under that ID
+- THEN identical inputs return the saved run and changed inputs are refused, with no second worktree or prompt
+
+#### Scenario: The daemon restarts before an outcome is known
+
+- GIVEN a project run was preparing or had an active worker without a terminal journal entry
+- WHEN the daemon restarts
+- THEN the run is interrupted, its checkout if created and transcript remain available, and the worker prompt is not automatically resent
+
+#### Scenario: The bot finishes
+
+- GIVEN a worker receives its brief and finishes normally
+- WHEN the owner opens the run
+- THEN its status is ready for review and the owner can inspect the worktree, without an automatic commit, push, or merge by Goko
+
+Evidence: `crates/bots/src/project_runs.rs`, `crates/bots/src/chat.rs`, `crates/app-core/src/worktrees.rs`, `crates/protocol/src/bot.rs`, `crates/daemon/tests/bots_ipc.rs`, `apps/rune/src/bots/project_runs.rs`, `apps/rune/src/view_tests.rs`
+
 ### BOT-request-ui
 
 The system SHALL render a bot request, status, answer, or error line in the Chat tab from the message body's `bot_request` object, centred and muted, naming both bots and the purpose, labelling the request or answer text with the sending bot's name and "(bot)" instead of "You", and showing a failed answer in the danger colour.
@@ -291,7 +329,7 @@ Evidence: `crates/bots/src/request.rs`, `crates/bots/src/chat.rs`, `crates/bots/
 
 ### BOT-restart
 
-The system SHALL keep `bot.db` and bot homes across app and daemon restarts, mark a turn that was running when the daemon stopped as `interrupted`, keep the user message while the partial assistant text is lost, start a new session on the next send, mark a running bot request `failed` with an error answer to its sender, and start the queued bot requests for unpaused targets whose Home chat is idle; a `bot.db` that cannot be opened leaves terminals working and `bot.*` returning `internal` with a hint.
+The system SHALL keep `bot.db` and bot homes across app and daemon restarts, mark a Home chat turn that was running when the daemon stopped as `interrupted`, keep the user message while the partial assistant text is lost, start a new Home session on the next send, mark a running bot request `failed` with an error answer to its sender, and start the queued bot requests for unpaused targets whose Home chat is idle; a `bot.db` that cannot be opened leaves terminals working and `bot.*` returning `internal` with a hint.
 
 #### Scenario: A daemon restart mid-turn
 
@@ -315,7 +353,7 @@ Evidence: `crates/bots/src/chat.rs`, `crates/bots/src/service.rs`, `crates/daemo
 
 ### BOT-ui
 
-The system SHALL add a Bots segment beside Terminal and Editor, render a bot list with agent, status, and Needs-you badge, Home with Needs-you/In progress/Planned/Closed groups and item actions, Chat with streamed Markdown, tool cards (20 lines or 8 KiB before Show more), permission cards, a composer (Enter sends, Shift+Enter inserts a newline), Stop and a queued indicator, a header with the bot's model, effort, and usage, create/edit/delete dialogs whose Model and Effort selects and permission-mode buttons come from `bot.agent.options`, and disable the segment with an explanation when `gokod` is older than 0.3.0.
+The system SHALL add a Bots segment beside Terminal and Editor and render: a bot list with agent, status, and Needs-you badge; a header with the bot's name, status, agent, model, effort, and usage and Home, Chat, and Settings tabs; Home with Needs-you/In progress/Planned/Closed groups, a status dot per item, and item actions hidden on a closed item; Chat in a centred column with the owner's messages in a filled block, streamed Markdown, consecutive thoughts collapsed into one Thinking row, one tool row per `toolCallId` with its latest title and status that expands to the text of its content (20 lines or 8 KiB before Show more, the raw body only when no text can be extracted), permission cards whose first allow option is the primary button, an empty-chat greeting with the bot's purpose, and a composer (Enter sends, Shift+Enter inserts a newline) with Send, Stop, and a queued indicator; a sectioned bot form, in the Settings tab when editing and in the main panel beside the list when creating, whose Model and Effort selects and permission-mode buttons come from `bot.agent.options`, with a Pause switch (edit only), extra arguments under an Advanced section that starts closed unless the bot has some, Save enabled only when a field changed, and a Danger zone whose delete confirmation asks with a checkbox whether to delete the home folder; and disable the segment with an explanation when `gokod` is older than 0.3.0.
 
 #### Scenario: An old daemon
 
@@ -332,8 +370,26 @@ The system SHALL add a Bots segment beside Terminal and Editor, render a bot lis
 #### Scenario: Options fail to load
 
 - GIVEN Gemini without an API key
-- WHEN the owner selects Gemini in the create dialog
-- THEN the dialog shows the error, its hint, and Retry, and the bot can still be saved with Agent default
+- WHEN the owner selects Gemini in the new-bot form
+- THEN the form shows the error, its hint, and Retry, and the bot can still be created with Agent default
+
+#### Scenario: A tool call and its updates
+
+- GIVEN a `tool_call` message and two `tool_call_update` messages with the same `toolCallId`, the last one `completed` with a text content block
+- WHEN the owner opens Chat
+- THEN one row shows the tool's title as completed, and expanding it shows the text instead of the JSON body
+
+#### Scenario: Editing in Settings
+
+- GIVEN a selected bot
+- WHEN the owner opens the Settings tab and changes nothing
+- THEN the bot list stays visible, the form shows the bot's saved values, and Save is disabled until a field changes
+
+#### Scenario: Identifying a bot by its avatar
+
+- GIVEN two bots use the same agent provider
+- WHEN the owner opens a bot's Chat
+- THEN the bot has the same generated avatar in its list row, header, and streamed and completed replies, using the first letter or number in its name and a color derived from its ID, and an incoming message from a listed bot uses that sender's avatar
 
 Evidence: `apps/rune/src/bots.rs`, `apps/rune/src/bots/state.rs`, `apps/rune/src/bots/list.rs`, `apps/rune/src/bots/home.rs`, `apps/rune/src/bots/chat.rs`, `apps/rune/src/bots/create.rs`, `apps/rune/src/view_tests.rs`, `apps/rune/src/chrome.rs`
 
@@ -357,6 +413,7 @@ Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/chat.rs`, `crates/pr
 - `crates/bots/src/home.rs`
 - `crates/bots/src/preamble.rs`
 - `crates/bots/src/request.rs`
+- `crates/bots/src/project_runs.rs`
 - `crates/bots/src/chat.rs`
 - `crates/bots/src/acp_driver.rs`
 - `crates/bots/src/launch.rs`
@@ -372,6 +429,7 @@ Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/chat.rs`, `crates/pr
 - `crates/cli/tests/bots_cli.rs`
 - `crates/protocol/src/bot.rs`
 - `crates/app-core/src/acp.rs`
+- `crates/app-core/src/worktrees.rs`
 - `crates/app-core/tests/fixtures/fake_acp_agent.py`
 - `crates/daemon/src/auth.rs`
 - `crates/daemon/src/server.rs`
@@ -382,6 +440,7 @@ Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/chat.rs`, `crates/pr
 - `apps/rune/src/bots/list.rs`
 - `apps/rune/src/bots/home.rs`
 - `apps/rune/src/bots/chat.rs`
+- `apps/rune/src/bots/project_runs.rs`
 - `apps/rune/src/bots/create.rs`
 - `apps/rune/src/view_tests.rs`
 - `apps/rune/src/chrome.rs`

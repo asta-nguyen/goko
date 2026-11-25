@@ -162,7 +162,7 @@ impl BotStore {
         &self.path
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Connection>, BotError> {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>, BotError> {
         self.conn
             .lock()
             .map_err(|_| BotError::internal("the bot database lock is poisoned"))
@@ -979,7 +979,7 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotItem> {
     })
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis() as i64)
@@ -1095,7 +1095,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
     }
 
     #[test]
@@ -1487,7 +1487,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let bot = store.bot("bot").unwrap().unwrap();
         assert_eq!(bot.chat_id, "chat");
         let (messages, _) = store.messages("chat", None, 10).unwrap();

@@ -43,11 +43,15 @@ pub(crate) async fn start(
     launch: &Launch,
     cwd: &Path,
     stored_session: Option<&str>,
-    env: [(String, String); 6],
+    env: Option<[(String, String); 6]>,
 ) -> Result<(LiveSession, bool), AcpError> {
     let mut spec = launch.spec.clone();
-    spec.env.extend(env);
-    let connection = Connection::connect_in(&spec, cwd).await?;
+    let connection = if let Some(env) = env {
+        spec.env.extend(env);
+        Connection::connect_in(&spec, cwd).await?
+    } else {
+        Connection::connect_project_worker(&spec, cwd).await?
+    };
     let loaded = if connection.supports_load_session() {
         match stored_session {
             Some(id) => connection.load_session(id, cwd).await.ok(),

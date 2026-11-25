@@ -1,19 +1,27 @@
-//! The Bots view: the bot list, Home (items), and Chat, plus the create,
-//! edit, and delete dialogs.
+//! The Bots view: the bot list beside the selected bot's header and its Home,
+//! Chat, and Settings tabs, or the new-bot form and the delete confirmation.
 
 pub mod chat;
 pub mod create;
 pub mod home;
 pub mod list;
+pub mod project_runs;
 pub mod state;
 
 pub use state::BotsState;
 
 use protocol::bot::{BotChoice, BotListEntry, BotUsage, TurnStatus};
-use rune::{Color, El, col, el, row};
+use rune::{Color, El, TextStyle, Tx, col, el, row};
 
 use crate::State;
 use crate::theme::{self, Ink, T12, T12M, T14M};
+
+const TABS: [(&str, state::BotTab); 3] = [
+    ("Home", state::BotTab::Home),
+    ("Chat", state::BotTab::Chat),
+    ("Settings", state::BotTab::Settings),
+];
+const RUNS_TAB: (&str, state::BotTab) = ("Project runs", state::BotTab::ProjectRuns);
 
 pub fn workspace(s: &State, ink: &Ink) -> El {
     if !s.daemon.supports_bots() {
@@ -32,9 +40,6 @@ pub fn workspace(s: &State, ink: &Ink) -> El {
                 ink.muted,
             ));
     }
-    if s.bots.dialog.is_some() {
-        return create::view(s, ink);
-    }
     row()
         .key("bots-workspace")
         .grow(1.0)
@@ -47,107 +52,135 @@ pub fn workspace(s: &State, ink: &Ink) -> El {
 }
 
 fn main_panel(s: &State, ink: &Ink) -> El {
-    let mut column = col()
+    let column = col()
         .key("bots-main")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .min_h(0.0)
-        .padding(14.0)
-        .gap(12.0);
+        .min_h(0.0);
+    match &s.bots.dialog {
+        Some(state::Dialog::Create(form)) => return column.child(create::form_view(s, ink, form)),
+        Some(state::Dialog::Delete {
+            bot_id,
+            delete_home,
+        }) => return column.child(create::delete_view(s, ink, bot_id, *delete_home)),
+        _ => {}
+    }
     let Some(entry) = s.bots.selected_entry() else {
         return column
             .center()
+            .gap(8.0)
+            .child(theme::ic(&theme::BOT, 28.0, ink.muted))
             .child(theme::txt("No bot yet", T14M, ink.text))
             .child(theme::txt(
                 "Create a bot to give it a home, a purpose, and a chat.",
                 T12,
                 ink.muted,
-            ));
+            ))
+            .child(
+                rune_kit::Button::new("New bot")
+                    .icon(&theme::PLUS)
+                    .variant(rune_kit::ButtonVariant::Submit)
+                    .on_press(|s: &mut State| state::open_new(s))
+                    .build(&s.editor.kit),
+            );
     };
-    column = column.child(header(s, ink, entry));
-    column = column.child(match s.bots.tab {
+    let body = match s.bots.tab {
         state::BotTab::Home => home::view(s, ink),
         state::BotTab::Chat => chat::view(s, ink),
-    });
+        state::BotTab::Settings => create::settings_view(s, ink),
+        state::BotTab::ProjectRuns if s.daemon.supports_project_runs() => {
+            project_runs::view(s, ink)
+        }
+        state::BotTab::ProjectRuns => home::view(s, ink),
+    };
     column
+        .child(header(s, ink, entry))
+        .child(el().w_full().h(1.0).fill(ink.border))
+        .child(body)
 }
 
 fn header(s: &State, ink: &Ink, entry: &BotListEntry) -> El {
-    let delete_id = entry.bot.id.clone();
-    let bot = entry.bot.clone();
+    let bot = &entry.bot;
     let options = s
         .bots
         .options
         .get(&bot.agent_id)
         .and_then(state::AgentOptionsState::options);
-    let choice_name = |value: String, choices: &[BotChoice]| {
+    let choice_name = |value: &str, choices: &[BotChoice]| {
         choices
             .iter()
             .find(|choice| choice.value == value)
-            .map(|choice| choice.name.clone())
-            .unwrap_or(value)
+            .map_or_else(|| value.to_owned(), |choice| choice.name.clone())
     };
-    let model = bot.model.clone().map_or_else(
-        || "Agent default".into(),
-        |value| {
-            choice_name(
-                value,
-                options.map_or(&[], |options| options.models.as_slice()),
-            )
-        },
-    );
-    let mut details = row()
-        .w_full()
-        .gap(8.0)
-        .wrap()
-        .child(theme::txt(&model, T12, ink.muted));
-    if let Some(effort) = bot.effort.clone() {
-        let effort = choice_name(
+    let mut parts = vec![
+        bot.agent_label.clone(),
+        bot.model.as_deref().map_or_else(
+            || "Default model".into(),
+            |value| choice_name(value, options.map_or(&[], |options| &options.models)),
+        ),
+    ];
+    if let Some(effort) = bot.effort.as_deref() {
+        parts.push(choice_name(
             effort,
-            options.map_or(&[], |options| options.efforts.as_slice()),
-        );
-        details = details.child(theme::txt(&effort, T12, ink.muted));
+            options.map_or(&[], |options| &options.efforts),
+        ));
     }
     if let Some(usage) = s.bots.usage.get(&bot.chat_id) {
-        details = details.child(theme::txt(&usage_text(usage), T12, ink.muted));
+        parts.push(usage_text(usage));
     }
+    let (glyph, glyph_color) = theme::agent_glyph(Some(&bot.agent_id), ink);
+    let mut details = row()
+        .w_full()
+        .gap(6.0)
+        .wrap()
+        .items_center()
+        .child(theme::ic(glyph, 12.0, glyph_color).a11y_hidden());
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            details = details.child(theme::txt("·", T12, ink.muted));
+        }
+        details = details.child(theme::txt(part, T12, ink.muted));
+    }
+    let mut entries = TABS.to_vec();
+    if s.daemon.supports_project_runs() {
+        entries.insert(2, RUNS_TAB);
+    }
+    let selected = entries.iter().position(|(_, tab)| *tab == s.bots.tab);
+    let labels: Vec<&str> = entries.iter().map(|(label, _)| *label).collect();
+    let tabs = rune_kit::SegmentedControl::new(&labels, selected)
+        .label("Bot view")
+        .width(Some(if entries.len() == 4 { 350.0 } else { 240.0 }))
+        .on_pick(move |s: &mut State, index: usize, _tx: &mut Tx| {
+            if let Some((_, tab)) = entries.get(index) {
+                state::set_tab(s, *tab);
+            }
+        })
+        .build(&s.editor.kit);
     col()
         .key("bots-header")
         .w_full()
-        .gap(4.0)
+        .px(20.0)
+        .pt(14.0)
+        .pb(12.0)
+        .gap(6.0)
         .child(
             row()
                 .w_full()
-                .wrap()
                 .items_center()
                 .justify_between()
-                .gap(6.0)
+                .gap(12.0)
                 .child(
                     row()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .gap(8.0)
                         .items_center()
-                        .child(theme::txt(&entry.bot.name, T14M, ink.text))
-                        .child(theme::txt(&entry.bot.agent_label, T12, ink.muted))
+                        .child(avatar(ink, Some(&bot.id), &bot.name, 32.0))
+                        .child(theme::txt(&bot.name, T14M, ink.text).truncate())
                         .child(status_chip(entry, ink)),
                 )
-                .child(
-                    row()
-                        .gap(6.0)
-                        .items_center()
-                        .child(tab_button("Home", s.bots.tab == state::BotTab::Home, ink))
-                        .child(tab_button("Chat", s.bots.tab == state::BotTab::Chat, ink))
-                        .child(small_button("Edit", ink).on_press(move |s: &mut State| {
-                            state::open_edit(s, &bot);
-                        }))
-                        .child(small_button("Delete", ink).on_press(move |s: &mut State| {
-                            s.bots.dialog = Some(state::Dialog::Delete {
-                                bot_id: delete_id.clone(),
-                                delete_home: false,
-                            });
-                            s.bots.dialog_error = None;
-                        })),
-                ),
+                .child(tabs),
         )
         .child(details)
 }
@@ -171,33 +204,8 @@ fn usage_text(usage: &BotUsage) -> String {
     text
 }
 
-pub fn tab_button(label: &str, active: bool, ink: &Ink) -> El {
-    let mut button = theme::btn_sm(label, None, !active, ink);
-    if active {
-        button = button.fill(ink.text.alpha(0.10));
-    }
-    let tab = if label == "Chat" {
-        state::BotTab::Chat
-    } else {
-        state::BotTab::Home
-    };
-    button.on_press(move |s: &mut State| {
-        s.bots.tab = tab;
-        if tab == state::BotTab::Chat
-            && let Some(bot_id) = s.bots.selected.clone()
-            && s.bots.chat.is_none()
-        {
-            state::request_open_chat(s, &bot_id);
-        }
-    })
-}
-
-pub fn small_button(label: &str, ink: &Ink) -> El {
-    theme::btn_sm(label, None, true, ink)
-}
-
-fn status_chip(entry: &BotListEntry, ink: &Ink) -> El {
-    let (text, color) = status(entry, ink);
+/// A pill: `text` in `color` on a faint wash of it.
+pub fn chip(text: &str, color: Color) -> El {
     theme::txt(text, T12M, color)
         .px(6.0)
         .py(2.0)
@@ -205,19 +213,70 @@ fn status_chip(entry: &BotListEntry, ink: &Ink) -> El {
         .fill(color.alpha(0.12))
 }
 
+fn status_chip(entry: &BotListEntry, ink: &Ink) -> El {
+    let (text, color) = status(entry, ink);
+    chip(text, color)
+}
+
 fn status(entry: &BotListEntry, ink: &Ink) -> (&'static str, Color) {
-    let Some(turn) = &entry.turn else {
-        return ("idle", ink.muted);
-    };
-    match turn.status {
-        TurnStatus::Running => ("running", ink.accent),
-        TurnStatus::WaitingPermission => ("waiting for you", ink.warning),
-        TurnStatus::Error => ("error", ink.danger),
+    match entry.turn.as_ref().map(|turn| turn.status) {
+        Some(TurnStatus::Running) => ("running", ink.accent),
+        Some(TurnStatus::WaitingPermission) => ("waiting for you", ink.warning),
+        Some(TurnStatus::Error) => ("error", ink.danger),
+        _ if entry.bot.paused => ("paused", ink.muted),
         _ => ("idle", ink.muted),
     }
 }
 
-pub fn status_dot(entry: &BotListEntry, ink: &Ink) -> El {
+pub(super) fn avatar(ink: &Ink, id: Option<&str>, name: &str, size: f32) -> El {
+    // Use the bot ID rather than the provider or display name so renames keep the hue.
+    const PALETTE: [(&str, &str); 8] = [
+        ("#cfe5fa", "#254665"),
+        ("#c4e8dc", "#244a43"),
+        ("#f9dfbc", "#593b24"),
+        ("#efd6e9", "#52354e"),
+        ("#dbebc6", "#3c4927"),
+        ("#f8d8cf", "#5a3734"),
+        ("#dcdff5", "#3a4062"),
+        ("#f2e6b0", "#493e20"),
+    ];
+    let hash = id
+        .unwrap_or(name)
+        .bytes()
+        .fold(2_166_136_261_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+        });
+    let (light, dark) = PALETTE[hash as usize % PALETTE.len()];
+    let fill = theme::c(if ink.dark { dark } else { light });
+    let face = name
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .and_then(|ch| ch.to_uppercase().next())
+        .map_or_else(
+            || theme::ic(&theme::BOT, size * 0.55, ink.text),
+            |initial| {
+                let style = TextStyle::new((size * 0.46).round(), 600.0).lh(size * 0.6);
+                theme::txt(&initial.to_string(), style, ink.text)
+            },
+        );
+    el().key("bot-avatar")
+        .size(size, size)
+        .radius(size * 0.32)
+        .fill(fill)
+        .center()
+        .a11y_hidden()
+        .child(face)
+}
+
+pub(super) fn roster_avatar(entry: &BotListEntry, ink: &Ink) -> El {
     let (_, color) = status(entry, ink);
-    el().size(8.0, 8.0).radius(4.0).fill(color)
+    el().size(28.0, 28.0)
+        .child(avatar(ink, Some(&entry.bot.id), &entry.bot.name, 26.0))
+        .child(
+            el().absolute(19.0, 19.0)
+                .size(9.0, 9.0)
+                .radius(4.5)
+                .fill(color)
+                .border(1.5, ink.bg),
+        )
 }
