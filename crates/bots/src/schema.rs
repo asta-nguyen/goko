@@ -174,6 +174,16 @@ CREATE TABLE bot_team_posts (
     created_at INTEGER NOT NULL,
     UNIQUE (thread_id, seq)
 );
+", "
+ALTER TABLE bot_team_posts ADD COLUMN run_id TEXT;
+CREATE TABLE bot_team_start_settings (
+    team_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    checks TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(team_id, project_id)
+);
 "];
 
 /// Apply every migration the database has not seen. Reopening an up-to-date

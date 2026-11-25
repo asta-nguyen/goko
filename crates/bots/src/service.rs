@@ -532,6 +532,21 @@ impl BotService {
         TeamChat::stop(self, thread_id)
     }
 
+    pub fn team_thread_start_settings(
+        &self,
+        team_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<serde_json::Value, BotError> {
+        TeamChat::start_settings(self, team_id, project_id)
+    }
+
+    /// The thread event that accompanies a linked run's change, so a client
+    /// watching only the thread refreshes it too.
+    pub fn team_run_thread_event(&self, run_id: &str) -> Option<Event> {
+        let thread_id = TeamRuns::thread_id(&self.store, run_id).ok()??;
+        TeamChat::thread_event(&self.store, &thread_id)
+    }
+
     pub fn project_run(&self, bot_id: &str, id: &str) -> Result<BotProjectRunDetail, BotError> {
         let run = ProjectRuns::read(&self.store, bot_id, id)?;
         let chat = self.chats.open_chat_at(&self.bot(bot_id)?, &run.chat_id)?;

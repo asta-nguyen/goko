@@ -607,6 +607,14 @@ impl Client<'_> {
                     .map(|()| json!({}))
                     .map_err(Into::into)
             }),
+            Request::BotTeamThreadStartSettings {
+                team_id,
+                project_id,
+                ..
+            } => self.bots().and_then(|bots| {
+                bots.team_thread_start_settings(&team_id, project_id.as_deref())
+                    .map_err(Into::into)
+            }),
             Request::BotChatHistory {
                 bot_id,
                 chat_id,
@@ -881,6 +889,7 @@ impl Client<'_> {
             if let Some(bots) = &self.state.bots {
                 self.bot_events = Some(tokio::spawn(forward_bot_events(
                     self.outgoing.clone(),
+                    Arc::clone(bots),
                     bots.events().subscribe(),
                 )));
             }
@@ -1034,6 +1043,7 @@ async fn forward_events(
 /// the app reloads `bot.list` and the open chat when it needs to.
 async fn forward_bot_events(
     outgoing: mpsc::Sender<Vec<u8>>,
+    bots: Arc<BotService>,
     mut events: broadcast::Receiver<Event>,
 ) {
     loop {
@@ -1042,11 +1052,19 @@ async fn forward_bot_events(
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
             Err(broadcast::error::RecvError::Closed) => return,
         };
-        let Ok(frame) = encode_control(&event) else {
-            return;
+        // A run started from a thread also changes that thread; a client
+        // watching only the thread needs its own event.
+        let thread = match &event {
+            Event::BotTeamRunChanged { run_id, .. } => bots.team_run_thread_event(run_id),
+            _ => None,
         };
-        if send_queued(&outgoing, frame).await.is_err() {
-            return;
+        for event in std::iter::once(event).chain(thread) {
+            let Ok(frame) = encode_control(&event) else {
+                return;
+            };
+            if send_queued(&outgoing, frame).await.is_err() {
+                return;
+            }
         }
     }
 }

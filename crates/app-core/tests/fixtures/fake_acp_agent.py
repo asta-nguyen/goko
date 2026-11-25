@@ -369,6 +369,11 @@ def prompt(request_id, params):
         mention = os.environ.get("FAKE_ACP_MENTION")
         if mention:
             response += " @" + mention
+        task = os.environ.get("FAKE_ACP_TASK")
+        if task:
+            response += '\n\n```goko-task\n{"brief": "' + task + '"}\n```'
+        if os.environ.get("FAKE_ACP_BAD_TASK"):
+            response += "\n\n```goko-task\n{brief: oops}\n```"
         update(session_id, response)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return

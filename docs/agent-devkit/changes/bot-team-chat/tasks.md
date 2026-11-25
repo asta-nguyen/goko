@@ -49,8 +49,8 @@ Files: `crates/protocol/src/team.rs::BotTeamRunInput`, `crates/bots/src/team_run
 Interfaces: consumes Task 2 threads; produces runs linked by `thread_id`, linked runs in `bot.team_thread.open`, remembered start settings per team and project, and the parsed `goko-task` brief on lead posts for Task 4.
 Change: `bot.team_run.start` accepts an optional `thread_id` for a team selection, refuses a thread with an active run, and records the thread. Save the project, base and checks per team and project after a successful start, and propose `cargo test` or `npm test` from the checkout when none is saved. Parse one final fenced `goko-task` JSON block on lead posts into a brief; anything else stays text. Old ad hoc runs remain readable.
 Verify: `cargo test -p daemon --test bot_team_chat_ipc` adds: Start from a thread links the run and a second Start in that thread is refused while active; the PM question can be answered and the run reaches Ready for review with the fixture; remembered settings return on the next open; a malformed `goko-task` block yields no brief. `cargo test -p daemon --test bot_team_runs_ipc` stays green.
-Progress: todo
-Result: none
+Progress: done
+Result: `cargo test -p daemon --test bot_team_chat_ipc` — 16 passed: thread start links the run and refuses a second active start, PM answer posted to the thread and the run reaches Ready for review, wrong-team thread refused, start settings suggest `cargo test` and remember the last start, lead `goko-task` brief parsed and malformed or non-lead blocks ignored. `bot_team_runs_ipc` 6, `bot_team_presets_ipc` 7, `bots_ipc` 24 passed.
 
 ### Task 4 — Team chat in Rune
 

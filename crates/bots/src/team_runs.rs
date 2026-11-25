@@ -5,6 +5,7 @@ use crate::error::BotError;
 use crate::project_runs::{bridge, ProjectRuns};
 use crate::service::BotService;
 use crate::store::{now_ms, BotRecord, BotStore};
+use crate::team_chat::TeamChat;
 use crate::team_checks;
 use app_core::{git_view, projects, store::Store, worktrees};
 use protocol::bot::{BotChatHistory, PermissionMode, TurnStatus};
@@ -268,6 +269,43 @@ impl TeamRuns {
         Ok(false)
     }
 
+    /// Every run started from this thread, oldest first.
+    pub(crate) fn linked(store: &BotStore, thread_id: &str) -> Result<Vec<BotTeamRun>, BotError> {
+        let conn = store.lock()?;
+        let mut stmt = conn.prepare("SELECT run FROM bot_team_runs ORDER BY rowid")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut runs = Vec::new();
+        for row in rows {
+            let state: State = decode(&row?)?;
+            if state.run.thread_id.as_deref() == Some(thread_id) {
+                runs.push(state.run);
+            }
+        }
+        Ok(runs)
+    }
+
+    /// The thread a run was started from, when it has one.
+    pub(crate) fn thread_id(store: &BotStore, run_id: &str) -> Result<Option<String>, BotError> {
+        let conn = store.lock()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT run FROM bot_team_runs WHERE id=?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .map(|raw| decode::<State>(&raw))
+            .transpose()?
+            .and_then(|state| state.run.thread_id))
+    }
+
+    fn active_for_thread(store: &BotStore, thread_id: &str) -> Result<bool, BotError> {
+        Ok(Self::linked(store, thread_id)?
+            .iter()
+            .any(|run| run.status.occupies_thread()))
+    }
+
     pub(crate) fn recover(store: &BotStore) -> Result<(), BotError> {
         let mut conn = store.lock()?;
         let tx = conn.transaction()?;
@@ -348,6 +386,31 @@ impl TeamRuns {
         }
         team_checks::validate_commands(&request.checks)?;
         let (roles, preset) = service.resolve_team_selection(&request.team)?;
+        if let Some(thread_id) = &request.thread_id {
+            let TeamSelection::Preset { preset_id, .. } = &request.team else {
+                return Err(BotError::invalid("start from a thread with a saved team"));
+            };
+            let thread_team: Option<String> = service
+                .store
+                .lock()?
+                .query_row(
+                    "SELECT team_id FROM bot_team_threads WHERE id=?1",
+                    [thread_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(thread_team) = thread_team else {
+                return Err(BotError::not_found("thread not found"));
+            };
+            if thread_team != *preset_id {
+                return Err(BotError::invalid("this thread belongs to another team"));
+            }
+            if Self::active_for_thread(&service.store, thread_id)? {
+                return Err(BotError::invalid(
+                    "finish or stop the current task in this thread first",
+                ));
+            }
+        }
         let mut distinct = std::collections::HashSet::new();
         for (role, member) in roles.iter() {
             if !distinct.insert(&member.bot_id) {
@@ -379,6 +442,7 @@ impl TeamRuns {
                 candidate: None,
                 can_continue: false,
                 note: None,
+                thread_id: request.thread_id.clone(),
             },
             next: Some(TeamStage::Pm),
             active: None,
@@ -391,6 +455,18 @@ impl TeamRuns {
             "INSERT INTO bot_team_runs VALUES (?1,?2,?3)",
             params![state.run.id, encode(&request)?, encode(&state)?],
         )?;
+        if let Some(thread_id) = &request.thread_id {
+            TeamChat::task_started(service, thread_id, &state.run.id, &request.brief);
+            if let Some(preset) = &state.run.preset {
+                TeamChat::remember_start_settings(
+                    &service.store,
+                    &preset.id,
+                    &request.project_id,
+                    &request.base_ref,
+                    &request.checks,
+                )?;
+            }
+        }
         changed(service, &state.run);
         drive(service, &state.run.id);
         Ok(state.run)
@@ -515,6 +591,10 @@ impl TeamRuns {
         service.check_team_shutdown()?;
         uuid(&key)?;
         let payload = encode(&(&run_id, revision, &action))?;
+        let answer = match &action {
+            TeamRunAction::Answer { text, .. } => Some(text.clone()),
+            _ => None,
+        };
         let (run, kick, cancel) = {
             let mut conn = service.store.lock()?;
             let tx = conn.transaction()?;
@@ -599,6 +679,7 @@ impl TeamRuns {
                         note(&mut state, Status::NeedsYou, &message, false);
                         update(&tx, &mut state)?;
                         tx.commit()?;
+                        drop(conn);
                         changed(service, &state.run);
                         return Err(BotError::invalid(message));
                     }
@@ -629,6 +710,9 @@ impl TeamRuns {
             (state.run, kick, cancel)
         };
         changed(service, &run);
+        if let (Some(text), Some(thread_id)) = (answer, run.thread_id.as_deref()) {
+            TeamChat::owner_answer(service, thread_id, &run.id, &text);
+        }
         if let Some(chat) = cancel {
             let _ = service.chats.cancel_chat(&chat);
         }
@@ -784,6 +868,7 @@ fn reserve_stage(service: &BotService, run_id: &str) -> Result<Option<Stage>, Bo
     )?;
     update(&tx, &mut state)?;
     tx.commit()?;
+    drop(conn);
     changed(service, &state.run);
     Ok(Some(Stage {
         state,

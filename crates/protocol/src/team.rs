@@ -74,6 +74,8 @@ pub struct BotTeamRunInput {
     pub team: TeamSelection,
     pub brief: String,
     pub checks: Vec<TeamCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -87,6 +89,20 @@ pub enum TeamRunStatus {
     ReadyForReview,
     Accepted,
     Cancelled,
+}
+
+impl TeamRunStatus {
+    /// A run in this status keeps its thread from starting another task.
+    pub fn occupies_thread(self) -> bool {
+        matches!(
+            self,
+            Self::Preparing
+                | Self::Running
+                | Self::NeedsYou
+                | Self::Stopping
+                | Self::ReadyForReview
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -116,6 +132,8 @@ pub struct BotTeamRun {
     pub candidate: Option<TeamCandidate>,
     pub can_continue: bool,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -341,6 +359,11 @@ pub struct TeamPost {
     pub chat_id: Option<String>,
     pub status: TeamPostStatus,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// A lead's final `goko-task` block, parsed when the post is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_brief: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -350,6 +373,10 @@ pub struct TeamThreadDetail {
     pub has_more: bool,
     /// Member names queued for a turn in this thread right now.
     pub waiting: Vec<String>,
+    /// Runs linked to this thread, oldest first.
+    pub runs: Vec<BotTeamRun>,
+    /// The linked run that keeps this thread from starting another task.
+    pub active_run: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

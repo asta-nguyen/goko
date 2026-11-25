@@ -237,6 +237,7 @@ fn submit(s: &mut State) {
             team,
             brief: form.task.text.clone(),
             checks,
+            thread_id: None,
         }
     };
     form.submitted = Some(input.clone());

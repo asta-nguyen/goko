@@ -215,6 +215,12 @@ pub enum Request {
     },
     #[serde(rename = "bot.team_thread.stop")]
     BotTeamThreadStop { id: u64, thread_id: String },
+    #[serde(rename = "bot.team_thread.start_settings")]
+    BotTeamThreadStartSettings {
+        id: u64,
+        team_id: String,
+        project_id: Option<String>,
+    },
     #[serde(rename = "bot.chat.history")]
     BotChatHistory {
         id: u64,
