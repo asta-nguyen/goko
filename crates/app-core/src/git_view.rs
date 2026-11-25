@@ -413,6 +413,34 @@ fn clean_merge_message(raw: &str) -> Option<String> {
 
 /// Unified diff for one layer: `staged`, `unstaged`, `untracked`, `conflict`
 /// (file layers), or `commit` (whole-commit patch with a changed-file list).
+pub fn commit_range_diff(
+    checkout: &Path,
+    base: &str,
+    candidate: &str,
+) -> Result<GitViewDiff, BridgeError> {
+    let base = object_id(base)?;
+    let candidate = object_id(candidate)?;
+    let (patch, truncated) = worktrees::git_bounded(
+        checkout,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            candidate,
+            "--",
+        ],
+        128 * 1024,
+    )?;
+    Ok(GitViewDiff {
+        label: format!("{base}..{candidate}"),
+        patch: String::from_utf8_lossy(&patch).into_owned(),
+        truncated,
+        files: Vec::new(),
+        detail: None,
+    })
+}
+
 pub fn diff(
     checkout: &Path,
     layer: &str,

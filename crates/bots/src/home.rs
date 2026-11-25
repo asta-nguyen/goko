@@ -64,6 +64,33 @@ impl BotsHome {
         app_core::platform::create_private_dir(root).map_err(|error| {
             BotError::internal(format!("cannot create {}: {error}", root.display()))
         })?;
+        Self::seed(root, name, purpose)
+    }
+
+    pub(crate) fn create_exclusive(
+        root: &Path,
+        name: &str,
+        purpose: &str,
+    ) -> Result<Self, BotError> {
+        validate_name(name)?;
+        validate_purpose(purpose)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(root)?;
+        match Self::seed(root, name, purpose) {
+            Err(error) => {
+                let _ = fs::remove_dir_all(root);
+                Err(error)
+            }
+            ok => ok,
+        }
+    }
+
+    fn seed(root: &Path, name: &str, purpose: &str) -> Result<Self, BotError> {
         let home = Self::at(root)?;
         home.write_soul(name, purpose)?;
         home.write_memory(MEMORY_INTRO)?;

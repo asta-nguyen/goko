@@ -10,6 +10,7 @@ use crate::preamble;
 use crate::project_runs::ProjectRuns;
 use crate::request::{self, MarkerKind};
 use crate::store::{BotRecord, BotRequestRecord, BotStore, NewBotRequest};
+use crate::team_runs::TeamRuns;
 use app_core::acp::{AcpError, PermissionRequest, PermissionResponder, TurnItem};
 use protocol::bot::{
     BotChat, BotChatHistory, BotChatInfo, BotListEntry, BotMessage, BotPermission,
@@ -46,8 +47,23 @@ const EMPTY_ANSWER: &str = "The bot finished without an answer.";
 enum TurnOrigin {
     Owner,
     Project(Box<BotProjectRun>),
+    Team(Box<TeamWorker>),
     Request(RequestTurn),
     Answer(AnswerTurn),
+}
+
+#[derive(Clone, Debug)]
+struct TeamWorker {
+    run_id: String,
+    cwd: PathBuf,
+    outcome: Arc<Mutex<Option<oneshot::Sender<TeamTurnResult>>>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct TeamTurnResult {
+    pub status: TurnStatus,
+    pub text: String,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +142,8 @@ struct RunningTurn {
 
 struct PendingPermission {
     answer: oneshot::Sender<Option<String>>,
+    card: BotPermission,
+    team_only: bool,
 }
 
 struct QueuedTurn {
@@ -341,6 +359,20 @@ impl ChatManager {
             .unwrap_or(0)
     }
 
+    pub(crate) fn team_permissions(&self, chat_id: &str) -> Vec<BotPermission> {
+        self.chats
+            .lock()
+            .unwrap()
+            .get(chat_id)
+            .map_or_else(Vec::new, |slot| {
+                slot.pending
+                    .values()
+                    .take(4)
+                    .map(|pending| pending.card.clone())
+                    .collect()
+            })
+    }
+
     pub(crate) fn start_project(
         &self,
         bot: BotRecord,
@@ -359,6 +391,38 @@ impl ChatManager {
             &mut slots,
         );
         Ok(())
+    }
+
+    pub(crate) fn start_team(
+        &self,
+        bot: BotRecord,
+        run_id: String,
+        turn_id: String,
+        chat_id: String,
+        cwd: PathBuf,
+        text: String,
+    ) -> Result<oneshot::Receiver<TeamTurnResult>, BotError> {
+        if self.chat_of(&bot, &chat_id)?.kind != ChatKind::Worker {
+            return Err(BotError::invalid("a team turn requires a worker chat"));
+        }
+        let (send, receive) = oneshot::channel();
+        let mut slots = self.chats.lock().unwrap();
+        if slots.get(&chat_id).is_some_and(|slot| slot.turn.is_some()) {
+            return Err(BotError::invalid("the team turn is already running"));
+        }
+        self.runtime().start_turn(
+            bot,
+            chat_id,
+            text,
+            turn_id,
+            TurnOrigin::Team(Box::new(TeamWorker {
+                run_id,
+                cwd,
+                outcome: Arc::new(Mutex::new(Some(send))),
+            })),
+            &mut slots,
+        );
+        Ok(receive)
     }
 
     /// Start a turn, or queue one while a turn runs. A third send is refused.
@@ -432,7 +496,7 @@ impl ChatManager {
             {
                 match &running.origin {
                     TurnOrigin::Owner => Ok((0, None)),
-                    TurnOrigin::Project(_) => Err(BotError::invalid(
+                    TurnOrigin::Project(_) | TurnOrigin::Team(_) => Err(BotError::invalid(
                         "a project worker cannot send bot requests",
                     )),
                     TurnOrigin::Request(turn) => Ok((turn.depth, Some(turn.chain_root()))),
@@ -655,7 +719,7 @@ impl ChatManager {
         self.cancel_chat(chat_id)
     }
 
-    fn cancel_chat(&self, chat_id: &str) -> Result<(), BotError> {
+    pub(crate) fn cancel_chat(&self, chat_id: &str) -> Result<(), BotError> {
         let cancel = self
             .chats
             .lock()
@@ -682,12 +746,29 @@ impl ChatManager {
         option_id: Option<&str>,
     ) -> Result<(), BotError> {
         self.chat_of(bot, chat_id)?;
-        let pending = self
-            .chats
-            .lock()
-            .unwrap()
-            .get_mut(chat_id)
-            .and_then(|slot| slot.pending.remove(request_id));
+        let pending = {
+            let mut chats = self.chats.lock().unwrap();
+            let slot = chats.get_mut(chat_id);
+            let invalid = slot
+                .as_ref()
+                .and_then(|slot| slot.pending.get(request_id))
+                .is_some_and(|pending| {
+                    pending.team_only
+                        && option_id.is_some_and(|id| {
+                            !pending
+                                .card
+                                .options
+                                .iter()
+                                .any(|option| option.option_id == id)
+                        })
+                });
+            if invalid {
+                return Err(BotError::invalid(
+                    "Team workers allow only per-request permission answers",
+                ));
+            }
+            slot.and_then(|slot| slot.pending.remove(request_id))
+        };
         match pending {
             Some(pending) => {
                 let _ = pending.answer.send(option_id.map(str::to_owned));
@@ -1055,7 +1136,9 @@ impl Runtime {
                         );
                         break;
                     }
-                    TurnOrigin::Project(_) => unreachable!("project workers are never queued"),
+                    TurnOrigin::Project(_) | TurnOrigin::Team(_) => {
+                        unreachable!("workers are never queued")
+                    }
                     TurnOrigin::Answer(turn) => {
                         if bot.paused {
                             continue;
@@ -1147,6 +1230,13 @@ impl TurnJob {
         kind: MessageKind,
         body: Value,
     ) -> Result<BotMessage, BotError> {
+        let body = if matches!(self.origin, TurnOrigin::Team(_))
+            && serde_json::to_vec(&body).is_ok_and(|data| data.len() > 96 * 1024)
+        {
+            json!({"text": "Team journal entry exceeded 96 KiB.", "truncated": true})
+        } else {
+            body
+        };
         self.runtime().persist(&self.chat_id, role, kind, body)
     }
 }
@@ -1173,16 +1263,26 @@ async fn run_turn(mut job: TurnJob) {
     let (mut live, session_token) = take_live(&job.chats, &job.chat_id);
     let mut capability: Option<String> = None;
     let mut assistant: Option<(String, String)> = None;
-    let (status, message) = match execute_turn(
+    let execution = execute_turn(
         &job,
         cancel,
         &mut live,
         session_token,
         &mut capability,
         &mut assistant,
-    )
-    .await
-    {
+    );
+    let outcome = if matches!(job.origin, TurnOrigin::Team(_)) {
+        tokio::time::timeout(Duration::from_secs(15 * 60), execution)
+            .await
+            .unwrap_or_else(|_| {
+                Err(TurnFailure::Error(BotError::internal(
+                    "Team worker timed out.",
+                )))
+            })
+    } else {
+        execution.await
+    };
+    let (status, message) = match outcome {
         Ok(()) => (TurnStatus::Done, None),
         Err(TurnFailure::Cancelled) => (TurnStatus::Cancelled, None),
         Err(TurnFailure::Error(error)) => (TurnStatus::Error, Some(error.message)),
@@ -1192,7 +1292,7 @@ async fn run_turn(mut job: TurnJob) {
 
 async fn execute_turn(
     job: &TurnJob,
-    cancel: mpsc::UnboundedReceiver<()>,
+    mut cancel: mpsc::UnboundedReceiver<()>,
     live: &mut Option<LiveSession>,
     session_token: Option<String>,
     capability: &mut Option<String>,
@@ -1203,6 +1303,7 @@ async fn execute_turn(
     let (user_message, block) = match &job.origin {
         TurnOrigin::Owner => (Some(json!({ "text": job.text })), None),
         TurnOrigin::Project(_) => (None, None),
+        TurnOrigin::Team(_) => (Some(json!({ "text": job.text })), None),
         TurnOrigin::Request(turn) => (
             Some(json!({
                 "text": turn.text,
@@ -1267,12 +1368,21 @@ async fn execute_turn(
         ))
         .into());
     }
-    let worker = match &job.origin {
+    let project_worker = match &job.origin {
         TurnOrigin::Project(run) => Some(run.as_ref()),
         _ => None,
     };
-    let cwd = worker.map_or(home.root(), |run| std::path::Path::new(&run.path));
-    if worker.is_none() {
+    let team_worker = match &job.origin {
+        TurnOrigin::Team(worker) => Some(worker.as_ref()),
+        _ => None,
+    };
+    let worker = project_worker.is_some() || team_worker.is_some();
+    let cwd = match (project_worker, team_worker) {
+        (Some(run), _) => std::path::Path::new(&run.path),
+        (_, Some(team)) => team.cwd.as_path(),
+        _ => home.root(),
+    };
+    if !worker {
         let preamble_text = preamble::compose(
             &job.bot.name,
             &home.read_purpose()?,
@@ -1312,7 +1422,7 @@ async fn execute_turn(
         if let Some(token) = &session_token {
             job.capabilities.revoke(token);
         }
-        let env = worker.is_none().then(|| {
+        let env = (!worker).then(|| {
             let token = job
                 .capabilities
                 .issue(&job.bot.id, &job.chat_id, &job.turn_id);
@@ -1326,31 +1436,61 @@ async fn execute_turn(
                 ("GOKO_BOT_CAPABILITY".into(), token),
             ]
         });
-        let stored = job.store.chat_session(&job.chat_id)?;
-        let (started, is_fresh) =
-            acp_driver::start(&job.bot.agent_id, &launch, cwd, stored.as_deref(), env).await?;
+        let stored = if team_worker.is_some() {
+            None
+        } else {
+            job.store.chat_session(&job.chat_id)?
+        };
+        let startup = acp_driver::start(&job.bot.agent_id, &launch, cwd, stored.as_deref(), env);
+        let (started, is_fresh) = if team_worker.is_some() {
+            tokio::select! {
+                _ = cancel.recv() => return Err(TurnFailure::Cancelled),
+                started = tokio::time::timeout(Duration::from_secs(90), startup) => {
+                    started.map_err(|_| BotError::internal("Team agent setup timed out."))??
+                },
+            }
+        } else {
+            startup.await?
+        };
         job.store
             .set_chat_session(&job.chat_id, Some(started.session.session_id()))?;
         *live = Some(started);
         fresh = is_fresh;
     }
     let current = live.as_mut().expect("a live session exists");
-    acp_driver::apply_options(current, &job.bot, launch.mode_value, cwd, |text| {
+    let configure = acp_driver::apply_options(current, &job.bot, launch.mode_value, cwd, |text| {
+        if team_worker.is_some() {
+            let reason = text.trim_end_matches("; the agent's default is used.");
+            return Err(BotError::invalid(format!(
+                "{reason}. No team prompt was sent."
+            )));
+        }
         job.persist(
             MessageRole::System,
             MessageKind::Error,
             json!({ "text": text }),
         )?;
         Ok(())
-    })
-    .await?;
+    });
+    if team_worker.is_some() {
+        tokio::select! {
+            _ = cancel.recv() => return Err(TurnFailure::Cancelled),
+            result = tokio::time::timeout(Duration::from_secs(30), configure) => {
+                result.map_err(|_| BotError::internal("Team agent configuration timed out."))??;
+            }
+        }
+    } else {
+        configure.await?;
+    }
     let session = &mut current.session;
 
     let body = block
         .as_ref()
         .map(|(text, _)| text.as_str())
         .unwrap_or(&job.text);
-    let prompt = if worker.is_some() {
+    let prompt = if team_worker.is_some() {
+        body.to_owned()
+    } else if project_worker.is_some() {
         let context = format!("You are {}, a Goko project worker. Purpose: {}\nWork only in the assigned checkout. Do not commit, push, merge, or write outside this checkout. Report the changes and checks performed.", job.bot.name, home.read_purpose()?);
         job.store.append_message(
             &job.chat_id,
@@ -1377,13 +1517,13 @@ async fn execute_turn(
     let responder = session.responder();
     let assistant_id = uuid::Uuid::new_v4().to_string();
     let mut text = String::new();
-    let mut cancel = cancel;
     if cancel.try_recv().is_ok() {
         return Err(TurnFailure::Cancelled);
     }
     let mut cancel_open = true;
     let mut turn = session.prompt(&prompt)?;
-    let mut awaiting_worker = worker;
+    let mut awaiting_worker = project_worker;
+    let mut awaiting_team = team_worker;
     let stop_reason = loop {
         tokio::select! {
             item = turn.next() => {
@@ -1391,12 +1531,20 @@ async fn execute_turn(
                   let run = ProjectRuns::transition(&job.store, run, BotProjectRunStatus::Running, None)?;
                   job.emit(Event::BotProjectRunChanged { run });
               }
+              if let Some(team) = awaiting_team.take().filter(|_| !matches!(&item, TurnItem::Finished(Err(_)))) {
+                  if let Some(run) = TeamRuns::mark_running(&job.store, &team.run_id, &job.turn_id)? {
+                      job.emit(Event::BotTeamRunChanged { run_id: run.id, revision: run.revision });
+                  }
+              }
               match item {
                 TurnItem::Update(update) => {
                     match acp_driver::translate(&update) {
                         Update::Config => turn.track_config_update(&update),
                         Update::Usage(usage) => publish_usage(job, usage),
                         Update::Text(chunk) => {
+                            if team_worker.is_some() && text.len().saturating_add(chunk.len()) > TEXT_CAP {
+                                return Err(BotError::invalid("the team response exceeded 64 KiB").into());
+                            }
                             text.push_str(&chunk);
                             job.emit(Event::BotChatDelta {
                                 chat_id: job.chat_id.clone(),
@@ -1421,6 +1569,9 @@ async fn execute_turn(
                     cancel_open = false;
                 } else {
                     turn.cancel();
+                    if team_worker.is_some() {
+                        return Err(TurnFailure::Cancelled);
+                    }
                 }
             }
         }
@@ -1471,10 +1622,33 @@ fn handle_permission(
     match acp_driver::answer_mode(job.bot.permission_mode, request) {
         Permission::Answer(option) => responder.respond(&request.request_id, option),
         Permission::AskOwner => {
+            let team_only = matches!(job.origin, TurnOrigin::Team(_));
+            if team_only
+                && (request.options.len() > 32
+                    || request.tool_call.to_string().len() > 24 * 1024
+                    || request.options.iter().any(|option| {
+                        option.name.len() + option.option_id.len() + option.kind.len() > 1024
+                    })
+                    || job
+                        .chats
+                        .lock()
+                        .unwrap()
+                        .get(&job.chat_id)
+                        .is_some_and(|slot| slot.pending.len() >= 4))
+            {
+                responder.respond(&request.request_id, None);
+                return Err(BotError::invalid(
+                    "Team tool permission request exceeds the supported limit",
+                )
+                .into());
+            }
             let request_id = request_id_text(&request.request_id);
             let options: Vec<BotPermissionOption> = request
                 .options
                 .iter()
+                .filter(|option| {
+                    !team_only || matches!(option.kind.as_str(), "allow_once" | "reject_once")
+                })
                 .map(|option| BotPermissionOption {
                     option_id: option.option_id.clone(),
                     name: option.name.clone(),
@@ -1491,21 +1665,24 @@ fn handle_permission(
                     "state": "pending",
                 }),
             )?;
-            job.emit(Event::BotPermissionRequest {
+            let card = BotPermission {
+                request_id: request_id.clone(),
                 chat_id: job.chat_id.clone(),
-                request: BotPermission {
-                    request_id: request_id.clone(),
-                    chat_id: job.chat_id.clone(),
-                    tool_call: request.tool_call.clone(),
-                    options,
-                },
-            });
+                tool_call: request.tool_call.clone(),
+                options,
+            };
             let (answer, answer_rx) = oneshot::channel();
             {
                 let mut chats = job.chats.lock().unwrap();
                 if let Some(slot) = chats.get_mut(&job.chat_id) {
-                    slot.pending
-                        .insert(request_id.clone(), PendingPermission { answer });
+                    slot.pending.insert(
+                        request_id.clone(),
+                        PendingPermission {
+                            answer,
+                            card: card.clone(),
+                            team_only,
+                        },
+                    );
                     if let Some(running) = slot.turn.as_mut() {
                         if running.turn.turn_id == job.turn_id {
                             running.turn.status = TurnStatus::WaitingPermission;
@@ -1518,6 +1695,10 @@ fn handle_permission(
                     }
                 }
             }
+            job.emit(Event::BotPermissionRequest {
+                chat_id: job.chat_id.clone(),
+                request: card,
+            });
             let store = Arc::clone(&job.store);
             let chats = Arc::clone(&job.chats);
             let events = job.events.clone();
@@ -1611,7 +1792,7 @@ async fn finish_turn(
     assistant: Option<(String, String)>,
     capability: Option<String>,
 ) {
-    let worker = matches!(job.origin, TurnOrigin::Project(_));
+    let worker = matches!(job.origin, TurnOrigin::Project(_) | TurnOrigin::Team(_));
     let status = if worker
         && status == TurnStatus::Cancelled
         && job
@@ -1729,7 +1910,27 @@ async fn finish_turn(
     }
 
     if let Some(live) = live {
-        live.close().await;
+        if matches!(job.origin, TurnOrigin::Team(_)) {
+            live.connection.shutdown().await;
+        } else {
+            live.close().await;
+        }
+    }
+
+    if let TurnOrigin::Team(team) = &job.origin {
+        job.chats.lock().unwrap().remove(&job.chat_id);
+        if let Some(sender) = team.outcome.lock().unwrap().take() {
+            let (status, error) = match written {
+                Ok(_) => (status, (!error_text.is_empty()).then_some(error_text)),
+                Err(error) => (TurnStatus::Interrupted, Some(error.to_string())),
+            };
+            let _ = sender.send(TeamTurnResult {
+                status,
+                text: final_text,
+                error,
+            });
+        }
+        return;
     }
 
     if let TurnOrigin::Project(run) = &job.origin {

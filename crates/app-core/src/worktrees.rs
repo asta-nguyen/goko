@@ -413,6 +413,21 @@ pub fn create_without_hooks(
     create_inner(root, path, "new", branch, Some(base), Some(hooks))
 }
 
+pub fn create_detached_without_hooks(
+    root: &Path,
+    path: &str,
+    sha: &str,
+    empty_hooks: &Path,
+) -> Result<WorktreeInfo, BridgeError> {
+    if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid("a full commit ID is required"));
+    }
+    let hooks = empty_hooks
+        .to_str()
+        .ok_or_else(|| invalid("hook path must be UTF-8"))?;
+    create_inner(root, path, "detached", "", Some(sha), Some(hooks))
+}
+
 fn create_inner(
     root: &Path,
     path: &str,
@@ -486,6 +501,7 @@ fn create_inner(
             }
             args.extend(["worktree", "add"]);
         }
+        "detached" if hooks.is_some() => args.extend(["worktree", "add", "--detach"]),
         _ => return Err(invalid("branch mode must be 'new' or 'existing'")),
     }
 
@@ -515,7 +531,22 @@ fn create_inner(
         args.push(branch);
     }
     let mut base_arg = None;
-    if mode == "new" {
+    if mode == "detached" {
+        let sha = base.ok_or_else(|| invalid("a detached worktree needs a commit"))?;
+        let commit = git(
+            &root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{sha}^{{commit}}"),
+            ],
+        )?;
+        if trim_line_ending(&commit) != sha.as_bytes() {
+            return Err(invalid("the detached base is not the requested commit"));
+        }
+        base_arg = Some(sha.to_owned());
+    } else if mode == "new" {
         if let Some(base) = base.filter(|base| !base.is_empty()) {
             let reference = refs.bases.iter().find(|item| item.name == base);
             let is_oid =

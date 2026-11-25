@@ -1,0 +1,261 @@
+//! Owner-facing Teams records. A preset is not a run or a launch spec.
+
+use crate::bot::{BotChatHistory, TurnStatus};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamRole {
+    Pm,
+    Dev,
+    Qa,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamRoles<T> {
+    pub pm: T,
+    pub dev: T,
+    pub qa: T,
+}
+
+impl<T> TeamRoles<T> {
+    pub fn get(&self, role: TeamRole) -> &T {
+        match role {
+            TeamRole::Pm => &self.pm,
+            TeamRole::Dev => &self.dev,
+            TeamRole::Qa => &self.qa,
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (TeamRole, &T)> {
+        [
+            (TeamRole::Pm, &self.pm),
+            (TeamRole::Dev, &self.dev),
+            (TeamRole::Qa, &self.qa),
+        ]
+        .into_iter()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TeamSelection {
+    AdHoc { bots: TeamRoles<String> },
+    Preset { preset_id: String, revision: u64 },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamRoleSnapshot {
+    pub bot_id: String,
+    pub name: String,
+    pub guidance: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamPresetSource {
+    pub id: String,
+    pub name: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamCheck {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotTeamRunInput {
+    pub request_id: String,
+    pub project_id: String,
+    pub base_ref: String,
+    pub team: TeamSelection,
+    pub brief: String,
+    pub checks: Vec<TeamCheck>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamRunStatus {
+    Preparing,
+    Running,
+    NeedsYou,
+    Stopping,
+    Interrupted,
+    ReadyForReview,
+    Accepted,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamCandidate {
+    pub sha: String,
+    pub branch: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamQuestion {
+    pub id: String,
+    pub questions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotTeamRun {
+    pub id: String,
+    pub revision: u64,
+    pub status: TeamRunStatus,
+    pub project_id: String,
+    pub base_ref: String,
+    pub base_sha: String,
+    pub roles: TeamRoles<TeamRoleSnapshot>,
+    pub preset: Option<TeamPresetSource>,
+    pub question: Option<TeamQuestion>,
+    pub candidate: Option<TeamCandidate>,
+    pub can_continue: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TeamRunAction {
+    Answer { question_id: String, text: String },
+    Continue,
+    Stop,
+    Accept { sha: String },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamStage {
+    Pm,
+    Dev,
+    Checks,
+    Qa,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamAttempt {
+    pub id: String,
+    pub stage: TeamStage,
+    pub bot_id: String,
+    pub chat_id: Option<String>,
+    pub status: TurnStatus,
+    pub path: String,
+    pub sha: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TeamCheckOutcome {
+    Exited { code: i32 },
+    Signalled,
+    ResultLost { reason: String },
+    TimedOut,
+    SpawnFailed { reason: String },
+    CheckoutChanged { reason: String },
+    Cancelled,
+    NotRun,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamCheckResult {
+    pub command: TeamCheck,
+    pub executable: Option<String>,
+    pub sha: String,
+    pub outcome: TeamCheckOutcome,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotTeamRunDetail {
+    pub run: BotTeamRun,
+    pub brief: String,
+    pub checks: Vec<TeamCheck>,
+    pub attempts: Vec<TeamAttempt>,
+    pub plan: Option<TeamBrief>,
+    pub answers: Vec<(Vec<String>, String)>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamBrief {
+    pub brief: String,
+    pub criteria: Vec<String>,
+    pub use_cases: Vec<String>,
+    pub assumptions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TeamAttemptEvidence {
+    pub attempt: TeamAttempt,
+    pub history: Option<BotChatHistory>,
+    pub check: Option<TeamCheckResult>,
+    pub more_checks: bool,
+    pub turn: Option<crate::bot::BotTurn>,
+    pub permissions: Vec<crate::bot::BotPermission>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamPreset {
+    pub id: String,
+    pub revision: u64,
+    pub name: String,
+    pub roles: TeamRoles<TeamRoleSnapshot>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableTeam {
+    pub format: String,
+    pub version: u32,
+    pub name: String,
+    pub roles: TeamRoles<PortableRole>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortableRole {
+    pub name: String,
+    pub purpose: String,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub guidance: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TeamPresetAction {
+    Save {
+        preset_id: Option<String>,
+        revision: Option<u64>,
+        name: String,
+        roles: Box<TeamRoles<TeamRoleSnapshot>>,
+    },
+    Remove {
+        preset_id: String,
+        revision: u64,
+    },
+    Export {
+        preset_id: String,
+        revision: u64,
+    },
+    PreviewImport {
+        text: String,
+    },
+    ConfirmImport {
+        request_id: String,
+        team: Box<PortableTeam>,
+    },
+}

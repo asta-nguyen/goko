@@ -170,6 +170,22 @@ impl BotStore {
 
     /// Create a bot and its Home chat in one transaction.
     pub fn create_bot(&self, new: NewBot) -> Result<BotRecord, BotError> {
+        let id = {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let id = Self::insert_bot(&tx, new)?;
+            tx.commit()?;
+            id
+        };
+        self.secure_side_files();
+        self.bot(&id)?
+            .ok_or_else(|| BotError::internal("the bot row vanished after its insert"))
+    }
+
+    pub(crate) fn insert_bot(
+        tx: &rusqlite::Transaction<'_>,
+        new: NewBot,
+    ) -> Result<String, BotError> {
         let id = uuid::Uuid::new_v4().to_string();
         let chat_id = uuid::Uuid::new_v4().to_string();
         let now = now_ms();
@@ -178,41 +194,34 @@ impl BotStore {
         } else {
             new.created_at
         };
-        {
-            let mut conn = self.lock()?;
-            let tx = conn.transaction()?;
-            tx.execute(
-                "INSERT INTO bots (id, name, slug, agent_id, agent_label, agent_command,
+        tx.execute(
+            "INSERT INTO bots (id, name, slug, agent_id, agent_label, agent_command,
                     extra_args, permission_mode, paused, home_path, chat_id, created_at, updated_at,
                     permission, model, effort)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?11, ?12, ?13, ?14)",
-                params![
-                    id,
-                    new.name,
-                    new.slug,
-                    new.agent_id,
-                    new.agent_label,
-                    new.agent_command,
-                    serde_json::to_string(&new.extra_args).unwrap_or_else(|_| "[]".into()),
-                    legacy_permission(new.permission_mode),
-                    new.home_path,
-                    chat_id,
-                    created_at,
-                    new.permission_mode.as_str(),
-                    new.model.filter(|value| !value.is_empty()),
-                    new.effort.filter(|value| !value.is_empty()),
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO bot_chats (id, bot_id, title, kind, created_at, updated_at)
+            params![
+                id,
+                new.name,
+                new.slug,
+                new.agent_id,
+                new.agent_label,
+                new.agent_command,
+                serde_json::to_string(&new.extra_args).unwrap_or_else(|_| "[]".into()),
+                legacy_permission(new.permission_mode),
+                new.home_path,
+                chat_id,
+                created_at,
+                new.permission_mode.as_str(),
+                new.model.filter(|value| !value.is_empty()),
+                new.effort.filter(|value| !value.is_empty()),
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO bot_chats (id, bot_id, title, kind, created_at, updated_at)
                  VALUES (?1, ?2, ?3, 'home', ?4, ?4)",
-                params![chat_id, id, "Home", created_at],
-            )?;
-            tx.commit()?;
-        }
-        self.secure_side_files();
-        self.bot(&id)?
-            .ok_or_else(|| BotError::internal("the bot row vanished after its insert"))
+            params![chat_id, id, "Home", created_at],
+        )?;
+        Ok(id)
     }
 
     pub fn bots(&self) -> Result<Vec<BotRecord>, BotError> {
@@ -1095,7 +1104,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, super::schema::MIGRATIONS.len() as i64);
     }
 
     #[test]
@@ -1487,7 +1496,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, super::schema::MIGRATIONS.len() as i64);
         let bot = store.bot("bot").unwrap().unwrap();
         assert_eq!(bot.chat_id, "chat");
         let (messages, _) = store.messages("chat", None, 10).unwrap();

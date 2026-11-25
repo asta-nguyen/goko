@@ -45,7 +45,7 @@ _sessions = 0
 _prompts = 0
 _configs = {}
 CONFIG_CASES = ("config", "config_noload")
-OPTION_CASES = CONFIG_CASES + ("perm_options", "perm_kinds")
+OPTION_CASES = CONFIG_CASES + ("perm_options", "perm_kinds", "team_pm", "team_dev", "team_qa")
 
 
 def choice(value, name):
@@ -77,7 +77,8 @@ def config_result(session_id):
             {
                 "type": "select", "id": "access", "category": "mode", "name": "Mode",
                 "currentValue": config["access"],
-                "options": [choice("default", "Default"), choice("plan", "Plan")],
+                "options": [choice("default", "Default"), choice("plan", "Plan"),
+                            choice("ask", "Read only"), choice("accept-edits", "Accept edits")],
             },
             {"type": "boolean", "id": "speed", "name": "Speed", "currentValue": False},
         ]
@@ -324,6 +325,35 @@ def prompt(request_id, params):
         str(part.get("text", "")) for part in params.get("prompt") or []
     )
     log({"event": "prompt", "sessionId": session_id, "text": text})
+    if CASE in ("team_pm", "team_dev", "team_qa"):
+        import subprocess
+        if CASE == "team_pm":
+            gate = os.environ.get("FAKE_ACP_GATE")
+            if gate:
+                while not os.path.exists(gate):
+                    time.sleep(0.05)
+            if "INVALID_PLAN" in text:
+                response = "Sure, I can help."
+            elif '"answers":[]' in text and "NEEDS_CLARIFICATION" in text:
+                response = {"decision": "clarify", "questions": ["Does shipping get a discount?"]}
+            else:
+                response = {"decision": "ready", "brief": "Fix the checkout total",
+                            "criteria": ["Total is 74"], "use_cases": [], "assumptions": []}
+        elif CASE == "team_dev":
+            with open("checkout.txt", encoding="utf-8") as current:
+                total = "74" if current.read().strip() == "73" or not os.getenv("FAKE_TEAM_REPAIR") else "73"
+            with open("checkout.txt", "w", encoding="utf-8") as target:
+                target.write(total + "\n")
+            if not os.getenv("FAKE_TEAM_DIRTY"):
+                subprocess.run(["git", "add", "--", "checkout.txt"], check=True)
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                "commit", "-m", "Fix checkout"], check=True, stdout=subprocess.DEVNULL)
+            response = "Dev finished."
+        else:
+            response = 'Fixture summary.\n\n```json\n{"verdict":"pass","rationale":"Fixture verdict (not test evidence)."}\n```'
+        update(session_id, response if isinstance(response, str) else json.dumps(response))
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
     if CASE in ("project_edit", "project_permission"):
         with open("checkout.txt", "w", encoding="utf-8") as target:
             target.write("74\n")

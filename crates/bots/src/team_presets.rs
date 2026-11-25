@@ -1,0 +1,458 @@
+//! Local team rosters and their strictly portable representation.
+
+use crate::error::BotError;
+use crate::home::{self, BotsHome};
+use crate::service::{normalized_name, validate_option, BotService};
+use crate::store::{BotStore, NewBot};
+use protocol::bot::PermissionMode;
+use protocol::message::Event;
+use protocol::team::*;
+use rusqlite::{params, OptionalExtension};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+
+pub(crate) struct TeamPresets;
+const FILE_CAP: usize = 64 * 1024;
+
+fn json_error(error: serde_json::Error) -> BotError {
+    BotError::invalid(format!("Invalid team JSON: {error}"))
+}
+
+fn encode(value: &impl Serialize) -> Result<String, BotError> {
+    serde_json::to_string(value).map_err(json_error)
+}
+
+fn name(value: &str) -> Result<(), BotError> {
+    home::validate_name(value)?;
+    if value.len() > 80 {
+        return Err(BotError::invalid(
+            "team and bot names must be at most 80 bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn guidance(value: &str) -> Result<(), BotError> {
+    if value.len() > 2048 || value.chars().any(|ch| ch.is_control() && ch != '\n') {
+        return Err(BotError::invalid(
+            "role guidance must be at most 2 KiB without control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn permission(role: TeamRole, agent: &str) -> Result<PermissionMode, BotError> {
+    let spec = crate::launch::spec_for(agent)
+        .ok_or_else(|| BotError::invalid(format!("Unknown built-in agent: {agent}")))?;
+    let allowed = match role {
+        TeamRole::Pm | TeamRole::Qa => &[PermissionMode::ReadOnly][..],
+        TeamRole::Dev => &[PermissionMode::Ask, PermissionMode::AcceptEdits],
+    };
+    allowed
+        .iter()
+        .copied()
+        .find(|mode| spec.offered_modes().any(|offered| offered == *mode))
+        .ok_or_else(|| BotError::invalid(format!("{agent} cannot be configured for {role:?}")))
+}
+
+fn validate(team: &PortableTeam) -> Result<TeamRoles<PermissionMode>, BotError> {
+    if team.format != "goko-team" || team.version != 1 {
+        return Err(BotError::invalid("unsupported team JSON format or version"));
+    }
+    name(&team.name)?;
+    for (_, role) in team.roles.iter() {
+        name(&role.name)?;
+        home::validate_purpose(&role.purpose)?;
+        if role.purpose.len() > 2048 {
+            return Err(BotError::invalid("bot purpose must be at most 2 KiB"));
+        }
+        guidance(&role.guidance)?;
+        validate_option("model", role.model.as_deref())?;
+        validate_option("effort", role.effort.as_deref())?;
+    }
+    Ok(TeamRoles {
+        pm: permission(TeamRole::Pm, &team.roles.pm.agent_id)?,
+        dev: permission(TeamRole::Dev, &team.roles.dev.agent_id)?,
+        qa: permission(TeamRole::Qa, &team.roles.qa.agent_id)?,
+    })
+}
+
+fn fresh_name(name: &str, used: &mut HashSet<String>) -> String {
+    for i in 1.. {
+        let suffix = if i == 1 {
+            String::new()
+        } else {
+            format!(" ({i})")
+        };
+        let candidate = format!(
+            "{}{suffix}",
+            home::truncate(name, 80 - suffix.len()).trim_end()
+        );
+        if used.insert(normalized_name(&candidate)) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn used_names(service: &BotService) -> Result<(HashSet<String>, HashSet<String>), BotError> {
+    let bots = service
+        .store
+        .bots()?
+        .into_iter()
+        .map(|bot| normalized_name(&bot.name))
+        .collect();
+    let conn = service.store.lock()?;
+    let mut stmt = conn.prepare("SELECT name_key FROM bot_team_presets")?;
+    let rows = stmt.query_map([], |row| row.get(0))?;
+    Ok((rows.collect::<Result<_, _>>()?, bots))
+}
+
+impl TeamPresets {
+    pub(crate) fn read(store: &BotStore, id: &str, revision: u64) -> Result<TeamPreset, BotError> {
+        let raw: String = store
+            .lock()?
+            .query_row(
+                "SELECT preset FROM bot_team_presets WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| BotError::not_found("team preset not found"))?;
+        let preset: TeamPreset = serde_json::from_str(&raw).map_err(json_error)?;
+        if preset.revision != revision {
+            return Err(BotError::invalid(
+                "the preset changed; reload it and try again",
+            ));
+        }
+        Ok(preset)
+    }
+
+    pub(crate) fn list(service: &BotService, before: Option<i64>) -> Result<Value, BotError> {
+        let rows = {
+            let conn = service.store.lock()?;
+            let mut stmt = conn.prepare(
+                "SELECT rowid, preset FROM bot_team_presets WHERE (?1 IS NULL OR rowid<?1) ORDER BY rowid DESC LIMIT 17",
+            )?;
+            let rows = stmt.query_map([before], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut presets = Vec::new();
+        for (_, raw) in rows.iter().take(16) {
+            let preset: TeamPreset = serde_json::from_str(raw).map_err(json_error)?;
+            let mut missing = Vec::new();
+            for (role, member) in preset.roles.iter() {
+                if service.store.bot(&member.bot_id)?.is_none() {
+                    missing.push(role);
+                }
+            }
+            presets.push(json!({ "preset": preset, "missing": missing }));
+        }
+        Ok(json!({ "presets": presets, "next": (rows.len() > 16).then(|| rows[15].0) }))
+    }
+
+    pub(crate) fn act(service: &BotService, action: TeamPresetAction) -> Result<Value, BotError> {
+        match action {
+            TeamPresetAction::Save {
+                preset_id,
+                revision,
+                name: label,
+                roles,
+            } => {
+                name(&label)?;
+                let (id, revision) = match (preset_id, revision) {
+                    (Some(id), Some(revision)) => {
+                        (Self::read(&service.store, &id, revision)?.id, revision + 1)
+                    }
+                    (None, None) => (uuid::Uuid::new_v4().to_string(), 1),
+                    _ => {
+                        return Err(BotError::invalid(
+                            "an edited preset requires its ID and revision",
+                        ))
+                    }
+                };
+                let mut seen = HashSet::new();
+                for (_, role) in roles.iter() {
+                    if !seen.insert(&role.bot_id) {
+                        return Err(BotError::invalid("select three distinct bots"));
+                    }
+                }
+                let snapshot = |role: TeamRole| -> Result<TeamRoleSnapshot, BotError> {
+                    let role = roles.get(role);
+                    guidance(&role.guidance)?;
+                    let bot = service.bot(&role.bot_id)?;
+                    Ok(TeamRoleSnapshot {
+                        bot_id: bot.id,
+                        name: bot.name,
+                        guidance: role.guidance.clone(),
+                    })
+                };
+                let preset = TeamPreset {
+                    id,
+                    revision,
+                    name: label,
+                    roles: TeamRoles {
+                        pm: snapshot(TeamRole::Pm)?,
+                        dev: snapshot(TeamRole::Dev)?,
+                        qa: snapshot(TeamRole::Qa)?,
+                    },
+                };
+                let conn = service.store.lock()?;
+                let key = normalized_name(&preset.name);
+                let taken: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bot_team_presets WHERE name_key=?1 AND id<>?2)",
+                    params![key, preset.id],
+                    |row| row.get(0),
+                )?;
+                if taken {
+                    return Err(BotError::invalid("a team preset already has that name"));
+                }
+                conn.execute("INSERT INTO bot_team_presets VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET name_key=excluded.name_key,preset=excluded.preset",
+                    params![preset.id, key, encode(&preset)?])?;
+                Ok(json!(preset))
+            }
+            TeamPresetAction::Remove {
+                preset_id,
+                revision,
+            } => {
+                Self::read(&service.store, &preset_id, revision)?;
+                service
+                    .store
+                    .lock()?
+                    .execute("DELETE FROM bot_team_presets WHERE id=?1", [&preset_id])?;
+                Ok(json!({}))
+            }
+            TeamPresetAction::Export {
+                preset_id,
+                revision,
+            } => {
+                let preset = Self::read(&service.store, &preset_id, revision)?;
+                let mut omitted_launch = false;
+                let mut role = |slot| -> Result<PortableRole, BotError> {
+                    let member = preset.roles.get(slot);
+                    let bot = service.bot(&member.bot_id)?;
+                    omitted_launch |= !bot.agent_command.is_empty() || !bot.extra_args.is_empty();
+                    Ok(PortableRole {
+                        purpose: service.purpose(&bot.info()),
+                        name: bot.name,
+                        agent_id: bot.agent_id,
+                        model: bot.model,
+                        effort: bot.effort,
+                        guidance: member.guidance.clone(),
+                    })
+                };
+                let team = PortableTeam {
+                    format: "goko-team".into(),
+                    version: 1,
+                    name: preset.name,
+                    roles: TeamRoles {
+                        pm: role(TeamRole::Pm)?,
+                        dev: role(TeamRole::Dev)?,
+                        qa: role(TeamRole::Qa)?,
+                    },
+                };
+                validate(&team)?;
+                let text = serde_json::to_string_pretty(&team).map_err(json_error)? + "\n";
+                if text.len() > FILE_CAP {
+                    return Err(BotError::invalid("the exported file exceeds 64 KiB"));
+                }
+                Ok(json!({ "text": text, "name": team.name, "omitted_launch": omitted_launch }))
+            }
+            TeamPresetAction::PreviewImport { text } => {
+                if text.len() > FILE_CAP {
+                    return Err(BotError::invalid("the team file exceeds 64 KiB"));
+                }
+                let mut team: PortableTeam = serde_json::from_str(&text).map_err(json_error)?;
+                let modes = validate(&team)?;
+                let (mut presets, mut bots) = used_names(service)?;
+                team.name = fresh_name(&team.name, &mut presets);
+                for role in [&mut team.roles.pm, &mut team.roles.dev, &mut team.roles.qa] {
+                    role.name = fresh_name(&role.name, &mut bots);
+                }
+                Ok(json!({ "team": team, "modes": modes }))
+            }
+            TeamPresetAction::ConfirmImport { request_id, team } => {
+                import(service, &request_id, *team)
+            }
+        }
+    }
+}
+
+fn import(service: &BotService, request: &str, team: PortableTeam) -> Result<Value, BotError> {
+    if !uuid::Uuid::parse_str(request).is_ok_and(|id| id.to_string() == request) {
+        return Err(BotError::invalid("expected a canonical import UUID"));
+    }
+    let payload = encode(&team)?;
+    let previous: Option<(String, String)> = service
+        .store
+        .lock()?
+        .query_row(
+            "SELECT input,receipt FROM bot_team_imports WHERE id=?1",
+            [request],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((input, receipt)) = previous {
+        if input == payload {
+            return serde_json::from_str(&receipt).map_err(json_error);
+        }
+        return Err(BotError::invalid(
+            "this import ID already has different inputs",
+        ));
+    }
+    if payload.len() > FILE_CAP {
+        return Err(BotError::invalid("the team file exceeds 64 KiB"));
+    }
+    let modes = validate(&team)?;
+    let (presets, mut bots) = used_names(service)?;
+    if presets.contains(&normalized_name(&team.name))
+        || team
+            .roles
+            .iter()
+            .any(|(_, role)| !bots.insert(normalized_name(&role.name)))
+    {
+        return Err(BotError::invalid(
+            "a reviewed name is taken; review the team again with different names",
+        ));
+    }
+    let mut slugs = service.store.slugs()?;
+    let mut homes = Vec::new();
+    let result = (|| -> Result<TeamPreset, BotError> {
+        let mut conn = service.store.lock()?;
+        let tx = conn.transaction()?;
+        let mut insert = |slot| {
+            let role = team.roles.get(slot);
+            let slug = home::slug_for(&role.name, |candidate| {
+                slugs
+                    .iter()
+                    .any(|slug| slug.eq_ignore_ascii_case(candidate))
+                    || service.bots_root.join(candidate).symlink_metadata().is_ok()
+            });
+            let path = service.bots_root.join(&slug);
+            homes.push(BotsHome::create_exclusive(
+                &path,
+                &role.name,
+                &role.purpose,
+            )?);
+            slugs.push(slug.clone());
+            let bot_id = BotStore::insert_bot(
+                &tx,
+                NewBot {
+                    name: role.name.clone(),
+                    slug,
+                    agent_id: role.agent_id.clone(),
+                    agent_label: role.agent_id.clone(),
+                    agent_command: String::new(),
+                    extra_args: Vec::new(),
+                    permission_mode: *modes.get(slot),
+                    model: role.model.clone(),
+                    effort: role.effort.clone(),
+                    home_path: path.display().to_string(),
+                    created_at: 0,
+                },
+            )?;
+            Ok::<_, BotError>(TeamRoleSnapshot {
+                name: role.name.clone(),
+                guidance: role.guidance.clone(),
+                bot_id,
+            })
+        };
+        let preset = TeamPreset {
+            id: uuid::Uuid::new_v4().to_string(),
+            revision: 1,
+            name: team.name,
+            roles: TeamRoles {
+                pm: insert(TeamRole::Pm)?,
+                dev: insert(TeamRole::Dev)?,
+                qa: insert(TeamRole::Qa)?,
+            },
+        };
+        let record = encode(&preset)?;
+        tx.execute(
+            "INSERT INTO bot_team_presets VALUES (?1,?2,?3)",
+            params![preset.id, normalized_name(&preset.name), record],
+        )?;
+        tx.execute(
+            "INSERT INTO bot_team_imports VALUES (?1,?2,?3)",
+            params![request, payload, record],
+        )?;
+        tx.commit()?;
+        Ok(preset)
+    })();
+    match result {
+        Ok(preset) => {
+            for (_, role) in preset.roles.iter() {
+                if let Ok(bot) = service.bot(&role.bot_id) {
+                    let mut info = bot.info();
+                    info.purpose = service.purpose(&info);
+                    service.emit(Event::BotUpdated { bot: info });
+                }
+            }
+            Ok(json!(preset))
+        }
+        Err(error) => {
+            for home in homes {
+                let _ = home.remove();
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app_core::test_support::TempDir;
+
+    #[test]
+    fn a_failed_bot_insert_rolls_back_the_team_and_its_homes() {
+        let dir = TempDir::new("team-import-rollback");
+        let service = BotService::open(dir.path()).unwrap();
+        service
+            .store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_second_bot BEFORE INSERT ON bots
+             WHEN NEW.name = 'Developer' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+            )
+            .unwrap();
+        let role = |name: &str| PortableRole {
+            name: name.into(),
+            purpose: String::new(),
+            guidance: String::new(),
+            agent_id: "devin".into(),
+            model: None,
+            effort: None,
+        };
+        let team = PortableTeam {
+            format: "goko-team".into(),
+            version: 1,
+            name: "Checkout".into(),
+            roles: TeamRoles {
+                pm: role("Planner"),
+                dev: role("Developer"),
+                qa: role("Reviewer"),
+            },
+        };
+        let key = "90642651-17c6-407a-881e-444c6093f169";
+        assert!(import(&service, key, team.clone()).is_err());
+        assert!(service.store.bots().unwrap().is_empty());
+        assert_eq!(service.bots_root.read_dir().unwrap().count(), 0);
+        assert_eq!(
+            TeamPresets::list(&service, None).unwrap()["presets"],
+            json!([])
+        );
+        service
+            .store
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_second_bot")
+            .unwrap();
+        assert!(import(&service, key, team).is_ok());
+        assert_eq!(service.store.bots().unwrap().len(), 3);
+    }
+}

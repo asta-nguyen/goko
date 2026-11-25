@@ -10,6 +10,8 @@ use crate::launch;
 use crate::options::OptionsProbe;
 use crate::project_runs::ProjectRuns;
 use crate::store::{BotChanges, BotRecord, BotStore, NewBot};
+use crate::team_presets::TeamPresets;
+use crate::team_runs::TeamRuns;
 use protocol::bot::{
     Author, BotAgent, BotAgentOptions, BotChat, BotChatHistory, BotCliBot, BotCliRoster,
     BotCliStatus, BotCreate, BotInfo, BotItem, BotItemDetail, BotListEntry, BotRequestPurpose,
@@ -17,6 +19,7 @@ use protocol::bot::{
 };
 use protocol::bot::{BotProjectRun, BotProjectRunDetail, BotProjectRunInput, BotProjectRunStatus};
 use protocol::message::Event;
+use protocol::team::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -27,14 +30,15 @@ use tokio::sync::broadcast;
 const DELETE_WAIT: Duration = Duration::from_secs(5);
 
 pub struct BotService {
-    home: PathBuf,
-    project_admission: tokio::sync::Mutex<()>,
-    shutting_down: AtomicBool,
-    bots_root: PathBuf,
-    store: Arc<BotStore>,
+    pub(crate) home: PathBuf,
+    pub(crate) project_admission: tokio::sync::Mutex<()>,
+    pub(crate) shutting_down: AtomicBool,
+    pub(crate) bots_root: PathBuf,
+    pub(crate) name_admission: std::sync::Mutex<()>,
+    pub(crate) store: Arc<BotStore>,
     capabilities: Arc<CapabilityRegistry>,
     events: broadcast::Sender<Event>,
-    chats: ChatManager,
+    pub(crate) chats: ChatManager,
     options: OptionsProbe,
 }
 
@@ -73,6 +77,7 @@ impl BotService {
         let service = Self {
             home: home.to_owned(),
             project_admission: tokio::sync::Mutex::new(()),
+            name_admission: std::sync::Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             bots_root,
             store,
@@ -83,6 +88,7 @@ impl BotService {
         };
         service.chats.mark_interrupted()?;
         ProjectRuns::recover(&service.store)?;
+        TeamRuns::recover(&service.store)?;
         Ok(service)
     }
 
@@ -117,7 +123,7 @@ impl BotService {
         self.capabilities.expire_after(token, grace);
     }
 
-    fn emit(&self, event: Event) {
+    pub(crate) fn emit(&self, event: Event) {
         let _ = self.events.send(event);
     }
 
@@ -151,7 +157,7 @@ impl BotService {
     }
 
     /// The purpose line of a bot's `SOUL.md`, empty when it has none.
-    fn purpose(&self, info: &BotInfo) -> String {
+    pub(crate) fn purpose(&self, info: &BotInfo) -> String {
         let purpose = BotsHome::at(&info.home_path)
             .and_then(|home| home.read_purpose())
             .unwrap_or_default();
@@ -163,6 +169,7 @@ impl BotService {
     }
 
     pub fn create(&self, create: BotCreate) -> Result<BotInfo, BotError> {
+        let _names = self.name_admission.lock().unwrap();
         home::validate_name(&create.name)?;
         home::validate_purpose(&create.purpose)?;
         if self.duplicate_name(&create.name, None)?.is_some() {
@@ -179,9 +186,10 @@ impl BotService {
             slugs
                 .iter()
                 .any(|slug| slug.eq_ignore_ascii_case(candidate))
+                || self.bots_root.join(candidate).symlink_metadata().is_ok()
         });
         let root = self.bots_root.join(&slug);
-        let bots_home = BotsHome::create(&root, &create.name, &create.purpose)?;
+        let bots_home = BotsHome::create_exclusive(&root, &create.name, &create.purpose)?;
         let record = match self.store.create_bot(NewBot {
             name: create.name,
             slug,
@@ -208,6 +216,7 @@ impl BotService {
     }
 
     pub fn update(&self, update: BotUpdate) -> Result<BotInfo, BotError> {
+        let _names = self.name_admission.lock().unwrap();
         let record = self.bot(&update.bot_id)?;
         if let Some(name) = &update.name {
             home::validate_name(name)?;
@@ -281,6 +290,11 @@ impl BotService {
     pub async fn delete(&self, bot_id: &str, delete_home: bool) -> Result<(), BotError> {
         let _admission = self.project_admission.lock().await;
         let record = self.bot(bot_id)?;
+        if TeamRuns::bot_referenced(&self.store, bot_id)? {
+            return Err(BotError::invalid(
+                "stop the active team run before deleting this bot",
+            ));
+        }
         if ProjectRuns::by_bot(&self.store, bot_id)?
             .iter()
             .any(|run| run.status.active())
@@ -316,6 +330,9 @@ impl BotService {
             return Err(BotError::internal("the daemon is shutting down"));
         }
         let bot = ProjectRuns::effective_bot(self.bot(&input.bot_id)?)?;
+        if TeamRuns::bot_claimed(&self.store, &input.bot_id)? {
+            return Err(BotError::invalid("this bot is executing a team stage"));
+        }
         if bot.paused {
             return Err(BotError::invalid("the bot is paused"));
         }
@@ -368,6 +385,112 @@ impl BotService {
     pub fn project_runs(&self, bot_id: &str) -> Result<Vec<BotProjectRun>, BotError> {
         self.bot(bot_id)?;
         ProjectRuns::by_bot(&self.store, bot_id)
+    }
+
+    pub(crate) fn check_team_shutdown(&self) -> Result<(), BotError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(BotError::internal("the daemon is shutting down"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_team_selection(
+        &self,
+        team: &TeamSelection,
+    ) -> Result<(TeamRoles<TeamRoleSnapshot>, Option<TeamPresetSource>), BotError> {
+        let TeamSelection::AdHoc { bots } = team else {
+            let TeamSelection::Preset {
+                preset_id,
+                revision,
+            } = team
+            else {
+                unreachable!()
+            };
+            let preset = TeamPresets::read(&self.store, preset_id, *revision)?;
+            return Ok((
+                preset.roles,
+                Some(TeamPresetSource {
+                    id: preset.id,
+                    name: preset.name,
+                    revision: preset.revision,
+                }),
+            ));
+        };
+        let role = |id: &str| -> Result<TeamRoleSnapshot, BotError> {
+            let bot = self.bot(id)?;
+            Ok(TeamRoleSnapshot {
+                bot_id: bot.id,
+                name: bot.name,
+                guidance: String::new(),
+            })
+        };
+        Ok((
+            TeamRoles {
+                pm: role(&bots.pm)?,
+                dev: role(&bots.dev)?,
+                qa: role(&bots.qa)?,
+            },
+            None,
+        ))
+    }
+
+    pub async fn start_team_run(
+        self: &Arc<Self>,
+        input: BotTeamRunInput,
+    ) -> Result<BotTeamRun, BotError> {
+        TeamRuns::start(self, input).await
+    }
+
+    pub fn team_runs(&self, before: Option<i64>) -> Result<serde_json::Value, BotError> {
+        TeamRuns::list(&self.store, before)
+    }
+
+    pub fn team_run(
+        &self,
+        id: &str,
+        attempt: Option<&str>,
+        before: Option<i64>,
+        index: Option<u32>,
+        diff: bool,
+    ) -> Result<serde_json::Value, BotError> {
+        use serde_json::json;
+        if diff {
+            return Ok(json!(TeamRuns::diff(&self.store, id)?));
+        }
+        match attempt {
+            Some(attempt) => Ok(json!(TeamRuns::evidence(
+                self,
+                id,
+                attempt,
+                before,
+                index.unwrap_or_default()
+            )?)),
+            None => Ok(json!(TeamRuns::detail(&self.store, id)?)),
+        }
+    }
+
+    pub async fn act_on_team_run(
+        self: &Arc<Self>,
+        key: String,
+        id: String,
+        revision: u64,
+        action: TeamRunAction,
+    ) -> Result<BotTeamRun, BotError> {
+        TeamRuns::act(self, key, id, revision, action).await
+    }
+
+    pub fn team_presets(&self, before: Option<i64>) -> Result<serde_json::Value, BotError> {
+        TeamPresets::list(self, before)
+    }
+
+    pub async fn act_on_team_preset(
+        &self,
+        action: TeamPresetAction,
+    ) -> Result<serde_json::Value, BotError> {
+        let _admission = self.project_admission.lock().await;
+        let _names = self.name_admission.lock().unwrap();
+        self.check_team_shutdown()?;
+        TeamPresets::act(self, action)
     }
 
     pub fn project_run(&self, bot_id: &str, id: &str) -> Result<BotProjectRunDetail, BotError> {
@@ -550,6 +673,7 @@ impl BotService {
         drop(self.project_admission.lock().await);
         self.options.shutdown().await;
         self.chats.shutdown().await;
+        TeamRuns::drain_on_shutdown(&self.store).await;
     }
 }
 
@@ -562,7 +686,7 @@ fn validate_command(command: &str) -> Result<(), BotError> {
     Ok(())
 }
 
-fn validate_option(label: &str, value: Option<&str>) -> Result<(), BotError> {
+pub(crate) fn validate_option(label: &str, value: Option<&str>) -> Result<(), BotError> {
     if value.is_some_and(|value| value.len() > 256 || value.chars().any(char::is_control)) {
         return Err(BotError::invalid(format!(
             "{label} must not exceed 256 bytes or contain control characters"

@@ -7,6 +7,7 @@ use crate::bot::{
     BotRequestPurpose, BotTurn, BotUsage, ItemStatus, PermissionMode,
 };
 use crate::session::{SessionId, SessionInfo};
+use crate::team::{BotTeamRunInput, TeamPresetAction, TeamRunAction};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Hello {
@@ -162,6 +163,35 @@ pub enum Request {
         id: u64,
         bot_id: String,
         run_id: String,
+    },
+    #[serde(rename = "bot.team_run.start")]
+    BotTeamRunStart { id: u64, input: BotTeamRunInput },
+    #[serde(rename = "bot.team_run.list")]
+    BotTeamRunList { id: u64, before: Option<i64> },
+    #[serde(rename = "bot.team_run.open")]
+    BotTeamRunOpen {
+        id: u64,
+        run_id: String,
+        attempt_id: Option<String>,
+        before_seq: Option<i64>,
+        check_index: Option<u32>,
+        #[serde(default)]
+        diff: bool,
+    },
+    #[serde(rename = "bot.team_run.act")]
+    BotTeamRunAct {
+        id: u64,
+        request_id: String,
+        run_id: String,
+        revision: u64,
+        action: TeamRunAction,
+    },
+    #[serde(rename = "bot.team_preset.list")]
+    BotTeamPresetList { id: u64, before: Option<i64> },
+    #[serde(rename = "bot.team_preset.act")]
+    BotTeamPresetAct {
+        id: u64,
+        action: Box<TeamPresetAction>,
     },
     #[serde(rename = "bot.chat.history")]
     BotChatHistory {
@@ -358,6 +388,8 @@ pub enum Event {
     BotPermissionClosed { chat_id: String, request_id: String },
     #[serde(rename = "bot.project_run.changed")]
     BotProjectRunChanged { run: BotProjectRun },
+    #[serde(rename = "bot.team_run.changed")]
+    BotTeamRunChanged { run_id: String, revision: u64 },
     #[serde(rename = "bot.item.updated")]
     BotItemUpdated { item: BotItem },
 }

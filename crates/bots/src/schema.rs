@@ -113,6 +113,44 @@ CREATE TABLE bot_project_runs (
     active INTEGER NOT NULL CHECK (active IN (0,1))
 );
 CREATE UNIQUE INDEX one_active_project_run ON bot_project_runs(bot_id) WHERE active = 1;
+", "
+CREATE TABLE bot_team_runs (
+    id TEXT PRIMARY KEY,
+    input TEXT NOT NULL,
+    run TEXT NOT NULL
+);
+CREATE TABLE bot_team_attempts (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES bot_team_runs(id),
+    attempt TEXT NOT NULL
+);
+CREATE INDEX bot_team_attempts_run ON bot_team_attempts(run_id);
+CREATE TABLE bot_team_claims (
+    bot_id TEXT PRIMARY KEY REFERENCES bots(id),
+    run_id TEXT NOT NULL REFERENCES bot_team_runs(id)
+);
+CREATE TABLE bot_team_actions (
+    id TEXT PRIMARY KEY,
+    input TEXT NOT NULL,
+    receipt TEXT NOT NULL
+);
+CREATE TABLE bot_team_checks (
+    attempt_id TEXT NOT NULL REFERENCES bot_team_attempts(id),
+    command_index INTEGER NOT NULL,
+    evidence TEXT NOT NULL,
+    PRIMARY KEY (attempt_id, command_index)
+);
+", "
+CREATE TABLE bot_team_presets (
+    id TEXT PRIMARY KEY,
+    name_key TEXT UNIQUE NOT NULL,
+    preset TEXT NOT NULL
+);
+CREATE TABLE bot_team_imports (
+    id TEXT PRIMARY KEY,
+    input TEXT NOT NULL,
+    receipt TEXT NOT NULL
+);
 "];
 
 /// Apply every migration the database has not seen. Reopening an up-to-date

@@ -529,6 +529,55 @@ impl Client<'_> {
                     .map(|detail| json!(detail))
                     .map_err(Into::into)
             }),
+            Request::BotTeamRunStart { input, .. } => match self.bots() {
+                Ok(bots) => bots
+                    .start_team_run(input)
+                    .await
+                    .map(|run| json!(run))
+                    .map_err(Into::into),
+                Err(error) => Err(error),
+            },
+            Request::BotTeamRunList { before, .. } => self
+                .bots()
+                .and_then(|bots| bots.team_runs(before).map_err(Into::into)),
+            Request::BotTeamRunOpen {
+                run_id,
+                attempt_id,
+                before_seq,
+                check_index,
+                diff,
+                ..
+            } => self.bots().and_then(|bots| {
+                bots.team_run(
+                    &run_id,
+                    attempt_id.as_deref(),
+                    before_seq,
+                    check_index,
+                    diff,
+                )
+                .map_err(Into::into)
+            }),
+            Request::BotTeamRunAct {
+                request_id,
+                run_id,
+                revision,
+                action,
+                ..
+            } => match self.bots() {
+                Ok(bots) => bots
+                    .act_on_team_run(request_id, run_id, revision, action)
+                    .await
+                    .map(|run| json!(run))
+                    .map_err(Into::into),
+                Err(error) => Err(error),
+            },
+            Request::BotTeamPresetList { before, .. } => self
+                .bots()
+                .and_then(|bots| bots.team_presets(before).map_err(Into::into)),
+            Request::BotTeamPresetAct { action, .. } => match self.bots() {
+                Ok(bots) => bots.act_on_team_preset(*action).await.map_err(Into::into),
+                Err(error) => Err(error),
+            },
             Request::BotChatHistory {
                 bot_id,
                 chat_id,

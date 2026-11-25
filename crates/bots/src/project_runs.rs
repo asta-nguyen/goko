@@ -21,7 +21,7 @@ fn json_error(error: serde_json::Error) -> BotError {
     BotError::internal(format!("project run record: {error}"))
 }
 
-fn bridge(error: app_core::error::BridgeError) -> BotError {
+pub(crate) fn bridge(error: app_core::error::BridgeError) -> BotError {
     use app_core::error::Code;
     let code = match error.code {
         Code::Daemon(code) => code,
@@ -83,15 +83,22 @@ impl ProjectRuns {
                 "enter a task and acceptance criteria totaling at most 64 KiB",
             ));
         }
+        Self::resolve_base(home, &input.project_id, &input.base_ref)
+    }
+
+    pub(crate) fn resolve_base(
+        home: &Path,
+        project_id: &str,
+        reference: &str,
+    ) -> Result<Checkout, BotError> {
         let registry = Store::open(home).map_err(bridge)?;
-        let root = projects::project_root(&registry, &input.project_id).map_err(bridge)?;
+        let root = projects::project_root(&registry, project_id).map_err(bridge)?;
         let root = PathBuf::from(root);
         if !worktrees::list(&root).map_err(bridge)?.repo {
             return Err(BotError::invalid(
                 "the selected project is not a Git worktree",
             ));
         }
-        let reference = &input.base_ref;
         if !(reference.starts_with("refs/heads/") || reference.starts_with("refs/remotes/")) {
             return Err(BotError::invalid(
                 "select a local or remote-tracking branch",

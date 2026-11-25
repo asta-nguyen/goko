@@ -617,6 +617,32 @@ async fn a_capability_cannot_ask_for_agent_options() {
 }
 
 #[tokio::test]
+async fn a_home_chat_capability_cannot_read_or_mutate_teams() {
+    let server = TestServer::start_with_bots();
+    let mut owner = server.authenticated().await;
+    let bot = create_bot(&mut owner, "Scout").await;
+    let token = server.bots.as_ref().unwrap().issue_capability(
+        bot["id"].as_str().unwrap(),
+        bot["chat_id"].as_str().unwrap(),
+        "turn-teams",
+    );
+    let mut caller = capability_client(&server.paths.socket(), &token).await;
+    for request in [
+        json!({ "type": "bot.team_run.list" }),
+        json!({ "type": "bot.team_preset.list" }),
+        json!({ "type": "bot.team_preset.act", "action": { "kind": "preview_import", "text": "" } }),
+        json!({ "type": "bot.team_run.act", "request_id": "unused", "run_id": "unused", "revision": 1, "action": { "kind": "continue" } }),
+    ] {
+        let reply = caller.request(request).await;
+        assert_eq!(reply["error"]["code"], "invalid_argument");
+        assert!(reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("capability"));
+    }
+}
+
+#[tokio::test]
 async fn bot_events_go_only_to_connections_that_opted_in() {
     let server = TestServer::start_with_bots();
     let mut quiet = server.authenticated().await;
