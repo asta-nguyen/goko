@@ -19,6 +19,25 @@ The Rust protocol and daemon live in `crates/protocol/` and `crates/daemon/`, sh
 
 The Rune app is a native binary (`apps/rune` → `goko-rune`). On macOS a bare binary opens **no window** — without a bundle, LaunchServices never activates the app, so its window is never ordered in. Run it through `apps/rune/run-macos.sh [release|debug]`, which builds the workspace, assembles `target/Goko.app` (the app plus `gokod` beside it, so the app can start the daemon) and launches it. The daemon client spawns `gokod` out of `GOKO_HOME` (`app_core::home::home_dir`), so a fresh home gets its own daemon.
 
+### Stable and dev channels
+
+- Use `~/Applications/Goko.app` for daily use. Each dev worktree gets its own
+  home and daemon under `~/Library/Application Support/Goko Dev` (override
+  with `GOKO_DEV_ROOT`), a unique bundle ID, and a build-specific display name.
+  The dev bundle is never named `Goko.app`, so it cannot self-update.
+- `goko-dev --worktree PATH` builds and launches an isolated copy.
+  `--stop` stops the dev app, not its daemon. `--shared-home` writes real data;
+  never run stable and dev against that home at the same time.
+  Use a short `GOKO_DEV_ROOT` override for scratch runs (for example,
+  `mktemp -d /tmp/goko.XXXXXXXX`) to fit the macOS daemon socket path limit.
+- `goko-install --worktree PATH` replaces stable and archives the prior bundle.
+  Test installs with `--app-dir DIR`; a dirty worktree requires `--yes`.
+  The installer leaves daemons running.
+- `goko-status` lists the bundles, app PIDs, and daemon homes without changing
+  anything.
+- Separate homes do not isolate project files: two daemons can still touch the
+  same project directories. Test against a separate worktree or repository.
+
 A release is a pushed tag `vX.Y.Z`: `.github/workflows/release.yml` runs `cargo fmt`, `cargo clippy`, and `cargo test`, then builds macOS (Apple Silicon) with `apps/rune/package-macos.sh`, Linux (x86_64 on `ubuntu-22.04`, aarch64 on `ubuntu-22.04-arm`) with `apps/rune/package-linux.sh`, and Windows (x86_64 on `windows-2022`: `windows-latest` is Visual Studio 2026, whose C++ library needs Clang 22 while Zig 0.16 bundles Clang 21) with `apps/rune/package-windows.ps1` (each an archive and a `<target>.target.json` entry), merges the entries into `latest.json` with `jq` (with `notes`, the `CHANGELOG.md` entry for the tag, which Settings → Updates shows), and publishes them with `distribution/install.sh` and `distribution/install.ps1` as a GitHub release; users install with the command in the README. `bundle-macos.sh` is the one place the macOS bundle is assembled, shared with `run-macos.sh`.
 
 ### Cutting a release

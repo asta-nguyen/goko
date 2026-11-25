@@ -18,6 +18,7 @@
 
 - [Bot agent launch](changes/2026-11-24-bot-agent-launch/design.md) ([tasks](changes/2026-11-24-bot-agent-launch/tasks.md), [delta](changes/2026-11-24-bot-agent-launch/delta.md))
 
+- [Bots UI/UX: tabs, Settings form, and chat](changes/bots-uiux/delta.md)
 
 ## Archived changes
 
