@@ -25,11 +25,18 @@ project and a base branch; the project currently open in the editor is not the
 execution target. A worktree is not a sandbox. A project worker gets no bot
 capability, and finishing a turn makes its work ready for review, not accepted.
 
-With `gokod` 0.4.1 or newer, **Bots > Teams** separates reusable presets from
-individual runs. A preset selects PM, Dev, and QA and saves their role guidance.
-Each run selects its own local Git project, base branch, task, and check commands.
-Checks execute candidate code on the host; worktrees do not sandbox it. A team
-worker has no bot capability. Team file import does not start any worker.
+With `gokod` 0.5.0 or newer, teams are listed above the bots in the Bots
+sidebar. A team has any number of member bots, a lead (its PM role), optional Dev
+and QA roles, team instructions, and a role line per member. The owner chats with
+a team in threads: a post that mentions no one goes to the lead, `@Name` or `@all`
+wakes the named members, and one owner post allows at most 12 member turns. Each
+member turn runs in that bot's home with its saved permission mode, a fresh
+session and no bot capability, and is bound to no repository. Code work starts
+only from **Start task** in a thread, which runs the PM, Dev and QA pipeline
+for a selected local Git project, base branch, task and check commands and shows
+its questions, progress and review in that thread. Checks execute candidate code
+on the host; worktrees do not sandbox it. Team file import starts no worker and
+exports only the PM, Dev and QA roles.
 
 ## Requirements
 
@@ -357,6 +364,36 @@ The system SHALL keep `bot.db` and bot homes across app and daemon restarts, mar
 
 Evidence: `crates/bots/src/chat.rs`, `crates/bots/src/service.rs`, `crates/daemon/src/main.rs`, `crates/daemon/tests/bots_ipc.rs`
 
+### BOT-team-chat
+
+The system SHALL let the owner create teams with any number of member bots, a lead, Dev and QA roles and team instructions, chat with a team in threads where an unaddressed post wakes only the lead and `@Name` or `@all` wakes the named members within a bounded number of member turns, and start the team's PM, Dev and QA run only from an explicit Start action in a thread that then shows the run's questions, progress and review in that thread.
+
+#### Scenario: The owner asks the team something
+
+- GIVEN a team of four bots whose lead is PM
+- WHEN the owner posts a message without a mention
+- THEN only the lead replies in the thread, and a reply that mentions `@QA` wakes QA for one turn
+
+#### Scenario: Members keep mentioning each other
+
+- GIVEN member replies keep mentioning other members
+- WHEN twelve member turns have run for one owner post
+- THEN no further member turn starts and the thread asks the owner to reply to continue
+
+#### Scenario: The owner starts code work
+
+- GIVEN a team with Dev and QA assigned and a confirmed test command for the project
+- WHEN the owner presses Start on the thread's task card
+- THEN a team run starts for that thread, a PM question is answered from the thread composer, and the thread shows the review card for the verified commit
+
+#### Scenario: Chat alone never touches a repository
+
+- GIVEN the owner and members discuss a code change in a thread
+- WHEN no one presses Start
+- THEN no worktree, check process or team run is created
+
+Evidence: `crates/bots/src/team_chat.rs`, `crates/bots/src/team_presets.rs`, `crates/daemon/tests/bot_team_chat_ipc.rs`, `apps/rune/src/bots/team_chat.rs`
+
 ### BOT-team-presets
 
 The system SHALL let the owner save multiple named PM, Dev and QA presets that can reuse local bots, start a run with a snapshot of a selected preset, and export one preset as versioned JSON containing only shareable configuration, with reviewed imports creating a new independent preset and three local bots without starting work or modifying existing bots.
@@ -523,3 +560,8 @@ Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/chat.rs`, `crates/pr
 - `apps/rune/src/bots/create.rs`
 - `apps/rune/src/view_tests.rs`
 - `apps/rune/src/chrome.rs`
+- `crates/bots/src/team_chat.rs`
+- `crates/daemon/tests/bot_team_chat_ipc.rs`
+- `apps/rune/src/bots/team_chat.rs`
+- `apps/rune/src/bots/team_chat_start.rs`
+- `apps/rune/src/bots/team_form.rs`
