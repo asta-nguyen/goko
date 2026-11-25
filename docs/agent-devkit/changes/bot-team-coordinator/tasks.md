@@ -100,10 +100,11 @@ Result: none
 
 ## Approval Gate
 
-Status: pending
+Status: approved
 
 ## Decision Log
 
+- 2026-11-25: Owner approved the design, tasks and delta together ("ok làm đi") after the mobile-approval question. Implementation starts at Task 1 with DeepSeek V4.1 Flash Max (Devin CLI) writing code and the orchestrator reviewing and verifying each task. Phone approval of worker prompts is not part of this change; a refreshed Mobile Bots plan follows it.
 - 2026-11-25: Owner asked why the deliberately skipped parts were left out and to follow the coordination reference fully. Added: tasks with dependencies, gates, a worker capability with `done` and `ask`, `reply`, group sends to live workers, `abandon`, `--retry-of`, and an opt-in switch for the lead to answer worker permission prompts. Still not copied, for technical reasons: `@idle` and `@worktree` addresses (a Goko worker has no idle live session and owns its worktree), keep-open and release (sessions end each turn), reset, other machines, nested coordinators. Joint approval is pending again.
 - 2026-11-25: After a newer pull of the coordination reference (675 commits), owner asked to follow it more exactly. Added: follow-up in any state with one queued message for a running worker, stop that settles only when observed and otherwise leaves the worker Interrupted, `read`, and a worker tray. Deliberately not copied: task graphs, decision gates, group addresses, worker capability, lead approval of permissions. Joint approval is pending again.
 - 2026-11-25: Owner asked to work like the coordinator-and-workers model of the coordination reference. Owner chose: the fixed pipeline becomes a tool of the lead (exact-commit verification kept as `verify`); the lead starts workers itself while the owner answers every permission prompt; the owner binds one project to each thread.

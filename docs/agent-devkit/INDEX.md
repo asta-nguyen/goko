@@ -22,6 +22,8 @@
 
 - [Bot team runs and presets](changes/bot-team-runs/design.md) ([tasks](changes/bot-team-runs/tasks.md), [delta](changes/bot-team-runs/delta.md))
 
+- [Bot team coordinator](changes/bot-team-coordinator/design.md) ([tasks](changes/bot-team-coordinator/tasks.md), [delta](changes/bot-team-coordinator/delta.md))
+
 - [Bot project runs](changes/bot-project-runs/design.md) ([tasks](changes/bot-project-runs/tasks.md), [delta](changes/bot-project-runs/delta.md))
 
 ## Archived changes
