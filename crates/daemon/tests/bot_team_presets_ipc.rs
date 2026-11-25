@@ -19,6 +19,42 @@ async fn bots(client: &mut Client) -> Vec<Value> {
         .clone()
 }
 
+async fn create(client: &mut Client, name: &str) -> String {
+    let reply = client
+        .request(json!({
+            "type":"bot.create", "name":name, "purpose":"Review the checkout",
+            "agent":{"id":"devin", "label":"Devin", "command":""},
+            "extra_args":[], "permission_mode":"ask"
+        }))
+        .await;
+    assert!(reply.get("result").is_some(), "{reply}");
+    reply["result"]["id"].as_str().unwrap().to_owned()
+}
+
+fn role(bot_id: &str) -> Value {
+    json!({"bot_id": bot_id, "name":"unused", "guidance":""})
+}
+
+fn member(bot_id: &str, role: &str) -> Value {
+    json!({"bot_id": bot_id, "name":"unused", "role":role})
+}
+
+async fn presets(client: &mut Client) -> Vec<Value> {
+    client.request(json!({"type":"bot.team_preset.list"})).await["result"]["presets"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn member_ids(preset: &Value) -> Vec<&str> {
+    preset["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["bot_id"].as_str().unwrap())
+        .collect()
+}
+
 #[tokio::test]
 async fn presets_are_portable_without_copying_launch_settings_or_bot_identity() {
     let sender = TempDir::new("team-send");
@@ -126,4 +162,307 @@ async fn presets_are_portable_without_copying_launch_settings_or_bot_identity() 
     .await;
     assert!(removed.get("result").is_some(), "{removed}");
     assert_eq!(bots(&mut b).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_preset_saved_without_members_lists_its_three_role_bots() {
+    let home = TempDir::new("team-roles");
+    let _daemon = Daemon::start(&home);
+    let mut client = common::connect(&Paths::at(home.path()).unwrap()).await;
+    let pm = create(&mut client, "Planner").await;
+    let dev = create(&mut client, "Developer").await;
+    let qa = create(&mut client, "Reviewer").await;
+    let saved = action(
+        &mut client,
+        json!({
+            "kind":"save", "name":"Checkout",
+            "roles":{"pm":role(&pm),"dev":role(&dev),"qa":role(&qa)}
+        }),
+    )
+    .await;
+    assert!(saved.get("result").is_some(), "{saved}");
+    let listed = presets(&mut client).await;
+    let preset = &listed[0]["preset"];
+    assert_eq!(member_ids(preset), [pm.as_str(), dev.as_str(), qa.as_str()]);
+    let names: Vec<_> = preset["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Planner", "Developer", "Reviewer"]);
+    assert!(preset["members"][0].get("role").is_none());
+    assert!(preset.get("instructions").is_none());
+}
+
+#[tokio::test]
+async fn a_five_member_team_round_trips_through_the_list() {
+    let home = TempDir::new("team-five");
+    let _daemon = Daemon::start(&home);
+    let mut client = common::connect(&Paths::at(home.path()).unwrap()).await;
+    let pm = create(&mut client, "Planner").await;
+    let dev = create(&mut client, "Developer").await;
+    let qa = create(&mut client, "Reviewer").await;
+    let observer = create(&mut client, "Observer").await;
+    let scribe = create(&mut client, "Scribe").await;
+    let instructions = "Keep the checkout green.\nAsk before large changes.";
+    let saved = action(
+        &mut client,
+        json!({
+            "kind":"save", "name":"Checkout",
+            "roles":{"pm":role(&pm),"dev":role(&dev),"qa":role(&qa)},
+            "members":[
+                member(&pm, "leads the team"),
+                member(&dev, "writes the fix"),
+                member(&qa, "checks the fix"),
+                member(&observer, "watches the checkout"),
+                member(&scribe, "writes notes"),
+            ],
+            "instructions":instructions
+        }),
+    )
+    .await;
+    assert!(saved.get("result").is_some(), "{saved}");
+    let listed = presets(&mut client).await;
+    let preset = &listed[0]["preset"];
+    assert_eq!(
+        member_ids(preset),
+        [
+            pm.as_str(),
+            dev.as_str(),
+            qa.as_str(),
+            observer.as_str(),
+            scribe.as_str()
+        ]
+    );
+    let roles: Vec<_> = preset["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            "leads the team",
+            "writes the fix",
+            "checks the fix",
+            "watches the checkout",
+            "writes notes"
+        ]
+    );
+    assert_eq!(preset["instructions"], instructions);
+}
+
+#[tokio::test]
+async fn invalid_members_and_instructions_are_refused() {
+    let home = TempDir::new("team-invalid");
+    let _daemon = Daemon::start(&home);
+    let mut client = common::connect(&Paths::at(home.path()).unwrap()).await;
+    let pm = create(&mut client, "Planner").await;
+    let dev = create(&mut client, "Developer").await;
+    let qa = create(&mut client, "Reviewer").await;
+    let observer = create(&mut client, "Observer").await;
+    let roles = json!({"pm":role(&pm),"dev":role(&dev),"qa":role(&qa)});
+    let cases = [
+        (
+            "duplicate member",
+            json!({"kind":"save","name":"Duplicate","roles":roles,"members":[
+                member(&pm, ""), member(&dev, ""), member(&qa, ""), member(&pm, "")
+            ]}),
+            "only once",
+        ),
+        (
+            "lead not a member",
+            json!({"kind":"save","name":"No lead","roles":roles,"members":[
+                member(&dev, ""), member(&qa, "")
+            ]}),
+            "must be team members",
+        ),
+        (
+            "dev equals qa",
+            json!({"kind":"save","name":"Same role","roles":{
+                "pm":role(&pm),"dev":role(&dev),"qa":role(&dev)
+            },"members":[member(&pm, ""), member(&dev, "")]}),
+            "distinct",
+        ),
+        (
+            "long instructions",
+            json!({"kind":"save","name":"Long notes","roles":roles,"instructions":"x".repeat(2049)}),
+            "2 KiB",
+        ),
+        (
+            "long member role",
+            json!({"kind":"save","name":"Long role","roles":roles,"members":[
+                member(&pm, ""), member(&dev, ""), member(&qa, ""),
+                member(&observer, &"r".repeat(201))
+            ]}),
+            "200 bytes",
+        ),
+    ];
+    for (label, case, expected) in cases {
+        let reply = action(&mut client, case).await;
+        let message = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(expected), "{label}: {reply}");
+    }
+    assert!(presets(&mut client).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_chat_only_team_saves_but_cannot_export_or_start_a_run() {
+    let home = TempDir::new("team-chat-only");
+    let _daemon = Daemon::start(&home);
+    let mut client = common::connect(&Paths::at(home.path()).unwrap()).await;
+    let pm = create(&mut client, "Planner").await;
+    let saved = action(
+        &mut client,
+        json!({
+            "kind":"save", "name":"Chat only",
+            "roles":{"pm":role(&pm),"dev":role(""),"qa":role("")}
+        }),
+    )
+    .await;
+    assert!(saved.get("result").is_some(), "{saved}");
+    let listed = presets(&mut client).await;
+    assert_eq!(listed[0]["missing"], json!(["dev", "qa"]));
+    assert_eq!(member_ids(&listed[0]["preset"]), [pm.as_str()]);
+    let export = action(
+        &mut client,
+        json!({"kind":"export","preset_id":saved["result"]["id"],"revision":saved["result"]["revision"]}),
+    )
+    .await;
+    assert!(export.get("error").is_some(), "{export}");
+    let run = client
+        .request(json!({
+            "type":"bot.team_run.start",
+            "input":{
+                "request_id":"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+                "project_id":"unused", "base_ref":"refs/heads/main",
+                "team":{
+                    "kind":"preset",
+                    "preset_id":saved["result"]["id"],
+                    "revision":saved["result"]["revision"]
+                },
+                "brief":"Fix the checkout",
+                "checks":[{"program":"python3","args":[]}]
+            }
+        }))
+        .await;
+    assert!(run.get("error").is_some(), "{run}");
+    assert!(
+        run["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("assign a lead, Dev and QA"),
+        "{run}"
+    );
+}
+
+#[tokio::test]
+async fn deleted_members_leave_the_team_and_a_deleted_role_is_missing() {
+    let home = TempDir::new("team-delete");
+    let _daemon = Daemon::start(&home);
+    let mut client = common::connect(&Paths::at(home.path()).unwrap()).await;
+    let pm = create(&mut client, "Planner").await;
+    let dev = create(&mut client, "Developer").await;
+    let qa = create(&mut client, "Reviewer").await;
+    let observer = create(&mut client, "Observer").await;
+    let scribe = create(&mut client, "Scribe").await;
+    let saved = action(
+        &mut client,
+        json!({
+            "kind":"save", "name":"Checkout",
+            "roles":{"pm":role(&pm),"dev":role(&dev),"qa":role(&qa)},
+            "members":[
+                member(&pm, ""), member(&dev, ""), member(&qa, ""),
+                member(&observer, ""), member(&scribe, "")
+            ]
+        }),
+    )
+    .await;
+    assert!(saved.get("result").is_some(), "{saved}");
+    let deleted = client
+        .request(json!({"type":"bot.delete","bot_id":observer,"delete_home":false}))
+        .await;
+    assert!(deleted.get("result").is_some(), "{deleted}");
+    let listed = presets(&mut client).await;
+    assert_eq!(
+        member_ids(&listed[0]["preset"]),
+        [pm.as_str(), dev.as_str(), qa.as_str(), scribe.as_str()]
+    );
+    assert_eq!(listed[0]["missing"], json!([]));
+    let deleted = client
+        .request(json!({"type":"bot.delete","bot_id":dev,"delete_home":false}))
+        .await;
+    assert!(deleted.get("result").is_some(), "{deleted}");
+    let listed = presets(&mut client).await;
+    assert_eq!(
+        member_ids(&listed[0]["preset"]),
+        [pm.as_str(), qa.as_str(), scribe.as_str()]
+    );
+    assert_eq!(listed[0]["missing"], json!(["dev"]));
+}
+
+#[tokio::test]
+async fn export_keeps_the_v1_three_role_file_and_reports_omitted_team_fields() {
+    let home = TempDir::new("team-export-fields");
+    let _daemon = Daemon::start(&home);
+    let mut client = common::connect(&Paths::at(home.path()).unwrap()).await;
+    let pm = create(&mut client, "Planner").await;
+    let dev = create(&mut client, "Developer").await;
+    let qa = create(&mut client, "Reviewer").await;
+    let observer = create(&mut client, "Observer").await;
+    let scribe = create(&mut client, "Scribe").await;
+    let saved = action(
+        &mut client,
+        json!({
+            "kind":"save", "name":"Checkout",
+            "roles":{"pm":role(&pm),"dev":role(&dev),"qa":role(&qa)},
+            "members":[
+                member(&pm, "leads the team"),
+                member(&dev, "writes the fix"),
+                member(&qa, "checks the fix"),
+                member(&observer, "watches the checkout"),
+                member(&scribe, "writes notes")
+            ],
+            "instructions":"Keep the checkout green."
+        }),
+    )
+    .await;
+    assert!(saved.get("result").is_some(), "{saved}");
+    let export = action(
+        &mut client,
+        json!({"kind":"export","preset_id":saved["result"]["id"],"revision":saved["result"]["revision"]}),
+    )
+    .await;
+    assert!(export.get("result").is_some(), "{export}");
+    assert_eq!(export["result"]["omitted_team_fields"], true);
+    let text = export["result"]["text"].as_str().unwrap();
+    for omitted in [
+        "Observer",
+        "Scribe",
+        "watches the checkout",
+        "writes notes",
+        "Keep the checkout green.",
+    ] {
+        assert!(!text.contains(omitted), "{text}");
+    }
+    assert!(!text.contains("members"), "{text}");
+    assert!(!text.contains("instructions"), "{text}");
+    let plain = action(
+        &mut client,
+        json!({
+            "kind":"save", "name":"Plain",
+            "roles":{"pm":role(&pm),"dev":role(&dev),"qa":role(&qa)}
+        }),
+    )
+    .await;
+    assert!(plain.get("result").is_some(), "{plain}");
+    let export = action(
+        &mut client,
+        json!({"kind":"export","preset_id":plain["result"]["id"],"revision":plain["result"]["revision"]}),
+    )
+    .await;
+    assert!(export.get("result").is_some(), "{export}");
+    assert_eq!(export["result"]["omitted_team_fields"], false);
 }

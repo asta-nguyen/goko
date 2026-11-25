@@ -31,8 +31,8 @@ Files: `crates/protocol/src/team.rs::TeamPreset`, `::TeamPresetAction`, `crates/
 Interfaces: produces `TeamPreset.members` (bot ID, name snapshot, role) and `instructions` for Tasks 2–5; existing records decode with members = PM, Dev, QA and empty instructions.
 Change: Save validates members (at least one, no duplicates, existing bots), lead/Dev/QA are distinct members (Dev and QA may be missing for chat-only teams but a run requires both), instructions ≤ 2 KiB, member role ≤ 200 bytes. Deleting a bot removes it from members and marks a held role missing. Export stays v1 and reports that extra members and instructions are omitted.
 Verify: `cargo test -p daemon --test bot_team_presets_ipc` adds: an old preset record loads as a three-member team; a five-member save round-trips; duplicate or role-overlapping members are refused; deleting a member marks its role missing; export of a five-member team contains only PM/Dev/QA and reports the omission.
-Progress: todo
-Result: none
+Progress: done
+Result: `cargo test -p daemon --test bot_team_presets_ipc --test bot_team_runs_ipc` — 7 and 6 passed: legacy preset lists three role members, five-member round-trip, refused member/role/instruction cases, chat-only team refuses export and run with "assign a lead, Dev and QA", deleted member dropped and deleted Dev marked missing, export reports omitted team fields.
 
 ### Task 2 — Team threads and member turns
 

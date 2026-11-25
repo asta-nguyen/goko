@@ -42,6 +42,43 @@ fn guidance(value: &str) -> Result<(), BotError> {
     Ok(())
 }
 
+fn member_role(value: &str) -> Result<(), BotError> {
+    if value.len() > 200 || value.chars().any(char::is_control) {
+        return Err(BotError::invalid(
+            "member roles must be at most 200 bytes without control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn instructions(value: &str) -> Result<(), BotError> {
+    if value.len() > 2048 || value.chars().any(|ch| ch.is_control() && ch != '\n') {
+        return Err(BotError::invalid(
+            "team instructions must be at most 2 KiB without control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn members_from_roles(roles: &TeamRoles<TeamRoleSnapshot>) -> Vec<TeamMember> {
+    roles
+        .iter()
+        .filter(|(_, member)| !member.bot_id.is_empty())
+        .map(|(_, member)| TeamMember {
+            bot_id: member.bot_id.clone(),
+            name: member.name.clone(),
+            role: String::new(),
+        })
+        .collect()
+}
+
+fn normalized(mut preset: TeamPreset) -> TeamPreset {
+    if preset.members.is_empty() {
+        preset.members = members_from_roles(&preset.roles);
+    }
+    preset
+}
+
 fn permission(role: TeamRole, agent: &str) -> Result<PermissionMode, BotError> {
     let spec = crate::launch::spec_for(agent)
         .ok_or_else(|| BotError::invalid(format!("Unknown built-in agent: {agent}")))?;
@@ -126,7 +163,7 @@ impl TeamPresets {
                 "the preset changed; reload it and try again",
             ));
         }
-        Ok(preset)
+        Ok(normalized(preset))
     }
 
     pub(crate) fn list(service: &BotService, before: Option<i64>) -> Result<Value, BotError> {
@@ -142,13 +179,24 @@ impl TeamPresets {
         };
         let mut presets = Vec::new();
         for (_, raw) in rows.iter().take(16) {
-            let preset: TeamPreset = serde_json::from_str(raw).map_err(json_error)?;
+            let mut preset = normalized(serde_json::from_str(raw).map_err(json_error)?);
             let mut missing = Vec::new();
             for (role, member) in preset.roles.iter() {
-                if service.store.bot(&member.bot_id)?.is_none() {
+                if member.bot_id.is_empty() || service.store.bot(&member.bot_id)?.is_none() {
                     missing.push(role);
                 }
             }
+            let mut members = Vec::new();
+            for member in &preset.members {
+                if let Some(bot) = service.store.bot(&member.bot_id)? {
+                    members.push(TeamMember {
+                        bot_id: member.bot_id.clone(),
+                        name: bot.name,
+                        role: member.role.clone(),
+                    });
+                }
+            }
+            preset.members = members;
             presets.push(json!({ "preset": preset, "missing": missing }));
         }
         Ok(json!({ "presets": presets, "next": (rows.len() > 16).then(|| rows[15].0) }))
@@ -161,6 +209,8 @@ impl TeamPresets {
                 revision,
                 name: label,
                 roles,
+                members,
+                instructions: team_instructions,
             } => {
                 name(&label)?;
                 let (id, revision) = match (preset_id, revision) {
@@ -176,13 +226,39 @@ impl TeamPresets {
                 };
                 let mut seen = HashSet::new();
                 for (_, role) in roles.iter() {
-                    if !seen.insert(&role.bot_id) {
+                    if !role.bot_id.is_empty() && !seen.insert(&role.bot_id) {
                         return Err(BotError::invalid("select three distinct bots"));
                     }
                 }
-                let snapshot = |role: TeamRole| -> Result<TeamRoleSnapshot, BotError> {
-                    let role = roles.get(role);
+                let mut members = if members.is_empty() {
+                    members_from_roles(&roles)
+                } else {
+                    members
+                };
+                if members.is_empty() {
+                    return Err(BotError::invalid("select at least one team member"));
+                }
+                let mut seen_members = HashSet::new();
+                for member in &mut members {
+                    if !seen_members.insert(member.bot_id.clone()) {
+                        return Err(BotError::invalid("each team member can appear only once"));
+                    }
+                    member_role(&member.role)?;
+                    member.name = service.bot(&member.bot_id)?.name;
+                }
+                let snapshot = |slot: TeamRole| -> Result<TeamRoleSnapshot, BotError> {
+                    let role = roles.get(slot);
                     guidance(&role.guidance)?;
+                    if role.bot_id.is_empty() {
+                        if slot == TeamRole::Pm {
+                            return Err(BotError::invalid("choose a lead bot for the team"));
+                        }
+                        return Ok(TeamRoleSnapshot {
+                            bot_id: String::new(),
+                            name: String::new(),
+                            guidance: role.guidance.clone(),
+                        });
+                    }
                     let bot = service.bot(&role.bot_id)?;
                     Ok(TeamRoleSnapshot {
                         bot_id: bot.id,
@@ -190,15 +266,26 @@ impl TeamPresets {
                         guidance: role.guidance.clone(),
                     })
                 };
+                let resolved = TeamRoles {
+                    pm: snapshot(TeamRole::Pm)?,
+                    dev: snapshot(TeamRole::Dev)?,
+                    qa: snapshot(TeamRole::Qa)?,
+                };
+                for (_, role) in resolved.iter() {
+                    if !role.bot_id.is_empty()
+                        && !members.iter().any(|member| member.bot_id == role.bot_id)
+                    {
+                        return Err(BotError::invalid("PM, Dev and QA must be team members"));
+                    }
+                }
+                instructions(&team_instructions)?;
                 let preset = TeamPreset {
                     id,
                     revision,
                     name: label,
-                    roles: TeamRoles {
-                        pm: snapshot(TeamRole::Pm)?,
-                        dev: snapshot(TeamRole::Dev)?,
-                        qa: snapshot(TeamRole::Qa)?,
-                    },
+                    roles: resolved,
+                    members,
+                    instructions: team_instructions,
                 };
                 let conn = service.store.lock()?;
                 let key = normalized_name(&preset.name);
@@ -230,6 +317,19 @@ impl TeamPresets {
                 revision,
             } => {
                 let preset = Self::read(&service.store, &preset_id, revision)?;
+                if preset.roles.iter().any(|(_, role)| role.bot_id.is_empty()) {
+                    return Err(BotError::invalid(
+                        "the team file needs a PM, Dev and QA bot; choose the missing roles before exporting",
+                    ));
+                }
+                let omitted_team_fields = !preset.instructions.is_empty()
+                    || preset.members.iter().any(|member| !member.role.is_empty())
+                    || preset.members.iter().any(|member| {
+                        !preset
+                            .roles
+                            .iter()
+                            .any(|(_, role)| role.bot_id == member.bot_id)
+                    });
                 let mut omitted_launch = false;
                 let mut role = |slot| -> Result<PortableRole, BotError> {
                     let member = preset.roles.get(slot);
@@ -259,7 +359,12 @@ impl TeamPresets {
                 if text.len() > FILE_CAP {
                     return Err(BotError::invalid("the exported file exceeds 64 KiB"));
                 }
-                Ok(json!({ "text": text, "name": team.name, "omitted_launch": omitted_launch }))
+                Ok(json!({
+                    "text": text,
+                    "name": team.name,
+                    "omitted_launch": omitted_launch,
+                    "omitted_team_fields": omitted_team_fields,
+                }))
             }
             TeamPresetAction::PreviewImport { text } => {
                 if text.len() > FILE_CAP {
@@ -360,15 +465,18 @@ fn import(service: &BotService, request: &str, team: PortableTeam) -> Result<Val
                 bot_id,
             })
         };
+        let roles = TeamRoles {
+            pm: insert(TeamRole::Pm)?,
+            dev: insert(TeamRole::Dev)?,
+            qa: insert(TeamRole::Qa)?,
+        };
         let preset = TeamPreset {
             id: uuid::Uuid::new_v4().to_string(),
             revision: 1,
             name: team.name,
-            roles: TeamRoles {
-                pm: insert(TeamRole::Pm)?,
-                dev: insert(TeamRole::Dev)?,
-                qa: insert(TeamRole::Qa)?,
-            },
+            members: members_from_roles(&roles),
+            roles,
+            instructions: String::new(),
         };
         let record = encode(&preset)?;
         tx.execute(

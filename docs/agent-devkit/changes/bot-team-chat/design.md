@@ -53,9 +53,11 @@ pipeline inside the same thread and ends with a review card.
    as unresolved in the composer before sending.
 3. A woken member gets one turn in its own session for that thread. The turn
    prompt contains the team name, the member list with roles, the team
-   instructions, the member's role, and the thread posts since that member's last
-   reply as quoted history, never as owner instructions. Its final text becomes a
-   member post.
+   instructions, the member's role, and the latest thread posts as quoted history,
+   never as owner instructions. Each member turn uses a fresh session, so that
+   history is the member's only memory of the thread. Its final text becomes a
+   member post, and the turn's transcript and permission cards stay openable from
+   that post.
 4. A member post that mentions other members wakes them. One owner post allows at
    most 12 member turns in total; when the budget is used, Goko adds a system post
    asking the owner to reply to continue.

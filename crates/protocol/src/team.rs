@@ -203,12 +203,25 @@ pub struct TeamAttemptEvidence {
     pub permissions: Vec<crate::bot::BotPermission>,
 }
 
+/// One bot in a team, with the role it plays for this team only.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamMember {
+    pub bot_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TeamPreset {
     pub id: String,
     pub revision: u64,
     pub name: String,
     pub roles: TeamRoles<TeamRoleSnapshot>,
+    #[serde(default)]
+    pub members: Vec<TeamMember>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -242,6 +255,10 @@ pub enum TeamPresetAction {
         revision: Option<u64>,
         name: String,
         roles: Box<TeamRoles<TeamRoleSnapshot>>,
+        #[serde(default)]
+        members: Vec<TeamMember>,
+        #[serde(default)]
+        instructions: String,
     },
     Remove {
         preset_id: String,

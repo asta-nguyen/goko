@@ -230,6 +230,8 @@ fn save(s: &mut State) {
         revision: form.existing.as_ref().map(|p| p.revision),
         name: form.name.text.trim().into(),
         roles: Box::new(roles),
+        members: Vec::new(),
+        instructions: String::new(),
     };
     act(s, Pending::Saved, action);
 }

@@ -407,6 +407,11 @@ impl BotService {
                 unreachable!()
             };
             let preset = TeamPresets::read(&self.store, preset_id, *revision)?;
+            if preset.roles.iter().any(|(_, role)| role.bot_id.is_empty()) {
+                return Err(BotError::invalid(
+                    "assign a lead, Dev and QA in the team before starting a task",
+                ));
+            }
             return Ok((
                 preset.roles,
                 Some(TeamPresetSource {
