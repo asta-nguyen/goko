@@ -1561,10 +1561,15 @@ fn member_post(
         .w_full()
         .gap(6.0)
         .child(author);
-    if matches!(post.status, TeamPostStatus::Done | TeamPostStatus::Running)
-        && !post.text.trim().is_empty()
-    {
-        block = block.child(Markdown::new(&post.text).build(kit));
+    if matches!(post.status, TeamPostStatus::Done | TeamPostStatus::Running) {
+        let text = if post.task_brief.is_some() {
+            without_task_block(&post.text)
+        } else {
+            post.text.as_str()
+        };
+        if !text.trim().is_empty() {
+            block = block.child(Markdown::new(text).build(kit));
+        }
     }
     match post.status {
         TeamPostStatus::Running => {
@@ -1633,6 +1638,28 @@ fn member_post(
     block
 }
 
+/// The post's text without its final `goko-task` block, which the Code task
+/// card repeats. A block that is malformed or not last stays in the text.
+pub(crate) fn without_task_block(text: &str) -> &str {
+    const OPENER: &str = "```goko-task";
+    let body = &text[..text.trim_end().len()];
+    let mut start = None;
+    let mut offset = 0;
+    for line in body.split('\n') {
+        if line.trim() == OPENER && start.replace(offset).is_some() {
+            return text;
+        }
+        offset += line.len() + 1;
+    }
+    let Some(start) = start else {
+        return text;
+    };
+    if body.rsplit('\n').next().unwrap_or_default().trim() != "```" {
+        return text;
+    }
+    &text[..start]
+}
+
 fn task_card(s: &State, ink: &Ink, preset: &TeamPreset, brief: &str) -> El {
     let kit = &s.editor.kit;
     let missing = dev_qa_missing(s, preset);
@@ -1643,16 +1670,7 @@ fn task_card(s: &State, ink: &Ink, preset: &TeamPreset, brief: &str) -> El {
         .detail
         .as_ref()
         .is_some_and(|detail| detail.active_run.is_some());
-    let mut start = Button::new("Review and start")
-        .variant(ButtonVariant::Submit)
-        .disabled(missing || active);
-    if missing {
-        start = start.help("Assign Dev and QA in Team settings");
-    } else if active {
-        start = start.help("Finish or stop the current task first");
-    }
-    let brief = brief.to_owned();
-    col()
+    let card = col()
         .key("team-task-card")
         .w_full()
         .gap(8.0)
@@ -1660,14 +1678,34 @@ fn task_card(s: &State, ink: &Ink, preset: &TeamPreset, brief: &str) -> El {
         .radius(8.0)
         .border(1.0, ink.border)
         .child(theme::txt("Code task", T12M, ink.text))
-        .child(theme::txt(&brief, T12, ink.text).w_full().wrap())
-        .child(
-            start
-                .on_press(move |s: &mut State| {
-                    super::team_chat_start::open(s, Some(brief.clone()));
-                })
-                .build(kit),
-        )
+        .child(theme::txt(brief, T12, ink.text).w_full().wrap());
+    if missing {
+        return card.child(
+            theme::txt(
+                "Assign Dev and QA in Team settings to start tasks.",
+                T11,
+                ink.muted,
+            )
+            .w_full()
+            .wrap(),
+        );
+    }
+    if active {
+        return card.child(
+            theme::txt("A task is already running in this thread.", T11, ink.muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+    let brief = brief.to_owned();
+    card.child(
+        Button::new("Review and start")
+            .variant(ButtonVariant::Submit)
+            .on_press(move |s: &mut State| {
+                super::team_chat_start::open(s, Some(brief.clone()));
+            })
+            .build(kit),
+    )
 }
 
 fn run_card(s: &State, ink: &Ink, run: &BotTeamRun) -> El {
@@ -2024,7 +2062,7 @@ fn send_draft(s: &mut State) {
 }
 
 fn member_chips(ink: &Ink, members: &[TeamMember]) -> El {
-    let mut chips = row().w_full().h(22.0).gap(4.0).items_center();
+    let mut chips = row().w_full().gap(4.0).items_center().flex_wrap();
     for member in members.iter().take(CHIPS) {
         let name = if member.name.is_empty() {
             "Bot".to_owned()

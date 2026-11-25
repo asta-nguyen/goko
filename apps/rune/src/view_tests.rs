@@ -6630,6 +6630,15 @@ fn team_chat_scene(
     preset: protocol::team::TeamPreset,
     detail: protocol::team::TeamThreadDetail,
 ) -> Runtime<State> {
+    team_chat_scene_at(preset, detail, (1400.0, 900.0))
+}
+
+/// The same page at a chosen viewport.
+fn team_chat_scene_at(
+    preset: protocol::team::TeamPreset,
+    detail: protocol::team::TeamThreadDetail,
+    viewport: (f32, f32),
+) -> Runtime<State> {
     let mut s = bots_scene();
     s.daemon.set_version("0.5.0");
     s.bots.list = vec![
@@ -6639,7 +6648,7 @@ fn team_chat_scene(
     ];
     let team_id = preset.id.clone();
     feed_team_list(&mut s, vec![(preset, Vec::new())]);
-    let mut rt = Runtime::new(s, view, (1400.0, 900.0), Env::new(true, 2.0));
+    let mut rt = Runtime::new(s, view, viewport, Env::new(true, 2.0));
     rt.frame(0.0);
     click_label(&mut rt, "Alpha");
     rt.frame(0.1);
@@ -7008,6 +7017,193 @@ fn bots_team_chat_a_task_brief_card_opens_the_sheet_with_that_brief() {
 }
 
 #[test]
+fn a_task_block_is_stripped_only_when_it_ends_the_post() {
+    let strip = bots::team_chat::without_task_block;
+    assert_eq!(
+        strip("Fix it.\n\n```goko-task\n{\"brief\": \"Fix checkout\"}\n```"),
+        "Fix it.\n\n",
+        "the prose before the block is kept exactly"
+    );
+    assert_eq!(
+        strip("Fix it.\n\n```goko-task\n{\"brief\": \"Fix checkout\"}\n```\n\n"),
+        "Fix it.\n\n",
+        "the block takes its trailing whitespace with it"
+    );
+    assert_eq!(
+        strip("```goko-task\n{\"brief\": \"Fix checkout\"}\n```\n\n"),
+        "",
+        "a post that is only the block has an empty body"
+    );
+    for text in [
+        "No block here.",
+        "```goko-task\n{\"brief\": \"Fix checkout\"}\n```\nThen some prose.",
+        "```goko-task\n{\"brief\": \"Fix checkout\"}",
+        "```goko-task\n{\"brief\": \"one\"}\n```\n```goko-task\n{\"brief\": \"two\"}\n```",
+    ] {
+        assert_eq!(strip(text), text, "{text}");
+    }
+}
+
+#[test]
+fn bots_team_chat_a_brief_post_hides_the_task_block_its_card_repeats() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut briefed = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b1"),
+        "Scout",
+        "Here is the plan.\n\n```goko-task\n{\"brief\": \"Fix the checkout total\"}\n```",
+        protocol::team::TeamPostStatus::Done,
+    );
+    briefed.task_brief = Some("Fix the checkout total".into());
+    let mut block_only = team_post(
+        "p2",
+        "th1",
+        2,
+        protocol::team::TeamPostKind::Member,
+        Some("b1"),
+        "Scout",
+        "```goko-task\n{\"brief\": \"Only the block\"}\n```",
+        protocol::team::TeamPostStatus::Done,
+    );
+    block_only.task_brief = Some("Only the block".into());
+    let plain = team_post(
+        "p3",
+        "th1",
+        3,
+        protocol::team::TeamPostKind::Member,
+        Some("b2"),
+        "Dev",
+        "```goko-task\n{\"brief\": \"Not a brief\"}\n```",
+        protocol::team::TeamPostStatus::Done,
+    );
+    let rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![briefed, block_only, plain], Vec::new(), None),
+    );
+    let texts = texts_on(&rt);
+    assert!(
+        texts.iter().any(|text| text.contains("Here is the plan.")),
+        "{texts:?}"
+    );
+    assert!(bot_has(&rt, "Code task"), "{texts:?}");
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("\"brief\": \"Fix the checkout total\"")),
+        "the card's block is hidden: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("\"brief\": \"Only the block\"")),
+        "a post that is only the block has no Markdown body: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("\"brief\": \"Not a brief\"")),
+        "a post without a brief keeps its block: {texts:?}"
+    );
+}
+
+#[test]
+fn bots_team_chat_a_blocked_task_card_shows_why_instead_of_the_button() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let briefed = || {
+        let mut post = team_post(
+            "p1",
+            "th1",
+            1,
+            protocol::team::TeamPostKind::Member,
+            Some("b1"),
+            "Scout",
+            "Here is the plan.",
+            protocol::team::TeamPostStatus::Done,
+        );
+        post.task_brief = Some("Fix the checkout total".into());
+        post
+    };
+
+    let rt = team_chat_scene(
+        team_without_dev("t1", "Alpha", &[("b1", "Scout"), ("b3", "QA")]),
+        team_detail(thread.clone(), vec![briefed()], Vec::new(), None),
+    );
+    assert!(
+        bot_has(&rt, "Assign Dev and QA in Team settings to start tasks."),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(!bot_has(&rt, "Review and start"));
+
+    let run = team_run("r1", protocol::team::TeamRunStatus::Running, "th1");
+    let rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![briefed()], vec![run], Some("r1")),
+    );
+    assert!(
+        bot_has(&rt, "A task is already running in this thread."),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(!bot_has(&rt, "Review and start"));
+}
+
+#[test]
+fn bots_team_chat_member_chips_wrap_instead_of_clipping() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let preset = team_preset(
+        "t1",
+        "Alpha",
+        &[
+            ("b1", "Scout"),
+            ("b2", "Dev"),
+            ("b3", "QA"),
+            ("b4", "Observer"),
+            ("b5", "Reviewer"),
+        ],
+    );
+    let rt = team_chat_scene_at(
+        preset,
+        team_detail(thread, Vec::new(), Vec::new(), None),
+        (1000.0, 900.0),
+    );
+    let elements = els(&rt);
+    let composer = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("team-composer"))
+        .expect("the composer is on screen");
+    let chips: Vec<_> = elements
+        .iter()
+        .filter(|element| {
+            element
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("Mention "))
+        })
+        .collect();
+    assert_eq!(chips.len(), 5, "{:?}", texts_on(&rt));
+    for chip in &chips {
+        assert!(
+            chip.rect[0] >= composer.rect[0] - 0.5
+                && chip.rect[0] + chip.rect[2] <= composer.rect[0] + composer.rect[2] + 0.5,
+            "chip {:?} is clipped by the composer {:?}",
+            chip.rect,
+            composer.rect
+        );
+    }
+    assert!(
+        chips
+            .iter()
+            .any(|chip| chip.rect[1] > chips[0].rect[1] + 1.0),
+        "the chips stayed on one line: {:?}",
+        chips.iter().map(|chip| chip.rect).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn bots_team_chat_a_review_card_approves_the_candidate_sha() {
     let thread = team_thread("th1", "t1", "Fix the checkout", 100);
     let mut run = team_run("r1", protocol::team::TeamRunStatus::ReadyForReview, "th1");
@@ -7203,6 +7399,77 @@ fn bots_team_chat_a_running_attempt_loads_and_shows_its_permission() {
     );
     assert!(bot_has(&rt, "Allow"), "{:?}", texts_on(&rt));
     assert!(bot_has(&rt, "Needs you"), "{:?}", texts_on(&rt));
+}
+
+#[test]
+fn bots_team_chat_reselecting_a_thread_reasks_for_its_pending_permission() {
+    let (mut rt, attempt) = running_dev_attempt_scene();
+    feed_run_permissions(
+        &mut rt.state,
+        attempt.clone(),
+        vec![team_permission("perm1", "c1", "Run the tests")],
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Dev is waiting for your permission."),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Allow"), "{:?}", texts_on(&rt));
+
+    let thread = team_thread("th1", "t1", "Fix the checkout", 100);
+    let run = team_run("r1", protocol::team::TeamRunStatus::Running, "th1");
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        "Task started: Fix the checkout",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.run_id = Some("r1".into());
+    let detail = team_detail(thread, vec![post], vec![run], Some("r1"));
+
+    let before = rt.state.bots.sent.len();
+    click_label(&mut rt, "Fix the checkout");
+    assert!(
+        matches!(
+            rt.state.bots.sent.last(),
+            Some(protocol::message::Request::BotTeamThreadOpen { thread_id, .. })
+                if thread_id == "th1"
+        ),
+        "clicking the open row selects the thread again"
+    );
+    feed_thread(&mut rt.state, detail);
+    assert!(
+        rt.state.bots.sent[before..].iter().any(|request| matches!(
+            request,
+            protocol::message::Request::BotTeamRunOpen {
+                run_id,
+                attempt_id: Some(attempt_id),
+                ..
+            } if run_id == "r1" && attempt_id == "a1"
+        )),
+        "the reopened thread asks for the running attempt again: {:?}",
+        &rt.state.bots.sent[before..]
+    );
+
+    feed_run_permissions(
+        &mut rt.state,
+        attempt,
+        vec![team_permission("perm1", "c1", "Run the tests")],
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Dev is waiting for your permission."),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Allow"), "{:?}", texts_on(&rt));
 }
 
 #[test]
