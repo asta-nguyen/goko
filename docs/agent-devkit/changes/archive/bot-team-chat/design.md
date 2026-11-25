@@ -161,8 +161,8 @@ pipeline inside the same thread and ends with a review card.
 
 ## Related context
 
-- [Goko Bots wiki](../../../llm/domains/goko-bots.md)
+- [Goko Bots wiki](../../../../llm/domains/goko-bots.md)
 
 ## Previous work
 
-- [Bot team runs and presets](../bot-team-runs/design.md)
+- [Bot team runs and presets](../../bot-team-runs/design.md)

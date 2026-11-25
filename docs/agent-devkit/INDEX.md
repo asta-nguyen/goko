@@ -22,12 +22,11 @@
 
 - [Bot team runs and presets](changes/bot-team-runs/design.md) ([tasks](changes/bot-team-runs/tasks.md), [delta](changes/bot-team-runs/delta.md))
 
-- [Bot team chat](changes/bot-team-chat/design.md) ([tasks](changes/bot-team-chat/tasks.md), [delta](changes/bot-team-chat/delta.md))
-
 - [Bot project runs](changes/bot-project-runs/design.md) ([tasks](changes/bot-project-runs/tasks.md), [delta](changes/bot-project-runs/delta.md))
 
 ## Archived changes
 
+- [Bot team chat](changes/archive/bot-team-chat/design.md) ([tasks](changes/archive/bot-team-chat/tasks.md), [delta](changes/archive/bot-team-chat/delta.md))
 - [Bot-to-bot requests: status, question, and handoff](changes/archive/2026-11-24-bot-to-bot/design.md) ([tasks](changes/archive/2026-11-24-bot-to-bot/tasks.md), [delta](changes/archive/2026-11-24-bot-to-bot/delta.md), [decisions](changes/archive/2026-11-24-bot-to-bot/decisions.md))
 - [Terminal agent handoff](changes/archive/claude-account-handoff/design.md) ([tasks](changes/archive/claude-account-handoff/tasks.md), [delta](changes/archive/claude-account-handoff/delta.md))
 
