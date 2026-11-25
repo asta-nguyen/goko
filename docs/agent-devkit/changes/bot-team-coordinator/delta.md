@@ -45,7 +45,7 @@ Replacement:
 ````md
 ### BOT-team-chat
 
-The system SHALL let the owner create teams with any number of member bots, a lead, Dev and QA roles, team instructions and a Lead can run workers setting that is off by default, chat with a team in threads where an unaddressed post wakes only the lead and `@Name` or `@all` wakes the named members within a bounded number of member turns, and bind a thread to one registered project, base branch and owner-approved test commands, with the lead able to run workers only when the setting is on and the thread is bound.
+The system SHALL let the owner create teams with any number of member bots, a lead, Dev and QA roles, team instructions and two settings, Lead can run workers and Lead can answer worker permission prompts, both off by default, chat with a team in threads where an unaddressed post wakes only the lead and `@Name` or `@all` wakes the named members within a bounded number of member turns, and bind a thread to one registered project, base branch and owner-approved test commands, with the lead able to run workers only when the first setting is on and the thread is bound.
 
 #### Scenario: The owner asks the team something
 
@@ -69,7 +69,7 @@ The system SHALL let the owner create teams with any number of member bots, a le
 
 - GIVEN the setting is on and the owner saves a project, base branch and test command with the trust confirmation
 - WHEN the lead takes its next turn in that thread
-- THEN it receives a capability limited to that thread and a list of the workers it can start
+- THEN it receives a capability limited to that thread and a list of its tasks, workers and the members it can start
 
 Evidence: `crates/bots/src/team_chat.rs`, `crates/bots/src/team_presets.rs`, `crates/daemon/tests/bot_team_chat_ipc.rs`, `apps/rune/src/bots/team_chat.rs`
 ````
@@ -123,7 +123,7 @@ Replacement:
 ````md
 ### BOT-capability
 
-The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hello`, never the daemon token, issue it when a bot's Home chat agent process starts or for a team lead's thread turn when its team lets the lead run workers, keep it in memory keyed to the bot, the chat, the current turn and, for a lead, the thread, re-arm it with the new turn id at each turn of that session, refuse it once 60 seconds have passed after a turn ends until the next turn, forget it when the session closes, and allow a Home chat capability only `bot.cli.status`, `bot.cli.list`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, `bot.memory.forget`, and `bot.request.send`, and a team lead capability only `bot.cli.status` and the `bot.team_worker.start`, `bot.team_worker.follow_up`, `bot.team_worker.list`, `bot.team_worker.show`, `bot.team_worker.read`, `bot.team_worker.stop` and `bot.team_worker.verify` requests for its own thread, resolving an empty `bot_id` from the capability and refusing another bot's id.
+The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hello`, never the daemon token, issue it when a bot's Home chat agent process starts, for a team lead's thread turn when its team lets the lead run workers, and for a worker's turn, keep it in memory keyed to the bot, the chat, the current turn and, for a lead or a worker, the thread and, for a worker, its dispatch, re-arm it with the new turn id at each turn of that session, refuse it once 60 seconds have passed after a turn ends until the next turn, forget it when the session closes, and allow a Home chat capability only `bot.cli.status`, `bot.cli.list`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, `bot.memory.forget`, and `bot.request.send`, a team lead capability only `bot.cli.status` and the lead's `bot.team_task.create`, `bot.team_task.list`, `bot.team_task.show`, `bot.team_task.update`, `bot.team_worker.start`, `bot.team_worker.follow_up`, `bot.team_worker.send`, `bot.team_worker.list`, `bot.team_worker.show`, `bot.team_worker.read`, `bot.team_worker.stop`, `bot.team_worker.abandon`, `bot.team_worker.reply`, `bot.team_worker.verify`, `bot.team_worker.approve`, `bot.team_worker.deny`, `bot.team_gate.create` and `bot.team_gate.resolve` requests for its own thread, and a worker capability only `bot.team_dispatch.done` and `bot.team_dispatch.ask` for its own dispatch, resolving an empty `bot_id` from the capability and refusing another bot's id.
 
 #### Scenario: A bot capability asks for items
 
@@ -161,6 +161,12 @@ The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hel
 - WHEN `gokoc` sends `bot.request.send`, `bot.item.add`, or a worker request for another thread
 - THEN the daemon refuses the request
 
+#### Scenario: A worker capability asks for something else
+
+- GIVEN a live capability for a worker's turn
+- WHEN `gokoc` sends anything but `bot.team_dispatch.done` or `bot.team_dispatch.ask` for its own dispatch
+- THEN the daemon refuses the request
+
 Evidence: `crates/bots/src/capability.rs`, `crates/bots/src/chat.rs`, `crates/daemon/src/auth.rs`, `crates/daemon/src/server.rs`, `crates/daemon/tests/bots_ipc.rs`, `crates/daemon/tests/bot_team_workers_ipc.rs`
 ````
 
@@ -176,17 +182,17 @@ Requirement:
 ````md
 ### BOT-team-workers
 
-The system SHALL let a team lead whose thread is enabled and bound start team member bots as workers in separate worktrees and branches of the bound project, report their outcome and Goko-observed commit state in the thread, wake the lead, continue a worker on request including a queued message for a running worker, mark a worker stopped only when its stop is observed, run only the owner-approved test commands against a worker's exact clean commit, ask the owner for every worker permission prompt, and record owner acceptance only for an unchanged clean commit, without pushing, merging or replaying uncertain work.
+The system SHALL let a team lead whose thread is enabled and bound start team member bots as workers in separate worktrees and branches of the bound project, report each worker's own outcome with Goko-observed commit state in the thread, wake the lead, steer a worker with follow-up messages including a queued message for a running worker, mark a worker stopped only when its stop is observed, run only the owner-approved test commands against a worker's exact clean commit, ask the owner for every worker permission prompt unless the owner lets the lead answer, and record owner acceptance only for an unchanged clean commit, without pushing, merging or replaying uncertain work.
 
 #### Scenario: The lead starts a worker
 
-- GIVEN an enabled team, a bound thread and an idle member
-- WHEN the lead runs `gokoc team worker start --member Dev --brief ...`
-- THEN Goko returns a worker ID at once, creates a worktree and branch from the pinned base commit, runs Dev there, posts Dev's report with the observed commit and wakes the lead
+- GIVEN an enabled team, a bound thread, a ready task and an idle member
+- WHEN the lead runs `gokoc team worker start --member Dev --task T1`
+- THEN Goko returns worker and task IDs at once, creates a worktree and branch from the pinned base commit, runs Dev there, and posts Dev's report with the observed commit and wakes the lead when Dev reports
 
 #### Scenario: A worker cannot be started
 
-- GIVEN the member is the lead, busy, paused, set to Auto or Full access, or four workers are already active
+- GIVEN the member is the lead, busy, paused, set to Auto or Full access, the task is not ready, or four workers are already active
 - WHEN the lead tries to start it
 - THEN Goko refuses with a reason and creates no worktree
 
@@ -212,7 +218,7 @@ The system SHALL let a team lead whose thread is enabled and bound start team me
 
 - GIVEN a running worker whose agent asks to run a command
 - WHEN the request arrives
-- THEN the owner sees an Allow and Deny card in the thread, the lead cannot answer it, and waiting does not count toward the worker's time limit
+- THEN the owner sees an Allow and Deny card in the thread, the lead can answer only when the owner enabled that setting and the first answer wins, and waiting does not count toward the worker's time limit
 
 #### Scenario: The daemon restarts during a worker turn
 
@@ -227,4 +233,49 @@ The system SHALL let a team lead whose thread is enabled and bound start team me
 - THEN Goko refuses the acceptance for the earlier commit
 
 Evidence: `crates/bots/src/team_workers.rs`, `crates/bots/src/team_checks.rs`, `crates/cli/src/commands.rs`, `crates/daemon/tests/bot_team_workers_ipc.rs`, `apps/rune/src/bots/team_chat.rs`
+````
+
+### BOT-team-tasks
+
+Page: `docs/llm/domains/goko-bots.md`
+Search: checked every requirement with prefix BOT in `docs/llm/domains/goko-bots.md`; none covers task dependencies, worker reports, questions or gates in a team thread.
+
+Requirement:
+
+````md
+### BOT-team-tasks
+
+The system SHALL let the lead of an enabled and bound thread keep tasks with dependencies that become ready only when every dependency is completed and no gate is open, complete a task only from the single done report of the worker dispatched on it, fail a dispatch that ends without a report and fail the task after three failed dispatches, relay a worker's question to the lead and its answer back as the worker's next turn, and let the lead or the owner resolve a gate that blocks a task.
+
+#### Scenario: A dependent task waits
+
+- GIVEN task T2 depends on task T1
+- WHEN T1 is not yet completed
+- THEN T2 is pending and cannot be dispatched, and it becomes ready once T1 completes
+
+#### Scenario: A worker reports
+
+- GIVEN a worker dispatched on a task
+- WHEN it sends done with outcome succeeded
+- THEN the task is completed, a repeated done returns the first receipt, and Goko's observed commit state never changes the outcome
+
+#### Scenario: A worker ends without a report
+
+- GIVEN a worker turn ends with no done report and no pending question
+- WHEN Goko settles the dispatch
+- THEN the dispatch fails as ended without reporting, the task returns to ready, and after three failed dispatches the task fails
+
+#### Scenario: A worker asks the lead
+
+- GIVEN a worker sends a question and ends its turn
+- WHEN the lead replies
+- THEN the dispatch stays waiting until the reply, and the reply is delivered as the worker's next turn
+
+#### Scenario: A gate blocks a task
+
+- GIVEN the lead creates a gate on a task
+- WHEN the lead or the owner resolves it
+- THEN the task stays blocked until the first resolution, and an owner resolution wakes the lead
+
+Evidence: `crates/bots/src/team_tasks.rs`, `crates/bots/src/team_workers.rs`, `crates/daemon/tests/bot_team_workers_ipc.rs`, `apps/rune/src/bots/team_chat.rs`
 ````
