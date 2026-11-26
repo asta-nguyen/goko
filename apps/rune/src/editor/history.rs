@@ -514,7 +514,23 @@ fn history_view_impl(s: &State, ink: &Ink, k: &Kit) -> El {
         return loading_pane("Loading history…", ink);
     }
     if h.error.is_some() && h.commits.is_empty() {
-        return error_pane(h.error.as_deref().unwrap_or("failed"), ink);
+        let pane = error_pane(h.error.as_deref().unwrap_or("failed"), ink);
+        if h.branch.is_none() {
+            return pane;
+        }
+        // A branch filter that fails must stay clearable: keep the toolbar,
+        // whose picker offers All branches, instead of leaving only Retry
+        // (which would ask for the same ref again).
+        let mut layer = Vec::new();
+        let bar = toolbar(s, ink, k, &mut layer);
+        let root = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .child(bar)
+            .child(pane);
+        return rune_kit::root(root, layer);
     }
 
     let mut root = col().grow(1.0).min_w(0.0).h_full().min_h(0.0);
@@ -3320,5 +3336,78 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.editor.history.branch_picker.open);
         assert_eq!(options(&rt), 3, "All branches + local + remote");
+    }
+
+    fn history_view(s: &State, _cx: &mut rune::Cx<State>) -> El {
+        view(s)
+    }
+
+    fn has_branch_picker(rt: &rune::Runtime<State>) -> bool {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some("history-branch-value-trigger"))
+    }
+
+    #[test]
+    fn a_failed_branch_filter_keeps_the_picker_so_it_can_be_cleared() {
+        use rune::{Env, Runtime};
+
+        let mut s = State::new(crate::test_handle());
+        s.editor.history.branch = Some("refs/heads/feat/gone".into());
+        s.editor.history.error =
+            Some("the branch 'refs/heads/feat/gone' does not resolve to a commit".into());
+        let mut rt = Runtime::new(s, history_view, (900.0, 400.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(
+            has_branch_picker(&rt),
+            "an error under a branch filter still shows the picker"
+        );
+
+        let trigger = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("history-branch-value-trigger"))
+            .unwrap();
+        let (x, y) = (
+            trigger.rect[0] + 4.0,
+            trigger.rect[1] + trigger.rect[3] / 2.0,
+        );
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        // The list animates open before its rows take presses.
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let all = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "option")
+            .expect("All branches is offered");
+        let (x, y) = (
+            all.rect[0] + all.rect[2] / 2.0,
+            all.rect[1] + all.rect[3] / 2.0,
+        );
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.editor.history.branch, None);
+        assert!(rt.state.editor.history.error.is_none());
+        assert!(
+            rt.state.editor.history.loading,
+            "History reloads unfiltered"
+        );
+    }
+
+    #[test]
+    fn an_unfiltered_history_error_still_shows_only_the_error() {
+        use rune::{Env, Runtime};
+
+        let mut s = State::new(crate::test_handle());
+        s.editor.history.error = Some("git failed".into());
+        let mut rt = Runtime::new(s, history_view, (900.0, 400.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(!has_branch_picker(&rt));
     }
 }
