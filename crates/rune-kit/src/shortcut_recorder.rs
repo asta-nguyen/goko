@@ -72,7 +72,7 @@ impl ShortcutRecorderState {
                 self.hold(mods);
                 if self.recording { Outcome::Consumed } else { Outcome::Pass }
             }
-            PhysicalInput::Key { key, mods, pressed, repeat } => {
+            PhysicalInput::Key { key, mods, pressed, repeat, .. } => {
                 self.hold(mods);
                 if self.finishing == Some(key) {
                     if !pressed {

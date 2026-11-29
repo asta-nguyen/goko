@@ -1623,7 +1623,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx,
     );
     editor::highlight::poll(&mut s.editor, tx);
-    // The inline-blame column's relative ages roll over once a minute.
+    // The inline-blame annotation's relative age rolls over once a minute.
     changed |= editor::blame::poll(&mut s.editor);
     // LSP: drain runtime messages, reconcile document sync, drive hover.
     changed |= editor::lsp::poll(&mut s.editor, tx);
@@ -1998,7 +1998,7 @@ fn on_ime(s: &mut State, ev: &rune::Ime, _tx: &mut Tx) -> bool {
         return false;
     }
     match ev {
-        rune::Ime::Preedit(text, _) => s.preedit.clone_from(text),
+        rune::Ime::Preedit(text, ..) => s.preedit.clone_from(text),
         rune::Ime::Commit(text) => {
             s.preedit.clear();
             let Some(session) = s.focused_terminal_session() else {
@@ -2006,7 +2006,7 @@ fn on_ime(s: &mut State, ev: &rune::Ime, _tx: &mut Tx) -> bool {
             };
             return s.type_into_terminal(session, term::committed_text(text).as_bytes());
         }
-        rune::Ime::Enabled | rune::Ime::Disabled => return false,
+        rune::Ime::Enabled | rune::Ime::Disabled | rune::Ime::Select(_) => return false,
     }
     true
 }

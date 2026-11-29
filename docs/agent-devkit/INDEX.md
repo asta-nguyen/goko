@@ -30,6 +30,10 @@
 
 - [Bot team chat](changes/archive/bot-team-chat/design.md) ([tasks](changes/archive/bot-team-chat/tasks.md), [delta](changes/archive/bot-team-chat/delta.md))
 - [Bot-to-bot requests: status, question, and handoff](changes/archive/2026-11-24-bot-to-bot/design.md) ([tasks](changes/archive/2026-11-24-bot-to-bot/tasks.md), [delta](changes/archive/2026-11-24-bot-to-bot/delta.md), [decisions](changes/archive/2026-11-24-bot-to-bot/decisions.md))
+- [Editor keeps its checkout when a terminal moves the sidebar highlight](changes/archive/editor-keeps-checkout/delta.md)
+
+- [Inline blame at the end of the caret's line](changes/archive/inline-blame-line-end/delta.md)
+
 - [Terminal agent handoff](changes/archive/claude-account-handoff/design.md) ([tasks](changes/archive/claude-account-handoff/tasks.md), [delta](changes/archive/claude-account-handoff/delta.md))
 
 - [Named Devin CLI accounts](changes/archive/devin-multi-account/design.md) ([tasks](changes/archive/devin-multi-account/tasks.md), [delta](changes/archive/devin-multi-account/delta.md))
