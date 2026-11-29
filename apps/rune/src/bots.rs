@@ -5,6 +5,7 @@
 pub mod chat;
 pub mod create;
 pub mod home;
+pub(crate) mod links;
 pub mod list;
 pub mod project_runs;
 pub mod state;

@@ -1523,7 +1523,7 @@ fn owner_post(ink: &Ink, post: &TeamPost) -> El {
         .radius(8.0)
         .fill(ink.text.alpha(0.06))
         .child(theme::txt("You", T11M, ink.muted))
-        .child(theme::txt(&post.text, T12, ink.text).w_full().wrap())
+        .child(super::links::plain_text(&post.text, ink.text, ink.accent))
 }
 
 fn system_line(ink: &Ink, text: &str) -> El {
@@ -1568,7 +1568,7 @@ fn member_post(
             post.text.as_str()
         };
         if !text.trim().is_empty() {
-            block = block.child(Markdown::new(text).build(kit));
+            block = block.child(Markdown::new(text).on_link_tx(super::links::open).build(kit));
         }
     }
     match post.status {

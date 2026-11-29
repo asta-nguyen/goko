@@ -106,6 +106,30 @@ The system SHALL run one ACP turn at a time per chat, use the bot home for all H
 
 Evidence: `crates/bots/src/chat.rs`, `crates/bots/src/request.rs`, `crates/app-core/src/acp.rs`, `crates/app-core/tests/fixtures/fake_acp_agent.py`
 
+### BOT-chat-file-links
+
+The system SHALL make local `file:///` links in owner messages and bare or Markdown local file links in bot and team member replies clickable; activating one opens a read-only preview tab beside terminal tabs for a file in a registered project or worktree, without modifying Editor drafts. Links outside a registered checkout are refused with a notice, and worker reports remain inert text.
+
+#### Scenario: Open a local file from chat
+
+- GIVEN a registered project or listed worktree containing `docs/plan.md`
+- WHEN the owner clicks `file:///work/project/docs/plan.md` in a bot or team chat
+- THEN a read-only file tab opens beside terminal tabs, and the terminal session remains available
+
+#### Scenario: Refuse an untrusted path
+
+- GIVEN an explicit Markdown `file://` link with a remote host, or a local link outside registered checkouts
+- WHEN the owner tries to open it from chat
+- THEN Goko opens no file and shows a notice
+
+#### Scenario: Untrusted worker report
+
+- GIVEN a worker report containing `file:///work/project/docs/plan.md`
+- WHEN the owner clicks the report text
+- THEN it does not navigate or open a file
+
+Evidence: `crates/rune-kit/src/markdown/autolink.rs`, `apps/rune/src/bots/links.rs`, `apps/rune/src/bots/chat.rs`, `apps/rune/src/bots/team_chat.rs`, `apps/rune/src/file_preview.rs`, `apps/rune/src/view_tests.rs`
+
 ### BOT-cli
 
 The system SHALL provide `gokoc` with `bot status`, `bot list`, `bot send`, `bot item add|list|show|set|comment`, and `bot memory list|forget`, requiring `GOKO_HOME` and `GOKO_BOT_CAPABILITY` (exit 2 otherwise), never starting a daemon, printing plain text by default and the daemon's result object with `--json` on the list and send commands, and exiting 0 on success, 1 on a daemon or domain error, and 2 on usage.
@@ -541,6 +565,7 @@ Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/chat.rs`, `crates/pr
 - `crates/cli/tests/bots_cli.rs`
 - `crates/protocol/src/bot.rs`
 - `crates/app-core/src/acp.rs`
+- `crates/app-core/src/lsp.rs`
 - `crates/app-core/src/worktrees.rs`
 - `crates/app-core/tests/fixtures/fake_acp_agent.py`
 - `crates/daemon/src/auth.rs`
@@ -554,6 +579,8 @@ Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/chat.rs`, `crates/pr
 - `apps/rune/src/bots/list.rs`
 - `apps/rune/src/bots/home.rs`
 - `apps/rune/src/bots/chat.rs`
+- `apps/rune/src/bots/links.rs`
+- `apps/rune/src/file_preview.rs`
 - `apps/rune/src/bots/project_runs.rs`
 - `apps/rune/src/bots/team_runs.rs`
 - `apps/rune/src/bots/team_presets.rs`
@@ -565,3 +592,6 @@ Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/chat.rs`, `crates/pr
 - `apps/rune/src/bots/team_chat.rs`
 - `apps/rune/src/bots/team_chat_start.rs`
 - `apps/rune/src/bots/team_form.rs`
+- `apps/rune/src/editor/navigation.rs`
+- `crates/rune-kit/src/markdown.rs`
+- `crates/rune-kit/src/markdown/autolink.rs`

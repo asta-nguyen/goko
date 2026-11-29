@@ -822,8 +822,9 @@ impl State {
         self.write_terminal(session, &bytes);
     }
 
-    /// A click on a terminal link: a URL opens in the browser, a file in
-    /// the Editor at its line. Rune only reports the link when the press
+    /// A click on a terminal link: web URLs open externally, local file URIs
+    /// preview inside Goko, and path-with-line links open in the Editor.
+    /// Rune only reports the link when the press
     /// began and ended on it, so a drag that selects still selects.
     pub fn open_terminal_link(&mut self, id: &str, tx: &mut Tx) {
         // A double-click reports the link twice; one open per moment is plenty.
@@ -837,6 +838,9 @@ impl State {
         self.last_link_open = Some((id.to_string(), std::time::Instant::now()));
         let mut parts = id.split('\t');
         match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("u"), Some(url), ..) if url.starts_with("file://") => {
+                crate::bots::links::open(self, url, tx);
+            }
             (Some("u"), Some(url), ..) => open_url(url),
             (Some("f"), Some(session), Some(path), line) => {
                 let line = line.and_then(|n| n.parse().ok());

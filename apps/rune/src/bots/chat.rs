@@ -231,7 +231,10 @@ pub(super) fn transcript(s: &State, ink: &Ink, compose: bool) -> El {
             ink,
             bot,
             id,
-            rune_kit::Markdown::new(text).streaming(true).build(kit),
+            rune_kit::Markdown::new(text)
+                .streaming(true)
+                .on_link_tx(super::links::open)
+                .build(kit),
         ));
     } else if live && chat.permissions.is_empty() {
         thread = thread.child(
@@ -471,7 +474,7 @@ fn message_view(s: &State, ink: &Ink, bot: Option<&BotInfo>, message: &BotMessag
                     .radius(8.0)
                     .fill(ink.text.alpha(0.06))
                     .child(theme::txt("You", T11M, ink.muted))
-                    .child(theme::txt(&text, T12, ink.text).w_full().wrap()),
+                    .child(super::links::plain_text(&text, ink.text, ink.accent)),
             )
         }
         MessageKind::Text if message.role == MessageRole::Assistant => {
@@ -480,7 +483,9 @@ fn message_view(s: &State, ink: &Ink, bot: Option<&BotInfo>, message: &BotMessag
                 ink,
                 bot,
                 &message.id,
-                rune_kit::Markdown::new(text).build(&s.editor.kit),
+                rune_kit::Markdown::new(text)
+                    .on_link_tx(super::links::open)
+                    .build(&s.editor.kit),
             ))
         }
         MessageKind::Error => {

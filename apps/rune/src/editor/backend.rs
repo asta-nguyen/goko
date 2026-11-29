@@ -301,6 +301,11 @@ pub enum Req {
         token: u64,
         line: Option<u64>,
     },
+    /// Read-only file tab; the app owns its reply, not EditorState.doc.
+    PreviewFile {
+        path: String,
+        token: u64,
+    },
     /// Explicit "reload from disk" for the open doc (the guard dialog's
     /// escape hatch after a failed save). Same `git_view::file` read as
     /// `File`, but the reply replaces the whole `OpenDoc` — baseline AND
@@ -1745,11 +1750,12 @@ fn run_checkout(
         } => git_view::diff(checkout, layer, path.as_deref(), commit.as_deref())
             .map(ReplyData::Diff)
             .map_err(|e| e.to_string()),
-        Req::File { path, .. } | Req::ReloadFile { path, .. } | Req::CheckFile { path, .. } => {
-            git_view::file(checkout, path)
-                .map(ReplyData::File)
-                .map_err(|e| e.to_string())
-        }
+        Req::File { path, .. }
+        | Req::PreviewFile { path, .. }
+        | Req::ReloadFile { path, .. }
+        | Req::CheckFile { path, .. } => git_view::file(checkout, path)
+            .map(ReplyData::File)
+            .map_err(|e| e.to_string()),
         Req::History { skip, branch } => git_view::history(checkout, *skip, branch.as_deref())
             .map(ReplyData::History)
             .map_err(|e| e.to_string()),
@@ -2621,6 +2627,7 @@ fn kind_key(req: &Req) -> &'static str {
         Req::ConfigFiles { .. } => "configfiles",
         Req::Highlight { .. } => "highlight",
         Req::File { .. } => "file",
+        Req::PreviewFile { .. } => "previewfile",
         Req::ReloadFile { .. } => "reloadfile",
         // Own lane: a doc open or reload in flight must never be superseded
         // by the disk-check probe (a dropped File reply strands `doc_load`).

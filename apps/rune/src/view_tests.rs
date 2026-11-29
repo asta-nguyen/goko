@@ -969,6 +969,335 @@ fn a_tab_pill_opens_its_terminal_from_the_editor() {
 }
 
 #[test]
+fn preview_tabs_keep_the_terminal_session_and_close_back_to_it() {
+    let mut s = sidebar_scene();
+    let session = seed_session(&mut s, "shell", "/work/a/web");
+    s.focus_session_tab(&session);
+    let terminal = s.open_tabs[s.active_tab].id.clone();
+    let token = s
+        .preview
+        .open(
+            "p1".into(),
+            "/work/a/web".into(),
+            "src/main.rs".into(),
+            View::Terminal,
+        )
+        .unwrap()
+        .unwrap();
+    s.preview.apply(
+        token,
+        Ok(GitViewFile {
+            path: "src/main.rs".into(),
+            kind: "text",
+            text: Some("fn main() {}\n".into()),
+            truncated: false,
+            size: 13,
+        }),
+    );
+    s.view = View::Preview;
+    let file_key = "preview:/work/a/web/src/main.rs";
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let tabs: Vec<String> = els(&rt)
+        .iter()
+        .filter(|e| e.role == "tab")
+        .filter_map(|e| e.key.clone())
+        .collect();
+    let position = tabs
+        .iter()
+        .position(|key| key == &format!("tab:{terminal}"))
+        .unwrap();
+    assert_eq!(
+        tabs[position + 1],
+        file_key,
+        "the file sits beside the terminal"
+    );
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|e| e.text.as_deref() == Some("fn main() {}"))
+    );
+    click_key(&mut rt, &format!("tab:{terminal}"));
+    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(
+        rt.state.focused_session_key().as_deref(),
+        Some(session.as_str())
+    );
+    assert_eq!(rt.state.open_tabs.len(), 1);
+    click_key(&mut rt, file_key);
+    assert_eq!(rt.state.view, View::Preview);
+    assert_eq!(
+        rt.state.preview.active_tab().unwrap().relative,
+        "src/main.rs"
+    );
+    click_key(&mut rt, "close-preview:/work/a/web/src/main.rs");
+    assert_eq!(rt.state.view, View::Terminal);
+    assert!(rt.state.preview.tabs.is_empty());
+    assert_eq!(
+        rt.state.focused_session_key().as_deref(),
+        Some(session.as_str())
+    );
+}
+
+#[test]
+fn preview_tabs_scroll_in_a_narrow_window() {
+    let mut s = sidebar_scene();
+    let session = seed_session(&mut s, "shell", "/work/a/web");
+    s.focus_session_tab(&session);
+    for n in 0..8 {
+        s.preview
+            .open(
+                "p1".into(),
+                "/work/a/web".into(),
+                format!("docs/long-filename-{n}.md"),
+                View::Terminal,
+            )
+            .unwrap();
+    }
+    s.view = View::Preview;
+    let mut rt = Runtime::new(s, view, (760.0, 500.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert_no_horizontal_overflow(&rt, 760.0);
+    assert_eq!(rt.state.preview.tabs.len(), 8);
+}
+
+fn preview_scene(text: &str, truncated: bool) -> State {
+    let mut s = sidebar_scene();
+    let token = s
+        .preview
+        .open(
+            "p1".into(),
+            "/work/a/web".into(),
+            "docs/plan.md".into(),
+            View::Terminal,
+        )
+        .unwrap()
+        .unwrap();
+    s.preview.apply(
+        token,
+        Ok(GitViewFile {
+            path: "docs/plan.md".into(),
+            kind: "text",
+            text: Some(text.into()),
+            truncated,
+            size: text.len() as u64,
+        }),
+    );
+    s.view = View::Preview;
+    s
+}
+
+#[test]
+fn preview_view_numbers_selectable_lines_and_labels_truncation() {
+    let s = preview_scene("first\nsecond\n", true);
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let elements = els(&rt);
+    let texts: Vec<&str> = elements.iter().filter_map(|e| e.text.as_deref()).collect();
+    assert!(
+        texts.contains(&"first") && texts.contains(&"second"),
+        "{texts:?}"
+    );
+    assert!(texts.contains(&"1") && texts.contains(&"2"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("preview truncated")));
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|e| e.label.as_deref() == Some("File options"))
+    );
+}
+
+#[test]
+fn preview_menu_copies_both_paths_and_toggles_wrap_per_tab() {
+    let mut rt = Runtime::new(
+        preview_scene("long-line\n", false),
+        view,
+        (1100.0, 700.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "file-preview-options");
+    let labels: Vec<String> = els(&rt).iter().filter_map(|e| e.label.clone()).collect();
+    for label in [
+        "Open in Editor",
+        "Reveal in Finder",
+        "Copy Path",
+        "Copy Relative Path",
+        "Word Wrap",
+    ] {
+        assert!(
+            labels.iter().any(|value| value == label),
+            "{label} absent: {labels:?}"
+        );
+    }
+    click_key(&mut rt, "file-preview-item4");
+    assert_eq!(
+        rt.copy_request
+            .as_ref()
+            .map(|request| request.content().text()),
+        Some("docs/plan.md")
+    );
+    click_key(&mut rt, "file-preview-options");
+    click_key(&mut rt, "file-preview-item3");
+    assert_eq!(
+        rt.copy_request
+            .as_ref()
+            .map(|request| request.content().text()),
+        Some("/work/a/web/docs/plan.md")
+    );
+    click_key(&mut rt, "file-preview-options");
+    click_key(&mut rt, "file-preview-item6");
+    assert!(!rt.state.preview.active_tab().unwrap().wrap);
+}
+
+#[test]
+fn preview_menu_editor_navigation_cancel_keeps_the_draft_and_preview() {
+    let mut s = dirty_scene();
+    let token = s
+        .preview
+        .open(
+            "p1".into(),
+            "/work/a/web".into(),
+            "docs/plan.md".into(),
+            View::Editor,
+        )
+        .unwrap()
+        .unwrap();
+    s.preview.apply(
+        token,
+        Ok(GitViewFile {
+            path: "docs/plan.md".into(),
+            kind: "text",
+            text: Some("preview\n".into()),
+            truncated: false,
+            size: 8,
+        }),
+    );
+    s.view = View::Preview;
+    let mut tx = Tx::default();
+    editor::navigation::navigate(
+        &mut s,
+        PendingNav::ExternalOpen {
+            project_id: "p2".into(),
+            checkout: PathBuf::from("/work/b/api"),
+            path: "other.rs".into(),
+            line: None,
+        },
+        &mut tx,
+    );
+    assert!(s.editor.guard.is_some());
+    assert_eq!(s.view, View::Preview);
+    editor::navigation::resolve_guard(&mut s, GuardAction::Cancel, &mut tx);
+    assert_eq!(s.view, View::Preview);
+    assert_eq!(s.preview.active_tab().unwrap().relative, "docs/plan.md");
+    assert!(s.editor.doc.as_ref().unwrap().dirty());
+}
+
+#[test]
+fn preview_navigation_keeps_a_dirty_editor_draft_without_a_guard() {
+    let mut s = sidebar_scene();
+    let session = seed_session(&mut s, "shell", "/work/a/web");
+    s.focus_session_tab(&session);
+    let terminal = s.open_tabs[s.active_tab].id.clone();
+    s.editor.doc = Some(dirty_doc());
+    s.view = View::Editor;
+    s.preview
+        .open(
+            "p1".into(),
+            "/work/a/web".into(),
+            "docs/plan.md".into(),
+            View::Editor,
+        )
+        .unwrap();
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        editor::navigation::navigate(
+            s,
+            PendingNav::SelectPreview {
+                path: PathBuf::from("/work/a/web/docs/plan.md"),
+            },
+            tx,
+        );
+    });
+    assert_eq!(rt.state.view, View::Preview);
+    assert!(rt.state.editor.guard.is_none());
+    assert!(rt.state.editor.doc.as_ref().unwrap().dirty());
+    click_key(&mut rt, &format!("tab:{terminal}"));
+    assert_eq!(rt.state.view, View::Terminal);
+    assert!(rt.state.editor.guard.is_none());
+    assert_eq!(
+        rt.state.focused_session_key().as_deref(),
+        Some(session.as_str())
+    );
+    click_key(&mut rt, "preview:/work/a/web/docs/plan.md");
+    assert_eq!(rt.state.view, View::Preview);
+    assert!(rt.state.editor.guard.is_none());
+    assert!(rt.state.editor.doc.as_ref().unwrap().dirty());
+}
+
+#[test]
+fn preview_worker_refusal_returns_to_chat_without_an_error_tab() {
+    let mut s = sidebar_scene();
+    let token = s
+        .preview
+        .open(
+            "p1".into(),
+            "/work/a/web".into(),
+            "docs/plan.md".into(),
+            View::Bots,
+        )
+        .unwrap()
+        .unwrap();
+    s.view = View::Preview;
+    s.apply_reply(reply(
+        Req::PreviewFile {
+            path: "docs/plan.md".into(),
+            token,
+        },
+        Err("checkout is no longer registered".into()),
+    ));
+    assert!(s.preview.tabs.is_empty());
+    assert_eq!(s.view, View::Bots);
+    assert_eq!(
+        s.notice.as_deref(),
+        Some("checkout is no longer registered")
+    );
+}
+
+#[test]
+fn preview_worker_refusal_returns_to_the_live_terminal() {
+    let mut s = sidebar_scene();
+    let session = seed_session(&mut s, "shell", "/work/a/web");
+    s.focus_session_tab(&session);
+    let token = s
+        .preview
+        .open(
+            "p1".into(),
+            "/work/a/web".into(),
+            "docs/plan.md".into(),
+            View::Terminal,
+        )
+        .unwrap()
+        .unwrap();
+    s.view = View::Preview;
+    s.apply_reply(reply(
+        Req::PreviewFile {
+            path: "docs/plan.md".into(),
+            token,
+        },
+        Err("checkout is no longer registered".into()),
+    ));
+    assert!(s.preview.tabs.is_empty());
+    assert_eq!(s.view, View::Terminal);
+    assert!(s.session_by_key(&session).is_some());
+    assert_eq!(
+        s.notice.as_deref(),
+        Some("checkout is no longer registered")
+    );
+}
+
+#[test]
 fn returning_to_the_editor_after_a_terminal_tab_keeps_the_open_file() {
     let mut s = sidebar_scene();
     s.view = View::Editor;
@@ -5067,6 +5396,70 @@ fn a_terminal_link_opens_on_click_and_never_takes_tab() {
 }
 
 #[test]
+fn a_terminal_file_uri_click_opens_a_preview_beside_the_live_session() {
+    let mut s = sidebar_scene();
+    let key = seed_session(&mut s, "shell", "/work/a/web");
+    s.focus_session_tab(&key);
+    let terminal_tab = s.open_tabs[s.active_tab].id.clone();
+    let session = s.session_id(&key).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (_ready_tx, ready_rx) = mpsc::channel();
+    let mut terminal = term::Terminal::new(session, rx, ready_rx);
+    tx.send(daemon::Output {
+        seq: 0,
+        data: b"see file:///work/a/web/docs/plan.md\r\n".to_vec(),
+    })
+    .unwrap();
+    terminal.feed();
+    attach(&mut s, &key, terminal);
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    rt.poll = Some(poll);
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.poll = None;
+    let row = rt
+        .elements()
+        .iter()
+        .find(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.starts_with("see file:///"))
+        })
+        .map(|e| e.rect)
+        .expect("the terminal file link is visible");
+    let (cell_w, _) = term::cell_metrics();
+    let (x, y) = (row[0] + cell_w * 8.0, row[1] + row[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.view, View::Preview);
+    assert_eq!(
+        rt.state.preview.active_tab().unwrap().relative,
+        "docs/plan.md"
+    );
+    assert_eq!(rt.state.open_tabs[rt.state.active_tab].id, terminal_tab);
+    assert!(rt.state.session_by_key(&key).is_some());
+    assert!(rt.state.editor.doc.is_none());
+}
+
+#[test]
+fn a_terminal_file_uri_outside_registered_projects_stays_in_the_terminal() {
+    let mut s = sidebar_scene();
+    let session = seed_session(&mut s, "shell", "/work/a/web");
+    s.focus_session_tab(&session);
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.update(|s, tx| s.open_terminal_link("u\tfile:///etc/hosts", tx));
+    assert_eq!(rt.state.view, View::Terminal);
+    assert!(rt.state.preview.tabs.is_empty());
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some("File links open only inside an added project.")
+    );
+    assert!(rt.state.session_by_key(&session).is_some());
+}
+
+#[test]
 fn an_input_method_composes_at_the_cursor_and_commits_into_the_session() {
     let mut s = State::new(test_handle());
     let key = seed_session(&mut s, "claude", "/work/repo");
@@ -6722,6 +7115,105 @@ fn alpha_team() -> protocol::team::TeamPreset {
     );
     preset.members[1].role = "backend".into();
     preset
+}
+
+#[test]
+fn a_team_member_file_uri_opens_only_within_a_registered_project() {
+    let thread = team_thread("th1", "t1", "Read the plan", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.posts.push(team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b2"),
+        "Dev",
+        "See file:///work/a/web/docs/plan.md",
+        protocol::team::TeamPostStatus::Done,
+    ));
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let link = els(&rt)
+        .into_iter()
+        .find(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("See file:///"))
+        })
+        .expect("the member's file URI is visible");
+    let (x, y) = (link.rect[0] + 75.0, link.rect[1] + 7.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some("File links open only inside an added project.")
+    );
+}
+
+#[test]
+fn a_team_member_markdown_file_link_opens_a_read_only_preview() {
+    let thread = team_thread("th1", "t1", "Read the plan", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.posts.push(team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b2"),
+        "Dev",
+        "[source](file:///work/a/web/docs/plan.md)",
+        protocol::team::TeamPostStatus::Done,
+    ));
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    rt.state.editor.projects = vec![project("p1", "web", "/work/a/web")];
+    let link = els(&rt)
+        .into_iter()
+        .find(|e| e.role == "link" && e.text.as_deref() == Some("source"))
+        .expect("member Markdown file link");
+    let (x, y) = (
+        link.rect[0] + link.rect[2] / 2.0,
+        link.rect[1] + link.rect[3] / 2.0,
+    );
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.view, View::Preview);
+    assert_eq!(
+        rt.state.preview.active_tab().unwrap().relative,
+        "docs/plan.md"
+    );
+    assert!(rt.state.editor.doc.is_none());
+}
+
+#[test]
+fn a_team_owner_file_uri_is_clickable_without_markdown_formatting() {
+    let uri = "file:///work/a/web/docs/plan.md";
+    let thread = team_thread("th1", "t1", "Read the plan", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.posts.push(team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Owner,
+        None,
+        "You",
+        uri,
+        protocol::team::TeamPostStatus::Done,
+    ));
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let link = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(uri))
+        .expect("the owner's file URI is visible");
+    let (x, y) = (link.rect[0] + 55.0, link.rect[1] + 7.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some("File links open only inside an added project.")
+    );
 }
 
 #[test]
@@ -8596,4 +9088,137 @@ fn bots_chat_an_owner_message_still_shows_you() {
     rt.frame(0.0);
     assert!(bot_has(&rt, "You"));
     assert!(bot_has(&rt, "Hello there"));
+}
+#[test]
+fn a_file_uri_can_target_a_registered_worktree_from_bot_chat() {
+    let uri = "file:///work/a/web-feature/src/main.rs";
+    let mut s = bots_scene();
+    s.editor.projects = vec![project("p1", "web", "/work/a/web")];
+    s.editor.sidebar_worktrees.insert(
+        "p1".into(),
+        crate::editor::state::SidebarWorktrees {
+            list: Some(WorktreeList {
+                repo: true,
+                worktrees: vec![wt("feature", "/work/a/web-feature", false)],
+            }),
+            ..Default::default()
+        },
+    );
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({"text": uri}),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let link = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(uri))
+        .expect("the worktree link is visible");
+    let (x, y) = (link.rect[0] + 40.0, link.rect[1] + link.rect[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.view, View::Preview);
+    let tab = rt.state.preview.active_tab().expect("worktree file tab");
+    assert_eq!(tab.checkout, PathBuf::from("/work/a/web-feature"));
+    assert_eq!(tab.relative, "src/main.rs");
+    assert!(rt.state.notice.is_none());
+}
+
+#[test]
+fn a_file_uri_in_the_owners_bot_chat_opens_the_registered_project() {
+    let uri = "file:///work/a/web/src/main.rs";
+    let mut s = bots_scene();
+    s.editor.projects = vec![project("p1", "web", "/work/a/web")];
+    let session = seed_session(&mut s, "shell", "/work/a/web");
+    s.focus_session_tab(&session);
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({"text": uri}),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let link = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(uri))
+        .expect("the owner's file URI is visible");
+    let (x, y) = (link.rect[0] + 40.0, link.rect[1] + link.rect[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.view,
+        View::Preview,
+        "clicking the link opens a read-only file tab"
+    );
+    assert_eq!(
+        rt.state.preview.active_tab().unwrap().relative,
+        "src/main.rs"
+    );
+    assert_eq!(rt.state.open_tabs.len(), 1);
+    let terminal = rt.state.open_tabs[0].id.clone();
+    click_key(&mut rt, &format!("tab:{terminal}"));
+    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(
+        rt.state.focused_session_key().as_deref(),
+        Some(session.as_str())
+    );
+}
+
+#[test]
+fn a_bot_markdown_file_link_opens_a_preview_but_a_remote_host_does_not() {
+    let mut s = bots_scene();
+    s.editor.projects = vec![project("p1", "web", "/work/a/web")];
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({
+            "text": "[source](file:///work/a/web/docs/plan.md) [remote](file://host/private.txt)"
+        }),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let click = |rt: &mut Runtime<State>, label: &str| {
+        let link = els(rt)
+            .into_iter()
+            .find(|e| e.role == "link" && e.text.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("missing {label} link"));
+        let (x, y) = (
+            link.rect[0] + link.rect[2] / 2.0,
+            link.rect[1] + link.rect[3] / 2.0,
+        );
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    };
+    click(&mut rt, "remote");
+    assert_eq!(rt.state.view, View::Bots);
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some("This file link is not a local path.")
+    );
+    assert!(rt.state.preview.tabs.is_empty());
+    click(&mut rt, "source");
+    assert_eq!(rt.state.view, View::Preview);
+    assert_eq!(
+        rt.state.preview.active_tab().unwrap().relative,
+        "docs/plan.md"
+    );
 }

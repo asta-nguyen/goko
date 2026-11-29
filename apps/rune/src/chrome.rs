@@ -742,8 +742,23 @@ const TAB: TextStyle = T12M.lh(16.0);
 pub fn tab_bar(s: &State, ink: &Ink) -> El {
     let mut tabs = row().grow(1.0).min_w(0.0).items_center().gap(4.0);
     let count = s.visible_tabs().count();
+    let mut placed_previews = false;
     for (pos, (i, tab)) in s.visible_tabs().enumerate() {
         tabs = tabs.child(tab_el(tab, i, pos, count, s, ink));
+        if i == s.active_tab {
+            for file in &s.preview.tabs {
+                tabs = tabs.child(crate::file_preview::tab_el(file, s, ink));
+            }
+            placed_previews = true;
+        }
+    }
+    if !placed_previews {
+        for file in &s.preview.tabs {
+            tabs = tabs.child(crate::file_preview::tab_el(file, s, ink));
+        }
+    }
+    if !s.preview.tabs.is_empty() {
+        tabs = tabs.scroll_x();
     }
     // A border is drawn inside the box without shrinking the space children are
     // centred in, so a 40 pt bar with a bottom line centred its 32 pt tabs in 40 and
@@ -770,14 +785,14 @@ pub fn tab_bar(s: &State, ink: &Ink) -> El {
             &theme::COLUMNS_2,
             "Split side by side",
             panes::Direction::SideBySide,
-            s.can_split(),
+            s.view == View::Terminal && s.can_split(),
             ink,
         ))
         .child(split_button(
             &theme::ROWS_2,
             "Split stacked",
             panes::Direction::Stacked,
-            s.can_split(),
+            s.view == View::Terminal && s.can_split(),
             ink,
         ))
         .child(view_switch(s, ink))
@@ -867,7 +882,7 @@ fn split_button(
 /// follows the pointer, its neighbours step aside, and the drop moves the tab. A press
 /// that doesn't move is still a click.
 fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &Ink) -> El {
-    let active = index == s.active_tab;
+    let active = s.view == View::Terminal && index == s.active_tab;
     let lifted = s.tab_reorder.dragging() == Some(pos);
     let title = tab.title.clone();
     let tab_id = tab.id.clone();
@@ -1020,7 +1035,7 @@ fn view_switch(s: &State, ink: &Ink) -> El {
             &theme::SQUARE_TERMINAL,
             "Terminal",
             View::Terminal,
-            s.view == View::Terminal,
+            matches!(s.view, View::Terminal | View::Preview),
             true,
             ink,
         ))

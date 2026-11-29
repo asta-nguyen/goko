@@ -1,8 +1,9 @@
 # Rune chrome
 
 The `goko-rune` app renders the Goko header, project sidebar, workspace tabs,
-terminal panes, session controls, Settings, and the Bots view (see [Goko bots](goko-bots.md)). Tabs and panes attach to
-daemon sessions, joined with stored app metadata. The sidebar lists
+terminal panes, session controls, Settings, and the Bots view (see [Goko bots](goko-bots.md)). Terminal tabs and panes attach to
+daemon sessions, joined with stored app metadata; read-only file preview tabs
+are ephemeral and separate from those sessions. The sidebar lists
 registered projects and worktrees from the app backend; checkout selection
 passes through the editor's draft guard. See [Rune editor](rune-editor.md)
 for project, Git, file and ACP work in the Editor view.
@@ -201,6 +202,42 @@ The system SHALL show, in the Terminal view with no open tab, one start button p
 - THEN it shows only Add Project
 
 Evidence: `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`
+
+### RNC-file-preview-tabs
+
+The system SHALL show bounded, read-only file preview tabs beside live terminal tabs without replacing or stopping their sessions, open local `file:///` links from chat or terminal output only for files in registered project checkouts, reject escape paths, and offer explicit Open in Editor, Reveal in Finder, Copy Path, Copy Relative Path, and per-tab Word Wrap actions.
+
+#### Scenario: Keep the terminal beside a preview
+
+- GIVEN a live terminal tab and a chat link to a registered text file
+- WHEN the owner opens the file and then selects the terminal tab
+- THEN the file preview and terminal keep separate tabs, and the terminal session remains live
+
+#### Scenario: Preview a local terminal link
+
+- GIVEN a live terminal prints `file:///work/project/docs/plan.md` for a registered project
+- WHEN the owner clicks the URI
+- THEN a read-only file preview opens beside the terminal without replacing its session or changing an Editor draft
+
+#### Scenario: Refuse an unregistered terminal file
+
+- GIVEN a terminal prints `file:///etc/hosts` outside every registered checkout
+- WHEN the owner clicks the URI
+- THEN no preview opens, the terminal remains active, and a notice explains the refusal
+
+#### Scenario: Choose a file action
+
+- GIVEN a preview tab for `docs/plan.md`
+- WHEN the owner chooses Copy Relative Path or toggles Word Wrap
+- THEN the clipboard receives `docs/plan.md` or only that preview's line wrapping changes
+
+#### Scenario: Bound and refuse file reads
+
+- GIVEN a symlink outside the checkout, a binary file, a text file over 1 MiB, or eight existing preview tabs
+- WHEN the owner tries to open another file
+- THEN the symlink is refused, binary content is not rendered as text, oversize text is labeled truncated, and a ninth distinct tab is refused without closing another tab
+
+Evidence: `apps/rune/src/file_preview.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/main.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/term.rs`, `apps/rune/src/bots/links.rs`, `apps/rune/src/view_tests.rs`, `crates/app-core/src/git_view.rs`
 
 ### RNC-header-status
 
@@ -1070,7 +1107,7 @@ Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/main
 
 ### RNC-terminal-links
 
-The system SHALL mark http(s) URLs and file paths with line suffixes in terminal rows as links, opening a URL in the browser and a file inside the session's project checkout in the Editor at its line on a click — a press that begins and ends on the same link — while a drag that starts on a link and ends elsewhere still selects text, a repeated click on the same link within 700 ms opens once, and links take no keyboard focus.
+The system SHALL mark http(s) URLs, local `file:///` URIs, and path-like tokens in terminal rows as links, opening web URLs externally, registered local file URIs in read-only preview tabs, and path-with-line links in the Editor at their line on a click — a press that begins and ends on the same link — while a drag that starts on a link and ends elsewhere still selects text, a repeated click on the same link within 700 ms opens once, and links take no keyboard focus.
 
 #### Scenario: click a file link
 
@@ -1078,13 +1115,19 @@ The system SHALL mark http(s) URLs and file paths with line suffixes in terminal
 - WHEN the user clicks the path
 - THEN the file opens in the Editor at line 10, or a notice reports it cannot be opened
 
+#### Scenario: click a local file URI
+
+- GIVEN a terminal row showing `file:///work/project/docs/plan.md`
+- WHEN the user clicks the URI
+- THEN the file opens in a read-only preview beside the live terminal, or a notice reports it is outside registered projects
+
 #### Scenario: drag across a link
 
 - GIVEN a terminal row showing a URL
 - WHEN the user drags from the link to another row and releases
 - THEN the rows are selected and nothing opens
 
-Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/main.rs`
+Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/bots/links.rs`, `apps/rune/src/file_preview.rs`, `apps/rune/src/main.rs`, `apps/rune/src/view_tests.rs`
 
 ### RNC-terminal-paste
 
@@ -1526,6 +1569,7 @@ attributed tools without charging the shared server.
 
 - `apps/rune/src/terminal_branch.rs`
 
+- `apps/rune/src/bots/links.rs`
 - `apps/rune/src/chrome.rs`
 - `apps/rune/src/daemon.rs`
 - `apps/rune/src/data.rs`
@@ -1537,6 +1581,7 @@ attributed tools without charging the shared server.
 - `apps/rune/src/editor/state.rs`
 - `apps/rune/src/editor/workspace.rs`
 - `apps/rune/src/editor/worktree_form.rs`
+- `apps/rune/src/file_preview.rs`
 - `apps/rune/src/handoff.rs`
 - `apps/rune/src/handoff/tests.rs`
 - `apps/rune/src/main.rs`
@@ -1557,6 +1602,7 @@ attributed tools without charging the shared server.
 - `crates/app-core/src/handoff.rs`
 - `crates/app-core/src/handoff/tests.rs`
 - `crates/app-core/src/projects.rs`
+- `crates/app-core/src/git_view.rs`
 - `crates/app-core/src/session_debug.rs`
 - `crates/app-core/src/store.rs`
 - `crates/app-core/src/usage.rs`

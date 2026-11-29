@@ -506,7 +506,7 @@ pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
 /// Show `path` selected in the system file manager.
 // ponytail: macOS `open -R`, Windows `explorer /select,`; elsewhere the
 // folder opens, with no selection.
-fn reveal(path: &std::path::Path) {
+pub(crate) fn reveal(path: &std::path::Path) {
     #[cfg(windows)]
     let mut command = {
         let mut c = std::process::Command::new("explorer");

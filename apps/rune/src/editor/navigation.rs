@@ -59,6 +59,8 @@ pub enum PendingNav {
     ShowChanges { layer: String, path: String },
     /// Switch the app-level view (Terminal / Editor / Settings).
     SetView(View),
+    /// Select a read-only file tab without changing the Editor's draft.
+    SelectPreview { path: PathBuf },
     /// Activate the tab `path` — a parked document swaps in without a
     /// reread. Never raises the draft guard: the active document parks.
     SwitchTab { path: String },
@@ -93,6 +95,15 @@ pub fn navigate(s: &mut State, pending: PendingNav, tx: &mut Tx) {
     if s.editor.guard.is_some() {
         // A guard is already up: replace its pending target? No — the dialog
         // is modal; ignore further navigation attempts until it resolves.
+        return;
+    }
+    // A preview never changes the Editor document. Moving between non-Editor
+    // views cannot discard a parked draft; entering Editor still needs its guard.
+    if matches!(&pending, PendingNav::SelectPreview { .. })
+        || (s.view != View::Editor
+            && matches!(&pending, PendingNav::SetView(view) if *view != View::Editor))
+    {
+        apply(s, pending, tx);
         return;
     }
     // Re-opening the file already open only reveals a line — it changes
@@ -130,6 +141,9 @@ pub fn navigate(s: &mut State, pending: PendingNav, tx: &mut Tx) {
         }
         s.editor.section = Section::Files;
         s.editor.visited.insert(Section::Files);
+        if matches!(pending, PendingNav::ExternalOpen { .. }) {
+            apply(s, PendingNav::SetView(View::Editor), tx);
+        }
         return;
     }
     // Within the current checkout, opening and switching tabs never asks:
@@ -193,6 +207,7 @@ pub fn navigate(s: &mut State, pending: PendingNav, tx: &mut Tx) {
                     }
                     s.editor.section = Section::Files;
                     s.editor.visited.insert(Section::Files);
+                    apply(s, PendingNav::SetView(View::Editor), tx);
                     return;
                 }
                 apply(
@@ -308,6 +323,7 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             line,
         } => {
             open_external(s, project_id, checkout, path, line);
+            apply(s, PendingNav::SetView(View::Editor), tx);
         }
         PendingNav::SelectCheckout {
             project_id,
@@ -428,6 +444,12 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             // and worktree rows already commit their selection, while
             // `active_workspace` may follow a terminal session or tab — and a
             // terminal must not drop the editor's tabs (RNE-checkout-selection).
+        }
+        PendingNav::SelectPreview { path } => {
+            if s.preview.tabs.iter().any(|tab| tab.absolute == path) {
+                s.preview.active = Some(path);
+                apply(s, PendingNav::SetView(View::Preview), tx);
+            }
         }
         PendingNav::CloseWindow => {
             // Post-guard: the close actually proceeds, so the editor's ACP
@@ -822,7 +844,6 @@ pub fn quit_after_save(s: &mut State) {
 /// event) lands with the live-terminal milestone. The consumer — path
 /// validation, once-only application, wrong-checkout rejection — is real
 /// and tested now, so the seam stays `pub` for that producer.
-#[allow(dead_code)]
 pub fn external_open(
     s: &mut State,
     project_id: &str,
@@ -838,14 +859,18 @@ pub fn external_open(
     {
         return; // malformed paths are rejected, not guessed at
     }
-    s.editor
+    if !s
+        .editor
         .backend
         .send(backend::Job::project(backend::Req::ExternalOpen {
             project_id: project_id.to_string(),
             checkout_path: checkout_path.to_string(),
             path: path.to_string(),
             line,
-        }));
+        }))
+    {
+        s.notice = Some("The editor queue is full; file not opened".into());
+    }
 }
 
 /// `PendingNav::ExternalOpen` application — post-guard, so the draft is

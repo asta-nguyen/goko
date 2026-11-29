@@ -779,6 +779,58 @@ fn config_files_stale_generation_and_foreign_checkout_drop() {
 
 // -- external open + refresh refusal ------------------------------------
 
+#[test]
+fn preview_read_revalidates_the_project_and_bounded_file() {
+    let home = TempDir::new("preview-read");
+    let root = home.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("small.txt"), "preview\n").unwrap();
+    std::fs::write(root.join("large.txt"), "x".repeat(1024 * 1024 + 2)).unwrap();
+    std::fs::write(home.path().join("outside.txt"), "secret").unwrap();
+    let storage = Some(Storage::open(home.path()));
+    let project = app_core::projects::add_project(
+        storage.as_ref().unwrap().get().unwrap(),
+        root.to_str().unwrap(),
+        app_core::store::DEFAULT_WORKSPACE_ID,
+    )
+    .unwrap();
+    let read = |checkout: PathBuf, path: &str| {
+        run_job(
+            &storage,
+            &Job::read(
+                &project.project.id,
+                checkout.clone(),
+                checkout_key(&project.project.id, &checkout),
+                Req::PreviewFile {
+                    path: path.into(),
+                    token: 1,
+                },
+            ),
+        )
+        .result
+    };
+    assert!(matches!(
+        read(root.clone(), "small.txt"),
+        Ok(ReplyData::File(GitViewFile { text: Some(text), .. })) if text == "preview\n"
+    ));
+    assert!(matches!(
+        read(root.clone(), "large.txt"),
+        Ok(ReplyData::File(GitViewFile {
+            truncated: true,
+            ..
+        }))
+    ));
+    assert!(read(root.clone(), "../outside.txt").is_err());
+    assert!(read(root.clone(), ".git/config").is_err());
+    assert!(read(home.path().to_path_buf(), "small.txt").is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(home.path(), root.join("escape")).unwrap();
+        assert!(read(root, "escape/outside.txt").is_err());
+    }
+}
+
 fn external_open_reply(project_id: &str, checkout: &str, path: &str, line: Option<u64>) -> Reply {
     reply(
         Req::ExternalOpen {

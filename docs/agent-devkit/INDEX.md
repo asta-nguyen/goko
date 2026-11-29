@@ -24,6 +24,8 @@
 
 - [Bot team coordinator](changes/bot-team-coordinator/design.md) ([tasks](changes/bot-team-coordinator/tasks.md), [delta](changes/bot-team-coordinator/delta.md))
 
+- [Chat file preview tabs](changes/chat-file-preview-tabs/design.md) ([tasks](changes/chat-file-preview-tabs/tasks.md), [delta](changes/chat-file-preview-tabs/delta.md))
+
 - [Bot project runs](changes/bot-project-runs/design.md) ([tasks](changes/bot-project-runs/tasks.md), [delta](changes/bot-project-runs/delta.md))
 
 ## Archived changes
