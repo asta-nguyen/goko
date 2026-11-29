@@ -1,0 +1,104 @@
+docs/agent-devkit/changes/bot-team-runs/design.md
+  s_6072ccd4db420f::t_8a142e7e5a9b47 51
+crates/bots/src/launch.rs
+  s_6072ccd4db420f::t_741c1c04b2332a 45-48
+  s_6072ccd4db420f::t_62e22e6c70ef11 275
+crates/bots/src/team_runs.rs
+  s_6072ccd4db420f::t_8315f11a18dfba 300
+  s_6072ccd4db420f::t_f46c1e7ca8a154 191
+crates/bots/src/options.rs
+  s_6072ccd4db420f::t_df6c0d86052333 209
+  s_6072ccd4db420f::t_0861b518573c19 297
+apps/rune/src/bots/state.rs
+  s_6072ccd4db420f::t_19a55af0664ebf 244-245
+crates/bots/src/team_checks.rs
+  s_6072ccd4db420f::t_7074b69b8dbe85 416-419
+  s_6072ccd4db420f::t_09772170749261 56-63,67-75,78
+  s_6072ccd4db420f::t_931df1d8920ec2 64-66,366-375,391-394
+  s_6072ccd4db420f::t_fc7cd3670904ab 359-365,376-390,395-405
+  s_6072ccd4db420f::t_fa5a375dd4eea1 406
+apps/rune/src/bots/team_chat/debug.rs
+  s_482ab003b26044::t_9da72b68a6a26a 1-625
+apps/rune/src/bots/team_chat_start/checks.rs
+  s_4aaa0b7fc8c570::t_6f4bddb56c34df 1-112
+docs/agent-devkit/changes/2026-11-23-mobile-bots/delta.md
+  s_17d9496e982373::t_005feafa18c353 1-63
+docs/agent-devkit/changes/2026-11-23-mobile-bots/design.md
+  s_17d9496e982373::t_85d04a1a4bd08d 1-164
+docs/agent-devkit/changes/2026-11-23-mobile-bots/handoff.md
+  s_17d9496e982373::t_fc81589771da48 1-44
+docs/agent-devkit/changes/2026-11-23-mobile-bots/tasks.md
+  s_17d9496e982373::t_22277e5008d143 1-104
+docs/agent-devkit/changes/archive/bot-team-member-sessions/delta.md
+  s_71cdda43d11fe2::t_deee768c6b5766 1-50
+docs/agent-devkit/changes/archive/bot-team-member-sessions/tasks.md
+  s_71cdda43d11fe2::t_3aaea4d4071d54 1-112
+docs/agent-devkit/changes/bot-thread-debug/delta.md
+  s_f342d7a3979063::t_471a871ddfb82d 1-84
+docs/agent-devkit/changes/archive/bot-memory-context/delta.md
+  s_de5ba5274ed2ed::t_1e0ef271dad221 1-52
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ed909ec620f2f285d6109db01dce0c81ca6ce478",
+  "prompts": {},
+  "sessions": {
+    "s_17d9496e982373": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a1d54563-0559-42b9-b117-a3368d0ccebd",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_482ab003b26044": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b469493d-3a8f-433c-8bc2-a5a3f44e3e76",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_4aaa0b7fc8c570": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "clumsy-circle",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_6072ccd4db420f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ba4c6980-92ea-4ef6-a35f-f6c3e3616621",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_71cdda43d11fe2": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "moored-error",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_de5ba5274ed2ed": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8ca5bd57-c79d-461d-8702-df0f660b7abb",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_f342d7a3979063": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "muddled-stetson",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
