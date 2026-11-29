@@ -1,0 +1,19 @@
+crates/bots/src/team_checks.rs
+  s_6072ccd4db420f::t_7d7c4356182535 56-75,78,359-406,416-419
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f566c16b209e923da1d99aa1068e28780d225993",
+  "prompts": {},
+  "sessions": {
+    "s_6072ccd4db420f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ba4c6980-92ea-4ef6-a35f-f6c3e3616621",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
