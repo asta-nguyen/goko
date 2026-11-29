@@ -1,0 +1,136 @@
+docs/agent-devkit/changes/chat-file-preview-tabs/decisions.md
+  s_3d5eefe4e0cbbe::t_636d20fa81121d 1-8
+crates/rune-kit/src/markdown/autolink.rs
+  s_3d5eefe4e0cbbe::t_8374eed133e9ce 1,4,6-17,70-71,73-75,77,131-143,145-150,153-154,156
+  s_3d5eefe4e0cbbe::t_8b4d962f1b3275 151-152,155
+  s_3d5eefe4e0cbbe::t_4bc06b70d6e5d0 157-163
+  s_3d5eefe4e0cbbe::t_c84ffd20a683e6 144
+  s_3d5eefe4e0cbbe::t_49bacb51013ddd 92-116,118-122
+docs/agent-devkit/INDEX.md
+  s_3d5eefe4e0cbbe::t_351ebaa2b8e7ff 27-28
+apps/rune/src/term.rs
+  s_3d5eefe4e0cbbe::t_fe65832f062fa5 1308,1318-1323,1330-1331,1333,1945-1951,1989-2004
+  s_3d5eefe4e0cbbe::t_ed982adf2f59a1 2005
+apps/rune/src/chrome.rs
+  s_3d5eefe4e0cbbe::t_0d05f715606691 760-761
+  s_3d5eefe4e0cbbe::t_c666fc3d897171 745,748-759,788,795,885,1038
+apps/rune/src/bots/chat.rs
+  s_3d5eefe4e0cbbe::t_4a55f74d65a783 234-237,477,486-487
+  s_126290b14d2845::t_0d82d8a1711a1e 488
+apps/rune/src/panes.rs
+  s_3d5eefe4e0cbbe::t_0fa641fc967081 825-827,841-843
+apps/rune/src/main.rs
+  s_3d5eefe4e0cbbe::t_19a21b39892715 1405-1407,1842,1863
+  s_3d5eefe4e0cbbe::t_f351004d7e09ea 47,1324-1327,1338
+  s_3d5eefe4e0cbbe::t_13c71d16a98ba3 784,786
+  s_3d5eefe4e0cbbe::t_a5ef4ad9d9f7a8 12,125-126,352,776-780,792-793
+  s_3d5eefe4e0cbbe::t_4dad36182e9130 781-783,785,787-791
+docs/agent-devkit/changes/chat-file-preview-tabs/design.md
+  s_3d5eefe4e0cbbe::t_0f3822cd7d6d72 5
+  s_3d5eefe4e0cbbe::t_0bb7cb8f8764c8 1-4,6-12,14-16,18-23,25-32,34-39,41-48
+  s_3d5eefe4e0cbbe::t_704dd0362616c3 13,17,24,33,40
+docs/agent-devkit/changes/chat-file-preview-tabs/tasks.md
+  s_3d5eefe4e0cbbe::t_7f5f7e930c22bf 1-10,12-14,16,18,20-22,24,26-32,34-40,43-45,47-53,56-66,69-79,82,96-100,102-104,106-108
+  s_3d5eefe4e0cbbe::t_1b43a23a72fb0c 33,46,101
+  s_3d5eefe4e0cbbe::t_54320fa45c627a 19
+  s_3d5eefe4e0cbbe::t_c41dadec5cff1c 54-55
+  s_3d5eefe4e0cbbe::t_f1a1010e95247f 80
+  s_3d5eefe4e0cbbe::t_5230e92f4bb4dc 105
+  s_3d5eefe4e0cbbe::t_0a1f42cd84bffe 41-42
+  s_3d5eefe4e0cbbe::t_cae5194db32215 67-68
+  s_3d5eefe4e0cbbe::t_693e22cd3197f5 81,93-94
+  s_3d5eefe4e0cbbe::t_b7d3aea7865ec1 11,15,17,23,25,83-92,95,109
+apps/rune/src/bots/links.rs
+  s_3d5eefe4e0cbbe::t_3f6f06cc2fddf7 2-32,34-61,63,77-89,91
+  s_3d5eefe4e0cbbe::t_1db091e29840c8 90
+  s_3d5eefe4e0cbbe::t_87ef9eed5cadc1 33
+  s_3d5eefe4e0cbbe::t_55e2fcfb74dfdd 1
+  s_3d5eefe4e0cbbe::t_38f66d4747e107 64-68,74-75
+  s_3d5eefe4e0cbbe::t_98eff9445f107a 62
+  s_3d5eefe4e0cbbe::t_915e1ca00d6a4f 69-73
+  s_3d5eefe4e0cbbe::t_0712a35ecb3e5e 76
+apps/rune/src/view_tests.rs
+  s_3d5eefe4e0cbbe::t_ca3d3b946a191a 1010-1014
+  s_3d5eefe4e0cbbe::t_5ecc822774539c 7120,7122,7130-7131,7133,7148-7150,7152-7153,7156,7166-7169,7187-7188,7197-7198,7200,7215-7216,7218
+  s_3d5eefe4e0cbbe::t_978d2e2dc68072 1183,1187-1188
+  s_3d5eefe4e0cbbe::t_22b04c58bf2bce 1220-1223,1225-1236,1241-1243
+  s_3d5eefe4e0cbbe::t_c177c11b756bf3 7137-7139
+  s_3d5eefe4e0cbbe::t_b1abee58c2fe70 979,1048,1063,1148,1190,1224
+  s_3d5eefe4e0cbbe::t_2d7c85472241df 1038-1047,1049-1058,1181
+  s_3d5eefe4e0cbbe::t_81a4c616cbae0a 972-978,980-1009,1015-1037
+  s_3d5eefe4e0cbbe::t_7a31a1cc9b0330 1085-1086
+  s_3d5eefe4e0cbbe::t_b536ce65da126b 1237-1240
+  s_3d5eefe4e0cbbe::t_47df2982e1ba31 1182,1184-1186,1189,1191-1208,1213-1219,5451,5453,5457,9135,9140,9142
+  s_3d5eefe4e0cbbe::t_07845c555c8b74 1059-1062,1064-1084,1087-1147,1149-1180,5444,5446,5459,9103,9114-9116,9155,9162,9177
+  s_3d5eefe4e0cbbe::t_4a01e6525a349f 971,5403-5404,5422,5449,7121,7125-7126,7128,7140-7147,7151,7154-7155,7157-7165,7176-7177,7180-7181,7183,7189,7192,7194,7207-7211,7217,9092,9106-9107,9109,9119-9120,9122,9146,9163,9165,9178,9180,9188,9192-9193,9195,9205
+  s_3d5eefe4e0cbbe::t_ed63673c6157d7 1209-1212
+  s_3d5eefe4e0cbbe::t_309970087ff903 5406-5421,7123-7124,9145,9187
+  s_3d5eefe4e0cbbe::t_6a884a02a50c90 1244-1299,5398-5402,5458,9099
+  s_3d5eefe4e0cbbe::t_977a27bcdd277a 7175,7206
+  s_3d5eefe4e0cbbe::t_fd6d13c901d2ce 5405,5423-5443,5445,5447-5448,5450,5452,5454-5456,5460-5461,7127,7129,7132,7134-7136,7170-7174,7178-7179,7182,7184-7186,7190-7191,7193,7195-7196,7199,7201-7205,7212-7214,9093-9098,9100-9102,9104-9105,9108,9110-9113,9117-9118,9121,9123-9134,9136-9139,9141,9143-9144,9147-9154,9156-9161,9164,9166-9176,9179,9181-9186,9189-9191,9194,9196-9204,9206-9224
+docs/llm/domains/rune-chrome.md
+  s_3d5eefe4e0cbbe::t_742456c216bc4b 206-207,209-215,228-239,241,1584,1605
+  s_3d5eefe4e0cbbe::t_93f42540c045f6 208,216-227,240,1110,1118-1123,1130,1572
+  s_3d5eefe4e0cbbe::t_9fcdc786f65a31 4-6
+apps/rune/src/editor/backend.rs
+  s_3d5eefe4e0cbbe::t_a1406cdf495e2d 304-308,1753-1758,2630
+docs/agent-devkit/changes/chat-file-preview-tabs/delta.md
+  s_3d5eefe4e0cbbe::t_425ec57eda9d1c 3-4
+  s_3d5eefe4e0cbbe::t_9595aa03b6ca8f 48-49
+  s_3d5eefe4e0cbbe::t_b61b77fe49531c 61-114,127,134-145,159
+  s_3d5eefe4e0cbbe::t_359623009e63ad 1-2,5-47,50-60,115-126,128-133,146-158,160
+apps/rune/src/editor/navigation.rs
+  s_3d5eefe4e0cbbe::t_64b1ba545543d3 63,448-452
+  s_3d5eefe4e0cbbe::t_b71e36e9c4c919 144-146,326,453
+  s_3d5eefe4e0cbbe::t_3bf29c859aadae 108,862-863,870-873
+  s_3d5eefe4e0cbbe::t_67ce5eafb290fc 100-101,103-104
+  s_3d5eefe4e0cbbe::t_d06280bfd8f3e2 62,102,105-106
+  s_3d5eefe4e0cbbe::t_6e3722fc91ef0a 210
+  s_3d5eefe4e0cbbe::t_0375894fd9b54c 107
+apps/rune/src/editor/backend/tests.rs
+  s_3d5eefe4e0cbbe::t_82cbe1a274b417 790
+  s_3d5eefe4e0cbbe::t_f1b3bd40fd00c7 782-789,791-833
+apps/rune/src/bots.rs
+  s_3d5eefe4e0cbbe::t_0543d3ab7ea1dd 8
+docs/llm/domains/goko-bots.md
+  s_3d5eefe4e0cbbe::t_5e48c8acc9a8dc 109-118
+  s_126290b14d2845::t_1ec3db32052745 119-132,568,582-583,595-597
+apps/rune/src/editor/files.rs
+  s_3d5eefe4e0cbbe::t_c1badaf0c8c29a 509
+apps/rune/src/file_preview.rs
+  s_3d5eefe4e0cbbe::t_cc70ef26fecbf8 103-107,109-110,112-113
+  s_3d5eefe4e0cbbe::t_c3c55ca2eb1395 59-62,521-536
+  s_3d5eefe4e0cbbe::t_0bea9ea224e73c 7-8,31-32,35-39,44,79-80,93-96,119-125,138-147,192,238-243
+  s_3d5eefe4e0cbbe::t_939d1be8c206ec 28,56,76,102,108,111,153-156,158,484-487,489
+  s_3d5eefe4e0cbbe::t_90baef306c59b6 1-2,4-6,9,15-27,29-30,33-34,40-43,45-55,57-58,63-75,77-78,81-89,91-92,97-101,114-118,126-136,180,477-483,490-499,503-520,537-538
+  s_3d5eefe4e0cbbe::t_210809b2474cc1 3,264,269-281,285-293,295-300,302-311,326-352,355-435,437-450,452-456,458-476
+  s_3d5eefe4e0cbbe::t_2a066aaf6965c4 10-14,137,148-152,159-179,181-191,193-237,244-263,265-268,282-284,301,312-325,353-354
+  s_3d5eefe4e0cbbe::t_d6cfcb5c6929bc 90,500-502
+  s_3d5eefe4e0cbbe::t_83a414773d022c 157,294,436,451,457,488,539-548
+apps/rune/src/bots/team_chat.rs
+  s_126290b14d2845::t_e95b6c78911ebd 1526,1571
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6f0b29b3c1b199c49af8b9b5a89329c11af41966",
+  "prompts": {},
+  "sessions": {
+    "s_126290b14d2845": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "fifth-node",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_3d5eefe4e0cbbe": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "fresh-fluorine",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
