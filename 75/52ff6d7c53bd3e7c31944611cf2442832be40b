@@ -1,0 +1,27 @@
+apps/rune/src/bots/state.rs
+  s_6072ccd4db420f::t_fcf9ce91d20746 244-245
+crates/bots/src/launch.rs
+  s_6072ccd4db420f::t_7e4252c7ae9195 45-48,275
+crates/bots/src/options.rs
+  s_6072ccd4db420f::t_bded59b7eb419f 209,297
+crates/bots/src/team_runs.rs
+  s_6072ccd4db420f::t_ee9abad1ac3b9d 191,300
+docs/agent-devkit/changes/bot-team-runs/design.md
+  s_6072ccd4db420f::t_fd06bc7efefef4 51
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7552ff6d7c53bd3e7c31944611cf2442832be40b",
+  "prompts": {},
+  "sessions": {
+    "s_6072ccd4db420f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ba4c6980-92ea-4ef6-a35f-f6c3e3616621",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
