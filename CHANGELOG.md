@@ -62,6 +62,11 @@ same entry. Keep each link on one line: What's new shows it as its text. The
   lines on screen. By [@asta-nguyen](https://github.com/asta-nguyen) in
   `d6dbaaa`, from Rune's
   [fix in #1562](https://github.com/anomalyco/rune/pull/1562) (`1e2d281`).
+- On macOS, the Space, comma or Return you press right after an input method
+  confirms a word (Vietnamese, Japanese, Chinese) now reaches the editor and the
+  terminal instead of being dropped. By [@asta-nguyen](https://github.com/asta-nguyen)
+  in `45e8b37`, from Rune's
+  [fix in #2766](https://github.com/anomalyco/rune/pull/2766) (`911058d`).
 
 ## [0.4.0] - 2026-11-20
 
