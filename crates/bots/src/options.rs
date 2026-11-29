@@ -206,7 +206,7 @@ async fn read_options(
 mod tests {
     use super::*;
     use app_core::test_support::TempDir;
-    use protocol::bot::PermissionMode::{Ask, ReadOnly};
+    use protocol::bot::PermissionMode::{Ask, FullAccess, ReadOnly};
     use serde_json::Value;
     use std::path::Path;
 
@@ -294,7 +294,7 @@ mod tests {
         assert!(result.error.unwrap().contains("in time"));
         assert!(result.hint.is_some());
         assert_eq!(result.permission_modes.len(), 4);
-        assert_eq!(result.default_permission_mode, Ask);
+        assert_eq!(result.default_permission_mode, FullAccess);
         let log = log(dir.path());
         let cwd = log
             .iter()

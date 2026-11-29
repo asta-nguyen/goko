@@ -241,12 +241,8 @@ impl BotForm {
     }
 }
 
-fn initial_permission(agent_id: Option<&str>) -> PermissionMode {
-    if agent_id == Some("devin") {
-        PermissionMode::AcceptEdits
-    } else {
-        PermissionMode::Ask
-    }
+fn initial_permission(_agent_id: Option<&str>) -> PermissionMode {
+    PermissionMode::FullAccess
 }
 
 pub enum AgentOptionsState {

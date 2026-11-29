@@ -188,7 +188,7 @@ mod decision_tests {
             format!("{pass}\n\nActually, checks were blocked."),
             format!("Verdict: {pass}"),
             format!("The verdict is:\nVerdict: {pass}"),
-            format!("Checks passed.\n\n{{\"verdict\":\"pass\",}}"),
+            "Checks passed.\n\n{\"verdict\":\"pass\",}".to_string(),
         ] {
             assert!(decision::<Review>(&reply).is_err(), "{reply}");
         }
@@ -297,14 +297,7 @@ fn configured_bot(mut bot: BotRecord, role: TeamRole) -> Result<BotRecord, BotEr
     }
     match role {
         TeamRole::Pm | TeamRole::Qa => bot.permission_mode = PermissionMode::ReadOnly,
-        TeamRole::Dev
-            if !matches!(
-                bot.permission_mode,
-                PermissionMode::Ask | PermissionMode::AcceptEdits
-            ) =>
-        {
-            return Err(BotError::invalid("Dev must use Ask or Accept edits"));
-        }
+        // Dev keeps its saved mode, including Full access: the owner chose that default.
         TeamRole::Dev => {}
     }
     crate::launch::resolve(&bot)?;

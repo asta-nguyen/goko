@@ -42,7 +42,10 @@ impl LaunchSpec {
     }
 
     pub fn default_mode(&self) -> PermissionMode {
-        self.modes[0].0
+        // Bots default to Full access when the agent offers it.
+        self.offered_modes()
+            .find(|mode| *mode == FullAccess)
+            .unwrap_or(self.modes[0].0)
     }
 
     pub fn application(&self, mode: PermissionMode) -> Option<ModeApply> {
@@ -269,7 +272,7 @@ mod tests {
         ];
         for (agent, command, modes) in rows {
             let spec = spec_for(agent).unwrap();
-            assert_eq!(spec.default_mode(), modes[0].0);
+            assert_eq!(spec.default_mode(), FullAccess);
             assert!(spec.offered_modes().eq(modes.iter().map(|&(mode, _)| mode)));
             for &(mode, value) in modes {
                 let Launch { spec, mode_value } = resolve_agent(agent, "", mode, &[]).unwrap();

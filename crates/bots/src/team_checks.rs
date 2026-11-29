@@ -53,8 +53,29 @@ fn checkout_root(path: &Path) -> Result<(), BotError> {
     Ok(())
 }
 
+/// Undo the one trace the OpenEZ indexer leaves in an agent's checkout: an appended
+/// `.openez/` line in `.gitignore` plus the untracked `.openez` directory. Anything else
+/// still fails the check below.
+// shortcut: only OpenEZ is known to dirty a checkout this way; add other tools here if more appear.
+fn discard_tool_traces(path: &Path) {
+    let diff = git(path, &["diff", "--unified=0", "--", ".gitignore"]).unwrap_or_default();
+    let changed: Vec<&str> = diff
+        .lines()
+        .filter(|line| {
+            line.starts_with(['+', '-']) && !line.starts_with("+++") && !line.starts_with("---")
+        })
+        .collect();
+    if changed == ["+.openez/"] {
+        let _ = git(path, &["checkout", "--", ".gitignore"]);
+    }
+    if git(path, &["ls-files", "--error-unmatch", ".openez"]).is_err() {
+        let _ = std::fs::remove_dir_all(path.join(".openez"));
+    }
+}
+
 pub(crate) fn verify(path: &Path, sha: &str, branch: Option<&str>) -> Result<(), BotError> {
     checkout_root(path)?;
+    discard_tool_traces(path);
     if git(path, &["rev-parse", "--verify", "HEAD"])? != sha {
         return Err(BotError::invalid(
             "the checkout HEAD no longer matches the expected commit",
@@ -335,6 +356,54 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
+    fn repo(name: &str) -> (TempDir, PathBuf, String) {
+        let dir = TempDir::new(name);
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join(".gitignore"), "target\n").unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        ] {
+            git(&root, &args).unwrap();
+        }
+        let sha = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        (dir, root, sha)
+    }
+
+    #[test]
+    fn verify_discards_the_openez_trace_in_a_checkout() {
+        let (_dir, root, sha) = repo("team-check-openez");
+        fs::write(root.join(".gitignore"), "target\n.openez/\n").unwrap();
+        fs::create_dir(root.join(".openez")).unwrap();
+        fs::write(root.join(".openez/index"), "x").unwrap();
+        verify(&root, &sha, Some("refs/heads/main")).unwrap();
+        assert!(!root.join(".openez").exists());
+        assert_eq!(
+            fs::read_to_string(root.join(".gitignore")).unwrap(),
+            "target\n"
+        );
+    }
+
+    #[test]
+    fn verify_still_rejects_any_other_gitignore_change() {
+        let (_dir, root, sha) = repo("team-check-gitignore");
+        fs::write(root.join(".gitignore"), "target\n.openez/\nsecrets\n").unwrap();
+        assert!(verify(&root, &sha, Some("refs/heads/main")).is_err());
+        fs::write(root.join(".gitignore"), "target\n").unwrap();
+        fs::write(root.join("extra.txt"), "x").unwrap();
+        assert!(verify(&root, &sha, Some("refs/heads/main")).is_err());
+    }
+
     #[test]
     fn resolves_a_shim_by_invocation_name_without_searching_the_checkout() {
         let dir = TempDir::new("team-check-shim");
@@ -344,7 +413,10 @@ mod tests {
         fs::create_dir(&checkout).unwrap();
         let shim = bin.join("check");
         symlink("/bin/sh", &shim).unwrap();
-        assert_eq!(executable("check", &[bin.clone()], &checkout), Some(shim));
+        assert_eq!(
+            executable("check", std::slice::from_ref(&bin), &checkout),
+            Some(shim)
+        );
 
         let inside = checkout.join("shell");
         fs::copy("/bin/sh", &inside).unwrap();
