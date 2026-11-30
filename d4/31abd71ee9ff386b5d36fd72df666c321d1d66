@@ -1,0 +1,23 @@
+apps/rune/src/sidebar.rs
+  s_3d5eefe4e0cbbe::t_10211bb2cba0ee 2962-3002,3009-3092
+  s_3d5eefe4e0cbbe::t_64738425e47638 2051,2059,2061-2064,2072-2075
+  s_3d5eefe4e0cbbe::t_64f71895e980dd 3003-3008
+  s_3d5eefe4e0cbbe::t_7787b1785501a1 592
+  s_3d5eefe4e0cbbe::t_1e4672a375f487 2095,2108
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d431abd71ee9ff386b5d36fd72df666c321d1d66",
+  "prompts": {},
+  "sessions": {
+    "s_3d5eefe4e0cbbe": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "fresh-fluorine",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
