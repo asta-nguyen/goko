@@ -1554,24 +1554,10 @@ fn term_line_el(
 // cursor, laid out on the monospace cell grid.
 // ---------------------------------------------------------------------------
 
-/// What an input method's commit types. Telex ends a word on space, but
-/// the window swallows that key (only the commit arrives), so a committed
-/// Latin word gets its space back. Other scripts (CJK candidates) are typed
-/// as they are.
-// ponytail: punctuation or Enter that commits a word is lost either way; a
-// commit by Enter now leaves a trailing space.
+/// Only the committed text belongs to the IME event. Rune forwards a Telex
+/// word-ending Space as a separate key event; adding one here would double it.
 pub fn committed_text(text: &str) -> String {
-    let latin = |c: char| {
-        c.is_ascii()
-            || ('\u{00C0}'..='\u{024F}').contains(&c)
-            || ('\u{0300}'..='\u{036F}').contains(&c)
-            || ('\u{1E00}'..='\u{1EFF}').contains(&c)
-    };
-    let mut typed = text.to_string();
-    if text.chars().all(latin) && text.chars().last().is_some_and(char::is_alphanumeric) {
-        typed.push(' ');
-    }
-    typed
+    text.to_owned()
 }
 
 /// What a paste of `text` types: newlines become CR (what Enter sends), and a
@@ -1901,16 +1887,25 @@ mod tests {
         assert_eq!(term.revision(), rev + 2, "a resize reflows the text");
     }
     #[test]
-    fn a_committed_latin_word_gets_the_swallowed_space_back() {
-        assert_eq!(committed_text("con"), "con ");
-        assert_eq!(committed_text("việt"), "việt ");
-        assert_eq!(committed_text("tốt"), "tốt ");
-        // Decomposed marks stay one word.
-        assert_eq!(
-            committed_text("vie\u{0323}\u{302}t"),
-            "vie\u{0323}\u{302}t "
-        );
-        // Other scripts and non-words are typed as they are.
+    fn a_telex_commit_and_forwarded_space_type_one_separator() {
+        let space = key_bytes(&rune::KeyEvent {
+            key: rune::Key::Text(" ".into()),
+            mods: rune::Mods::default(),
+        })
+        .unwrap();
+        let typed = [committed_text("việt").as_bytes(), space.as_slice()].concat();
+        assert_eq!(typed, "việt ".as_bytes());
+        assert_eq!(committed_text("việt "), "việt ");
+        assert_eq!(committed_text("你好"), "你好");
+    }
+
+    #[test]
+    fn an_ime_commit_does_not_invent_a_delimiter() {
+        assert_eq!(committed_text("con"), "con");
+        assert_eq!(committed_text("việt"), "việt");
+        assert_eq!(committed_text("tốt"), "tốt");
+        assert_eq!(committed_text("vie\u{0323}\u{302}t"), "vie\u{0323}\u{302}t");
+        assert_eq!(committed_text("me\u{0323}"), "me\u{0323}");
         assert_eq!(committed_text("你好"), "你好");
         assert_eq!(committed_text(" "), " ");
         assert_eq!(committed_text(""), "");

@@ -2551,10 +2551,10 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
 }
 
 /// The marked text an input method is composing, over the cursor's cell.
+/// Only an underline marks it: no wash, no box.
 fn preedit_el(text: &str, ink: &Ink) -> El {
-    el().fill(ink.accent.alpha(0.25))
-        .border(1.0, ink.accent.alpha(0.6))
-        .child(theme::txt(text, PANE_FONT, ink.text))
+    theme::txt(text, PANE_FONT, ink.text)
+        .spans(vec![rune::Span::new(0, text.len()).underline(ink.accent)])
 }
 
 /// The pane's close progress: "Closing", the last error with Retry, and
