@@ -1,0 +1,31 @@
+apps/rune/src/term.rs
+  s_3d5eefe4e0cbbe::t_a08809f7e44301 1557-1558,1560,1903-1906,1908
+  s_3d5eefe4e0cbbe::t_da12ae107b1f22 1907
+  s_3d5eefe4e0cbbe::t_0357d479d66fda 1890-1902
+apps/rune/src/panes.rs
+  s_1c84c747a8bfd0::t_fde6c07670e96c 2554,2556-2557
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c26410addc85405373eff50ecd6e4c96b6392fd2",
+  "prompts": {},
+  "sessions": {
+    "s_1c84c747a8bfd0": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "spiritual-letter",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_3d5eefe4e0cbbe": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "fresh-fluorine",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
