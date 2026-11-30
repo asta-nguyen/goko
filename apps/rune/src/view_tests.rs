@@ -969,7 +969,7 @@ fn a_tab_pill_opens_its_terminal_from_the_editor() {
 }
 
 #[test]
-fn returning_to_the_editor_after_a_terminal_tab_keeps_the_open_file() {
+fn returning_to_the_editor_after_a_terminal_tab_remembers_the_previous_file() {
     let mut s = sidebar_scene();
     s.view = View::Editor;
     s.editor.project_id = Some("p1".into());
@@ -993,10 +993,16 @@ fn returning_to_the_editor_after_a_terminal_tab_keeps_the_open_file() {
     assert!(doc.code.find.open);
     assert!(!doc.code.find.matches.is_empty());
     s.editor.doc = Some(doc);
-    // A terminal in another worktree of the same project: clicking it must
-    // not move the editor's checkout when the user comes back.
+    s.editor.tabs.order.push("src/a.rs".into());
+    // A terminal in another worktree of the same project now determines
+    // the Editor checkout; the previous clean tab belongs to the old root.
     let key = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
     s.focus_session_tab(&key);
+    assert_eq!(s.focused_session_key().as_deref(), Some(key.as_str()));
+    assert_eq!(
+        s.session_workspace(s.session_by_key(&key).expect("session")),
+        crate::data::checkout_key("p1", "/work/a/feat-a")
+    );
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let tab = rt.state.open_tabs[0].id.clone();
@@ -1005,17 +1011,299 @@ fn returning_to_the_editor_after_a_terminal_tab_keeps_the_open_file() {
     click_key(&mut rt, "view:Editor");
     assert_eq!(rt.state.view, View::Editor);
     assert!(
-        rt.state.editor.doc.is_some(),
-        "returning to the Editor dropped the open file"
+        rt.state.editor.doc.is_none(),
+        "old checkout's doc stays out of the new one"
     );
-    let doc = rt.state.editor.doc.as_ref().unwrap();
-    assert!(doc.code.find.open, "the find bar survived the view switch");
-    assert_eq!(doc.code.find.query.text, "main");
-    assert!(!doc.code.find.matches.is_empty());
     assert_eq!(
         rt.state.editor.checkout,
-        Some(PathBuf::from("/work/a/web")),
-        "a terminal tab must not move the editor's checkout"
+        Some(PathBuf::from("/work/a/feat-a")),
+        "the focused terminal checkout must win"
+    );
+    let root = crate::editor::state::checkout_key("p1", &PathBuf::from("/work/a/web"));
+    assert_eq!(
+        rt.state.editor.session.doc.checkouts[&root].tabs,
+        vec!["src/a.rs"]
+    );
+    assert_eq!(
+        rt.state.editor.session.doc.checkouts[&root]
+            .active
+            .as_deref(),
+        Some("src/a.rs")
+    );
+}
+
+#[test]
+fn editor_button_from_terminal_enters_the_focused_checkout() {
+    let mut s = sidebar_scene();
+    s.editor.projects[1].project.workspace_id = "other-workspace".into();
+    s.editor.project_id = Some("p2".into());
+    s.editor.checkout = Some(PathBuf::from("/work/b/api"));
+    s.editor.checkout_key = Some(crate::editor::state::checkout_key(
+        "p2",
+        &PathBuf::from("/work/b/api"),
+    ));
+    let key = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
+    s.focus_session_tab(&key);
+    assert_eq!(s.focused_session_key().as_deref(), Some(key.as_str()));
+    assert_eq!(
+        s.session_workspace(s.session_by_key(&key).expect("session")),
+        crate::data::checkout_key("p1", "/work/a/feat-a")
+    );
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_key(&mut rt, "view:Editor");
+    assert_eq!(rt.state.view, View::Editor);
+    assert_eq!(rt.state.editor.project_id.as_deref(), Some("p1"));
+    assert_eq!(
+        rt.state.editor.checkout,
+        Some(PathBuf::from("/work/a/feat-a"))
+    );
+}
+
+#[test]
+fn editor_from_other_project_waits_for_dirty_draft_decision() {
+    let mut s = sidebar_scene();
+    s.editor.projects[1].project.workspace_id = "other-workspace".into();
+    s.editor.project_id = Some("p2".into());
+    s.editor.checkout = Some(PathBuf::from("/work/b/api"));
+    s.editor.checkout_key = Some(crate::editor::state::checkout_key(
+        "p2",
+        &PathBuf::from("/work/b/api"),
+    ));
+    s.editor.doc = Some(dirty_doc());
+    s.editor.tabs.order.push("src/a.rs".into());
+    let key = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
+    s.focus_session_tab(&key);
+    let mut tx = rune::Tx::default();
+    crate::editor::navigation::navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
+    assert_eq!(s.view, View::Terminal);
+    assert!(s.editor.guard.is_some());
+    assert!(s.editor.doc.as_ref().unwrap().dirty());
+    crate::editor::navigation::resolve_guard(
+        &mut s,
+        crate::editor::navigation::GuardAction::Cancel,
+        &mut tx,
+    );
+    assert_eq!(s.view, View::Terminal);
+    assert_eq!(s.editor.project_id.as_deref(), Some("p2"));
+    assert!(s.editor.doc.as_ref().unwrap().dirty());
+    crate::editor::navigation::navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
+    let other = seed_session_in(&mut s, "/work/a/feat-b", Some("p1"));
+    s.focus_session_tab(&other);
+    crate::editor::navigation::resolve_guard(
+        &mut s,
+        crate::editor::navigation::GuardAction::Discard,
+        &mut tx,
+    );
+    assert_eq!(s.view, View::Editor);
+    assert_eq!(s.editor.project_id.as_deref(), Some("p1"));
+    assert_eq!(
+        s.editor.checkout.as_deref(),
+        Some(std::path::Path::new("/work/a/feat-a")),
+        "the pending guard keeps the original pane's target"
+    );
+    let previous = crate::editor::state::checkout_key("p2", &PathBuf::from("/work/b/api"));
+    assert_eq!(
+        s.editor.session.doc.checkouts[&previous].tabs,
+        vec!["src/a.rs"]
+    );
+}
+
+#[test]
+fn editor_entry_waits_for_worktrees_and_uses_the_captured_terminal() {
+    let mut s = sidebar_scene();
+    s.editor.projects[1].project.workspace_id = "other-workspace".into();
+    s.editor.project_id = Some("p2".into());
+    s.editor.checkout = Some(PathBuf::from("/work/b/api"));
+    s.editor.checkout_key = Some(crate::editor::state::checkout_key(
+        "p2",
+        &PathBuf::from("/work/b/api"),
+    ));
+    s.editor.sidebar_worktrees.get_mut("p1").unwrap().list = None;
+    let selected = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
+    s.focus_session_tab(&selected);
+    let (backend, jobs) = crate::editor::backend::channel_backend();
+    s.editor.backend = backend;
+    let mut tx = rune::Tx::default();
+    crate::editor::navigation::navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
+    assert_eq!(
+        s.view,
+        View::Terminal,
+        "do not open the project's root early"
+    );
+    assert_eq!(s.editor.project_id.as_deref(), Some("p2"));
+    assert!(
+        matches!(jobs.try_recv().unwrap().req, crate::editor::backend::Req::Worktrees(ref pid) if pid == "p1")
+    );
+    assert_eq!(
+        s.editor.session.pending_terminal.as_ref().unwrap().cwd,
+        "/work/a/feat-a"
+    );
+    let other = seed_session_in(&mut s, "/work/a/feat-b", Some("p1"));
+    s.focus_session_tab(&other);
+    s.apply_reply(crate::editor::backend::Reply {
+        req: crate::editor::backend::Req::Worktrees("p1".into()),
+        checkout_key: None,
+        generation: 0,
+        result: Ok(crate::editor::backend::ReplyData::Worktrees(WorktreeList {
+            repo: true,
+            worktrees: vec![
+                wt("web", "/work/a/web", true),
+                wt("feat-a", "/work/a/feat-a", false),
+                wt("feat-b", "/work/a/feat-b", false),
+            ],
+        })),
+    });
+    assert!(crate::editor::session::try_terminal_entry(&mut s, &mut tx));
+    assert_eq!(s.view, View::Editor);
+    assert_eq!(
+        s.editor.checkout.as_deref(),
+        Some(std::path::Path::new("/work/a/feat-a"))
+    );
+}
+
+#[test]
+fn editor_entry_with_unregistered_target_keeps_previous_checkout_and_warns() {
+    let mut s = sidebar_scene();
+    s.editor.projects[1].project.workspace_id = "other-workspace".into();
+    s.editor.project_id = Some("p2".into());
+    s.editor.checkout = Some(PathBuf::from("/work/b/api"));
+    s.editor.checkout_key = Some(crate::editor::state::checkout_key(
+        "p2",
+        &PathBuf::from("/work/b/api"),
+    ));
+    let key = seed_session_in(&mut s, "/work/a/vanished", Some("p1"));
+    s.focus_session_tab(&key);
+    let mut tx = rune::Tx::default();
+    crate::editor::navigation::navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
+    assert_eq!(s.view, View::Editor);
+    assert_eq!(s.editor.project_id.as_deref(), Some("p2"));
+    assert_eq!(
+        s.editor.checkout.as_deref(),
+        Some(std::path::Path::new("/work/b/api"))
+    );
+    assert!(
+        s.notice
+            .as_deref()
+            .is_some_and(|text| text.contains("no longer registered"))
+    );
+}
+
+#[test]
+fn vanished_checkout_while_guard_is_open_cannot_discard_previous_draft() {
+    let mut s = sidebar_scene();
+    s.editor.projects[1].project.workspace_id = "other-workspace".into();
+    s.editor.project_id = Some("p2".into());
+    s.editor.checkout = Some(PathBuf::from("/work/b/api"));
+    s.editor.checkout_key = Some(crate::editor::state::checkout_key(
+        "p2",
+        &PathBuf::from("/work/b/api"),
+    ));
+    s.editor.doc = Some(dirty_doc());
+    s.editor.tabs.order.push("src/a.rs".into());
+    let key = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
+    s.focus_session_tab(&key);
+    let mut tx = rune::Tx::default();
+    crate::editor::navigation::navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
+    assert!(s.editor.guard.is_some());
+    let other = seed_session_in(&mut s, "/work/a/feat-b", Some("p1"));
+    s.focus_session_tab(&other);
+    s.editor
+        .sidebar_worktrees
+        .get_mut("p1")
+        .unwrap()
+        .list
+        .as_mut()
+        .unwrap()
+        .worktrees
+        .retain(|wt| wt.path != "/work/a/feat-a");
+    crate::editor::navigation::resolve_guard(
+        &mut s,
+        crate::editor::navigation::GuardAction::Discard,
+        &mut tx,
+    );
+    assert_eq!(s.view, View::Terminal);
+    assert_eq!(s.editor.project_id.as_deref(), Some("p2"));
+    assert!(s.editor.doc.as_ref().unwrap().dirty());
+    assert!(
+        s.notice
+            .as_deref()
+            .is_some_and(|text| text.contains("no longer registered"))
+    );
+}
+
+/// Open `path` as the active document with `text` through the real
+/// `Req::File` reply shape, using a channel backend so no worker answers.
+fn open_doc_with_text(rt: &mut Runtime<State>, path: &str, text: &str) {
+    rt.update(|s, _| {
+        crate::editor::files::request_doc_load(s, path, None);
+        let (token, _) = s.editor.doc_load.clone().expect("file load armed");
+        s.editor.apply_reply(crate::editor::backend::Reply {
+            req: crate::editor::backend::Req::File {
+                path: path.into(),
+                token,
+                line: None,
+            },
+            generation: 0,
+            checkout_key: s.editor.checkout_key.clone(),
+            result: Ok(crate::editor::backend::ReplyData::File(GitViewFile {
+                path: path.into(),
+                kind: "text",
+                text: Some(text.into()),
+                truncated: false,
+                size: text.len() as u64,
+            })),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn switching_tabs_restores_each_documents_scroll_offset() {
+    let mut s = editor_scene();
+    let (backend, _jobs) = crate::editor::backend::channel_backend();
+    s.editor.backend = backend;
+    let long = "line\n".repeat(300);
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    open_doc_with_text(&mut rt, "src/a.rs", &long);
+
+    let key = rt.state.editor.doc.as_ref().unwrap().code.scroll_key();
+    let viewport = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key.as_str()))
+        .expect("the code viewport mounts");
+    rt.wheel(viewport.rect[0] + 50.0, viewport.rect[1] + 100.0, -600.0);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    let a_scroll = rt.state.editor.doc.as_ref().unwrap().code.scroll_offset()[1];
+    assert!(a_scroll > 0.0, "the first document scrolled");
+
+    // A different file opens at its own top, not the previous offset.
+    open_doc_with_text(&mut rt, "src/b.rs", &long);
+    assert_eq!(
+        rt.state.editor.doc.as_ref().unwrap().code.scroll_offset()[1],
+        0.0,
+        "the new document inherited the old scroll offset"
+    );
+
+    // Switching back returns the first tab to where it was left.
+    rt.update(|s, tx| {
+        crate::editor::navigation::navigate(
+            s,
+            PendingNav::SwitchTab {
+                path: "src/a.rs".into(),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let restored = rt.state.editor.doc.as_ref().unwrap().code.scroll_offset()[1];
+    assert!(
+        (restored - a_scroll).abs() < 0.5,
+        "the parked tab's scroll returned: expected {a_scroll}, got {restored}"
     );
 }
 

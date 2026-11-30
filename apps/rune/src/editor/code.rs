@@ -284,7 +284,7 @@ impl CodeState {
         }
         let y = self.reveal_scroll_y(idx, self.scroll_size.get()[1]);
         let x = self.scroll_pos.get()[0];
-        tx.scroll_to_instant(SCROLL_KEY, x, y);
+        tx.scroll_to_instant(self.scroll_key(), x, y);
     }
 
     /// `line` (1-based) clamped into `[0, line_count)` as a 0-based index.
@@ -331,7 +331,7 @@ impl CodeState {
             }
         }
         if (x - pos[0]).abs() > 0.5 || (y - pos[1]).abs() > 0.5 {
-            tx.scroll_to_instant(SCROLL_KEY, x, y);
+            tx.scroll_to_instant(self.scroll_key(), x, y);
         }
     }
 
@@ -499,7 +499,7 @@ impl CodeState {
             vim::Scroll::Bottom => top + line_px - viewport,
         }
         .max(0.0);
-        tx.scroll_to_instant(SCROLL_KEY, pos[0], y);
+        tx.scroll_to_instant(self.scroll_key(), pos[0], y);
     }
 
     /// The Visual selection's byte range for the view's highlight, or `None`
@@ -568,7 +568,7 @@ impl CodeState {
     /// highlight into view.
     fn select_match(&mut self, range: &Range<usize>, tx: &mut Tx) {
         self.select_range(range.clone(), tx);
-        tx.scroll_into_view_in(SCROLL_KEY, FIND_MATCH_KEY);
+        tx.scroll_into_view_in(self.scroll_key(), FIND_MATCH_KEY);
     }
 
     fn select_range(&mut self, range: Range<usize>, tx: &mut Tx) {
@@ -602,6 +602,23 @@ impl CodeState {
 
     pub fn gutter_text(&self) -> &str {
         &self.gutter_text
+    }
+
+    /// The scroll viewport key for this document: the shared prefix plus a
+    /// stable hash of the path. Switching documents mounts a fresh viewport at
+    /// its own offset instead of inheriting the previous document's scroll.
+    pub fn scroll_key(&self) -> String {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in self.path.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        format!("{SCROLL_KEY}:{hash:016x}")
+    }
+
+    /// The viewport offset last reported for this document.
+    pub fn scroll_offset(&self) -> [f32; 2] {
+        self.scroll_pos.get()
     }
 
     pub fn gutter_width(&self) -> f32 {
@@ -965,7 +982,7 @@ impl<S: 'static> Code<S> {
         let scroll_pos = code.scroll_pos.clone();
         let scroll_size = code.scroll_size.clone();
         let scroll = col()
-            .key(SCROLL_KEY)
+            .key(code.scroll_key())
             .grow(1.0)
             .min_w(0.0)
             .h_full()
@@ -2649,7 +2666,7 @@ mod tests {
             let viewport = rt
                 .elements()
                 .into_iter()
-                .find(|e| e.key.as_deref() == Some(SCROLL_KEY))
+                .find(|e| e.key.as_deref() == Some(rt.state.code.scroll_key().as_str()))
                 .unwrap();
             assert!(
                 field.rect[3] >= viewport.rect[3],
@@ -2808,5 +2825,38 @@ mod tests {
         assert_eq!(rt.state.code.edit.text, "one\ntwo");
         assert_eq!(rt.state.code.revision, rev);
         assert_eq!(rt.state.changed, 0, "read-only fires no change callback");
+    }
+
+    #[test]
+    fn a_document_swap_uses_the_new_documents_scroll_offset() {
+        let long = "line\n".repeat(300);
+        let mut rt = Runtime::new(
+            EditS {
+                code: CodeState::new("a.rs", &long),
+                changed: 0,
+            },
+            edit_view,
+            (800.0, 600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let viewport = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(rt.state.code.scroll_key().as_str()))
+            .unwrap();
+        rt.wheel(viewport.rect[0] + 50.0, viewport.rect[1] + 100.0, -600.0);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.code.scroll_pos.get()[1] > 0.0);
+        // A parked tab keeps its own offset; a fresh document starts at 0.
+        rt.update(|s, _| s.code = CodeState::new("b.rs", &long));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.code.scroll_pos.get()[1],
+            0.0,
+            "the new document inherited the old scroll offset"
+        );
     }
 }

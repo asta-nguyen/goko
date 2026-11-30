@@ -2099,6 +2099,9 @@ impl EditorState {
         // never let it land on the new one.
         self.doc_reload = None;
         self.tabs.open(&mut self.doc, doc);
+        // A fresh document starts at its own top; the previous document's
+        // viewport offset must not leak into it.
+        self.scroll_restore = Some([0.0, 0.0]);
         self.activate_files();
         // The blame annotations describe the file on disk — ask for them
         // now that the document is open.
@@ -2128,6 +2131,18 @@ impl EditorState {
         }
         self.after_active_change();
         true
+    }
+
+    /// Apply the pending scroll offset to the active document's viewport.
+    /// The viewport key includes the document path, so the request lands on
+    /// the viewport this frame mounts instead of the previous document's.
+    pub fn restore_active_scroll(&mut self, tx: &mut rune::Tx) {
+        let Some(pos) = self.scroll_restore.take() else {
+            return;
+        };
+        if let Some(doc) = self.doc.as_ref() {
+            tx.scroll_to_instant(doc.code.scroll_key(), pos[0], pos[1]);
+        }
     }
 
     /// Close the tab `path`; the caller guards dirty tabs first. The active
@@ -2160,6 +2175,8 @@ impl EditorState {
             doc.highlight_inflight = false;
             doc.code.vim.set_enabled(self.vim_enabled);
         }
+        // A parked tab returns to the scroll offset it was left at.
+        self.scroll_restore = self.doc.as_ref().map(|d| d.code.scroll_offset());
         crate::editor::blame::sync_visibility(self);
         crate::editor::blame::request(self);
         crate::editor::line_changes::sync_visibility(self);

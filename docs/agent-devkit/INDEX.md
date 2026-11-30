@@ -17,6 +17,10 @@
 
 ## Archived changes
 
+- [Editor session memory and terminal-to-editor checkout](changes/archive/editor-session-memory/design.md) ([tasks](changes/archive/editor-session-memory/tasks.md), [delta](changes/archive/editor-session-memory/delta.md))
+
+- [Editor tab scroll: each document keeps its own viewport offset](changes/archive/editor-tab-scroll/delta.md)
+
 - [Editor keeps its checkout when a terminal moves the sidebar highlight](changes/archive/editor-keeps-checkout/delta.md)
 
 - [Inline blame at the end of the caret's line](changes/archive/inline-blame-line-end/delta.md)

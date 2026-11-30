@@ -1213,6 +1213,23 @@ impl State {
                 self.restore_tabs();
                 return;
             }
+            backend::Req::GetSetting { key } if key == editor::session::SESSION_KEY => {
+                self.editor.session.load(
+                    reply.result.as_ref().ok().and_then(|data| match data {
+                        backend::ReplyData::Setting(raw) => raw.as_deref(),
+                        _ => None,
+                    }),
+                    self.editor.checkout_key.as_deref(),
+                );
+                return;
+            }
+            backend::Req::SetSetting { key, .. } if key == editor::session::SESSION_KEY => {
+                self.editor.session.save_finished(
+                    matches!(reply.result, Ok(backend::ReplyData::Ok)),
+                    self.clock,
+                );
+                return;
+            }
             backend::Req::SetSetting { key, .. } if key == panes::TABS_KEY => {
                 self.tabs_save_finished(matches!(reply.result, Ok(backend::ReplyData::Ok)));
                 return;
@@ -1412,6 +1429,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn setup(s: &mut State, waker: rune::Waker) {
     s.editor.media_host = Some((rune::ImageCache::new(waker.clone()), waker));
     s.editor.refresh_projects();
+    let _ = backend::enqueue(
+        &mut s.editor.backend,
+        backend::Job::project(backend::Req::GetSetting {
+            key: editor::session::SESSION_KEY.to_string(),
+        }),
+    );
     // History pane sizes persist in the shared settings store; the read runs
     // on the worker like every storage access (no UI-thread SQLite).
     let _ = backend::enqueue(
@@ -1532,13 +1555,24 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     s.save_tabs_if_changed();
+    editor::session::save_if_changed(&mut s.editor, now);
     if s.tabs_save_retry_at > now {
         tx.wake_after(std::time::Duration::from_secs_f64(
             s.tabs_save_retry_at - now,
         ));
     }
+    if s.editor.session.retry_at > now {
+        tx.wake_after(std::time::Duration::from_secs_f64(
+            s.editor.session.retry_at - now,
+        ));
+    }
     // The replies the session requests are waiting for.
     changed |= s.drain_pending();
+    changed |= editor::session::try_restore_last(s);
+    changed |= editor::session::try_terminal_entry(s, tx);
+    // A file installed or a tab activated this tick returns to its own
+    // scroll offset instead of the previous document's.
+    s.editor.restore_active_scroll(tx);
     // A handoff's approved text goes to the clipboard only now that its
     // session exists.
     if let Some(text) = s.handoff_copy.take() {
@@ -1679,6 +1713,7 @@ fn on_quit(s: &mut State, _tx: &mut Tx) {
     s.editor.indexer.stop();
     // Queue any newer layout behind the in-flight write before the worker drains.
     s.queue_tabs_save();
+    editor::session::queue_save(&mut s.editor);
     s.editor.backend.shutdown();
     s.editor.acp.shutdown();
     s.editor.lsp.shutdown();

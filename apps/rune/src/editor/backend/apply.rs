@@ -579,6 +579,7 @@ impl EditorState {
             {
                 self.doc_load = None;
                 self.install_doc(path.clone(), file, *line);
+                crate::editor::session::file_loaded(self, path);
             }
             (Req::Highlight { path, .. }, Ok(ReplyData::Highlight(result))) => {
                 crate::editor::highlight::apply(self, path, result);
@@ -598,9 +599,10 @@ impl EditorState {
             (Req::LineChanges { path }, Err(_)) => {
                 crate::editor::line_changes::apply_error(self, path);
             }
-            (Req::File { .. }, Err(e)) => {
+            (Req::File { path, .. }, Err(e)) => {
                 self.doc_load = None;
                 self.notice = Some(err_notice(&e));
+                crate::editor::session::file_loaded(self, path);
             }
             (
                 Req::ReloadFile {
