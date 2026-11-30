@@ -1,0 +1,71 @@
+apps/rune/src/editor/backend/tests.rs
+  s_3d5eefe4e0cbbe::t_b4d6dcb1bb015d 1300-1352
+apps/rune/src/main.rs
+  s_3d5eefe4e0cbbe::t_3b51209b9a4460 771-779
+  s_3d5eefe4e0cbbe::t_b48f888aeb6098 1391-1393
+  s_3d5eefe4e0cbbe::t_abb3c38495323a 1837
+  s_3d5eefe4e0cbbe::t_ec7369ddddad23 11
+  s_3d5eefe4e0cbbe::t_56d69619c68cf4 347
+  s_3d5eefe4e0cbbe::t_1879cd658949d5 1324
+  s_3d5eefe4e0cbbe::t_1f5c20d77b6e46 1858
+  s_3d5eefe4e0cbbe::t_dbf45cba4e152f 1310-1313
+  s_3d5eefe4e0cbbe::t_c84d6c5382a8bb 46
+  s_3d5eefe4e0cbbe::t_005b3b5ef14a3c 121-122
+apps/rune/src/editor/files.rs
+  s_3d5eefe4e0cbbe::t_4bfc5caa98117f 509
+docs/agent-devkit/INDEX.md
+  s_3d5eefe4e0cbbe::t_2cb78b587b8104 20-21
+apps/rune/src/editor/navigation.rs
+  s_3d5eefe4e0cbbe::t_e048a2dc811a6e 58-59
+  s_3d5eefe4e0cbbe::t_d111696fb7f895 480-485
+  s_3d5eefe4e0cbbe::t_0c84bf9e8f4831 153-164
+apps/rune/src/term.rs
+  s_3d5eefe4e0cbbe::t_5e897669c893f2 1308,1318-1323,1330-1331,1333,1940-1946,1985-2000
+  s_3d5eefe4e0cbbe::t_bdcbd08488c57e 2001-2002
+docs/llm/domains/rune-chrome.md
+  s_3d5eefe4e0cbbe::t_f1c2043a23d6ef 207,229-230
+  s_3d5eefe4e0cbbe::t_d5cbaadcd4526a 205-206,208-228,231-246,1115,1117,1119,1121-1127,1558-1566,1589,1593
+docs/llm/domains/rune-editor.md
+  s_3d5eefe4e0cbbe::t_d5cbaadcd4526a 23-26,628-629
+apps/rune/src/file_preview.rs
+  s_3d5eefe4e0cbbe::t_530d74d119ed03 247-249,575-589,632-635
+  s_3d5eefe4e0cbbe::t_fe62e72d875624 1-246,250-574,590-631,636-658
+apps/rune/src/chrome.rs
+  s_3d5eefe4e0cbbe::t_41f39397264793 745,748-761
+  s_3d5eefe4e0cbbe::t_7c0e078a1f3bbf 795
+  s_3d5eefe4e0cbbe::t_87055b627f8ad4 885
+  s_3d5eefe4e0cbbe::t_e1db1c4dd5a2a3 788
+  s_3d5eefe4e0cbbe::t_2bba37c2ecab7e 1038
+apps/rune/src/view_tests.rs
+  s_3d5eefe4e0cbbe::t_d1b0e38034a5cf 6191
+  s_3d5eefe4e0cbbe::t_4404b379e731de 5986-6071,6077-6090,6096-6098,6103-6125,6128-6190,6192-6202,6207-6209,6211-6265,6270-6271,6276,6281-6301,6304-6310
+  s_3d5eefe4e0cbbe::t_5b8d6a6fd18212 6072-6076,6091-6095,6099-6102,6126-6127,6203-6206,6210,6266-6269,6272-6275,6277-6280,6302-6303
+apps/rune/src/editor/backend.rs
+  s_3d5eefe4e0cbbe::t_1c4ad339ea3689 1256
+  s_3d5eefe4e0cbbe::t_5438137018c2db 347-352
+  s_3d5eefe4e0cbbe::t_dc4387b5d99675 1892,1897-1910
+  s_3d5eefe4e0cbbe::t_45b7d3c0019dc6 1911-1912
+apps/rune/src/panes.rs
+  s_3d5eefe4e0cbbe::t_530d74d119ed03 887
+  s_3d5eefe4e0cbbe::t_a244a89b53fa01 842-844,882-886,888-907,912,923-928
+  s_3d5eefe4e0cbbe::t_951cc3ecc7a387 856-858
+  s_3d5eefe4e0cbbe::t_e9af0321f5a6e3 825-829
+docs/agent-devkit/changes/archive/terminal-file-preview/delta.md
+  s_3d5eefe4e0cbbe::t_415cb3599b90fa 1-169
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d0c2803ffd3de2b14258f188b91fde0b7d49cbe1",
+  "prompts": {},
+  "sessions": {
+    "s_3d5eefe4e0cbbe": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "fresh-fluorine",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
