@@ -1,0 +1,122 @@
+apps/rune/src/editor/session.rs
+  s_3d5eefe4e0cbbe::t_dbe9688215bca3 939-949,958-961
+  s_3d5eefe4e0cbbe::t_e63a790bfde222 877-885,898-903
+  s_3d5eefe4e0cbbe::t_4aab6e919deb62 549-551,686-705,725-726,732-741,750-751,757-768,773-774,785-786,795,801
+  s_3d5eefe4e0cbbe::t_6b41ad67357004 396-397
+  s_3d5eefe4e0cbbe::t_8870dad7bfecca 217-221
+  s_3d5eefe4e0cbbe::t_c56291af679a0d 10,408-473,543
+  s_3d5eefe4e0cbbe::t_90434541f744f7 7-8,33-41,43-44,52-55,58-59,185-194,199-216,222-233,238-269,369-395,398-407
+  s_3d5eefe4e0cbbe::t_0442aa964c25cf 1036-1043
+  s_3d5eefe4e0cbbe::t_ac67c64409fead 524
+  s_3d5eefe4e0cbbe::t_8df9a493ecf6ae 963-1035,1044-1046
+  s_3d5eefe4e0cbbe::t_9376133066b823 706-724,727-731,742-749,752-756,769-772,796-800
+  s_3d5eefe4e0cbbe::t_624c3f1d384f0f 270-288,291,366-368
+  s_3d5eefe4e0cbbe::t_8bf28c91e23a08 636-641,651-652,662-685,803
+  s_3d5eefe4e0cbbe::t_bb069fab0eac05 806-876,886-897,904-906
+  s_3d5eefe4e0cbbe::t_03135ca6d65f09 775-784,787,793-794,802
+  s_3d5eefe4e0cbbe::t_669aad3e715efb 329-330
+  s_3d5eefe4e0cbbe::t_24082971a058ac 486-490,509-517
+  s_3d5eefe4e0cbbe::t_84376681cd4f48 106-108,110-114,119-123,137-141,165-169,558-566,572-576,587-595,610-620,624-634
+  s_3d5eefe4e0cbbe::t_595553777d1163 56-57,289-290,292-328,331-365
+  s_3d5eefe4e0cbbe::t_35f88be79ddb44 42,45-51,474-485,491-508,518-523,525-542
+  s_3d5eefe4e0cbbe::t_c3e99e11f792a1 1-6,9,11-32,60-105,109,115-118,124-136,142-164,170-184,544-548,552-557,567-571,577-586,596-609,621-623,635,1047
+  s_3d5eefe4e0cbbe::t_973ec0886be511 642-650,653-661
+  s_3d5eefe4e0cbbe::t_19019fd4524f18 195-198,234-237
+  s_3d5eefe4e0cbbe::t_473f0ba5493694 804-805,907-938,950-957,962
+  s_3d5eefe4e0cbbe::t_4b36a285798b89 788-792
+apps/rune/src/editor/navigation.rs
+  s_3d5eefe4e0cbbe::t_dca0e36aeea237 99-102
+  s_3d5eefe4e0cbbe::t_790dbf2c7d9c22 2132-2135
+  s_3d5eefe4e0cbbe::t_140c0dc4463f31 522,563,651-652
+  s_3d5eefe4e0cbbe::t_59dad8183f68ef 59-62,103-104,117-122,130-136,466-469,707-710
+  s_3d5eefe4e0cbbe::t_65b0e5d28ff3eb 2125-2126,2130
+  s_3d5eefe4e0cbbe::t_a7bbefdd574778 456,462-463
+  s_3d5eefe4e0cbbe::t_c6a9605bac53bf 540-542
+  s_3d5eefe4e0cbbe::t_2027a77c8d72e8 148-150,523,605
+  s_3d5eefe4e0cbbe::t_fa9373ca55b90d 58,105-116,123-129,137-147,464-465,470-475,706,711-716,2136
+  s_3d5eefe4e0cbbe::t_24889095715204 2106-2124,2127-2129,2131
+  s_41204f01a8cd60::t_55bf26c1bc7dd4 433,441,445,2105,2137
+apps/rune/src/main.rs
+  s_3d5eefe4e0cbbe::t_b2eaf771c0ef1f 1572
+  s_3d5eefe4e0cbbe::t_1cdbde1af95b92 1571
+  s_3d5eefe4e0cbbe::t_3451483a80c914 1216,1219-1220,1224-1232,1432-1437,1558,1716
+  s_3d5eefe4e0cbbe::t_51244bfe7c289b 1217-1218,1221-1223
+  s_3d5eefe4e0cbbe::t_e9e2ce78e2b576 1564-1566
+  s_3d5eefe4e0cbbe::t_ce94a687adb970 1567-1568
+  s_3d5eefe4e0cbbe::t_81d674a154ec58 1573-1575
+apps/rune/src/editor/state.rs
+  s_3d5eefe4e0cbbe::t_004ebc4861cb0e 26,544-546,550-551,757,759
+docs/agent-devkit/changes/archive/editor-session-memory/design.md
+  s_3d5eefe4e0cbbe::t_83e6ebf39e1f93 1-240
+apps/rune/src/editor/mod.rs
+  s_3d5eefe4e0cbbe::t_ed3d9d2185cf32 36
+apps/rune/src/editor/backend/apply.rs
+  s_3d5eefe4e0cbbe::t_bfc74ba570d7a0 582,602,605
+docs/agent-devkit/INDEX.md
+  s_3d5eefe4e0cbbe::t_3a848bae0fd528 20-21
+  s_3d5eefe4e0cbbe::t_1be5bb89dc4fa8 22-23
+apps/rune/src/view_tests.rs
+  s_3d5eefe4e0cbbe::t_89297b47ce01bd 1033,1112-1128,1134,1138-1234,1257,1259,1261,1265,1286,1290,1301,1304
+  s_3d5eefe4e0cbbe::t_a3ade519431ff6 1047-1051
+  s_3d5eefe4e0cbbe::t_5e5ba46db41572 972,996-998,1019-1022,1060-1090,1093-1096,1098-1099,1105
+  s_3d5eefe4e0cbbe::t_26b6a7e7669421 1038
+  s_3d5eefe4e0cbbe::t_ced8d53d151ba7 1091-1092,1100-1104
+  s_3d5eefe4e0cbbe::t_108e6ceef863da 1001-1005
+  s_3d5eefe4e0cbbe::t_bfe884ff29d126 1035-1037,1039-1046,1052-1059,1097,1110-1111,1267-1268
+  s_3d5eefe4e0cbbe::t_f90b43392653ff 1129-1133,1135-1137
+  s_3d5eefe4e0cbbe::t_59dad8183f68ef 1014-1015,1023-1032,1106-1109
+  s_3d5eefe4e0cbbe::t_4b5b45eae2918c 1034
+  s_3d5eefe4e0cbbe::t_da81d5fbfc23f1 1235-1237,1254-1256
+  s_3d5eefe4e0cbbe::t_e9d3a22a9aaa4d 1258
+  s_3d5eefe4e0cbbe::t_b60bcda72a9d9a 1260
+  s_3d5eefe4e0cbbe::t_61253b3365eae9 1262-1264
+  s_3d5eefe4e0cbbe::t_72427727be448a 1266
+  s_3d5eefe4e0cbbe::t_5acdb8be9f6805 1269-1271,1283-1285
+  s_3d5eefe4e0cbbe::t_64ee6063642419 1287-1289
+  s_3d5eefe4e0cbbe::t_4c17a5496318a9 1291-1293,1298-1300
+  s_3d5eefe4e0cbbe::t_54c7ce520e7352 1302-1303
+  s_3d5eefe4e0cbbe::t_a5bfed79d1c572 1305-1306
+docs/llm/domains/rune-editor.md
+  s_3d5eefe4e0cbbe::t_e2f7c384e0a3d0 1239-1246,1272-1275,1285-1287,1289-1292,1339-1349,1498-1499,1507-1509,1511-1515,1551,1561
+  s_3d5eefe4e0cbbe::t_1849a0ea6c5c86 536-577,580,600-606
+  s_3d5eefe4e0cbbe::t_b50141f73807de 1014,1022-1028,1030-1032,1034,1036-1038,1046
+  s_41204f01a8cd60::t_7d9fd33995991a 512-535
+apps/rune/src/editor/code.rs
+  s_1c84c747a8bfd0::t_41ba016ae82563 287,334,502,571,607-623,985,2669,2829-2861
+docs/agent-devkit/changes/archive/editor-session-memory/delta.md
+  s_41204f01a8cd60::t_55335ef56547a4 1-204
+docs/agent-devkit/changes/archive/editor-session-memory/tasks.md
+  s_41204f01a8cd60::t_1427c44c1f95f1 1-159
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "edb5819a8fb4e496caa4c8b6c8ae2812a2b126f4",
+  "prompts": {},
+  "sessions": {
+    "s_1c84c747a8bfd0": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "spiritual-letter",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_3d5eefe4e0cbbe": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "fresh-fluorine",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_41204f01a8cd60": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "equable-violin",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
