@@ -20,7 +20,10 @@ Scope boundaries, verified against current source:
   composes Vietnamese normally (see RNE-vim-mode).
 - Language-server support covers hover and go-to-definition only;
   diagnostics and completion are deferred (see RNE-language-servers).
-- Terminal file links use the editor's [external open path](#rne-external-open).
+- Terminal file links with a line number, and Open in Editor from a file
+  preview, use the editor's [external open path](#rne-external-open); other
+  terminal file links open the read-only previews in
+  [Rune chrome](rune-chrome.md#rnc-file-preview).
 - Inline blame uses a shared read in `crates/app-core/src/git_view.rs`
   (see [RNE-inline-blame](#rne-inline-blame)).
 
@@ -622,7 +625,8 @@ Evidence: `apps/rune/src/editor/workspace.rs`, `apps/rune/src/editor/navigation.
 The system SHALL route external open-file/line requests through the backend
 worker, validating the project, checkout and relative path before opening the
 document once at the requested line. In the app, clicking a terminal file link
-in the session's checkout uses this path.
+with a line suffix in the session's checkout, and Open in Editor from a file
+preview of a file inside a registered project, use this path.
 
 #### Scenario: Valid external open
 

@@ -5983,3 +5983,328 @@ fn project_map_status_distinguishes_loading_errors_empty_and_no_matches() {
         );
     }
 }
+
+/// A terminal showing `line` for a session in `cwd`, laid out and ready to click.
+fn terminal_with_row(cwd: &str, line: &str) -> (Runtime<State>, String) {
+    let mut s = State::new(test_handle());
+    let key = seed_session(&mut s, "claude", cwd);
+    s.focus_session_tab(&key);
+    let session = s.session_id(&key).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (_ready_tx, ready_rx) = mpsc::channel();
+    let mut terminal = term::Terminal::new(session, rx, ready_rx);
+    tx.send(daemon::Output {
+        seq: 0,
+        data: format!("{line}\r\n").into_bytes(),
+    })
+    .unwrap();
+    terminal.feed();
+    attach(&mut s, &key, terminal);
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    rt.poll = Some(poll);
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    (rt, key)
+}
+
+/// Click the `col`th cell of the row that starts with `prefix`.
+fn click_row_cell(rt: &mut Runtime<State>, prefix: &str, col: f32) {
+    let row = rt
+        .elements()
+        .iter()
+        .find(|e| e.text.as_deref().is_some_and(|t| t.starts_with(prefix)))
+        .map(|e| e.rect)
+        .expect("the row is laid out");
+    let (cell_w, _) = term::cell_metrics();
+    let (x, y) = (row[0] + cell_w * col, row[1] + row[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+}
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rune-preview-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::canonicalize(&dir).unwrap()
+}
+
+fn tab_pending_token(rt: &Runtime<State>, path: &std::path::Path) -> u64 {
+    match rt
+        .state
+        .preview
+        .tabs
+        .iter()
+        .find(|tab| tab.absolute == path)
+        .map(|tab| &tab.content)
+    {
+        Some(crate::file_preview::Content::Loading(token)) => *token,
+        _ => panic!("the preview of {} is loading", path.display()),
+    }
+}
+
+fn preview_reply(path: &std::path::Path, token: u64, text: &str) -> backend::Reply {
+    backend::Reply {
+        req: backend::Req::PreviewPath {
+            path: path.to_string_lossy().into_owned(),
+            token,
+        },
+        generation: 0,
+        checkout_key: None,
+        result: Ok(backend::ReplyData::File(GitViewFile {
+            path: "notes.txt".into(),
+            kind: "text",
+            text: Some(text.into()),
+            truncated: false,
+            size: text.len() as u64,
+        })),
+    }
+}
+
+#[test]
+fn clicking_a_terminal_path_opens_a_preview_tab_for_a_file_outside_any_project() {
+    let dir = scratch_dir("path");
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "alpha\nbeta\n").unwrap();
+    let (mut rt, key) = terminal_with_row("/work/repo", &format!("wrote {}", file.display()));
+    click_row_cell(&mut rt, "wrote ", 10.0);
+    assert_eq!(
+        rt.state.view,
+        View::Preview,
+        "the click leaves the terminal"
+    );
+    assert_eq!(rt.state.preview.tabs.len(), 1);
+    assert_eq!(rt.state.preview.active.as_deref(), Some(file.as_path()));
+    let token = tab_pending_token(&rt, &file);
+    rt.update(|s, _| s.apply_reply(preview_reply(&file, token, "alpha\nbeta\n")));
+    rt.frame(1.0 / 60.0);
+    let lines: Vec<_> = els(&rt)
+        .into_iter()
+        .filter_map(|e| e.text)
+        .filter(|t| t == "alpha" || t == "beta")
+        .collect();
+    assert_eq!(lines, ["alpha", "beta"], "the text is shown line by line");
+
+    // The tab sits in the strip; the terminal tab brings its session back.
+    let preview_key = format!("preview:{}", file.display());
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|e| e.key.as_deref() == Some(&preview_key))
+    );
+    let tab_id = rt.state.open_tabs[0].id.clone();
+    click_key(&mut rt, &format!("tab:{tab_id}"));
+    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(
+        rt.state.focused_session_key().as_deref(),
+        Some(key.as_str())
+    );
+    assert_eq!(rt.state.preview.tabs.len(), 1, "the tab stays for later");
+    click_key(&mut rt, &preview_key);
+    assert_eq!(rt.state.view, View::Preview);
+
+    // Closing the only preview returns to the terminal.
+    click_key(&mut rt, &format!("close-preview:{}", file.display()));
+    assert!(rt.state.preview.tabs.is_empty());
+    assert_eq!(rt.state.view, View::Terminal);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn clicking_a_file_uri_decodes_it_and_a_missing_file_only_warns() {
+    let dir = scratch_dir("uri");
+    let file = dir.join("plan a.md");
+    std::fs::write(&file, "# plan\n").unwrap();
+    let uri = format!("file://{}", file.to_string_lossy().replace(' ', "%20"));
+    let (mut rt, _) = terminal_with_row("/work/repo", &format!("see {uri} now"));
+    click_row_cell(&mut rt, "see ", 8.0);
+    assert_eq!(rt.state.view, View::Preview);
+    assert_eq!(rt.state.preview.active.as_deref(), Some(file.as_path()));
+
+    let gone = dir.join("gone.md");
+    let (mut rt, _) =
+        terminal_with_row("/work/repo", &format!("see file://{} now", gone.display()));
+    click_row_cell(&mut rt, "see ", 8.0);
+    assert_eq!(rt.state.view, View::Terminal, "nothing opened");
+    assert!(rt.state.preview.tabs.is_empty());
+    assert!(
+        rt.state
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.ends_with("gone.md: no such file")),
+        "{:?}",
+        rt.state.notice
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn opening_a_preview_never_asks_about_or_drops_an_editor_draft() {
+    let dir = scratch_dir("draft");
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    let (mut rt, _) = terminal_with_row("/work/repo", &format!("wrote {}", file.display()));
+    rt.update(|s, _| {
+        s.editor.doc = Some(dirty_doc());
+        s.editor.tabs.order.push("src/a.rs".into());
+    });
+    click_row_cell(&mut rt, "wrote ", 10.0);
+    assert_eq!(rt.state.view, View::Preview);
+    assert!(rt.state.editor.guard.is_none(), "no Save/Discard/Cancel");
+    assert!(rt.state.editor.doc.as_ref().is_some_and(|d| d.dirty()));
+    // Back to the terminal is as quiet; the Editor still asks when it is left.
+    let tab_id = rt.state.open_tabs[0].id.clone();
+    click_key(&mut rt, &format!("tab:{tab_id}"));
+    assert_eq!(rt.state.view, View::Terminal);
+    assert!(rt.state.editor.guard.is_none());
+    assert!(rt.state.editor.doc.as_ref().is_some_and(|d| d.dirty()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_path_with_a_line_in_the_session_checkout_still_opens_the_editor_at_that_line() {
+    let dir = scratch_dir("line");
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+    let root = dir.to_string_lossy().into_owned();
+    let mut s = sidebar_scene();
+    s.editor.projects = vec![project("p1", "web", &root)];
+    s.editor.sidebar_worktrees.insert(
+        "p1".into(),
+        crate::editor::state::SidebarWorktrees {
+            list: Some(WorktreeList {
+                repo: true,
+                worktrees: vec![wt("web", &root, true)],
+            }),
+            loading: false,
+            error: None,
+        },
+    );
+    let key = seed_session_in(&mut s, &root, Some("p1"));
+    s.focus_session_tab(&key);
+    let session = s.session_id(&key).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (_ready_tx, ready_rx) = mpsc::channel();
+    let mut terminal = term::Terminal::new(session, rx, ready_rx);
+    tx.send(daemon::Output {
+        seq: 0,
+        data: b"at main.rs:3 and ./main.rs\r\n".to_vec(),
+    })
+    .unwrap();
+    terminal.feed();
+    attach(&mut s, &key, terminal);
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    rt.poll = Some(poll);
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    // With a line: the Editor (its open request goes to the worker).
+    click_row_cell(&mut rt, "at main.rs", 4.0);
+    assert!(
+        rt.state.preview.tabs.is_empty(),
+        "a line jumps in the Editor"
+    );
+    assert_eq!(rt.state.view, View::Editor);
+    // Without one: the same file is only previewed.
+    rt.update(|s, tx| {
+        crate::editor::navigation::navigate(s, PendingNav::SetView(View::Terminal), tx);
+        s.last_link_open = None;
+    });
+    rt.frame(1.0 / 60.0);
+    click_row_cell(&mut rt, "at main.rs", 20.0);
+    assert_eq!(rt.state.view, View::Preview);
+    assert_eq!(
+        rt.state.preview.active.as_deref(),
+        Some(dir.join("main.rs").as_path())
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_preview_menu_offers_the_editor_only_for_a_file_inside_a_project() {
+    let dir = scratch_dir("menu");
+    let inside = dir.join("inside.txt");
+    std::fs::write(&inside, "in\n").unwrap();
+    let elsewhere_dir = scratch_dir("menu-elsewhere");
+    let elsewhere = elsewhere_dir.join("out.txt");
+    std::fs::write(&elsewhere, "out\n").unwrap();
+    let root = dir.to_string_lossy().into_owned();
+    let mut s = State::new(test_handle());
+    s.editor.projects = vec![project("p1", "web", &root)];
+    let mut tx = rune::Tx::default();
+    crate::file_preview::show(&mut s, inside.clone(), &mut tx);
+    crate::file_preview::show(&mut s, elsewhere.clone(), &mut tx);
+    let located = |path: &std::path::Path| {
+        s.preview
+            .tabs
+            .iter()
+            .find(|tab| tab.absolute == path)
+            .map(|tab| tab.located.as_ref().map(|l| l.relative.clone()))
+    };
+    assert_eq!(located(&inside), Some(Some("inside.txt".to_string())));
+    assert_eq!(located(&elsewhere), Some(None));
+
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    let menu_labels = |rt: &mut Runtime<State>, path: &std::path::Path| {
+        let path = path.to_path_buf();
+        rt.update(move |s, _| {
+            s.preview.menu = Some(crate::file_preview::MenuTarget {
+                absolute: path,
+                at: None,
+            })
+        });
+        rt.frame(1.0 / 60.0);
+        let labels: Vec<_> = els(rt)
+            .into_iter()
+            .filter(|e| e.role == "menuitem")
+            .filter_map(|e| e.label)
+            .collect();
+        rt.update(|s, _| s.preview.menu = None);
+        labels
+    };
+    let inside_menu = menu_labels(&mut rt, &inside);
+    assert!(
+        inside_menu.contains(&"Open in Editor".to_string()),
+        "{inside_menu:?}"
+    );
+    assert!(inside_menu.contains(&"Copy Relative Path".to_string()));
+    let elsewhere_menu = menu_labels(&mut rt, &elsewhere);
+    assert!(
+        !elsewhere_menu.contains(&"Open in Editor".to_string()),
+        "{elsewhere_menu:?}"
+    );
+    assert!(!elsewhere_menu.contains(&"Copy Relative Path".to_string()));
+    assert!(
+        elsewhere_menu.contains(&"Copy Path".to_string()),
+        "{elsewhere_menu:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(elsewhere_dir);
+}
+
+#[test]
+fn a_png_previews_as_an_image_without_a_text_read() {
+    // A 1x1 PNG.
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 96, 248, 95, 15,
+        0, 2, 135, 1, 128, 235, 71, 186, 146, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let dir = scratch_dir("png");
+    let file = dir.join("sheet_01.png");
+    std::fs::write(&file, PNG).unwrap();
+    let mut s = State::new(test_handle());
+    let waker: rune::Waker = std::sync::Arc::new(|| {});
+    s.editor.media_host = Some((rune::ImageCache::new(waker.clone()), waker));
+    let mut tx = rune::Tx::default();
+    crate::file_preview::show(&mut s, file.clone(), &mut tx);
+    let tab = s.preview.tabs.first().expect("the image tab opened");
+    let crate::file_preview::Content::Media(crate::editor::media::Media::Image(image)) =
+        &tab.content
+    else {
+        panic!("a PNG is shown as an image, not read as text");
+    };
+    assert_eq!(image.wait().unwrap(), [1, 1], "the preview decodes");
+    assert_eq!(s.view, View::Preview);
+    let _ = std::fs::remove_dir_all(dir);
+}

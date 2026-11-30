@@ -8,6 +8,7 @@ mod chrome;
 mod daemon;
 mod data;
 mod editor;
+mod file_preview;
 mod handoff;
 mod nested_import;
 mod panes;
@@ -42,6 +43,7 @@ const NOTICE_LIFETIME: f64 = 8.0;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum View {
     Terminal,
+    Preview,
     Editor,
     Settings,
 }
@@ -116,6 +118,8 @@ pub struct State {
     /// The native editor workspace: projects/checkouts, sections, docs,
     /// backend worker and ACP runtime.
     editor: editor::state::EditorState,
+    /// Ephemeral read-only file tabs, independent of Editor drafts.
+    preview: file_preview::PreviewState,
     /// The SSH passphrase prompt a running Push is waiting on, if any.
     askpass: Option<askpass::AskpassState>,
     /// The daemon client: every session read and write goes through it.
@@ -340,6 +344,7 @@ impl State {
             worktrees_open: HashMap::new(),
             view: View::Terminal,
             editor,
+            preview: Default::default(),
             askpass: None,
             daemon,
             session_metas: HashMap::new(),
@@ -763,6 +768,15 @@ impl State {
     /// Apply one backend reply: the app-level kinds land here, the editor's
     /// own kinds in the editor state.
     pub fn apply_reply(&mut self, reply: backend::Reply) {
+        // A preview tab's text belongs to the tab, not to the editor.
+        if let backend::Req::PreviewPath { token, .. } = &reply.req {
+            let result = reply.result.and_then(|data| match data {
+                backend::ReplyData::File(file) => Ok(file),
+                _ => Err("unexpected file preview response".into()),
+            });
+            self.preview.apply(*token, result);
+            return;
+        }
         // A Push reply ends the passphrase prompt that push was waiting on.
         if matches!(&reply.req, backend::Req::Push) {
             self.askpass = None;
@@ -1293,10 +1307,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .min_h(0.0)
             .child(settings::view(s, ink))
     } else {
-        let content = if s.view == View::Editor {
-            editor::workspace::workspace(s, ink, &s.editor.kit)
-        } else {
-            panes::terminal_workspace(s, ink)
+        let content = match s.view {
+            View::Editor => editor::workspace::workspace(s, ink, &s.editor.kit),
+            View::Preview => file_preview::view(s, ink, &s.editor.kit),
+            _ => panes::terminal_workspace(s, ink),
         };
         // SessionControls live inside TerminalWorkspace only — the editor
         // has no session pane, so the strip (and its mock Stop/Close) stays
@@ -1307,7 +1321,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .min_h(0.0)
             .child(chrome::tab_bar(s, ink));
-        if s.view != View::Editor {
+        if s.view == View::Terminal {
             stack = stack.child(chrome::controls_bar(s, ink));
         }
         // The content takes what the bars leave: its own `h_full` would
@@ -1372,6 +1386,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(menu);
     }
     if let Some(menu) = tab_debug::menu_layer(s, &mut layer) {
+        root = root.child(menu);
+    }
+    if let Some(menu) = file_preview::menu_layer(s, &mut layer) {
         root = root.child(menu);
     }
     // The New-worktree form is a modal layer too: it mounts above the app
@@ -1817,6 +1834,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
 /// while a surface owns the keys, so pickers and menus keep their focus.
 pub(crate) fn yield_focus(s: &State, tx: &mut Tx) {
     if s.tab_menu.is_none()
+        && s.preview.menu.is_none()
         && s.usage_menu.is_none()
         && !s.project_map.open
         && s.sidebar_input.is_none()
@@ -1837,6 +1855,7 @@ fn shortcut_owned(s: &State) -> bool {
         || s.nested_import.open
         || s.handoff.open
         || s.editor.guard.is_some()
+        || s.preview.menu.is_some()
         || s.askpass.is_some()
         || s.editor.quick_open.open
         || s.editor.project_picker.open

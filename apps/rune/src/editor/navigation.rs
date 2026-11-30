@@ -55,6 +55,8 @@ pub enum PendingNav {
     ShowChanges { layer: String, path: String },
     /// Switch the app-level view (Terminal / Editor / Settings).
     SetView(View),
+    /// Select a read-only file tab without changing the Editor's documents.
+    SelectPreview { path: PathBuf },
     /// One guarded view+checkout navigation captured from the focused pane.
     EnterEditor {
         project_id: String,
@@ -148,6 +150,18 @@ pub fn navigate(s: &mut State, pending: PendingNav, tx: &mut Tx) {
     // A deliberate file/view/section navigation wins over a partly restored
     // tab set; late file replies from the restore cannot steal focus.
     crate::editor::session::cancel_restore(&mut s.editor);
+    // A file preview never changes the Editor's documents, so moving between
+    // the Terminal and the previews hides no draft; a switch that starts in
+    // the Editor (or Settings) still goes through the guard below.
+    if matches!(s.view, View::Terminal | View::Preview)
+        && matches!(
+            &pending,
+            PendingNav::SelectPreview { .. } | PendingNav::SetView(View::Terminal | View::Preview)
+        )
+    {
+        apply(s, pending, tx);
+        return;
+    }
     // Re-opening the file already open only reveals a line — it changes
     // nothing the guard protects, so it never prompts and never reloads.
     // (`apply`'s OpenDoc arm issues a fresh read, so the reveal must be
@@ -461,6 +475,12 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             }
             if view == View::Editor {
                 crate::editor::session::restore_on_enter(s);
+            }
+        }
+        PendingNav::SelectPreview { path } => {
+            if s.preview.tabs.iter().any(|tab| tab.absolute == path) {
+                s.preview.active = Some(path);
+                apply(s, PendingNav::SetView(View::Preview), tx);
             }
         }
         PendingNav::EnterEditor {

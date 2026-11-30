@@ -344,6 +344,12 @@ pub enum Req {
         path: String,
         line: Option<u64>,
     },
+    /// A file tab's text for a path the user clicked, anywhere on disk. It is
+    /// tied to no checkout; the app, not `EditorState`, owns the reply.
+    PreviewPath {
+        path: String,
+        token: u64,
+    },
     // writes (serialized on the same lane)
     SaveFile {
         path: String,
@@ -1247,6 +1253,7 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
                 line: *line,
             })
         }),
+        Req::PreviewPath { path, .. } => preview_path(Path::new(path)).map(ReplyData::File),
         Req::Highlight {
             path,
             revision,
@@ -1882,8 +1889,25 @@ fn run_checkout(
         | Req::Activity { .. }
         | Req::Subagents { .. }
         | Req::ExternalOpen { .. }
+        | Req::PreviewPath { .. }
         | Req::Highlight { .. } => Err("non-checkout request on checkout lane".into()),
     }
+}
+
+/// The file behind a clicked path, read for a preview tab with the bounds
+/// every checkout read has (1 MiB; text, binary and non-UTF-8 are told apart).
+/// The path may lie anywhere, but only a regular file is opened, so a device
+/// or a pipe cannot hang the worker; a symlink is followed to its target.
+fn preview_path(path: &Path) -> Result<GitViewFile, String> {
+    let file =
+        std::fs::canonicalize(path).map_err(|_| format!("{}: no such file", path.display()))?;
+    if !std::fs::metadata(&file).is_ok_and(|meta| meta.is_file()) {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else {
+        return Err(format!("{}: not a readable path", path.display()));
+    };
+    git_view::file(dir, name).map_err(|e| e.to_string())
 }
 
 /// The desktop `loadAliases` scan, worker-side: walk the ordered candidates

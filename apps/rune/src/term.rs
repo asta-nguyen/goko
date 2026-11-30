@@ -1305,7 +1305,7 @@ pub enum LinkKind {
     File { path: String, line: Option<u64> },
 }
 
-/// The `http(s)` URLs and path-like tokens (`dir/file.ext[:line[:col]]`) in a
+/// The web/local-file URLs and path-like tokens (`dir/file.ext[:line[:col]]`) in a
 /// row, as byte ranges of `text`. A URL drops trailing sentence punctuation and
 /// an unbalanced closing bracket. A file token needs an extension and either a
 /// `/` or a line suffix.
@@ -1315,15 +1315,22 @@ pub enum LinkKind {
 pub fn find_links(text: &str) -> Vec<(std::ops::Range<usize>, LinkKind)> {
     let mut out: Vec<(std::ops::Range<usize>, LinkKind)> = Vec::new();
     let mut from = 0;
-    while let Some(i) = text[from..].find("http") {
+    while from < text.len() {
+        let next = [text[from..].find("http"), text[from..].find("file://")]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(i) = next else { break };
         let start = from + i;
         let rest = &text[start..];
         let scheme = if rest.starts_with("https://") {
             8
         } else if rest.starts_with("http://") {
             7
+        } else if rest.starts_with("file:///") {
+            8
         } else {
-            from = start + 4;
+            from = start + if rest.starts_with("file://") { 7 } else { 4 };
             continue;
         };
         let len = rest
@@ -1931,6 +1938,13 @@ mod tests {
             ]
         );
         assert_eq!(
+            f("see (file:///work/docs/plan%20a.md), file://host/private and https://example.dev/"),
+            vec![
+                ("file:///work/docs/plan%20a.md".to_string(), LinkKind::Url),
+                ("https://example.dev/".to_string(), LinkKind::Url),
+            ]
+        );
+        assert_eq!(
             f("● Update(src/main.rs:42:7) and ./a/b.ts."),
             vec![
                 (
@@ -1966,6 +1980,24 @@ mod tests {
         assert_eq!(ids[0][0].1, ids[1][0].1);
         assert_eq!(ids[0][0].1, format!("u\t{url}"), "the whole URL, not a cut");
         assert!(ids[2].is_empty());
+    }
+
+    #[test]
+    fn a_file_uri_the_terminal_wrapped_keeps_the_full_destination() {
+        let (mut term, tx) = terminal();
+        term.resize(30, 6);
+        let url = "file:///work/project/docs/long-name.md";
+        tx.send(Output {
+            seq: 0,
+            data: format!("see {url}\r\nnext\r\n").into_bytes(),
+        })
+        .unwrap();
+        term.feed();
+        let lines = settled_lines(&mut term, &ink());
+        assert!(lines[0].wrapped);
+        let ids = row_links(&lines, "s");
+        assert_eq!(ids[0][0].1, format!("u\t{url}"));
+        assert_eq!(ids[0][0].1, ids[1][0].1);
     }
 
     #[test]

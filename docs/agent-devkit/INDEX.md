@@ -17,6 +17,8 @@
 
 ## Archived changes
 
+- [Terminal file preview: click a path or file link to open a read-only tab](changes/archive/terminal-file-preview/delta.md)
+
 - [Editor session memory and terminal-to-editor checkout](changes/archive/editor-session-memory/design.md) ([tasks](changes/archive/editor-session-memory/tasks.md), [delta](changes/archive/editor-session-memory/delta.md))
 
 - [Editor tab scroll: each document keeps its own viewport offset](changes/archive/editor-tab-scroll/delta.md)
