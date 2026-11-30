@@ -589,7 +589,7 @@ const GUIDE: f32 = 15.0; // indent guide offset; ≈ under the chevron centre
 const SESSION_PL: f32 = 20.0; // session icon indent inside its list (was 40)
 const NAME: TextStyle = TextStyle::new(13.0, 500.0).lh(16.0); // was T14M
 const SUB: TextStyle = T12.lh(16.0); // session title (was T12)
-const BRANCH: TextStyle = T11.lh(16.0); // inline branch (was T11, on its own line)
+const BRANCH: TextStyle = T11.lh(16.0); // branch on its own line under the name
 // Header / meta text on the same 16 pt line box, so it sits on whole pixels in its row.
 const SUBS: TextStyle = T11.lh(16.0); // the session's sub-agents
 const HDR: TextStyle = T11ST.lh(16.0); // "PROJECTS", "Unassigned"
@@ -2048,7 +2048,7 @@ fn worktree_node(
         .clone()
         .unwrap_or_else(|| format!("detached {}", &wt.head[..8.min(wt.head.len())]));
 
-    let mut text_row = row().grow(1.0).min_w(0.0).gap(6.0).items_center().child(
+    let mut name_row = row().w_full().min_w(0.0).gap(6.0).items_center().child(
         theme::txt(&wt.name, NAME, ink.text)
             .group_color(lit(ink))
             .min_w(40.0)
@@ -2056,10 +2056,12 @@ fn worktree_node(
             .help_when_truncated(wt.name.clone()),
     );
     if let Some(st) = checkout_status_of(wt, ink) {
-        text_row = text_row.child(st);
+        name_row = name_row.child(st);
     }
-    // Subtitle only when the branch label differs from the worktree name.
-    if branch_label != wt.name {
+    let mut text_row = col().grow(1.0).min_w(0.0).child(name_row);
+    // Subtitle only when the branch label differs from the worktree name; it
+    // sits under the name like a project row's, so the row grows to two lines.
+    let row_h = if branch_label != wt.name {
         text_row = text_row.child(
             theme::txt(&branch_label, BRANCH, ink.muted)
                 .group_color(ink.text)
@@ -2067,7 +2069,10 @@ fn worktree_node(
                 .truncate_middle()
                 .help_when_truncated(branch_label.clone()),
         );
-    }
+        40.0
+    } else {
+        ROW_H
+    };
 
     let wt_open = s
         .worktrees_open
@@ -2087,7 +2092,7 @@ fn worktree_node(
         .w_full()
         .items_center()
         .gap(2.0)
-        .h(ROW_H)
+        .h(row_h)
         .px(4.0)
         .radius(6.0)
         .hover_group()
@@ -2100,7 +2105,7 @@ fn worktree_node(
                 } else {
                     row_fill(ink, active)
                 },
-                ROW_H,
+                row_h,
             )
             .key(format!("sidebar-row:{}", wt.path))
             .child(active_edge(ink, active)),
@@ -2951,6 +2956,137 @@ mod tests {
         assert!(
             more_right > row_right - 8.0 && more_right <= row_right - 3.0,
             "actions end at {more_right}, row's trailing edge {row_right} - px(4)",
+        );
+    }
+
+    /// A linked worktree whose branch differs from its name carries the branch
+    /// in small muted text under the name, like a project row; the row grows to
+    /// two lines and its wash covers both. A branch that equals the name adds no
+    /// second line.
+    #[test]
+    fn a_worktree_row_shows_its_branch_under_the_name() {
+        use rune::{Cx, Env, Runtime};
+
+        fn sidebar_view(s: &State, _: &mut Cx<State>) -> El {
+            sidebar(s, &s.ink, &mut Vec::new())
+        }
+
+        let checkout = |name: &str, path: &str, branch: &str, is_root| WorktreeInfo {
+            name: name.into(),
+            path: path.into(),
+            branch: Some(branch.into()),
+            head: "0123456789abcdef0123456789abcdef01234567".into(),
+            is_root,
+            missing: false,
+            dirty: Some(false),
+            changed: Some(0),
+        };
+        let mut s = State::new(test_handle());
+        s.editor.projects = vec![ProjectView {
+            project: app_core::store::Project {
+                id: "p1".into(),
+                name: "web".into(),
+                root: "/work/a/web".into(),
+                workspace_id: app_core::store::DEFAULT_WORKSPACE_ID.into(),
+                created_at: 0,
+            },
+            missing: false,
+            parent_project_id: None,
+        }];
+        s.editor.sidebar_worktrees.insert(
+            "p1".to_string(),
+            crate::editor::state::SidebarWorktrees {
+                list: Some(data::WorktreeList {
+                    repo: true,
+                    worktrees: vec![
+                        checkout("web", "/work/a/web", "main", true),
+                        checkout(
+                            "feat-a",
+                            "/work/a/feat-a",
+                            "feature/sidebar-subtitle",
+                            false,
+                        ),
+                        checkout("hotfix", "/work/a/hotfix", "hotfix", false),
+                    ],
+                }),
+                loading: false,
+                error: None,
+            },
+        );
+        s.active_workspace = Some(data::checkout_key("p1", "/work/a/feat-a"));
+
+        let mut rt = Runtime::new(s, sidebar_view, (260.0, 700.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let els = rt.elements();
+
+        let row_idx = els
+            .iter()
+            .position(|e| e.key.as_deref() == Some("sidebar-worktree:p1:0"))
+            .expect("worktree row mounted");
+        let row = &els[row_idx];
+        assert!(
+            (row.rect[3] - 40.0).abs() < 0.5,
+            "worktree row {:?} with a distinct branch is not the two-line 40 pt",
+            row.rect,
+        );
+
+        let name = els
+            .iter()
+            .find(|e| e.text.as_deref() == Some("feat-a"))
+            .expect("worktree name mounted");
+        let branch = els
+            .iter()
+            .find(|e| e.text.as_deref() == Some("feature/sidebar-subtitle"))
+            .expect("branch subtitle mounted");
+        assert!(
+            branch.rect[1] >= name.rect[1] + name.rect[3] - 0.5,
+            "branch {:?} is not under the name {:?}",
+            branch.rect,
+            name.rect,
+        );
+        assert!(
+            (branch.rect[0] - name.rect[0]).abs() < 0.5,
+            "branch {:?} does not start where the name {:?} does",
+            branch.rect,
+            name.rect,
+        );
+
+        let layer_idx = els
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.parent == Some(row_idx))
+            .max_by(|a, b| a.1.rect[2].partial_cmp(&b.1.rect[2]).unwrap())
+            .map(|(i, _)| i)
+            .expect("fill layer mounted");
+        let layer = &els[layer_idx];
+        assert!(
+            (layer.rect[3] - (row.rect[3] - 2.0 * ROW_GAP)).abs() < 0.5,
+            "fill layer {:?} does not cover the row {:?}",
+            layer.rect,
+            row.rect,
+        );
+        assert!(
+            branch.rect[1] + branch.rect[3] <= layer.rect[1] + layer.rect[3] + 0.01,
+            "branch {:?} spills below the wash {:?}",
+            branch.rect,
+            layer.rect,
+        );
+
+        let same = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("sidebar-worktree:p1:1"))
+            .expect("same-name worktree row mounted");
+        assert!(
+            (same.rect[3] - ROW_H).abs() < 0.5,
+            "worktree row {:?} whose branch equals its name is not one line",
+            same.rect,
+        );
+        assert_eq!(
+            els.iter()
+                .filter(|e| e.text.as_deref() == Some("hotfix"))
+                .count(),
+            1,
+            "a branch equal to the name is not repeated",
         );
     }
 
