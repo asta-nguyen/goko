@@ -648,8 +648,10 @@ mod tests {
                 saved_at: 2,
             },
         );
-        let mut saved = SessionDoc::default();
-        saved.last = Some(old.clone());
+        let mut saved = SessionDoc {
+            last: Some(old.clone()),
+            ..Default::default()
+        };
         saved.checkouts.insert(
             old.clone(),
             CheckoutSession {
@@ -667,8 +669,10 @@ mod tests {
 
     #[test]
     fn failed_or_refused_session_save_keeps_the_newest_snapshot() {
-        let mut session = SessionState::default();
-        session.pending = Some("new".into());
+        let mut session = SessionState {
+            pending: Some("new".into()),
+            ..Default::default()
+        };
         session.save_finished(false, 10.0);
         assert!(session.pending.is_none());
         assert_eq!(session.retry_at, 11.0);
@@ -919,8 +923,10 @@ mod tests {
             missing: false,
             parent_project_id: None,
         });
-        let mut doc = SessionDoc::default();
-        doc.last = Some(key.clone());
+        let mut doc = SessionDoc {
+            last: Some(key.clone()),
+            ..Default::default()
+        };
         doc.checkouts.insert(
             key.clone(),
             CheckoutSession {
@@ -978,8 +984,10 @@ mod tests {
             parent_project_id: None,
         });
         let key = "p\u{1f}/work/feature".to_string();
-        let mut doc = SessionDoc::default();
-        doc.last = Some(key.clone());
+        let mut doc = SessionDoc {
+            last: Some(key.clone()),
+            ..Default::default()
+        };
         doc.checkouts.insert(
             key.clone(),
             CheckoutSession {

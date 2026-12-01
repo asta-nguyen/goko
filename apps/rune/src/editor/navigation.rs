@@ -2143,8 +2143,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .in_flight
-                .as_ref()
-                .map(String::as_str),
+                .as_deref(),
             Some("a.txt")
         );
         let original = s.editor.session.restore.as_ref().unwrap().in_flight.clone();
