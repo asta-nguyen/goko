@@ -27,12 +27,12 @@ use std::rc::Rc;
 
 use rune::{
     Color, El, Key, KeyEvent, LineCap, Link, LinkPaint, Live, PointerPress, ScrollPos, Shape, Span,
-    TextEdit, TextHighlight, TextStyle, Tx, canvas, col, el, row, text, text_input,
+    TextEdit, TextHighlight, TextStyle, Tx, canvas, col, row, text, text_input,
 };
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{Kit, ScrollBar};
 
-use app_core::git_view::GitViewLineChange;
+use app_core::git_view::{GitViewConflictSides, GitViewLineChange};
 
 use crate::editor::blame;
 use crate::editor::comment;
@@ -55,6 +55,8 @@ pub const TEXT_KEY: &str = "goko-code-text";
 pub const FIND_MATCH_KEY: &str = "goko-code-find-match";
 /// Key of the Vim block caret's overlay canvas.
 pub const VIM_CARET_KEY: &str = "goko-vim-caret";
+/// Key of the inline blame annotation.
+pub const BLAME_NOTE_KEY: &str = "goko-blame-note";
 /// Key of the Vim `:` command bar's input.
 pub const VIM_CMD_KEY: &str = "goko-vim-cmd";
 
@@ -99,8 +101,6 @@ const QUERY_STYLE: TextStyle = TextStyle::new(12.0, 400.0).mono();
 /// Rendered match highlights are capped so huge files stay cheap; matches
 /// past the cap still navigate through `find_next`/`find_prev`.
 const MAX_MATCH_HIGHLIGHTS: usize = 512;
-/// Width of the inline-blame column beside the code.
-const BLAME_WIDTH: f32 = 168.0;
 
 /// A go-to-definition request: the token under the pointer or caret and its
 /// document byte range. The parent resolves it (imports via
@@ -136,15 +136,16 @@ pub struct CodeState {
     pub blame: Option<crate::editor::blame::Blame>,
     /// The minute the caret line's relative age was last drawn for.
     pub blame_bucket: u64,
-    /// Whether the annotations are drawn for this document. The toggle is
-    /// global; they additionally blank while the draft is dirty, but the
-    /// column stays mounted so the code does not reflow.
+    /// Whether the annotation is drawn for this document. The toggle is
+    /// global; it additionally hides while the draft is dirty.
     pub blame_visible: bool,
-    /// Whether the inline blame column is switched on at all (mirrored from
-    /// the editor's persisted setting).
+    /// Whether inline blame is switched on at all (mirrored from the
+    /// editor's persisted setting).
     pub blame_enabled: bool,
-    /// Why the last blame read failed — shown as the column's error line.
+    /// Why the last blame read failed — shown as the error bar.
     pub blame_error: Option<String>,
+    /// Who wrote each side of the conflict markers; `None` until read.
+    pub conflict_sides: Option<GitViewConflictSides>,
     /// Lines the working tree changed against `HEAD`; empty until the first
     /// read lands.
     pub line_changes: Vec<GitViewLineChange>,
@@ -194,6 +195,7 @@ impl CodeState {
             blame_visible: false,
             blame_enabled: true,
             blame_error: None,
+            conflict_sides: None,
             line_changes: Vec::new(),
             changes_visible: false,
             find: FindState::new(),
@@ -285,7 +287,7 @@ impl CodeState {
         }
         let y = self.reveal_scroll_y(idx, self.scroll_size.get()[1]);
         let x = self.scroll_pos.get()[0];
-        tx.scroll_to_instant(SCROLL_KEY, x, y);
+        tx.scroll_to_instant(self.scroll_key(), x, y);
     }
 
     /// `line` (1-based) clamped into `[0, line_count)` as a 0-based index.
@@ -332,7 +334,7 @@ impl CodeState {
             }
         }
         if (x - pos[0]).abs() > 0.5 || (y - pos[1]).abs() > 0.5 {
-            tx.scroll_to_instant(SCROLL_KEY, x, y);
+            tx.scroll_to_instant(self.scroll_key(), x, y);
         }
     }
 
@@ -500,7 +502,7 @@ impl CodeState {
             vim::Scroll::Bottom => top + line_px - viewport,
         }
         .max(0.0);
-        tx.scroll_to_instant(SCROLL_KEY, pos[0], y);
+        tx.scroll_to_instant(self.scroll_key(), pos[0], y);
     }
 
     /// The Visual selection's byte range for the view's highlight, or `None`
@@ -569,7 +571,7 @@ impl CodeState {
     /// highlight into view.
     fn select_match(&mut self, range: &Range<usize>, tx: &mut Tx) {
         self.select_range(range.clone(), tx);
-        tx.scroll_into_view_in(SCROLL_KEY, FIND_MATCH_KEY);
+        tx.scroll_into_view_in(self.scroll_key(), FIND_MATCH_KEY);
     }
 
     fn select_range(&mut self, range: Range<usize>, tx: &mut Tx) {
@@ -603,6 +605,23 @@ impl CodeState {
 
     pub fn gutter_text(&self) -> &str {
         &self.gutter_text
+    }
+
+    /// The scroll viewport key for this document: the shared prefix plus a
+    /// stable hash of the path. Switching documents mounts a fresh viewport at
+    /// its own offset instead of inheriting the previous document's scroll.
+    pub fn scroll_key(&self) -> String {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in self.path.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        format!("{SCROLL_KEY}:{hash:016x}")
+    }
+
+    /// The viewport offset last reported for this document.
+    pub fn scroll_offset(&self) -> [f32; 2] {
+        self.scroll_pos.get()
     }
 
     pub fn gutter_width(&self) -> f32 {
@@ -760,18 +779,12 @@ impl<S: 'static> Code<S> {
         if let Some(failure) = self.blame_error_bar(code, ink) {
             root = root.child(failure);
         }
-        let mut surface = row()
+        let surface = row()
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
             .child(gutter_el(code, ink))
             .child(self.surface(s, ink, k));
-        // The blame column is a sibling of the scroll surface: it scrolls
-        // with the code. It stays mounted while the draft is dirty (blank),
-        // or the code area would jump by the column's width on the first key.
-        if code.blame_enabled {
-            surface = surface.child(blame_el(code, ink, self.on_blame_open.clone()));
-        }
         root.child(surface).child(self.footer(s, ink))
     }
 
@@ -964,14 +977,15 @@ impl<S: 'static> Code<S> {
         )
     }
 
-    /// Scroll viewport + editor field(s) + optional go-to overlay.
+    /// Scroll viewport + editor field(s) + inline blame + optional go-to
+    /// overlay.
     fn surface(&self, s: &S, ink: &Ink, k: &Kit) -> El {
         let code = (self.get)(s);
         let gutter_shift = code.gutter_shift.clone();
         let scroll_pos = code.scroll_pos.clone();
         let scroll_size = code.scroll_size.clone();
         let scroll = col()
-            .key(SCROLL_KEY)
+            .key(code.scroll_key())
             .grow(1.0)
             .min_w(0.0)
             .h_full()
@@ -990,6 +1004,9 @@ impl<S: 'static> Code<S> {
             wrap = wrap.child(guides);
         }
         wrap = wrap.child(self.field(s, ink));
+        if let Some(note) = blame_el(code, ink, self.on_blame_open.clone()) {
+            wrap = wrap.child(note);
+        }
         if let Some(caret) = vim_caret_el(code, ink) {
             wrap = wrap.child(caret);
         }
@@ -1003,16 +1020,22 @@ impl<S: 'static> Code<S> {
                 .gap(4.0)
                 .fill(ink.panel);
             for (label, choice) in [
-                ("Accept Current", Choice::Current),
-                ("Accept Incoming", Choice::Incoming),
-                ("Accept Both", Choice::Both),
+                (
+                    conflict::accept_label("Current", &block.current_label),
+                    Choice::Current,
+                ),
+                (
+                    conflict::accept_label("Incoming", &block.incoming_label),
+                    Choice::Incoming,
+                ),
+                ("Accept Both".to_string(), Choice::Both),
             ] {
                 let block = block.clone();
                 let revision = code.revision;
                 let get_mut = self.get_mut;
                 let changed = self.on_changed.clone();
                 actions = actions.child(
-                    theme::btn_sm(label, None, false, ink)
+                    theme::btn_sm(&label, None, false, ink)
                         .key(format!("conflict-{}-{choice:?}", block.range.start))
                         .h(CODE_STYLE.line_px())
                         .disabled(code.read_only)
@@ -1043,11 +1066,40 @@ impl<S: 'static> Code<S> {
             .items_center()
             .flex_wrap()
             .fill(ink.panel);
+        let count = code.conflicts.len();
         bar = bar.child(theme::txt(
-            &format!("{} conflicts · Current / Incoming", code.conflicts.len()),
+            &format!("{count} conflict{}", if count == 1 { "" } else { "s" }),
             T12,
             ink.warning,
         ));
+        // The colours are the washes behind each side of the markers.
+        let (current, incoming) = code
+            .conflicts
+            .first()
+            .map(|c| (c.current_label.as_str(), c.incoming_label.as_str()))
+            .unwrap_or_default();
+        let sides = code.conflict_sides.as_ref();
+        let now = crate::editor::blame::now_ms();
+        for (role, label, side, color) in [
+            (
+                "Current",
+                current,
+                sides.and_then(|s| s.current.as_ref()),
+                ink.success,
+            ),
+            (
+                "Incoming",
+                incoming,
+                sides.and_then(|s| s.incoming.as_ref()),
+                ink.accent,
+            ),
+        ] {
+            bar = bar.child(theme::txt(
+                &format!("● {}", conflict::side_text(role, label, side, now)),
+                T12,
+                color,
+            ));
+        }
         for (label, previous) in [("Previous conflict", true), ("Next conflict", false)] {
             let get_mut = self.get_mut;
             bar = bar.child(theme::btn_sm(label, None, false, ink).on_press_tx(
@@ -1135,8 +1187,8 @@ impl<S: 'static> Code<S> {
     }
 
     /// The inline-blame toggle chip. The chip stays visible even when the
-    /// column is hidden (a dirty draft hides the annotations, not the
-    /// setting), so it carries the on/off state in its own colour.
+    /// annotation is hidden (a dirty draft hides it, not the setting), so it
+    /// carries the on/off state in its own colour.
     fn blame_chip(&self, s: &S, ink: &Ink) -> El {
         let code = (self.get)(s);
         let enabled = code.blame_enabled;
@@ -1193,11 +1245,11 @@ impl<S: 'static> Code<S> {
         for block in &code.conflicts {
             highlights.push(TextHighlight::new(
                 block.range.start..block.current.end,
-                ink.success.alpha(0.16),
+                ink.success.alpha(0.24),
             ));
             highlights.push(TextHighlight::new(
                 block.incoming.start..block.range.end,
-                ink.accent.alpha(0.16),
+                ink.accent.alpha(0.24),
             ));
         }
         highlights.extend(self.find_highlights(code, ink));
@@ -1883,60 +1935,52 @@ fn gutter_el(code: &CodeState, ink: &Ink) -> El {
     gutter
 }
 
-/// Inline-blame column: the caret line's annotation, shifted by the same live
-/// scroll offset the gutter uses so it lines up with its line. It is placed by
-/// line height, not by padding the text with blank rows, so building it costs
-/// the same on a 10-line and a 10 000-line file.
-fn blame_el<S: 'static>(code: &CodeState, ink: &Ink, on_open: Option<BlameOpenCallback<S>>) -> El {
-    let shift = code.gutter_shift.clone();
-    let bytes = code.edit.text.as_bytes();
-    let active = bytes[..code.edit.focus.min(bytes.len())]
-        .iter()
-        .filter(|b| **b == b'\n')
-        .count();
-    let number = active as u64 + 1;
-    let shown = code.blame.as_ref().filter(|_| code.blame_visible);
-    let label = match shown {
-        Some(blame) => blame::line_label(blame, number, blame::now_ms()),
-        None => String::new(),
-    };
-    let mut line = row().w_full().h(CODE_STYLE.line_px()).child(
-        text(label)
-            .font(CODE_STYLE)
-            .color(ink.muted)
-            .pl(10.0)
-            .pr(10.0),
-    );
-    if let (Some(commit), Some(open)) = (shown.and_then(|b| blame::commit_of(b, number)), on_open) {
+/// Inline-blame annotation: the caret line's author and age drawn after the
+/// line's last character, in document coordinates inside the scroll content
+/// so it follows the text on both axes. It is placed by line height and text
+/// advance, not by padding the text with blank rows, so building it costs the
+/// same on a 10-line and a 10 000-line file.
+fn blame_el<S: 'static>(
+    code: &CodeState,
+    ink: &Ink,
+    on_open: Option<BlameOpenCallback<S>>,
+) -> Option<El> {
+    let blame = code.blame.as_ref().filter(|_| code.blame_visible)?;
+    let caret = code.edit.focus.min(code.edit.text.len());
+    let line = code.edit.line_of_byte(caret);
+    let number = line as u64 + 1;
+    let label = blame::line_label(blame, number, blame::now_ms())?;
+    let range = code.edit.line_range(line);
+    let x = rune::text::advance(&code.edit.text[range], CODE_STYLE);
+    let y = line as f32 * CODE_STYLE.line_px();
+    let mut note = row()
+        .absolute(x, y)
+        .h(CODE_STYLE.line_px())
+        .items_center()
+        .child(
+            text(label)
+                .key(BLAME_NOTE_KEY)
+                .font(CODE_STYLE)
+                .color(ink.muted)
+                .pl(14.0)
+                .pr(10.0),
+        );
+    if let (Some(commit), Some(open)) = (blame::commit_of(blame, number), on_open) {
         let commit = commit.to_string();
-        line = line
+        note = note
             .hover(ink.text.alpha(0.08))
             .press(ink.text.alpha(0.12))
             .role("button")
             .label("Open commit in History")
             .on_press_tx(move |st: &mut S, tx| open(st, &commit, tx));
     }
-    col()
-        .w(BLAME_WIDTH)
-        .h_full()
-        .fill(ink.bg)
-        .border_sides([1.0, 0.0, 0.0, 0.0], ink.border)
-        .clip_rounded(0.0)
-        .label("Blame annotations")
-        .child(
-            // A spacer carries the line's offset so the press area is just the
-            // line, not the column above it.
-            col()
-                .child(el().h(active as f32 * CODE_STYLE.line_px()))
-                .child(line)
-                .live_offset(&shift),
-        )
+    Some(note)
 }
 
 /// Token hues on the editor surface: VS Code Dark+'s on a dark palette,
 /// Light+'s on a light one — the Dark+ hues were unreadable on paper.
 /// Status-ink kinds (punctuation, diffs, parameters) follow the palette.
-fn syntax_theme(ink: &Ink) -> SyntaxTheme {
+pub(crate) fn syntax_theme(ink: &Ink) -> SyntaxTheme {
     let theme = SyntaxTheme::neutral(ink.dark);
     if ink.dark {
         theme
@@ -2660,7 +2704,7 @@ mod tests {
             let viewport = rt
                 .elements()
                 .into_iter()
-                .find(|e| e.key.as_deref() == Some(SCROLL_KEY))
+                .find(|e| e.key.as_deref() == Some(rt.state.code.scroll_key().as_str()))
                 .unwrap();
             assert!(
                 field.rect[3] >= viewport.rect[3],
@@ -2736,25 +2780,25 @@ mod tests {
         rt.frame(0.0);
         let rev = rt.state.code.revision;
         // Preedit is marked text only: the document is untouched.
-        rt.ime(Ime::Preedit("pending".into(), None));
+        rt.ime(Ime::Preedit("pending".into(), None, Vec::new()));
         rt.frame(0.0);
-        assert!(rt.state.code.edit.preedit.is_some());
+        assert!(rt.state.code.edit.preedit().is_some());
         assert_eq!(rt.state.code.edit.text, "one\ntwo");
         assert_eq!(rt.state.code.revision, rev, "preedit is not an edit");
         // Commit inserts through the normal change path.
         rt.ime(Ime::Commit("仮名".into()));
         rt.frame(0.0);
         assert!(rt.state.code.edit.text.contains("仮名"));
-        assert!(rt.state.code.edit.preedit.is_none());
+        assert!(rt.state.code.edit.preedit().is_none());
         assert!(rt.state.code.revision > rev, "commit advanced revision");
         assert!(rt.state.changed >= 1, "commit fired on_changed");
         // Cancelling a preedit discards it without touching the text.
         let text = rt.state.code.edit.text.clone();
-        rt.ime(Ime::Preedit("discarded".into(), None));
+        rt.ime(Ime::Preedit("discarded".into(), None, Vec::new()));
         rt.frame(0.0);
-        rt.cancel_composition();
+        rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
         rt.frame(0.0);
-        assert!(rt.state.code.edit.preedit.is_none());
+        assert!(rt.state.code.edit.preedit().is_none());
         assert_eq!(rt.state.code.edit.text, text, "cancel kept committed text");
     }
 
@@ -2819,5 +2863,38 @@ mod tests {
         assert_eq!(rt.state.code.edit.text, "one\ntwo");
         assert_eq!(rt.state.code.revision, rev);
         assert_eq!(rt.state.changed, 0, "read-only fires no change callback");
+    }
+
+    #[test]
+    fn a_document_swap_uses_the_new_documents_scroll_offset() {
+        let long = "line\n".repeat(300);
+        let mut rt = Runtime::new(
+            EditS {
+                code: CodeState::new("a.rs", &long),
+                changed: 0,
+            },
+            edit_view,
+            (800.0, 600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let viewport = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(rt.state.code.scroll_key().as_str()))
+            .unwrap();
+        rt.wheel(viewport.rect[0] + 50.0, viewport.rect[1] + 100.0, -600.0);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.code.scroll_pos.get()[1] > 0.0);
+        // A parked tab keeps its own offset; a fresh document starts at 0.
+        rt.update(|s, _| s.code = CodeState::new("b.rs", &long));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.code.scroll_pos.get()[1],
+            0.0,
+            "the new document inherited the old scroll offset"
+        );
     }
 }

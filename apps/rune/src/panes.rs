@@ -275,6 +275,7 @@ impl Attachment {
 
 /// The settings key the open tabs' layout is stored under.
 pub const TABS_KEY: &str = "rune.tabs";
+const TABS_SAVE_RETRY_SECS: f64 = 1.0;
 
 /// A tab as saved: its title and the shape of its panes.
 #[derive(Serialize, Deserialize)]
@@ -821,9 +822,11 @@ impl State {
         self.write_terminal(session, &bytes);
     }
 
-    /// A click on a terminal link: a URL opens in the browser, a file in
-    /// the Editor at its line. Rune only reports the link when the press
-    /// began and ended on it, so a drag that selects still selects.
+    /// A click on a terminal link: a web URL opens in the browser, a local
+    /// file URI or path opens as a preview tab, and a path with a line number
+    /// in the session's checkout opens in the Editor at that line. Rune only
+    /// reports the link when the press began and ended on it, so a drag that
+    /// selects still selects.
     pub fn open_terminal_link(&mut self, id: &str, tx: &mut Tx) {
         // A double-click reports the link twice; one open per moment is plenty.
         if self
@@ -836,6 +839,9 @@ impl State {
         self.last_link_open = Some((id.to_string(), std::time::Instant::now()));
         let mut parts = id.split('\t');
         match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("u"), Some(url), ..) if url.starts_with("file://") => {
+                crate::file_preview::open_uri(self, url, tx);
+            }
             (Some("u"), Some(url), ..) => open_url(url),
             (Some("f"), Some(session), Some(path), line) => {
                 let line = line.and_then(|n| n.parse().ok());
@@ -847,8 +853,9 @@ impl State {
         }
     }
 
-    /// Open `path` (relative to the session's cwd, `~/`, or absolute) in the
-    /// Editor when it is a file inside the session's project checkout.
+    /// Open `path` (relative to the session's cwd, `~/`, or absolute): at its
+    /// line in the Editor when it has one and lies in the session's project
+    /// checkout, otherwise as a read-only preview tab.
     fn open_terminal_file(
         &mut self,
         session: &str,
@@ -872,17 +879,37 @@ impl State {
             open_url(&file.to_string_lossy());
             return Ok(());
         }
-        let project_id = view
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.project_id.clone())
-            .ok_or("this session is not in a project")?;
+        // A path with a line number inside the session's checkout jumps there in
+        // the Editor; every other file opens as a read-only preview tab.
+        if line.is_some()
+            && let Some((project_id, checkout, rel)) = self.session_checkout_file(session, &file)
+        {
+            crate::editor::navigation::external_open(self, &project_id, &checkout, &rel, line, tx);
+            crate::editor::navigation::navigate(
+                self,
+                crate::editor::navigation::PendingNav::SetView(crate::View::Editor),
+                tx,
+            );
+            return Ok(());
+        }
+        crate::file_preview::show(self, file, tx);
+        Ok(())
+    }
+
+    /// The project, checkout and checkout-relative path of `file` when it lies
+    /// inside the checkout the session runs in.
+    fn session_checkout_file(
+        &self,
+        session: &str,
+        file: &std::path::Path,
+    ) -> Option<(String, String, String)> {
+        let view = self.session_by_key(session)?;
+        let project_id = view.meta.as_ref()?.project_id.clone()?;
         let project = self
             .editor
             .projects
             .iter()
-            .find(|project| project.project.id == project_id)
-            .ok_or("this session's project is not registered")?;
+            .find(|project| project.project.id == project_id)?;
         let list = self
             .editor
             .sidebar_worktrees
@@ -893,21 +920,12 @@ impl State {
             .and_then(|list| crate::data::checkout_for_cwd(&list.worktrees, &view.info.cwd))
             .map(str::to_owned)
             .unwrap_or_else(|| project.project.root.clone());
-        let rel = std::fs::canonicalize(&checkout)
-            .ok()
-            .and_then(|root| {
-                file.strip_prefix(root)
-                    .ok()
-                    .map(|rel| rel.to_string_lossy().into_owned())
-            })
-            .ok_or_else(|| format!("{path} is outside the project checkout"))?;
-        crate::editor::navigation::external_open(self, &project_id, &checkout, &rel, line, tx);
-        crate::editor::navigation::navigate(
-            self,
-            crate::editor::navigation::PendingNav::SetView(crate::View::Editor),
-            tx,
-        );
-        Ok(())
+        let rel = std::fs::canonicalize(&checkout).ok().and_then(|root| {
+            file.strip_prefix(root)
+                .ok()
+                .map(|rel| rel.to_string_lossy().into_owned())
+        })?;
+        Some((project_id, checkout, rel))
     }
 
     /// A paste into `session`'s terminal, bracketed when its program asked.
@@ -1459,24 +1477,44 @@ impl State {
         serde_json::to_string(&tabs).unwrap_or_default()
     }
 
-    /// Write the layout to the settings store when it changed. Idle until
-    /// the saved one has been restored, so an empty start never overwrites it.
+    /// At most one outstanding write while polling. Failed writes retry
+    /// on a later poll, without waiting for the user to change the tabs.
     pub fn save_tabs_if_changed(&mut self) {
+        if self.tabs_save_pending.is_none() && self.clock >= self.tabs_save_retry_at {
+            self.queue_tabs_save();
+        }
+    }
+
+    pub fn queue_tabs_save(&mut self) {
         let Some(saved) = &self.tabs_saved else {
             return;
         };
         let now = self.tabs_snapshot();
-        if &now == saved {
+        if self.tabs_save_pending.as_ref().unwrap_or(saved) == &now {
             return;
         }
-        backend::enqueue(
+        if backend::enqueue(
             &mut self.editor.backend,
             Job::project(Req::SetSetting {
                 key: TABS_KEY.to_string(),
                 value: now.clone(),
             }),
-        );
-        self.tabs_saved = Some(now);
+        ) {
+            self.tabs_save_pending = Some(now);
+        } else {
+            self.tabs_save_retry_at = self.clock + TABS_SAVE_RETRY_SECS;
+        }
+    }
+
+    pub fn tabs_save_finished(&mut self, saved: bool) {
+        let Some(snapshot) = self.tabs_save_pending.take() else {
+            return;
+        };
+        if saved {
+            self.tabs_saved = Some(snapshot);
+        } else {
+            self.tabs_save_retry_at = self.clock + TABS_SAVE_RETRY_SECS;
+        }
     }
 
     /// Reopen the saved tabs once both the setting and the daemon's session
@@ -2197,6 +2235,7 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
     let wheel_key = key.clone();
     let pid = pane.id.clone();
     let tid = tab.id.clone();
+    let menu_tab = tid.clone();
     let (drop_tid, drop_pid, drop_key, hover_key) =
         (tid.clone(), pid.clone(), key.clone(), key.clone());
     let focused = pane.id == tab.active_pane;
@@ -2379,6 +2418,18 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
                 );
             },
         );
+    } else {
+        // A program that does not capture the mouse leaves the right-click
+        // for the tab menu, so Hand off and the copy actions are reachable
+        // from the terminal itself, not only from the tab pill.
+        cell = cell.on_secondary_press(move |s: &mut State, p: rune::PointerPress, _tx| {
+            s.tab_menu = Some(crate::tab_debug::MenuTarget {
+                tab: menu_tab.clone(),
+                x: p.x,
+                y: p.y,
+            });
+            s.subagents_at = None;
+        });
     }
     if hover {
         let hov_key = key.clone();
@@ -2517,10 +2568,10 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
 }
 
 /// The marked text an input method is composing, over the cursor's cell.
+/// Only an underline marks it: no wash, no box.
 fn preedit_el(text: &str, ink: &Ink) -> El {
-    el().fill(ink.accent.alpha(0.25))
-        .border(1.0, ink.accent.alpha(0.6))
-        .child(theme::txt(text, PANE_FONT, ink.text))
+    theme::txt(text, PANE_FONT, ink.text)
+        .spans(vec![rune::Span::new(0, text.len()).underline(ink.accent)])
 }
 
 /// The pane's close progress: "Closing", the last error with Retry, and
@@ -2891,6 +2942,7 @@ mod tests {
                 direction: Direction::SideBySide,
             },
             workspace_id: None,
+            handoff: None,
         });
         reply_tx.send(Ok(info.clone())).unwrap();
         assert!(s.drain_pending());
@@ -2925,6 +2977,7 @@ mod tests {
                 direction: Direction::SideBySide,
             },
             workspace_id: None,
+            handoff: None,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -2951,6 +3004,7 @@ mod tests {
             },
             placement: Placement::Tab,
             workspace_id: None,
+            handoff: None,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -3096,6 +3150,7 @@ mod tests {
                 direction: Direction::SideBySide,
             },
             workspace_id: None,
+            handoff: None,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -3247,6 +3302,7 @@ mod tests {
                 direction: Direction::SideBySide,
             },
             workspace_id: None,
+            handoff: None,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -3376,6 +3432,106 @@ mod tests {
     }
 
     #[test]
+    fn terminal_layout_save_retries_after_the_queue_refuses_it() {
+        let mut s = state();
+        let (backend, jobs) = backend::channel_backend();
+        s.editor.backend = backend;
+        tabbed_session(&mut s, "shell");
+        s.save_tabs_if_changed();
+        assert!(jobs.try_recv().is_err(), "startup must wait for restore");
+
+        s.tabs_saved = Some("[]".into());
+        while s.editor.backend.send(Job::project(Req::Agents)) {}
+
+        s.save_tabs_if_changed();
+        while jobs.try_recv().is_ok() {}
+        s.save_tabs_if_changed();
+        assert!(jobs.try_recv().is_err(), "queue retries are paced");
+        s.clock += 2.0;
+        s.save_tabs_if_changed();
+
+        assert!(
+            matches!(jobs.try_recv().map(|job| job.req),
+                Ok(Req::SetSetting { key, value }) if key == TABS_KEY && value.contains("shell")
+            ),
+            "an unchanged layout must be queued once the worker has room"
+        );
+    }
+
+    #[test]
+    fn terminal_layout_save_retries_after_storage_fails() {
+        let mut s = state();
+        let (backend, jobs) = backend::channel_backend();
+        s.editor.backend = backend;
+        s.tabs_saved = Some("[]".into());
+        tabbed_session(&mut s, "shell");
+        s.save_tabs_if_changed();
+
+        let write = jobs.try_recv().unwrap();
+        let failed = backend::run_job(&None, &write);
+        assert!(failed.result.is_err());
+        s.apply_reply(failed);
+
+        s.save_tabs_if_changed();
+        assert!(jobs.try_recv().is_err(), "storage retries are paced");
+        s.clock += 2.0;
+        s.save_tabs_if_changed();
+        let retry = jobs
+            .try_recv()
+            .expect("an unchanged layout must be retried");
+        let dir = app_core::test_support::TempDir::new("terminal-layout-save");
+        let storage = Some(app_core::store::Storage::open(dir.path()));
+        let reply = backend::run_job(&storage, &retry);
+        assert!(reply.result.is_ok());
+        s.apply_reply(reply);
+
+        let stored = app_core::store::Store::open(dir.path())
+            .unwrap()
+            .get_setting(TABS_KEY)
+            .unwrap()
+            .unwrap();
+        assert!(stored.contains("shell"));
+        s.save_tabs_if_changed();
+        assert!(
+            jobs.try_recv().is_err(),
+            "a saved layout is not queued again"
+        );
+    }
+
+    #[test]
+    fn terminal_layout_save_queues_the_latest_order_before_quit() {
+        let mut s = state();
+        let (backend, jobs) = backend::channel_backend();
+        s.editor.backend = backend;
+        tabbed_session(&mut s, "first");
+        tabbed_session(&mut s, "second");
+        s.tabs_saved = Some(s.tabs_snapshot());
+
+        s.move_tab(0, 1);
+        s.save_tabs_if_changed();
+        let first_write = jobs.try_recv().unwrap();
+        s.move_tab(0, 1); // Back to the last saved order, but a different order is in flight.
+        s.save_tabs_if_changed();
+        assert!(jobs.try_recv().is_err(), "normal polls wait for the reply");
+        s.queue_tabs_save();
+        let quit_write = jobs.try_recv().expect("quit queues the latest order");
+
+        let dir = app_core::test_support::TempDir::new("terminal-layout-quit");
+        let storage = Some(app_core::store::Storage::open(dir.path()));
+        for write in [first_write, quit_write] {
+            assert!(backend::run_job(&storage, &write).result.is_ok());
+        }
+        let stored = app_core::store::Store::open(dir.path())
+            .unwrap()
+            .get_setting(TABS_KEY)
+            .unwrap()
+            .unwrap();
+        let tabs: Vec<SavedTab> = serde_json::from_str(&stored).unwrap();
+        let titles: Vec<_> = tabs.iter().map(|tab| tab.title.as_str()).collect();
+        assert_eq!(titles, ["first", "second"]);
+    }
+
+    #[test]
     fn moving_a_tab_reorders_it_and_keeps_the_active_tab() {
         let mut s = state();
         for name in ["a", "b", "c"] {
@@ -3446,6 +3602,7 @@ mod tests {
                 direction: Direction::SideBySide,
             },
             workspace_id: None,
+            handoff: None,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();

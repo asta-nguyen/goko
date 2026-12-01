@@ -58,8 +58,10 @@ The store implementation lives in `crates/app-core`.
   remains the only PTY and child-process authority.
 - On daemon restart, live sessions are gone while metadata rows remain in SQLite. The app
   hides metadata for sessions absent from `session.list`; it does not reattach them.
-- Tab layouts and pane splits are only in memory and disappear when Goko exits. A daemon
-  session is never rendered in multiple panes.
+- Terminal tab order, titles, and split trees are saved in SQLite under `rune.tabs`.
+  The app restores them against the daemon's session list, dropping panes whose sessions
+  are gone. Split ratios and focus are not saved. A refused or failed layout write is retried
+  while the app runs; the app treats a new snapshot as saved only after a successful write.
 - Stop sends SIGTERM and leaves the exited terminal open for inspection; closing a pane
   force-kills the session, waits for `exited` or `failed`, then deletes its daemon record,
   replay buffer, and SQLite metadata. A failed stop/delete keeps a visible retry action. A
@@ -139,7 +141,7 @@ runner (`worktrees`), the ACP hub and agent configuration (`acp`, `agents`, `acc
 ## The Rune app
 
 `apps/rune` is built on Rune/wgpu/winit (`rune` pinned to git rev
-`a7f276c3630f85a06a0230295da4d2bd172d8d3b`) with the local `crates/rune-kit` component
+`911058d72b96ae49664bee8b5afd9222012acd4e`) with the local `crates/rune-kit` component
 crate. Build and launch it with `apps/rune/run-macos.sh` (see the [README](README.md)).
 
 - **Terminal:** the daemon's PTY bytes are fed to a `libghostty-vt` terminal (`term.rs`,

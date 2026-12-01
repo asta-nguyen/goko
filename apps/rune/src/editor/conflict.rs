@@ -2,6 +2,12 @@
 
 use std::ops::Range;
 
+use app_core::git_view::{GitViewConflictSide, GitViewConflictSides};
+
+use crate::editor::backend::Req;
+use crate::editor::blame::age;
+use crate::editor::state::EditorState;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Choice {
     Current,
@@ -15,6 +21,10 @@ pub struct Conflict {
     pub current: Range<usize>,
     pub incoming: Range<usize>,
     pub start_line: usize,
+    /// The name after `<<<<<<<` (`HEAD`, `ours`); empty when the marker has none.
+    pub current_label: String,
+    /// The name after `>>>>>>>` (a branch or commit); empty when none.
+    pub incoming_label: String,
 }
 
 impl Conflict {
@@ -77,6 +87,76 @@ fn lines(text: &str) -> impl Iterator<Item = (usize, usize, usize, &str)> {
 }
 
 /// Start, base, and end markers count; a bare `=======` separator does not.
+/// What follows the marker's run of `<` or `>`: the side's name.
+fn marker_label(line: &str, ch: char) -> String {
+    line.trim_start_matches(ch).trim().to_string()
+}
+
+/// `label` cut to a button-sized name.
+pub fn short_label(label: &str) -> String {
+    const MAX: usize = 24;
+    if label.chars().count() <= MAX {
+        return label.to_string();
+    }
+    let cut: String = label.chars().take(MAX - 1).collect();
+    format!("{cut}…")
+}
+
+/// `Accept Current` with the side's name when the marker has one.
+pub fn accept_label(what: &str, label: &str) -> String {
+    if label.is_empty() {
+        format!("Accept {what}")
+    } else {
+        format!("Accept {what} · {}", short_label(label))
+    }
+}
+
+/// One side in the conflict bar: its role, its marker name, and who last
+/// changed the file there (`name — author, "subject", age`).
+pub fn side_text(
+    role: &str,
+    label: &str,
+    side: Option<&GitViewConflictSide>,
+    now_ms: u64,
+) -> String {
+    let mut text = role.to_string();
+    if !label.is_empty() {
+        text = format!("{text} = {}", short_label(label));
+    }
+    if let Some(side) = side {
+        text = format!(
+            "{text} — {}, “{}”, {}",
+            side.author,
+            side.subject,
+            age(side.time, now_ms)
+        );
+    }
+    text
+}
+
+/// Ask the worker who wrote each side of the open document's conflicts. Nothing
+/// is asked for a document without conflict markers.
+pub fn request_sides(ed: &mut EditorState) -> bool {
+    if ed.folder_project {
+        return false;
+    }
+    let Some(doc) = ed.doc.as_ref().filter(|d| !d.code.conflicts.is_empty()) else {
+        return false;
+    };
+    let path = doc.path.clone();
+    let (Some(checkout), Some(key)) = (ed.checkout.clone(), ed.checkout_key.clone()) else {
+        return false;
+    };
+    ed.enqueue_read(checkout, key, Req::ConflictSides { path })
+}
+
+/// Store a reply for the document that asked; a since-replaced file drops it.
+pub fn apply_sides(ed: &mut EditorState, path: &str, sides: GitViewConflictSides) {
+    if let Some(doc) = ed.doc.as_mut().filter(|d| d.path == path) {
+        doc.code.conflict_sides = Some(sides);
+    }
+}
+
 pub fn has_markers(text: &str) -> bool {
     lines(text).any(|(_, _, _, line)| {
         matches!(
@@ -151,6 +231,8 @@ pub fn parse(text: &str) -> Vec<Conflict> {
                 current: current_start..current_end,
                 incoming: incoming_start..incoming_end,
                 start_line: i,
+                current_label: marker_label(line, '<'),
+                incoming_label: marker_label(rows[end_i].3, '>'),
             });
             i = end_i + 1;
         } else {
@@ -261,5 +343,40 @@ mod tests {
         let blocks = parse(text);
         assert_eq!(blocks.len(), 1);
         assert!(!has_unparsed_markers(text, &blocks));
+    }
+
+    #[test]
+    fn sides_are_named_by_their_markers_and_authors() {
+        let text = "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> origin/feature/a-very-long-branch-name\n<<<<<<<\n=======\n>>>>>>>\n";
+        let blocks = parse(text);
+        assert_eq!(blocks[0].current_label, "HEAD");
+        assert_eq!(
+            blocks[0].incoming_label,
+            "origin/feature/a-very-long-branch-name"
+        );
+        assert_eq!(
+            (
+                blocks[1].current_label.as_str(),
+                blocks[1].incoming_label.as_str()
+            ),
+            ("", "")
+        );
+        assert_eq!(accept_label("Current", "HEAD"), "Accept Current · HEAD");
+        assert_eq!(accept_label("Current", ""), "Accept Current");
+        assert_eq!(
+            accept_label("Incoming", &blocks[0].incoming_label),
+            "Accept Incoming · origin/feature/a-very-l…"
+        );
+        let side = GitViewConflictSide {
+            commit: "abc".into(),
+            author: "Linh".into(),
+            time: 0,
+            subject: "đổi textarea".into(),
+        };
+        assert_eq!(
+            side_text("Incoming", "origin", Some(&side), 3 * 24 * 3_600_000),
+            "Incoming = origin — Linh, “đổi textarea”, 3d"
+        );
+        assert_eq!(side_text("Current", "", None, 0), "Current");
     }
 }

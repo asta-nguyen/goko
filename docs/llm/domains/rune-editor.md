@@ -4,18 +4,15 @@ The `goko-rune` app's Editor view (`apps/rune`, Rune/wgpu/winit) is a native
 workspace over real registered projects and checkouts — not the terminal
 chrome described in [Rune chrome](rune-chrome.md). It offers five sections —
 Files, Changes, History, Stashes, and Servers (language servers) — backed by
-`crates/app-core`, the same Tauri-free Git/file/ACP/LSP/storage implementation
-the desktop commands call. All blocking Git, filesystem, storage, and
-highlighting work runs on one worker thread, except the Context search
-indexer's passes and syncs, which run on their own thread; the UI thread only
-enqueues jobs and applies replies. Editing uses rune-kit's native text surface, not
-CodeMirror or a WebView.
+`crates/app-core` for Git, file, ACP, LSP and storage operations. The backend
+worker handles Git, file, storage and highlighting jobs off the UI thread.
+Long-running Git writes can detach, and Context search has its own indexer.
+Editing uses rune-kit's native text surface.
 
 Scope boundaries, verified against current source:
 
-- The terminal and session chrome drives real daemon sessions
-  (`apps/rune/src/data.rs`, `term.rs`, `panes.rs`); the editor never reads
-  session state and no live native terminal/session producer exists.
+- The daemon owns terminal sessions. The editor can send a code snapshot to
+  an attached session (see [RNE-agent-snapshot](#rne-agent-snapshot)).
 - Vim mode is optional and off by default (`goko.editor.vim`, Settings →
   Editor): a native modal engine drives the code field only, not the find bar,
   commit message or terminal. In Normal mode the macOS input source must be
@@ -23,11 +20,12 @@ Scope boundaries, verified against current source:
   composes Vietnamese normally (see RNE-vim-mode).
 - Language-server support covers hover and go-to-definition only;
   diagnostics and completion are deferred (see RNE-language-servers).
-- External open-file/line requests have a tested consumer but no producer yet
-  (see RNE-external-open).
-- Inline blame is a Rune-only affordance: the desktop editor has no blame
-  column, and the shared read lives in `crates/app-core/src/git_view.rs`
-  (see RNE-inline-blame).
+- Terminal file links with a line number, and Open in Editor from a file
+  preview, use the editor's [external open path](#rne-external-open); other
+  terminal file links open the read-only previews in
+  [Rune chrome](rune-chrome.md#rnc-file-preview).
+- Inline blame uses a shared read in `crates/app-core/src/git_view.rs`
+  (see [RNE-inline-blame](#rne-inline-blame)).
 
 ## Requirements
 
@@ -514,9 +512,75 @@ The system SHALL resolve the indent unit per document — manual override (`auto
 
 Evidence: `apps/rune/src/editor/code.rs`, `apps/rune/src/editor/indent.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/state.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/main.rs`, `crates/app-core/src/store.rs`
 
+### RNE-editor-scroll
+
+The system SHALL give every open document its own scroll viewport state — horizontal and vertical offsets — so opening or switching to a document starts at that document's own offset (a fresh document at the top-left, a parked tab at the offset it was left at) and never at the previous document's offset.
+
+#### Scenario: Open a different file
+
+- GIVEN file A is scrolled down in the editor pane
+- WHEN file B opens in the same pane
+- THEN B shows its own top-left instead of A's offset
+
+#### Scenario: Return to a parked tab
+
+- GIVEN file A was scrolled down before the user switched to file B
+- WHEN the user switches back to A
+- THEN A returns to its previous offset
+
+#### Scenario: A fresh document starts at the top
+
+- GIVEN a freshly opened document
+- WHEN its viewport mounts
+- THEN its offset is 0,0
+
+Evidence: `apps/rune/src/editor/code.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/state.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/main.rs`, `apps/rune/src/view_tests.rs`
+
+### RNE-editor-session
+
+The system SHALL persist the editor's last project+checkout, active section and open tab paths (clean tabs only) in the `goko.editor.session` settings document, restore them on the first Editor entry without a focused terminal session when the editor has no checkout and the saved project+checkout is still registered as the project root or a listed worktree, skip a vanished or invalid selection without clearing the document, and remember each checkout's section and tab set so selecting that checkout again restores it.
+
+#### Scenario: Relaunch restores the editor
+
+- GIVEN the editor was on a registered checkout with section History and two clean tabs
+- WHEN the app restarts and the user first opens the Editor without a focused terminal
+- THEN that checkout, History, and both tabs restore with the saved active tab active, and file text is read from disk
+
+#### Scenario: Invalid checkout is skipped
+
+- GIVEN the saved checkout's project is unregistered or its path is no longer the project root or a listed worktree
+- WHEN the Editor is first entered
+- THEN the editor stays on its empty state and the saved document is kept
+
+#### Scenario: Switch checkout and back
+
+- GIVEN checkout A has two tabs open and checkout B has one
+- WHEN the user selects B and then A again
+- THEN A's two tabs and active tab return, and B's tab set is kept for its next selection
+
+#### Scenario: Focused terminal wins over the saved editor
+
+- GIVEN the saved editor checkout is B and the focused terminal pane belongs to registered checkout A
+- WHEN the user enters Editor from Terminal
+- THEN Editor selects A after the draft guard and remembers B's clean tabs for a later return
+
+#### Scenario: Only clean paths persist
+
+- GIVEN a tab has unsaved edits
+- WHEN the session document is written
+- THEN that dirty tab's path and buffer are not stored; other clean tab paths may be stored, but no undo history, caret, scroll or find query is stored
+
+#### Scenario: Restore yields to the user
+
+- GIVEN a tab restore is in progress
+- WHEN the user opens another file or switches checkout
+- THEN the remaining restore queue is cancelled and the user's navigation wins
+
+Evidence: `apps/rune/src/editor/session.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/backend/apply.rs`, `apps/rune/src/editor/state.rs`, `apps/rune/src/main.rs`
+
 ### RNE-editor-tabs
 
-The system SHALL keep the files opened from the current checkout as tabs over the editor pane — each holding its own unsaved buffer, undo history and caret, opened by every existing open-file route without a dialog, switched by click, by `⌘⌥→`/`⌘⌥←` in tab order (`Ctrl+PageDown`/`Ctrl+PageUp` off macOS) or by `⌃Tab` to the most recently used tab, closed by its × button or `⌘W`, showing the file name (with its directory when names collide) and a dirty marker, and all closed together on checkout change.
+The system SHALL keep the files opened from the current checkout as tabs over the editor pane — each holding its own unsaved buffer, undo history and caret, opened by every existing open-file route without a dialog, switched by click, by `⌘⌥→`/`⌘⌥←` in tab order (`Ctrl+PageDown`/`Ctrl+PageUp` off macOS) or by `⌃Tab` to the most recently used tab, closed by its × button or `⌘W`, showing the file name (with its directory when names collide) and a dirty marker, and remembered per checkout by clean path so selecting that checkout again restores its tab set from disk, while a checkout switch still raises the one draft guard for every dirty tab and remembered paths update when tabs close or a restore is interrupted.
 
 #### Scenario: Edit, switch away and back
 
@@ -536,7 +600,13 @@ The system SHALL keep the files opened from the current checkout as tabs over th
 - WHEN the user presses `⌃Tab` twice
 - THEN the second tab activates and then the third again
 
-Evidence: `apps/rune/src/editor/tabs.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/keyboard.rs`, `apps/rune/src/editor/state.rs`
+#### Scenario: Switch checkout and back
+
+- GIVEN checkout A has two tabs open
+- WHEN the user selects checkout B and then A again
+- THEN A's two tabs return with their clean text re-read from disk
+
+Evidence: `apps/rune/src/editor/tabs.rs`, `apps/rune/src/editor/session.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/keyboard.rs`, `apps/rune/src/editor/state.rs`
 
 ### RNE-empty-state-projects
 
@@ -552,7 +622,11 @@ Evidence: `apps/rune/src/editor/workspace.rs`, `apps/rune/src/editor/navigation.
 
 ### RNE-external-open
 
-The system SHALL accept an external open-file/line request only through the backend worker, which validates the project, checkout, and relative path shape before opening the document once at the requested line — and the current source has a consumer but no producer for this request.
+The system SHALL route external open-file/line requests through the backend
+worker, validating the project, checkout and relative path before opening the
+document once at the requested line. In the app, clicking a terminal file link
+with a line suffix in the session's checkout, and Open in Editor from a file
+preview of a file inside a registered project, use this path.
 
 #### Scenario: Valid external open
 
@@ -566,9 +640,7 @@ The system SHALL accept an external open-file/line request only through the back
 - WHEN the request is processed
 - THEN it is rejected before any file opens
 
-Note: `navigation::external_open` is `#[allow(dead_code)]` — the OS-level producer (launch arg / open-URL event) remains deferred; only the consumer, validation, and once-only application exist and are tested today.
-
-Evidence: `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/backend/apply.rs`, `apps/rune/src/editor/state.rs`
+Evidence: `apps/rune/src/panes.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/backend/apply.rs`, `apps/rune/src/editor/state.rs`
 
 ### RNE-file-editing
 
@@ -686,25 +758,25 @@ Evidence: `apps/rune/src/editor/history.rs`, `apps/rune/src/editor/history_graph
 
 ### RNE-inline-blame
 
-The system SHALL show, next to the open file's code, an annotation on the caret's line naming the author who last touched it and how long ago the commit landed, read through `git blame` on the worker lane — the annotation blanked (the column stays mounted) while the buffer holds unsaved edits, re-read after the save lands, and toggled on and off from the editor footer with the choice persisted under `goko.editor.blame`. Pressing the annotation of a committed line opens that commit in History: the section switches, and History pages on until the commit is loaded, then selects and reveals it (it gives up once the history runs out).
+The system SHALL draw, inline at the end of the caret's line in the open file's code, an annotation naming the author who last touched that line and how long ago the commit landed, read through `git blame` on the worker lane — the annotation hidden while the buffer holds unsaved edits, re-read after the save lands, and toggled on and off from the editor footer with the choice persisted under `goko.editor.blame`. Pressing the annotation of a committed line opens that commit in History: the section switches, and History pages on until the commit is loaded, then selects and reveals it (it gives up once the history runs out).
 
-#### Scenario: Annotations land beside the code
+#### Scenario: Annotations land at the end of the caret's line
 
 - GIVEN a tracked file is open in a checkout
 - WHEN the blame read lands
-- THEN the column shows the caret line's author name and a compact age, following the caret, and a line changed in the working tree but never committed reads "uncommitted"
+- THEN the annotation sits after the last character of the caret's line with its author's name and a compact age, following the caret as it moves, and a line changed in the working tree but never committed reads "uncommitted"
 
-#### Scenario: A dirty draft blanks the annotation
+#### Scenario: A dirty draft hides the annotation
 
 - GIVEN the annotation is shown
 - WHEN the user edits the buffer
-- THEN the annotation goes blank because it describes the file on disk, the column keeps its width so the code does not reflow, and fresh annotations return after the save lands
+- THEN the annotation disappears because it describes the file on disk, the code does not reflow, and fresh annotations return after the save lands
 
 #### Scenario: The toggle persists
 
 - GIVEN the user presses the blame chip in the editor footer
 - WHEN the app restarts
-- THEN the column comes back in the state the user left it, stored under `goko.editor.blame`
+- THEN the annotation comes back in the state the user left it, stored under `goko.editor.blame`
 
 #### Scenario: A file Git cannot blame
 
@@ -943,27 +1015,39 @@ The system SHALL present the editor as five sections — Files, Changes, History
 Evidence: `apps/rune/src/editor/state.rs`, `apps/rune/src/editor/workspace.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/changes.rs`, `apps/rune/src/editor/history.rs`, `apps/rune/src/editor/stashes.rs`, `apps/rune/src/editor/lsp.rs`
 ### RNE-sidebar-sync
 
-The system SHALL keep the chrome sidebar's committed workspace and the editor's checkout selection in sync — activating the committed checkout when the Editor view opens, decoding `active_workspace` into project and checkout, ignoring `__unassigned__`, unregistered or vanished project ids, and an already-matching selection, through the same draft-guarded `SelectCheckout` path, and clearing the committed workspace when a project switch drops the checkout so no stale row stays highlighted.
+The system SHALL commit a project or worktree sidebar row to the editor's checkout through draft-guarded navigation, and, when entering Editor from Terminal, select the focused pane's still-registered project root or listed worktree instead of an unrelated previous Editor checkout; a checkout change must guard every dirty tab before either the view or checkout changes, remember the outgoing clean tabs by checkout, and never derive an Editor checkout from a stale sidebar highlight or an unregistered terminal.
 
-#### Scenario: Editor opens on the committed checkout
+#### Scenario: Sidebar row commits the editor checkout
 
-- GIVEN `active_workspace` names a registered project's checkout and the editor's selection is empty or different
-- WHEN the user switches to the Editor view
-- THEN `activate_sidebar_checkout` navigates `SelectCheckout` for that project+checkout and the sidebar highlight already matches it
+- GIVEN the editor is committed to one project and checkout
+- WHEN a project root or worktree row is pressed, in any view
+- THEN `SelectCheckout` commits that exact registered project+checkout through the draft guard and the sidebar highlight matches it
 
-#### Scenario: Unregistered workspace ignored
+#### Scenario: Editor follows the focused terminal
 
-- GIVEN `active_workspace` is `__unassigned__`, names an unregistered or vanished project id, or no workspace is committed
-- WHEN the Editor view opens
-- THEN the view still switches but no project or checkout is selected
+- GIVEN Editor has clean tabs in checkout B and the focused terminal pane belongs to registered checkout A
+- WHEN the user presses Editor
+- THEN Editor shows checkout A, while B's tab set remains available when B is selected again
 
-#### Scenario: Guarded view switch applies the sync after Discard
+#### Scenario: A dirty draft holds the view switch
 
-- GIVEN a dirty draft and `active_workspace` names another registered checkout
-- WHEN the user switches to the Editor view and chooses Discard
-- THEN the view becomes Editor with that project+checkout activated
+- GIVEN Editor has an unsaved draft in checkout B and the focused terminal belongs to checkout A
+- WHEN the user presses Editor and chooses Cancel
+- THEN Terminal stays open, Editor remains on B, and the draft is unchanged; Save or Discard switches to A after the decision
 
-Evidence: `apps/rune/src/editor/navigation.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/data.rs`, `apps/rune/src/main.rs`
+#### Scenario: Unregistered terminal is not a checkout
+
+- GIVEN the focused terminal has no registered project or its worktree disappeared
+- WHEN the user presses Editor
+- THEN Editor keeps its previous checkout or empty state, shows a notice, and never opens a different checkout in its place
+
+#### Scenario: Guarded row press
+
+- GIVEN the editor has a dirty draft
+- WHEN a project or worktree row is pressed and the user chooses Cancel
+- THEN project, checkout, highlight and draft are all unchanged; Discard or a landed Save commits the pending selection instead
+
+Evidence: `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/session.rs`, `apps/rune/src/sidebar.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/data.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/main.rs`
 
 ### RNE-stashes
 
@@ -1156,10 +1240,14 @@ without its comment lines; for the others it runs `<op> --continue` with
 `GIT_EDITOR=true` and a 120-second limit.
 `main.rs` mounts `editor::workspace::workspace` as the Editor view's content
 while keeping the tab strip; the session controls strip stays terminal-only.
-Editor selection happens in two places — the workspace's project and checkout
-pickers and the chrome sidebar's project/worktree rows — both routing
-`PendingNav::SelectCheckout`/`SelectProject` through `navigate` and never
-reading terminal session state. `EditorState` (`state.rs`) owns the
+Editor selection happens in the workspace's project and checkout pickers, the
+chrome sidebar's project/worktree rows, and the Editor button when pressed
+from a focused terminal. The button resolves the terminal session's registered
+project and checkout from its cwd and loaded worktree list, waits for that list
+when needed, then routes the captured view+checkout target through the draft
+guard. It never derives the checkout from the sidebar highlight alone. An
+unregistered or vanished target leaves the previous Editor checkout in place
+and shows a notice. `EditorState` (`state.rs`) owns the
 checkout identity (`project_id` + canonical path as `checkout_key`), the
 registered-project list with its loading/error flags, the per-project
 `sidebar_worktrees` entries behind the sidebar rows, the picker's `worktrees`
@@ -1185,6 +1273,10 @@ File opens flow `open_doc` → `navigate` → `Req::File` →
 original, the live edit buffer, and read-only/binary/truncated restrictions.
 Opening or switching within the same checkout never guards: the previous
 document parks in `tabs` (`tabs.rs`) with its buffer, caret and undo intact.
+The code surface keys its scroll viewport by document path, so a new file
+mounts at its own top-left and a parked tab returns to the offset it was left
+at; `restore_active_scroll` applies that offset from the app poll after a
+reply installs a document or a tab chord activates one.
 Edits mark the draft dirty and arm the highlight debounce (`highlight.rs`);
 saves go through `enqueue_save` with the expected-original contract.
 `navigation.rs` funnels section, checkout, project, view, window
@@ -1194,12 +1286,14 @@ swizzle so OS-level quits are vetoed while any tab is dirty. `select_checkout`
 commits post-guard only: it records the checkout as the chrome's
 `active_workspace` highlight key (`data::checkout_key`, NUL-joined), reloads
 worktrees through the shared `request_worktrees` lane when the project
-changed, resets every per-checkout cache, and refreshes the active section;
+changed, remembers the outgoing clean tabs by checkout, resets every
+per-checkout cache, restores the incoming checkout's section and tab paths
+sequentially from disk, and refreshes the active section;
 `clear_checkout` clears `active_workspace` so nothing stale stays
-highlighted. `SetView(Editor)` apply then calls `activate_sidebar_checkout`,
-which decodes `active_workspace` back into project+checkout and navigates
-`SelectCheckout` when it names a still-registered project and differs from
-the live `checkout_key` — the sidebar→editor sync.
+highlighted. Terminal tab and pane selection alone may move the highlight
+without switching the Editor; deliberately entering Editor from a terminal
+selects that terminal's still-registered checkout after Save/Discard/Cancel.
+Cancel leaves the Terminal view, previous checkout, and drafts unchanged.
 
 ACP generation lives on its own Tokio runtime thread (`acp.rs`): UI commands
 (connect, generate with a draft snapshot, cancel, refresh, shutdown) cross an
@@ -1246,14 +1340,17 @@ opens, request generations, and ACP runtime handles. A committed
 `SelectCheckout` also mirrors into the chrome's `State::active_workspace` —
 the sidebar highlight key — inside `select_checkout` post-guard, and
 `clear_checkout` clears it; session and tab presses can overwrite it with
-`__unassigned__` without touching the editor's own selection. Each section's
-state survives switches because it lives in `EditorState`, even though
-`section_body` renders only the active section; `visited` records which
-sections have been activated. Nothing in the editor's section state persists
-across launches.
+`__unassigned__` without touching the editor's own selection until the user
+enters Editor. Each section's state survives switches because it lives in
+`EditorState`, even though `section_body` renders only the active section;
+`visited` records which sections have been activated. Only clean tab paths,
+the last registered checkout and each checkout's section/active tab are
+persisted. Open buffers, dirty edits, caret, scroll, find and undo history are
+never restored across launches.
 
-Persisted through the shared `goko.db` settings table (same store the desktop
-uses): the history pane layout under `goko.history.layout`, the commit agent
+Persisted through the `goko.db` settings table: the bounded editor session
+document under `goko.editor.session` (loaded and saved on the worker lane),
+the history pane layout under `goko.history.layout`, the commit agent
 pick under `commit.agent`, ACP agent configuration under `acp.agents`, and
 the language-server override document under `lsp.servers`. Project
 registration itself lives in `goko.db`'s `projects` table, written through
@@ -1295,7 +1392,7 @@ session state — the daemon's session lifecycle is not involved in the editor.
   credential prompt is refused.
 - History reads page 100 commits per request through `git log`/`for-each-ref`
   in the validated checkout; none mutates refs.
-- ACP `generate` sends the staged diff (capped like the desktop's) to the
+- ACP `generate` sends the capped staged diff to the
   picked agent's model provider; the agent runs in an empty temp directory
   with permissions denied and is killed on cancel/crash/app exit.
 - Language servers spawn their configured commands as stdio child processes
@@ -1402,7 +1499,8 @@ outlives 120 seconds reports `Push timed out`.
   the current total. `src/editor/` covers worker queue/generation/stale-reply
   handling, draft dirty/save/discard semantics, navigation guard and
   quit-guard install, file tree filter and search debounce, grouped search
-  display, find-bar navigation, quick-open fuzzy scoring and stale-match
+  display, find-bar navigation, per-document scroll keys and tab scroll
+  restore, quick-open fuzzy scoring and stale-match
   invalidation, keyboard chord routing and plain-key guards, pane-layout
   clamping/persistence, go-to-definition token/import/alias/declaration
   resolution, syntax budget and revision matching, history graph/layout/
@@ -1410,15 +1508,15 @@ outlives 120 seconds reports `Push timed out`.
   the LSP layer's UTF-16 position conversion, incremental document sync,
   hover/definition debounce and timeout handling, settings merge/validation,
   and server-row state, project/sidebar worktree reply routing (per-project
-  keys, the Projects ensure pass, vanished-project cleanup), committed-
-  workspace activation and bogus-workspace rejection, and sidebar-driven
-  selection guards; `src/main.rs` `view_tests` scenes cover editor
+  keys, the Projects ensure pass, vanished-project cleanup), clean-tab
+  per-checkout memory, sequential disk restore, and sidebar-driven selection
+  guards; `src/main.rs` `view_tests` scenes cover editor
   workspace composition, the draft-guard modal, picker layout,
-  session-controls absence in the Editor view, and the sidebar→editor
-  scenes — real-project listing with sessions under Unassigned, root
-  and worktree row selection committing identity, dirty-guard
-  Discard/Cancel, status rows, and real-backend fixtures driving
-  cross-project selection including in-flight replies.
+  session-controls absence in the Editor view, and sidebar/terminal→editor
+  scenes — real-project listing with sessions under Unassigned, root and
+  worktree row selection committing identity, focused terminal checkout on
+  Editor entry, dirty-guard Discard/Cancel, delayed/missing worktrees, status
+  rows, and real-backend fixtures driving cross-project selection.
 - `askpass.rs` tests the loopback bridge's token check, passphrase-only
   filter, answer and cancel paths; `main.rs` view tests cover the masked
   modal, its inert background, submit/cancel, and a Push reply clearing it.
@@ -1431,7 +1529,7 @@ outlives 120 seconds reports `Push timed out`.
   pasted text without executing it and the "Snapshot sent to zsh" notice.
 - `crates/app-core` carries its own inline tests plus the shared
   `tests/fixtures/fake_acp_agent.py` driving ACP connect/generate/cancel/
-  permission-denial coverage — the same fixture the desktop page cites — and
+  permission-denial coverage, and
   an `lsp` module whose transport was smoke-verified against seven real
   language servers (initialize, sync, hover, definition, disconnect all
   passing; server-side capability gaps such as empty HTML definitions and
@@ -1446,7 +1544,6 @@ outlives 120 seconds reports `Push timed out`.
 ## Related
 
 - [Rune chrome](rune-chrome.md) — the daemon session chrome and view switch
-- [Desktop Editor](../architecture/editor.md) — the Tauri CodeMirror/Vim editor over the same `app-core` backend
 - [Architecture overview](../architecture/overview.md)
 
 
@@ -1455,14 +1552,17 @@ outlives 120 seconds reports `Push timed out`.
 - `crates/app-core/src/code_index.rs`
 - `apps/rune/Cargo.toml`
 - `apps/rune/src/main.rs`
+- `apps/rune/src/view_tests.rs`
 - `apps/rune/src/askpass.rs`
 - `apps/rune/src/chrome.rs`
 - `apps/rune/src/data.rs`
+- `apps/rune/src/panes.rs`
 - `apps/rune/src/term.rs`
 - `apps/rune/src/sidebar.rs`
 - `apps/rune/src/settings.rs`
 - `apps/rune/src/editor/mod.rs`
 - `apps/rune/src/editor/state.rs`
+- `apps/rune/src/editor/session.rs`
 - `apps/rune/src/editor/tabs.rs`
 - `apps/rune/src/editor/backend.rs`
 - `apps/rune/src/editor/backend/apply.rs`

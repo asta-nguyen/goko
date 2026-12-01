@@ -2,6 +2,7 @@
 
 ## Changes
 
+- [Needs you: jump to a waiting terminal](changes/needs-you/delta.md)
 
 - [Current branch in Terminal](changes/terminal-current-branch/delta.md)
 
@@ -16,6 +17,19 @@
 
 ## Archived changes
 
+- [Terminal file preview: click a path or file link to open a read-only tab](changes/archive/terminal-file-preview/delta.md)
+
+- [Editor session memory and terminal-to-editor checkout](changes/archive/editor-session-memory/design.md) ([tasks](changes/archive/editor-session-memory/tasks.md), [delta](changes/archive/editor-session-memory/delta.md))
+
+- [Editor tab scroll: each document keeps its own viewport offset](changes/archive/editor-tab-scroll/delta.md)
+
+- [Editor keeps its checkout when a terminal moves the sidebar highlight](changes/archive/editor-keeps-checkout/delta.md)
+
+- [Inline blame at the end of the caret's line](changes/archive/inline-blame-line-end/delta.md)
+
+- [Terminal agent handoff](changes/archive/claude-account-handoff/design.md) ([tasks](changes/archive/claude-account-handoff/tasks.md), [delta](changes/archive/claude-account-handoff/delta.md))
+
+- [Named Devin CLI accounts](changes/archive/devin-multi-account/design.md) ([tasks](changes/archive/devin-multi-account/tasks.md), [delta](changes/archive/devin-multi-account/delta.md))
 - [Vim mode in the native editor](changes/archive/2026-11-19-27-vim-mode/design.md) ([tasks](changes/archive/2026-11-19-27-vim-mode/tasks.md), [delta](changes/archive/2026-11-19-27-vim-mode/delta.md))
 - [Rune SSH passphrase prompt](changes/archive/rune-ssh-passphrase-prompt/delta.md)
 - [Folder projects and nested repository import](changes/archive/folder-projects/design.md) ([tasks](changes/archive/folder-projects/tasks.md), [delta](changes/archive/folder-projects/delta.md))

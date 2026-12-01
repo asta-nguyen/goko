@@ -45,6 +45,8 @@ pub enum PendingNav {
     SelectProject { project_id: String },
     /// Select a registered project's current owner and root after the guard.
     SelectMappedProject { project_id: String },
+    /// Resolve a still-waiting session and focus it after the guard.
+    OpenWaitingSession { session_id: String },
     /// Switch workspace section inside the editor.
     SetSection(Section),
     /// Jump to one Changes entry: select `path` in `layer`'s patch pane and
@@ -53,6 +55,13 @@ pub enum PendingNav {
     ShowChanges { layer: String, path: String },
     /// Switch the app-level view (Terminal / Editor / Settings).
     SetView(View),
+    /// Select a read-only file tab without changing the Editor's documents.
+    SelectPreview { path: PathBuf },
+    /// One guarded view+checkout navigation captured from the focused pane.
+    EnterEditor {
+        project_id: String,
+        checkout: PathBuf,
+    },
     /// Activate the tab `path` — a parked document swaps in without a
     /// reread. Never raises the draft guard: the active document parks.
     SwitchTab { path: String },
@@ -87,6 +96,70 @@ pub fn navigate(s: &mut State, pending: PendingNav, tx: &mut Tx) {
     if s.editor.guard.is_some() {
         // A guard is already up: replace its pending target? No — the dialog
         // is modal; ignore further navigation attempts until it resolves.
+        return;
+    }
+    // A second deliberate navigation supersedes a wait for a worktree list.
+    // A terminal tab/pane focus change alone does not: the first Editor
+    // press captured its own session and cwd.
+    s.editor.session.pending_terminal = None;
+    let pending = if matches!(pending, PendingNav::SetView(View::Editor))
+        && s.view == View::Terminal
+        && let Some(session_key) = s.focused_session_key()
+    {
+        let target = s.session_by_key(&session_key).and_then(|view| {
+            let workspace = s.session_workspace(view);
+            let (project_id, _) = crate::data::checkout_context(&workspace)?;
+            Some(crate::editor::session::TerminalTarget {
+                session_key: session_key.clone(),
+                project_id: project_id.to_string(),
+                cwd: view.info.cwd.clone(),
+            })
+        });
+        if let Some(target) = target {
+            if s.editor
+                .sidebar_worktrees
+                .get(&target.project_id)
+                .and_then(|e| e.list.as_ref())
+                .is_none()
+            {
+                let pending = s.editor.request_worktrees(&target.project_id);
+                if pending {
+                    s.editor.session.pending_terminal = Some(target);
+                    return;
+                }
+                s.notice = Some("Editor checkout could not load; try again".into());
+                PendingNav::SetView(View::Editor)
+            } else if let Some(checkout) =
+                crate::editor::session::terminal_checkout(s, &target.project_id, &target.cwd)
+            {
+                PendingNav::EnterEditor {
+                    project_id: target.project_id,
+                    checkout,
+                }
+            } else {
+                s.notice = Some("Terminal checkout is no longer registered".into());
+                PendingNav::SetView(View::Editor)
+            }
+        } else {
+            s.notice = Some("Terminal has no registered checkout".into());
+            PendingNav::SetView(View::Editor)
+        }
+    } else {
+        pending
+    };
+    // A deliberate file/view/section navigation wins over a partly restored
+    // tab set; late file replies from the restore cannot steal focus.
+    crate::editor::session::cancel_restore(&mut s.editor);
+    // A file preview never changes the Editor's documents, so moving between
+    // the Terminal and the previews hides no draft; a switch that starts in
+    // the Editor (or Settings) still goes through the guard below.
+    if matches!(s.view, View::Terminal | View::Preview)
+        && matches!(
+            &pending,
+            PendingNav::SelectPreview { .. } | PendingNav::SetView(View::Terminal | View::Preview)
+        )
+    {
+        apply(s, pending, tx);
         return;
     }
     // Re-opening the file already open only reveals a line — it changes
@@ -335,6 +408,30 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
                 format!("sidebar-project:{}", project.id),
             );
         }
+        PendingNav::OpenWaitingSession { session_id } => {
+            let Some(session) = s
+                .session_by_key(&session_id)
+                .filter(|v| s.is_waiting_session(v))
+            else {
+                s.notice = Some("That session is no longer waiting".into());
+                crate::yield_focus(s, tx);
+                return;
+            };
+            let workspace = s.session_owner_workspace(session).to_string();
+            let checkout = s.session_workspace(session);
+            apply(s, PendingNav::SetView(View::Terminal), tx);
+            s.select_workspace(&workspace);
+            if let Some((project, path)) = crate::data::checkout_context(&checkout) {
+                select_checkout(s, project.to_owned(), PathBuf::from(path));
+            } else if s.active_project_in_view().is_some() {
+                // The project filter hides unassigned panes in this workspace.
+                s.editor.project_id = None;
+                s.editor.folder_project = false;
+                clear_checkout(s);
+            }
+            crate::sidebar::activate_session(s, &session_id, &checkout, tx);
+            crate::yield_focus(s, tx);
+        }
         PendingNav::SetSection(section) => set_section(s, section),
         PendingNav::ShowChanges { layer, path } => {
             // Post-guard: point the patch pane at the entry, then activate
@@ -347,6 +444,7 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             // Post-guard (the draft parked when this was queued): make the
             // tab active and show it.
             s.editor.activate_tab(&path);
+            s.editor.restore_active_scroll(tx);
             s.editor.section = Section::Files;
             s.editor.visited.insert(Section::Files);
         }
@@ -354,9 +452,11 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             // Clean closes land here (a dirty tab went through the guard
             // and was saved or discarded first).
             s.editor.close_tab(&path);
+            s.editor.restore_active_scroll(tx);
         }
         PendingNav::StepTab(delta) => {
             if s.editor.step_tab(delta) {
+                s.editor.restore_active_scroll(tx);
                 s.editor.section = Section::Files;
                 s.editor.visited.insert(Section::Files);
             }
@@ -367,13 +467,32 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             // leaving the view cancels the lookup so a late reply cannot
             // pull the user back into the editor.
             if view != View::Editor {
+                s.editor.session.entered = false;
                 s.editor.go_to = None;
                 // An in-flight ACP generate belongs to the editor's commit
                 // panel — leaving the view abandons it.
                 crate::editor::acp::cancel(s);
-            } else {
-                activate_sidebar_checkout(s, tx);
             }
+            if view == View::Editor {
+                crate::editor::session::restore_on_enter(s);
+            }
+        }
+        PendingNav::SelectPreview { path } => {
+            if s.preview.tabs.iter().any(|tab| tab.absolute == path) {
+                s.preview.active = Some(path);
+                apply(s, PendingNav::SetView(View::Preview), tx);
+            }
+        }
+        PendingNav::EnterEditor {
+            project_id,
+            checkout,
+        } => {
+            if crate::editor::session::still_registered(s, &project_id, &checkout) {
+                select_checkout(s, project_id, checkout);
+            } else {
+                s.notice = Some("Terminal checkout is no longer registered".into());
+            }
+            apply(s, PendingNav::SetView(View::Editor), tx);
         }
         PendingNav::CloseWindow => {
             // Post-guard: the close actually proceeds, so the editor's ACP
@@ -385,38 +504,6 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             tx.quit();
         }
     }
-}
-
-/// Entering the Editor activates the checkout the sidebar last committed:
-/// `active_workspace` decodes to (project, checkout); only a still-registered
-/// project may drive the editor — mock session ids, `__unassigned__` and
-/// vanished projects are ignored, and an already-matching selection is a
-/// no-op. Routed through `navigate` so the draft guard treats it like every
-/// other identity change (post-`SetView`-guard the doc is clean, so this
-/// applies immediately).
-fn activate_sidebar_checkout(s: &mut State, tx: &mut Tx) {
-    let Some(workspace) = s.active_workspace.clone() else {
-        return;
-    };
-    let Some((project_id, checkout_path)) = crate::data::checkout_context(&workspace) else {
-        return;
-    };
-    if !s.editor.projects.iter().any(|p| p.project.id == project_id) {
-        return;
-    }
-    let checkout = PathBuf::from(checkout_path);
-    let key = checkout_key(project_id, &checkout);
-    if s.editor.checkout_key.as_deref() == Some(key.as_str()) {
-        return;
-    }
-    navigate(
-        s,
-        PendingNav::SelectCheckout {
-            project_id: project_id.to_string(),
-            checkout,
-        },
-        tx,
-    );
 }
 
 /// Switch the visible section, marking it visited so its state persists.
@@ -452,6 +539,8 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     if s.editor.checkout_key.as_deref() == Some(key.as_str()) {
         return;
     }
+    crate::editor::session::remember_checkout(&mut s.editor);
+    crate::editor::session::cancel_restore(&mut s.editor);
     // An in-flight ACP generate belongs to the OLD checkout identity —
     // cancel before the mutation so its completion can never fill a draft
     // that now belongs somewhere else.
@@ -468,6 +557,9 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     if is_folder {
         s.editor.section = Section::Files;
         s.editor.visited.insert(Section::Files);
+    } else {
+        s.editor.section = Section::Changes;
+        s.editor.visited.insert(Section::Changes);
     }
     if project_changed {
         // The checkout picker's worktree list belongs to the project:
@@ -488,6 +580,7 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     }
     s.editor.checkout = Some(checkout);
     s.editor.checkout_key = Some(key.clone());
+    crate::editor::session::restore_checkout(&mut s.editor);
     s.editor.pending_checkout = None;
     // Per-checkout state resets; the open doc and every parked tab belong
     // to the old checkout and are dropped (drafts were guarded first).
@@ -529,6 +622,7 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     crate::editor::search::reset(s);
     s.editor.sync_quit_dirty();
     refresh_checkout_data(s);
+    crate::editor::session::advance_restore(&mut s.editor);
     s.sync_selection();
     // The chosen checkout stays highlighted even when its project has no tab.
     s.active_workspace = Some(workspace);
@@ -574,6 +668,8 @@ pub fn select_project(s: &mut State, project_id: String) {
 /// Drop the checkout selection and every per-checkout cache (the shared tail
 /// of `ClearCheckout` and a foreign-checkout project switch).
 fn clear_checkout(s: &mut State) {
+    crate::editor::session::remember_checkout(&mut s.editor);
+    s.editor.session.restore = None;
     // No checkout committed → nothing may stay highlighted as the active
     // workspace; the next SelectCheckout records the real key again.
     s.active_workspace = None;
@@ -627,6 +723,17 @@ pub fn resolve_guard(s: &mut State, action: GuardAction, tx: &mut Tx) {
     let Some(guard) = s.editor.guard.take() else {
         return;
     };
+    if action != GuardAction::Cancel
+        && let PendingNav::EnterEditor {
+            project_id,
+            checkout,
+        } = &guard.pending
+        && !crate::editor::session::still_registered(s, project_id, checkout)
+    {
+        s.notice = Some("Terminal checkout is no longer registered".into());
+        s.editor.sync_quit_dirty();
+        return;
+    }
     match action {
         GuardAction::Cancel => {
             // Nothing changes; draft and pending navigation are dropped.
@@ -2016,6 +2123,38 @@ mod tests {
     }
 
     #[test]
+    fn checkout_change_remembers_clean_tabs_and_restores_their_section() {
+        let mut s = registered_state();
+        select_checkout(&mut s, "p1".into(), PathBuf::from("/work/a/web"));
+        s.editor.section = Section::Files;
+        s.editor.doc = Some(OpenDoc::new("a.txt", &file("orig")));
+        s.editor.tabs.order.push("a.txt".into());
+        select_checkout(&mut s, "p2".into(), PathBuf::from("/work/b/api"));
+        assert!(s.editor.doc.is_none());
+        let a = checkout_key("p1", &PathBuf::from("/work/a/web"));
+        assert_eq!(s.editor.session.doc.checkouts[&a].tabs, vec!["a.txt"]);
+        assert_eq!(s.editor.session.doc.checkouts[&a].section, "Files");
+        select_checkout(&mut s, "p1".into(), PathBuf::from("/work/a/web"));
+        assert_eq!(s.editor.section, Section::Files);
+        assert_eq!(
+            s.editor
+                .session
+                .restore
+                .as_ref()
+                .unwrap()
+                .in_flight
+                .as_deref(),
+            Some("a.txt")
+        );
+        let original = s.editor.session.restore.as_ref().unwrap().in_flight.clone();
+        select_checkout(&mut s, "p1".into(), PathBuf::from("/work/a/web"));
+        assert_eq!(
+            s.editor.session.restore.as_ref().unwrap().in_flight,
+            original
+        );
+    }
+
+    #[test]
     fn select_checkout_commits_real_workspace_key() {
         let mut s = registered_state();
         let mut tx = Tx::default();
@@ -2090,18 +2229,29 @@ mod tests {
     }
 
     #[test]
-    fn set_view_editor_activates_committed_sidebar_checkout() {
+    fn set_view_editor_keeps_the_editor_checkout_and_open_tabs() {
         let mut s = registered_state();
+        s.editor.project_id = Some("p1".into());
+        s.editor.checkout = Some(PathBuf::from("/work/a/web"));
+        s.editor.checkout_key = Some(checkout_key("p1", &PathBuf::from("/work/a/web")));
+        s.editor.doc = Some(OpenDoc::new("a.txt", &file("orig")));
+        s.editor.tabs.order.push("a.txt".into());
+        // A terminal tab in another checkout moved the sidebar highlight.
         s.active_workspace = Some(crate::data::checkout_key("p2", "/work/b/api"));
         let mut tx = Tx::default();
         navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
         assert_eq!(s.view, View::Editor);
-        assert_eq!(s.editor.project_id.as_deref(), Some("p2"));
+        assert_eq!(s.editor.project_id.as_deref(), Some("p1"));
         assert_eq!(
             s.editor.checkout.as_deref(),
-            Some(std::path::Path::new("/work/b/api"))
+            Some(std::path::Path::new("/work/a/web"))
         );
-        // The activated checkout re-committed the same workspace key.
+        assert!(
+            s.editor.doc.is_some(),
+            "the open file survives the view switch"
+        );
+        assert_eq!(s.editor.tabs.order, vec!["a.txt".to_string()]);
+        // The sidebar highlight still names the terminal's workspace.
         assert_eq!(
             s.active_workspace.as_deref(),
             Some(crate::data::checkout_key("p2", "/work/b/api").as_str())
@@ -2109,8 +2259,10 @@ mod tests {
     }
 
     #[test]
-    fn set_view_editor_ignores_unregistered_and_mock_workspaces() {
-        for bogus in [
+    fn set_view_editor_never_derives_its_checkout_from_active_workspace() {
+        for workspace in [
+            // A registered checkout a terminal tab may highlight.
+            crate::data::checkout_key("p2", "/work/b/api"),
             // Unknown/vanished project id.
             crate::data::checkout_key("ghost", "/nowhere"),
             // A mock session project id must never fabricate identity.
@@ -2119,17 +2271,22 @@ mod tests {
             crate::data::UNASSIGNED_WORKSPACE.to_string(),
         ] {
             let mut s = registered_state();
-            s.active_workspace = Some(bogus.clone());
+            s.active_workspace = Some(workspace.clone());
             let mut tx = Tx::default();
             navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
-            assert_eq!(s.view, View::Editor, "{bogus}: view still switches");
+            assert_eq!(s.view, View::Editor, "{workspace}: view still switches");
             assert!(
                 s.editor.project_id.is_none(),
-                "{bogus}: must not select a project"
+                "{workspace}: must not select a project"
             );
             assert!(
                 s.editor.checkout.is_none(),
-                "{bogus}: must not select a checkout"
+                "{workspace}: must not select a checkout"
+            );
+            assert_eq!(
+                s.active_workspace.as_deref(),
+                Some(workspace.as_str()),
+                "{workspace}: the sidebar highlight stays put"
             );
         }
     }
@@ -2200,24 +2357,24 @@ mod tests {
     }
 
     #[test]
-    fn set_view_editor_guard_discard_applies_sidebar_sync() {
+    fn set_view_editor_guard_discard_keeps_the_editor_identity() {
         let mut s = registered_state();
         s.active_workspace = Some(crate::data::checkout_key("p2", "/work/b/api"));
         dirty_doc(&mut s);
         let mut tx = Tx::default();
         navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
-        // The view did NOT flip under the guard, and the sidebar checkout
-        // did not activate early either.
+        // The view did NOT flip under the guard, and the sidebar highlight
+        // did not activate a checkout early either.
         assert!(s.editor.guard.is_some());
         assert_eq!(s.view, View::Terminal);
         assert!(s.editor.project_id.is_none());
         resolve_guard(&mut s, GuardAction::Discard, &mut tx);
         assert_eq!(s.view, View::Editor);
-        assert_eq!(s.editor.project_id.as_deref(), Some("p2"));
-        assert_eq!(
-            s.editor.checkout.as_deref(),
-            Some(std::path::Path::new("/work/b/api"))
+        assert!(
+            s.editor.project_id.is_none(),
+            "entering the Editor must not derive a checkout from a terminal"
         );
+        assert!(s.editor.checkout.is_none());
     }
 
     #[test]

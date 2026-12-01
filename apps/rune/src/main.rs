@@ -8,6 +8,8 @@ mod chrome;
 mod daemon;
 mod data;
 mod editor;
+mod file_preview;
+mod handoff;
 mod nested_import;
 mod panes;
 mod picker;
@@ -41,6 +43,7 @@ const NOTICE_LIFETIME: f64 = 8.0;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum View {
     Terminal,
+    Preview,
     Editor,
     Settings,
 }
@@ -88,9 +91,11 @@ pub struct State {
     tabs_pending: Option<Option<String>>,
     /// The daemon's first session list has arrived.
     sessions_loaded: bool,
-    /// The layout last written; `None` until the saved one is restored, which
-    /// keeps the save idle so an empty start cannot overwrite it.
+    /// The restored or last acknowledged layout; `None` until restore runs
+    /// so an empty start cannot overwrite it.
     tabs_saved: Option<String>,
+    tabs_save_pending: Option<String>,
+    tabs_save_retry_at: f64,
     /// The tab bar's drag to reorder, in positions among the visible tabs.
     tab_reorder: rune_kit::shell::Reorder,
     /// A pane has the pointer pressed in a drag: its program hears the drag's own
@@ -113,6 +118,8 @@ pub struct State {
     /// The native editor workspace: projects/checkouts, sections, docs,
     /// backend worker and ACP runtime.
     editor: editor::state::EditorState,
+    /// Ephemeral read-only file tabs, independent of Editor drafts.
+    preview: file_preview::PreviewState,
     /// The SSH passphrase prompt a running Push is waiting on, if any.
     askpass: Option<askpass::AskpassState>,
     /// The daemon client: every session read and write goes through it.
@@ -185,6 +192,7 @@ pub struct State {
     last_link_open: Option<(String, std::time::Instant)>,
     /// The sidebar's workspace selector (rune-kit's searchable select).
     pub workspace_picker: rune_kit::ComboboxState,
+    needs_you_picker: rune_kit::ComboboxState,
     /// The one new-session picker (shell, agent or command to start) and
     /// where it is open — the PROJECTS `+`, a row's `+`, or New tab's caret.
     pub new_session_picker: rune_kit::ComboboxState,
@@ -203,6 +211,13 @@ pub struct State {
     project_map: project_map::ProjectMapState,
     /// Add Project's nested-repository review dialog.
     pub nested_import: nested_import::NestedImportState,
+    /// The Hand off dialog for one tab's focused pane.
+    pub handoff: handoff::HandoffState,
+    /// Monotonic token for the next handoff request.
+    pub handoff_token: u64,
+    /// The approved handoff text, copied on the next poll once its session
+    /// exists (the create's reply lands without a `Tx`).
+    pub handoff_copy: Option<String>,
     /// Monotonic token for the next nested scan/import request.
     pub nested_import_token: u64,
     /// Project to select once an import reply's projects are refreshed.
@@ -316,6 +331,8 @@ impl State {
             tabs_pending: None,
             sessions_loaded: false,
             tabs_saved: None,
+            tabs_save_pending: None,
+            tabs_save_retry_at: 0.0,
             tab_reorder: rune_kit::shell::Reorder::new().gap(4.0),
             pane_drag_held: false,
             #[cfg(test)]
@@ -327,6 +344,7 @@ impl State {
             worktrees_open: HashMap::new(),
             view: View::Terminal,
             editor,
+            preview: Default::default(),
             askpass: None,
             daemon,
             session_metas: HashMap::new(),
@@ -356,6 +374,7 @@ impl State {
             sidebar_cursor: None,
             last_link_open: None,
             workspace_picker: rune_kit::ComboboxState::default(),
+            needs_you_picker: rune_kit::ComboboxState::default(),
             new_session_picker: rune_kit::ComboboxState::default(),
             new_session_from: None,
             sidebar_input: None,
@@ -366,6 +385,9 @@ impl State {
             selected_workspace: None,
             project_map: Default::default(),
             nested_import: Default::default(),
+            handoff: Default::default(),
+            handoff_token: 0,
+            handoff_copy: None,
             nested_import_token: 0,
             nested_import_select: None,
             workspace_restore_pending: true,
@@ -571,35 +593,12 @@ impl State {
             .map_or_else(|| fallback.to_string(), |w| self.workspace_label(w))
     }
 
-    /// Sessions waiting for the user, per workspace id. A session counts for
-    /// its project's workspace; Unassigned sessions count for Default. Uses
-    /// the dot's own activity so the flag and the row never disagree.
+    /// Sessions waiting for the user, grouped by workspace.
     pub fn workspace_waiting_counts(&self) -> HashMap<String, usize> {
-        let known: HashSet<&str> = self
-            .editor
-            .projects
-            .iter()
-            .map(|p| p.project.id.as_str())
-            .collect();
-        let (by_project, unassigned) = data::partition(&self.data, &known);
-        let waiting = |sv: &data::SessionView| {
-            self.session_shown_activity(&sv.info.id) == Some(app_core::activity::Activity::Waiting)
-        };
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for project in &self.editor.projects {
-            let n = by_project
-                .get(project.project.id.as_str())
-                .map_or(0, |list| list.iter().filter(|sv| waiting(sv)).count());
-            if n > 0 {
-                *counts
-                    .entry(project.project.workspace_id.clone())
-                    .or_default() += n;
-            }
-        }
-        // A session outside every project counts for the workspace it started in.
-        for sv in unassigned.iter().filter(|sv| waiting(sv)) {
+        let mut counts = HashMap::new();
+        for session in self.waiting_sessions() {
             *counts
-                .entry(self.loose_workspace(sv).to_string())
+                .entry(self.session_owner_workspace(session).to_string())
                 .or_default() += 1;
         }
         counts
@@ -734,7 +733,7 @@ impl State {
     /// Whether one of the sidebar's searchable selects is open (it owns the
     /// keyboard while its search field takes the typing).
     pub fn sidebar_picker_open(&self) -> bool {
-        self.workspace_picker.open || self.new_session_picker.open
+        self.workspace_picker.open || self.needs_you_picker.open || self.new_session_picker.open
     }
 
     /// Whether the open prompt edits a workspace name.
@@ -769,6 +768,15 @@ impl State {
     /// Apply one backend reply: the app-level kinds land here, the editor's
     /// own kinds in the editor state.
     pub fn apply_reply(&mut self, reply: backend::Reply) {
+        // A preview tab's text belongs to the tab, not to the editor.
+        if let backend::Req::PreviewPath { token, .. } = &reply.req {
+            let result = reply.result.and_then(|data| match data {
+                backend::ReplyData::File(file) => Ok(file),
+                _ => Err("unexpected file preview response".into()),
+            });
+            self.preview.apply(*token, result);
+            return;
+        }
         // A Push reply ends the passphrase prompt that push was waiting on.
         if matches!(&reply.req, backend::Req::Push) {
             self.askpass = None;
@@ -804,6 +812,29 @@ impl State {
             return;
         }
         match &reply.req {
+            backend::Req::PrepareHandoff { token, .. } => {
+                let token = *token;
+                let result = match reply.result {
+                    Ok(backend::ReplyData::HandoffPrepared {
+                        prepared,
+                        fork_accounts,
+                    }) => Ok((*prepared, fork_accounts)),
+                    Ok(_) => return,
+                    Err(error) => Err(error),
+                };
+                handoff::apply_prepared(self, token, result);
+                return;
+            }
+            backend::Req::HandoffArgv { token, .. } => {
+                let token = *token;
+                let result = match reply.result {
+                    Ok(backend::ReplyData::HandoffArgv { argv, cwd }) => Ok((argv, cwd)),
+                    Ok(_) => return,
+                    Err(error) => Err(error),
+                };
+                handoff::apply_argv(self, token, result);
+                return;
+            }
             backend::Req::SessionMetaList => {
                 if let Ok(backend::ReplyData::SessionMetas(rows)) = &reply.result {
                     let metas: HashMap<String, app_core::store::SessionMeta> = rows
@@ -876,18 +907,15 @@ impl State {
                 return;
             }
             backend::Req::Usage { .. } => {
-                if let Ok(backend::ReplyData::Usage { .. }) = &reply.result {
-                    // Move the payload out — the view types aren't Clone.
-                    if let Ok(backend::ReplyData::Usage {
-                        snapshot,
-                        accounts,
-                        records,
-                    }) = reply.result
-                    {
-                        self.data.usage = Some(snapshot);
-                        self.data.accounts = Some(accounts);
-                        self.agent_usage = records;
-                    }
+                if let Ok(backend::ReplyData::Usage {
+                    snapshot,
+                    accounts,
+                    records,
+                }) = reply.result
+                {
+                    self.data.usage = Some(*snapshot);
+                    self.data.accounts = Some(accounts);
+                    self.agent_usage = records;
                 }
                 return;
             }
@@ -896,15 +924,14 @@ impl State {
                     Ok(backend::ReplyData::Accounts(view)) => {
                         // Main's add flow opens sign-in for the new account —
                         // `add` leaves it active, so `active` names it.
-                        let id = match agent.as_str() {
-                            "claude" => view.claude.active.clone(),
-                            _ => view.codex.active.clone(),
-                        };
+                        let id = view.agent(agent).map(|provider| provider.active.clone());
                         self.data.accounts = Some(view);
                         // The drafts are cleared by the reply that belongs
                         // to this submission only: a stale one must never
                         // wipe a newer form.
-                        if self.settings.finish_account_add(*token) {
+                        if self.settings.finish_account_add(*token)
+                            && let Some(id) = id
+                        {
                             self.request_sign_in(agent, &id);
                         }
                     }
@@ -957,6 +984,9 @@ impl State {
                         agent: "custom".to_string(),
                         title,
                     });
+                    // The sign-in tab opens behind Settings; show it so the
+                    // click has a visible result.
+                    self.view = View::Terminal;
                 } else if let Err(error) = &reply.result {
                     self.notice = Some(error.clone());
                 }
@@ -1197,6 +1227,27 @@ impl State {
                 self.restore_tabs();
                 return;
             }
+            backend::Req::GetSetting { key } if key == editor::session::SESSION_KEY => {
+                self.editor.session.load(
+                    reply.result.as_ref().ok().and_then(|data| match data {
+                        backend::ReplyData::Setting(raw) => raw.as_deref(),
+                        _ => None,
+                    }),
+                    self.editor.checkout_key.as_deref(),
+                );
+                return;
+            }
+            backend::Req::SetSetting { key, .. } if key == editor::session::SESSION_KEY => {
+                self.editor.session.save_finished(
+                    matches!(reply.result, Ok(backend::ReplyData::Ok)),
+                    self.clock,
+                );
+                return;
+            }
+            backend::Req::SetSetting { key, .. } if key == panes::TABS_KEY => {
+                self.tabs_save_finished(matches!(reply.result, Ok(backend::ReplyData::Ok)));
+                return;
+            }
             backend::Req::GetSetting { key } if key == sidebar::SIDEBAR_WIDTH_KEY => {
                 if let Ok(backend::ReplyData::Setting(Some(raw))) = &reply.result
                     && let Ok(width) = raw.parse::<f32>()
@@ -1256,10 +1307,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .min_h(0.0)
             .child(settings::view(s, ink))
     } else {
-        let content = if s.view == View::Editor {
-            editor::workspace::workspace(s, ink, &s.editor.kit)
-        } else {
-            panes::terminal_workspace(s, ink)
+        let content = match s.view {
+            View::Editor => editor::workspace::workspace(s, ink, &s.editor.kit),
+            View::Preview => file_preview::view(s, ink, &s.editor.kit),
+            _ => panes::terminal_workspace(s, ink),
         };
         // SessionControls live inside TerminalWorkspace only — the editor
         // has no session pane, so the strip (and its mock Stop/Close) stays
@@ -1270,7 +1321,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .min_h(0.0)
             .child(chrome::tab_bar(s, ink));
-        if s.view != View::Editor {
+        if s.view == View::Terminal {
             stack = stack.child(chrome::controls_bar(s, ink));
         }
         // The content takes what the bars leave: its own `h_full` would
@@ -1337,6 +1388,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(menu) = tab_debug::menu_layer(s, &mut layer) {
         root = root.child(menu);
     }
+    if let Some(menu) = file_preview::menu_layer(s, &mut layer) {
+        root = root.child(menu);
+    }
     // The New-worktree form is a modal layer too: it mounts above the app
     // while `sidebar_input` shields the keyboard for it.
     if let Some(form) = editor::worktree_form::layer(s, &mut layer) {
@@ -1347,6 +1401,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     for import_layer in nested_import::layers(s) {
         root = root.child(import_layer);
+    }
+    for handoff_layer in handoff::layers(s) {
+        root = root.child(handoff_layer);
     }
     // A failed call's notice: a toast the user closes, or that expires after
     // 8 s. Without it the message was recorded and never shown.
@@ -1389,6 +1446,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn setup(s: &mut State, waker: rune::Waker) {
     s.editor.media_host = Some((rune::ImageCache::new(waker.clone()), waker));
     s.editor.refresh_projects();
+    let _ = backend::enqueue(
+        &mut s.editor.backend,
+        backend::Job::project(backend::Req::GetSetting {
+            key: editor::session::SESSION_KEY.to_string(),
+        }),
+    );
     // History pane sizes persist in the shared settings store; the read runs
     // on the worker like every storage access (no UI-thread SQLite).
     let _ = backend::enqueue(
@@ -1509,8 +1572,30 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     s.save_tabs_if_changed();
+    editor::session::save_if_changed(&mut s.editor, now);
+    if s.tabs_save_retry_at > now {
+        tx.wake_after(std::time::Duration::from_secs_f64(
+            s.tabs_save_retry_at - now,
+        ));
+    }
+    if s.editor.session.retry_at > now {
+        tx.wake_after(std::time::Duration::from_secs_f64(
+            s.editor.session.retry_at - now,
+        ));
+    }
     // The replies the session requests are waiting for.
     changed |= s.drain_pending();
+    changed |= editor::session::try_restore_last(s);
+    changed |= editor::session::try_terminal_entry(s, tx);
+    // A file installed or a tab activated this tick returns to its own
+    // scroll offset instead of the previous document's.
+    s.editor.restore_active_scroll(tx);
+    // A handoff's approved text goes to the clipboard only now that its
+    // session exists.
+    if let Some(text) = s.handoff_copy.take() {
+        tx.copy(text);
+        changed = true;
+    }
     // Closing panes drive their own stop→delete lifecycle.
     changed |= s.poll_closes();
     changed |= s.poll_stop_escalation();
@@ -1558,7 +1643,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx,
     );
     editor::highlight::poll(&mut s.editor, tx);
-    // The inline-blame column's relative ages roll over once a minute.
+    // The inline-blame annotation's relative age rolls over once a minute.
     changed |= editor::blame::poll(&mut s.editor);
     // LSP: drain runtime messages, reconcile document sync, drive hover.
     changed |= editor::lsp::poll(&mut s.editor, tx);
@@ -1643,6 +1728,9 @@ fn on_close(s: &mut State, tx: &mut Tx) {
 /// supervisor and drops every pending reply.
 fn on_quit(s: &mut State, _tx: &mut Tx) {
     s.editor.indexer.stop();
+    // Queue any newer layout behind the in-flight write before the worker drains.
+    s.queue_tabs_save();
+    editor::session::queue_save(&mut s.editor);
     s.editor.backend.shutdown();
     s.editor.acp.shutdown();
     s.editor.lsp.shutdown();
@@ -1664,6 +1752,9 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.nested_import.open {
         return nested_import::key(s, ev, tx);
+    }
+    if s.handoff.open {
+        return handoff::key(s, ev, tx);
     }
     // The sidebar's prompt, or one of its searchable selects, owns the
     // keyboard while it is open: its field takes the typing, not the shell.
@@ -1743,6 +1834,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
 /// while a surface owns the keys, so pickers and menus keep their focus.
 pub(crate) fn yield_focus(s: &State, tx: &mut Tx) {
     if s.tab_menu.is_none()
+        && s.preview.menu.is_none()
         && s.usage_menu.is_none()
         && !s.project_map.open
         && s.sidebar_input.is_none()
@@ -1761,7 +1853,9 @@ fn shortcut_owned(s: &State) -> bool {
         || s.sidebar_menu.is_some()
         || s.sidebar_picker_open()
         || s.nested_import.open
+        || s.handoff.open
         || s.editor.guard.is_some()
+        || s.preview.menu.is_some()
         || s.askpass.is_some()
         || s.editor.quick_open.open
         || s.editor.project_picker.open
@@ -1920,14 +2014,14 @@ fn terminal_key(s: &mut State, ev: &rune::KeyEvent, base: Option<char>) -> bool 
 /// the cursor (`Preedit`) and typed into the focused session once it is
 /// final (`Commit`) — Vietnamese Telex and the other marked-text methods.
 fn on_ime(s: &mut State, ev: &rune::Ime, _tx: &mut Tx) -> bool {
-    if s.project_map.open || s.nested_import.open || s.tab_menu.is_some() {
+    if s.project_map.open || s.nested_import.open || s.handoff.open || s.tab_menu.is_some() {
         return true;
     }
     if s.view != View::Terminal {
         return false;
     }
     match ev {
-        rune::Ime::Preedit(text, _) => s.preedit.clone_from(text),
+        rune::Ime::Preedit(text, ..) => s.preedit.clone_from(text),
         rune::Ime::Commit(text) => {
             s.preedit.clear();
             let Some(session) = s.focused_terminal_session() else {
@@ -1935,7 +2029,7 @@ fn on_ime(s: &mut State, ev: &rune::Ime, _tx: &mut Tx) -> bool {
             };
             return s.type_into_terminal(session, term::committed_text(text).as_bytes());
         }
-        rune::Ime::Enabled | rune::Ime::Disabled => return false,
+        rune::Ime::Enabled | rune::Ime::Disabled | rune::Ime::Select(_) => return false,
     }
     true
 }

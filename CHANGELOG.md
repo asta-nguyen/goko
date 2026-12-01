@@ -17,6 +17,83 @@ same entry. Keep each link on one line: What's new shows it as its text. The
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-01
+
+### Added
+
+- The Editor's conflict bar names each side of a conflict: the branch from the
+  conflict markers, the author, the commit subject and how long ago, in the
+  colour of that side's wash. The Accept Current and Accept Incoming buttons
+  carry the branch name too. By [@asta-nguyen](https://github.com/asta-nguyen)
+  in `2dd8812`.
+- The Needs you picker beside the workspace selector lists agents waiting for
+  you across workspaces and opens the chosen terminal through the draft guard.
+  By [@asta-nguyen](https://github.com/asta-nguyen) in `4d474c0`.
+- Workspace rows in the selector carry Rename and Remove buttons for that row,
+  whether or not it is selected; Default shows them dimmed with the reason.
+  By [@asta-nguyen](https://github.com/asta-nguyen) in `ba5121e`.
+- Settings → Accounts can keep several Devin accounts, each with its own data,
+  configuration and cache folder; add, sign in, switch, rename or remove one
+  without touching the Default login. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `4b1d6de`.
+- Hand off to… in a terminal tab's menu continues work under another agent or
+  account in the same checkout: it reads the saved conversation, builds an
+  editable 16 KiB review, opens the destination session and copies the review
+  only after it starts. Claude to Claude can fork the full history when both
+  profiles share `projects`. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `87038be`.
+- Every account row has Check login, and named accounts have Re-auth, for
+  Claude Code, Codex and Devin; both open a terminal in that profile so you can
+  see which login it holds or switch it. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `31fdf1d`.
+- Clicking a `file:///` link or a file path in terminal output opens the file
+  as a read-only preview tab beside the terminal tabs, with syntax colours, for
+  any file on disk, even outside your projects. Images, video and audio open in
+  the Editor's media pane. A link an agent's reply wrapped onto the next row is
+  joined again when the pieces name a file. By [@asta-nguyen](https://github.com/asta-nguyen)
+  in `d0c2803`, `c84c7dd` and `8b2b263`.
+- Pressing Editor from a terminal opens that terminal's checkout, asking before
+  it leaves unsaved edits. The Editor remembers each checkout's section, open
+  tabs and scroll positions, and the last checkout across launches. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `edb5819`.
+
+### Changed
+
+- The blame note now sits at the end of the line the caret is on, instead of in
+  a column beside the code. By [@asta-nguyen](https://github.com/asta-nguyen) in `0422a6b`.
+- A worktree's branch sits on its own line under its name in the selector, so a
+  long name no longer cuts it in the middle. By [@asta-nguyen](https://github.com/asta-nguyen) in `d431abd`.
+- Settings fills the page instead of a narrow column; the account form shows a
+  per-agent folder example and a Use suggested button, and Sign in switches to
+  the terminal tab it opens. Right-clicking a terminal pane now opens the tab
+  menu, including Hand off to… and the copy actions. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `31fdf1d`.
+
+### Fixed
+
+- Typing Vietnamese with Telex in the terminal no longer doubles the space
+  between words, and the input method's text is underlined instead of boxed. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `c26410a`.
+- Moving the highlight in the Editor's sidebar no longer changes the checkout
+  the Editor shows. By [@asta-nguyen](https://github.com/asta-nguyen) in `b212561`.
+- Terminal tab layout saves retry when the settings worker refuses or fails,
+  so a saved layout is not lost. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `4121630`.
+- A hidden window no longer spins the event loop on Wayland: a due timer
+  waited for a frame the compositor never requests for a hidden surface, so
+  the loop ran without sleeping. Contributed by
+  [@JoeJoeflyn](https://github.com/JoeJoeflyn) in #37 (`af71565`).
+- Dragging a selection past the top or bottom edge of a scrolling text field
+  (the editor, the handoff review) now scrolls it and keeps selecting past the
+  lines on screen. By [@asta-nguyen](https://github.com/asta-nguyen) in
+  `d6dbaaa`, from Rune's
+  [fix in #1562](https://github.com/anomalyco/rune/pull/1562) (`1e2d281`).
+- On macOS, the Space, comma or Return you press right after an input method
+  confirms a word (Vietnamese, Japanese, Chinese) now reaches the editor and the
+  terminal instead of being dropped. By [@asta-nguyen](https://github.com/asta-nguyen)
+  in `45e8b37`, from Rune's
+  [fix in #2766](https://github.com/anomalyco/rune/pull/2766) (`911058d`).
+
 ## [0.4.0] - 2026-11-20
 
 ### Added

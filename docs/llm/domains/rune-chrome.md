@@ -1,21 +1,70 @@
 # Rune chrome
 
-The `goko-rune` app (`apps/rune`, Rune/wgpu/winit) renders the Goko shell chrome —
-the 48 px header, the project sidebar, the workspace tab strip, and the session
-controls strip. Sessions and tabs are real daemon sessions joined with
-their stored metadata: `session.create`/`stop`/`delete` requests drive the
-row actions, split panes and close lifecycle
-`Data`/`State` (spawn shell sessions, stop or close them, switch workspace
-views). The project sidebar is the real exception: it lists registered projects
-and their Git worktrees from the editor backend, and its selection commits to
-the Editor workspace through the draft guard — see
-[RNC-sidebar-projects](#rnc-sidebar-projects) and
-[RNC-sidebar-selection](#rnc-sidebar-selection). The terminal stub is a
-separate region outside this page's scope. The Editor view mounts the native
-editor workspace documented in [Rune editor](rune-editor.md), which performs
-real project, Git, file, and ACP work through `app-core`.
+The `goko-rune` app renders the Goko header, project sidebar, workspace tabs,
+terminal panes, session controls and Settings. Tabs and panes attach to
+daemon sessions, joined with stored app metadata. The sidebar lists
+registered projects and worktrees from the app backend; checkout selection
+passes through the editor's draft guard. See [Rune editor](rune-editor.md)
+for project, Git, file and ACP work in the Editor view.
+
+A tab's Hand off reads only the source pane's own saved conversation, in the
+profile its launch used: Claude `projects/*/<id>.jsonl` (the chain to the last
+message), the uncompressed Codex rollout `sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`,
+Devin's `devin/cli/sessions.db` main chain, OpenCode's `opencode/opencode.db`
+`session` text parts, and Antigravity's `brain/<id>/.system_generated/logs/transcript.jsonl`.
+Only visible user and assistant text is kept, with no tool, reasoning or
+injected context. A running pane is sampled for its PID-linked conversation; an
+exited pane has only its launch ID (Goko's Claude launches record one).
 
 ## Requirements
+
+### RNC-agent-handoff
+
+The system SHALL let the user hand off the focused pane of a registered project's Claude Code, Codex, Devin, OpenCode, or Antigravity preset tab to any installed preset agent and one of its supported accounts, opening a new tab in the source checkout without changing the original pane, its history, or the active account for future launches.
+
+#### Scenario: local history available after quota runs out
+
+- GIVEN the focused preset pane has an attributable local saved conversation, even if its account cannot answer
+- WHEN the user chooses Hand off to, reviews the bounded text, and chooses Open & Copy Context
+- THEN the requested destination starts a fresh session with its own account and the recorded checkout, the approved text is copied only after the new session is created, and no source model call, prompt submission, or terminal input occurs
+
+#### Scenario: long conversation
+
+- GIVEN the saved conversation does not fit in 16 KiB
+- WHEN the handoff review opens
+- THEN it keeps the first user message and the newest messages, says how many earlier messages were omitted, and disables opening while the user's edits exceed 16 KiB
+
+#### Scenario: missing or unverifiable history
+
+- GIVEN the exact provider conversation cannot be attributed or read, including an exited non-Claude pane started without a conversation ID
+- WHEN the handoff review opens
+- THEN it says there is no verified conversation text, offers an explicit conversation ID where the provider can verify it, and allows the user to proceed with checkout information and their own notes without including another chat
+
+#### Scenario: explicit native Claude fork
+
+- GIVEN the source and destination are Claude Code on macOS or Linux, the source transcript is verified, and the destination profile shares the source's Claude `projects` folder
+- WHEN the user explicitly chooses to fork the full saved conversation instead of copying an excerpt
+- THEN the new Claude tab uses the destination profile, original checkout, `--resume` with the source conversation ID, `--fork-session` and a fresh conversation ID, and nothing is copied
+
+#### Scenario: fork unavailable
+
+- GIVEN the destination Claude profile does not share the source's `projects` folder
+- WHEN the user opens the destination picker
+- THEN the fork option is not offered and the dialog says why, while the context handoff remains available
+
+#### Scenario: cancellation, invalid target or failed launch
+
+- GIVEN the user dismisses a pending review before launch, the source pane, checkout or selected destination is no longer valid, or the new session fails to start
+- WHEN the worker or daemon finishes resolving the handoff
+- THEN no new tab opens, nothing is copied, the review stays available after a failure, and an invalid target is explained without trying a different account
+
+#### Scenario: account availability follows the preset
+
+- GIVEN a destination that does not support named accounts in Goko, or a Windows host
+- WHEN the user opens the destination picker
+- THEN it offers only the destination's ambient Default and does not advertise unsupported account selection
+
+Evidence: `apps/rune/src/handoff.rs`, `apps/rune/src/tab_debug.rs`, `apps/rune/src/main.rs`, `apps/rune/src/sessions.rs`, `apps/rune/src/editor/backend.rs`, `crates/app-core/src/handoff.rs`, `crates/app-core/src/accounts.rs`, `crates/app-core/src/agents.rs`, `crates/app-core/src/session_debug.rs`
 
 ### RNC-alt-shortcuts
 
@@ -62,13 +111,10 @@ Evidence: `apps/rune/src/main.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/chro
 ### RNC-controls-bar
 
 The system SHALL render the controls strip only in the Terminal view while a
-daemon session is selected — the Editor view has no session pane, matching
-App.tsx — showing the project/agent/title breadcrumb resolved from the real
-`SessionInfo` and its stored `SessionMeta`, a state badge with a tone dot
-(rune-kit's activity spinner in the accent while the session works), the elapsed time, and
-Stop/Close pane buttons that issue `session.stop`/`session.delete` to the
-daemon; Stop is dimmed when the state is not controllable or the daemon is
-disconnected.
+daemon session is selected. It shows the breadcrumb from `SessionInfo` and
+stored `SessionMeta`, the state badge (an activity spinner while the session
+works), elapsed time, and Stop and Close pane buttons. Stop is disabled when
+the state is not controllable or the daemon is disconnected.
 
 #### Scenario: session selected in Terminal view
 
@@ -83,6 +129,36 @@ disconnected.
 - THEN the controls strip renders nothing
 
 Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/data.rs`, `apps/rune/src/daemon.rs`, `apps/rune/src/main.rs`
+
+### RNC-devin-accounts
+
+On macOS and Linux, the system SHALL add a Devin account list alongside the Claude and Codex lists in Settings > Accounts, with an implicit Default and named accounts stored by name and dedicated data-root folder; named sessions and sign-in use that folder's isolated Devin data and configuration, while Default keeps the CLI's ambient login.
+
+#### Scenario: add or sign in
+
+- GIVEN the Devin binary is available
+- WHEN a dedicated folder is registered or Sign in is pressed on its named row
+- THEN a Devin sign-in terminal opens with `XDG_DATA_HOME` set to that folder, `XDG_CONFIG_HOME` set to its `config` subfolder, and no inherited `WINDSURF_API_KEY`
+
+#### Scenario: unsafe or missing folder
+
+- GIVEN a Devin profile folder is missing at launch, or the proposed or selected profile aliases another login location
+- WHEN Goko validates the add, sign-in, or launch
+- THEN Goko reports an error rather than falling through to another account
+
+#### Scenario: remove the active account
+
+- GIVEN a named Devin account is active
+- WHEN its registration is removed
+- THEN Default becomes active for future launches and the removed profile's files remain untouched
+
+#### Scenario: Windows
+
+- GIVEN Goko runs on Windows
+- WHEN a user opens Settings > Accounts or starts the Devin preset
+- THEN no named Devin controls are offered and the preset continues to use the ambient login
+
+Evidence: `crates/app-core/src/accounts.rs`, `crates/app-core/src/agents.rs`, `apps/rune/src/settings.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/main.rs`
 
 ### RNC-done-sound
 
@@ -126,6 +202,48 @@ The system SHALL show, in the Terminal view with no open tab, one start button p
 
 Evidence: `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`
 
+### RNC-file-preview
+
+The system SHALL open a read-only file tab beside the terminal tabs when a `file:///` URI, or a file path without a line suffix, is clicked in terminal output — showing numbered selectable text (read on the backend worker, cut at 1 MiB with a notice) or the image, video or audio the Editor's media pane shows, for any regular file on disk including one outside every registered project — keeping terminal sessions, Editor drafts and Editor tabs untouched, raising no draft guard to open, select or close a tab from the Terminal or another preview (leaving the Editor for a preview still asks about an unsaved draft), holding at most eight tabs, and offering Open in Editor and Copy Relative Path only for a file inside a registered project root or listed worktree.
+
+#### Scenario: Click a path outside any project
+
+- GIVEN a terminal row showing `/tmp/dbp/rev3/notes.txt`, a file in no registered project
+- WHEN the user clicks the path
+- THEN a preview tab named `notes.txt` opens beside the terminal tab and shows the file's numbered lines, the Terminal segment stays selected, and the terminal session keeps running
+
+#### Scenario: Click a file URI
+
+- GIVEN a terminal row showing `file:///work/docs/plan%20a.md`
+- WHEN the user clicks it
+- THEN `/work/docs/plan a.md` opens as a preview tab; a missing file shows a notice and opens nothing, and `file://host/…` is not a link
+
+#### Scenario: Image
+
+- GIVEN a terminal row showing the path of a PNG or JPEG
+- WHEN the user clicks it
+- THEN the tab shows the image and no text read is issued
+
+#### Scenario: A draft stays put
+
+- GIVEN the Editor holds an unsaved draft and the Terminal is showing
+- WHEN a preview tab is opened, selected, or closed
+- THEN no Save, Discard or Cancel dialog appears and the draft stays unchanged
+
+#### Scenario: Tab limit and close
+
+- GIVEN eight preview tabs are open
+- WHEN a ninth distinct file is clicked, or the only open preview is closed
+- THEN a notice asks for a tab to be closed first, or the terminal view returns
+
+#### Scenario: File menu
+
+- GIVEN a preview tab of a file inside a registered project and one outside every project
+- WHEN each tab's menu opens
+- THEN both offer Reveal in Finder and Copy Path, only the first offers Open in Editor and Copy Relative Path, and text tabs add Word Wrap
+
+Evidence: `apps/rune/src/file_preview.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/term.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/main.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/view_tests.rs`, `apps/rune/src/editor/backend/tests.rs`
+
 ### RNC-header-status
 
 The system SHALL render the header with the goko mark and wordmark, a persistent
@@ -151,6 +269,30 @@ manual retry control.
 - THEN the connection dot is danger-coloured and the Reconnecting… pill renders beside the settings button with the last reason as its help text
 
 Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/daemon.rs`, `apps/rune/src/data.rs`
+
+### RNC-needs-you
+
+The system SHALL offer a Needs you picker beside the workspace selector when any live session has the existing Waiting activity, listing waiting sessions across workspaces with their location and opening the chosen session's terminal pane through the editor draft guard.
+
+#### Scenario: choose a session in another workspace
+
+- GIVEN a waiting agent in a split tab in another workspace
+- WHEN the user picks it from Needs you
+- THEN the app selects its workspace and opens that tab with the agent's pane focused
+
+#### Scenario: cancel navigation
+
+- GIVEN an unsaved editor draft
+- WHEN the user picks a waiting session and cancels the draft guard
+- THEN the current editor, workspace and terminal selection stay unchanged
+
+#### Scenario: waiting ends
+
+- GIVEN a session is in the waiting list
+- WHEN the session stops waiting or exits
+- THEN it leaves the list, and a pick still pending behind the draft guard does not open it
+
+Evidence: `apps/rune/src/sidebar.rs`, `apps/rune/src/sessions.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/view_tests.rs`
 
 ### RNC-nested-repo-import
 
@@ -184,11 +326,11 @@ Evidence: `crates/app-core/src/project_scan.rs`, `crates/app-core/src/projects.r
 
 ### RNC-new-tab
 
-The system SHALL create a workspace tab when New tab is pressed: it issues
-`session.create` to the daemon for a shell in the active checkout, records the
-session metadata through the app store, opens a tab titled from the session,
-makes it active, and selects the session once `session.updated` lands; a
-failed spawn surfaces an error and opens no phantom tab.
+The system SHALL open a terminal tab for a successfully created daemon
+session: New tab starts a shell, and its adjacent menu starts an agent preset
+or custom command for the active checkout. Unavailable agents are disabled
+with the reason "<binary> not found on PATH" in the tab bar and sidebar
+launch menus. A failed spawn shows an error and opens no phantom tab.
 
 #### Scenario: press New tab
 
@@ -202,12 +344,6 @@ failed spawn surfaces an error and opens no phantom tab.
 - WHEN New tab is pressed
 - THEN an error notice shows and no tab or session row appears
 
-Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/daemon.rs`, `apps/rune/src/data.rs`, `crates/app-core/src/store.rs`, `crates/app-core/src/agents.rs`
-
-### RNC-new-tab-menu
-
-The system SHALL offer, beside New tab, a menu listing every agent preset and Custom command… that starts that session in the active checkout and shows each unavailable agent as disabled with the reason "<binary> not found on PATH" in this menu and in the sidebar's New session menu.
-
 #### Scenario: start an agent from the tab bar
 
 - GIVEN an available agent and an active checkout
@@ -220,7 +356,7 @@ The system SHALL offer, beside New tab, a menu listing every agent preset and Cu
 - WHEN either menu opens
 - THEN its entry is disabled and states "<binary> not found on PATH"
 
-Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/sidebar.rs`, `apps/rune/src/sessions.rs`, `crates/app-core/src/agents.rs`
+Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/sidebar.rs`, `apps/rune/src/sessions.rs`, `apps/rune/src/view_tests.rs`, `crates/app-core/src/agents.rs`, `crates/app-core/src/store.rs`
 
 ### RNC-notice-expiry
 
@@ -413,18 +549,19 @@ The system SHALL ask for confirmation in an inline sidebar row before Remove wor
 Evidence: `apps/rune/src/sidebar.rs`, `apps/rune/src/sessions.rs`, `apps/rune/src/main.rs`
 ### RNC-session-account-label
 
-The system SHALL label every Claude/Codex session row with the account it
-runs under, derived from the session's own launch argv
-(`account_name_of`): a `/usr/bin/env CLAUDE_CONFIG_DIR=…`/`CODEX_HOME=…`
-word names the account whose folder matches (or the folder's basename when
-the account was removed), and plain argv names the Default account —
-independent of any later active-account switch.
+The system SHALL label every Claude/Codex session row and, on macOS and Linux, every Devin preset session row with the launch account, derived from the row's own argv: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or `XDG_DATA_HOME` names the matching account (or the folder basename if removed), and plain argv names Default.
 
 #### Scenario: named-account session
 
 - GIVEN a session whose argv starts `env CLAUDE_CONFIG_DIR=/accts/work`
 - WHEN the sidebar renders its row
 - THEN the label reads `Claude · work`
+
+#### Scenario: Devin account changed after launch
+
+- GIVEN a Devin session launched with the data root for the named account `Work`
+- WHEN another Devin account becomes active
+- THEN the existing session still shows `Work`
 
 #### Scenario: removed-account session
 
@@ -437,10 +574,9 @@ Evidence: `apps/rune/src/data.rs`, `apps/rune/src/sidebar.rs`
 ### RNC-session-actions
 
 The system SHALL make the controls strip's buttons drive the daemon: Stop
-issues `session.stop` for the selected session and Close pane issues
-`session.delete`, removes the session's stored metadata, drops its title from
-`open_tabs`, and re-syncs selection to the active tab; both reflect the real
-`session.updated`/`session.exited` events rather than mutating local state.
+ends the selected session without removing its pane; Close pane starts the
+stop-then-delete lifecycle for that pane. When the session is deleted, the
+app removes its metadata and collapses the pane or removes its now-empty tab.
 
 #### Scenario: stop a running session
 
@@ -450,11 +586,11 @@ issues `session.stop` for the selected session and Close pane issues
 
 #### Scenario: close the selected pane
 
-- GIVEN the selected session's title is open as a tab
+- GIVEN the selected session is open in a terminal pane
 - WHEN Close pane is pressed
-- THEN `session.delete` is sent, the metadata row and tab are removed, and selection moves to the active tab's session
+- THEN the session is stopped if needed and deleted, its metadata is removed, and the pane disappears
 
-Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/daemon.rs`, `apps/rune/src/data.rs`, `crates/app-core/src/store.rs`
+Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`, `crates/app-core/src/store.rs`
 
 ### RNC-settings-page
 
@@ -464,8 +600,9 @@ of a placeholder: Editor exposes the native indentation preference (auto/2/4/8
 spaces/tabs, persisted under `goko.editor.indent`); Appearance offers
 System, Dark+, Light, One Dark, Catppuccin Mocha and Dracula persisted
 under `goko.theme` with `Ink::for_theme` palettes and System following the
-OS appearance; Accounts lists both agents' accounts with add (name +
-folder), rename, remove (metadata-only — the folder and credentials stay)
+OS appearance on macOS and Windows (Dark+ on Linux); Accounts lists both
+agents' accounts with add (name + folder), rename, remove (metadata-only —
+the folder and credentials stay)
 and set-active actions, a sign-in action for the named accounts only (the
 Default account has none — `accounts::sign_in_launch` refuses it, its login
 belongs to a terminal), and a successful add auto-requests the agent's
@@ -487,9 +624,8 @@ folder on Linux), after which the page says to restart Goko; a failed install
 raises a toast with the installer's last message and keeps the release available.
 A copy the installer would not replace (built from source, renamed, run from a
 disk image) or cannot write to is offered the install command to copy instead.
-No Vim control is rendered — it is deferred by
-decision D1. Every mutation rides a worker lane (backend `Req`s or the ACP
-runtime), never the UI thread.
+Editor also offers [Vim mode](rune-editor.md#rne-vim-mode). Settings writes
+use the backend queue or the ACP runtime.
 
 #### Scenario: persist a theme
 
@@ -542,9 +678,8 @@ Evidence: `apps/rune/src/settings.rs`, `apps/rune/src/update.rs`, `apps/rune/src
 The system SHALL toggle `State::view` between `Settings` and `Terminal` when
 the header settings button is pressed; `Settings` replaces the whole workspace
 column (tab strip, controls, content) with the native settings page —
-Editor/Appearance/Accounts/ACP agents/Updates sections — matching App.tsx's
-settingsMode. The press routes through the editor's draft guard like the view
-switch, so leaving the Editor with unsaved work raises Save/Discard/Cancel
+Editor/Appearance/Accounts/ACP agents/Updates sections. The press routes
+through the editor's draft guard, so leaving the Editor with unsaved work raises Save/Discard/Cancel
 before the view changes. The button is a keyboard-focusable toggle named
 "Settings" with a tooltip, pressed (`checked`) while `view` is `Settings`; it
 shows that state as an accent tint with the gear turned one 60° notch (a
@@ -687,10 +822,15 @@ with a notice instead of starting a session.
 
 #### Scenario: a preset without accounts launches
 
-- GIVEN the Shell, OpenCode or Devin preset is chosen
+- GIVEN the Shell or OpenCode preset is chosen
 - WHEN the worker resolves its argv
-- THEN it launches as the Default account — only Claude and Codex resolve a
-  stored account, so no preset is refused as an unknown agent
+- THEN it launches with its existing command and no stored account lookup
+
+#### Scenario: named Devin account launches
+
+- GIVEN a named Devin account is active on macOS or Linux
+- WHEN the Devin preset is chosen
+- THEN the new session starts in that checkout using the active account's isolated environment
 
 #### Scenario: two launches at once
 
@@ -737,12 +877,12 @@ highlight, and draft.
 - THEN `SelectCheckout` commits that exact registered path and
   `active_workspace` highlights the matching row
 
-#### Scenario: root row commits, Editor activates on open
+#### Scenario: root row commits, Editor shows it on open
 
 - GIVEN `view` is `Terminal`
 - WHEN a project root row is pressed
 - THEN the selection alone stays in Terminal with the root checkout committed;
-  opening the Editor view then activates that same project+checkout
+  opening the Editor view then shows that same project+checkout
 
 #### Scenario: dirty draft guards sidebar selection
 
@@ -793,19 +933,17 @@ Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/data.rs`, `apps/rune/src/dae
 
 ### RNC-tab-close
 
-The system SHALL remove a workspace tab when its close control is pressed,
-re-indexing `active_tab` and reselecting the session of the tab that becomes
-active — clearing `selected_session`/`active_workspace` when no session
-resolves; closing a tab whose session is still running asks the daemon to
-stop it only through the explicit Close pane action, never implicitly.
+The system SHALL start the stop-then-delete lifecycle for all panes when
+the tab's close control is pressed. The tab is removed after its last pane
+is deleted; selection then follows the remaining active pane, if any.
 
 #### Scenario: close the active tab
 
 - GIVEN three open tabs with the last one active
 - WHEN its close control is pressed
-- THEN the tab is removed, `active_tab` clamps to the new last index, and the matching session is selected
+- THEN closing starts for its panes; once all are deleted, selection moves to the new last tab
 
-Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/daemon.rs`
+Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`
 
 ### RNC-tab-debug
 
@@ -831,6 +969,24 @@ The system SHALL offer a secondary-press tab menu with Copy Tab ID, Copy Goko Se
 
 Evidence: `apps/rune/src/tab_debug.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/main.rs`, `apps/rune/src/editor/backend.rs`, `crates/app-core/src/session_debug.rs`
 
+### RNC-tab-layout-persistence
+
+The system SHALL save terminal tab order, titles and split trees in `rune.tabs`, retrying a refused or failed write while the app is running and restoring only panes whose sessions are still listed by the daemon.
+
+#### Scenario: the layout write temporarily fails
+
+- GIVEN the terminal layout has changed
+- WHEN the worker queue refuses the write or the settings write returns an error
+- THEN the app retries the current layout on a later poll without needing another layout change
+
+#### Scenario: reopen the app with the daemon still running
+
+- GIVEN a saved split layout and the daemon's session list
+- WHEN the app restores its tabs
+- THEN tab order and split directions return, and a split with a missing session collapses to its remaining pane
+
+Evidence: `apps/rune/src/panes.rs`, `apps/rune/src/main.rs`, `apps/rune/src/sessions.rs`, `apps/rune/src/editor/backend.rs`, `crates/app-core/src/store.rs`
+
 ### RNC-terminal-attach
 
 The system SHALL keep each session's terminal state in the daemon and attach
@@ -838,7 +994,7 @@ the Terminal view to the selected session: when the daemon supports it,
 `terminal.subscribe {paint: true}` starts the stream with a first paint (an ANSI
 rebuild of the retained scrollback, the screen, cursor and terminal modes,
 sent as kind-1 frames marked `PAINT_SEQ`) followed by live kind-1 frames, all
-parsed into the alacritty `Term` grid rendered as styled runs; a daemon without
+parsed into the Ghostty VT grid rendered as styled runs; a daemon without
 that support is attached through the retained raw replay. Keyboard input
 encodes to `terminal.write`, viewport changes send `terminal.resize`,
 `terminal.lagged` or a session switch resubscribes, `terminal.unsubscribe`
@@ -956,13 +1112,19 @@ Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/main
 
 ### RNC-terminal-links
 
-The system SHALL mark http(s) URLs and file paths with line suffixes in terminal rows as links, opening a URL in the browser and a file inside the session's project checkout in the Editor at its line on a click — a press that begins and ends on the same link — while a drag that starts on a link and ends elsewhere still selects text, a repeated click on the same link within 700 ms opens once, and links take no keyboard focus.
+The system SHALL mark http(s) URLs, `file:///` URIs and file paths (with a `/` or a line suffix) in terminal rows as links, opening a URL in the browser, a `file:///` URI or a path without a line suffix as a preview tab ([RNC-file-preview](#rnc-file-preview)), a path with a line suffix inside the session's project checkout in the Editor at its line, and a type only the system can show in the system's default app, on a click — a press that begins and ends on the same link — while a drag that starts on a link and ends elsewhere still selects text, a repeated click on the same link within 700 ms opens once, and links take no keyboard focus.
 
-#### Scenario: click a file link
+#### Scenario: click a file link with a line
 
-- GIVEN a terminal row showing `src/main.rs:10`
+- GIVEN a terminal row showing `src/main.rs:10` for a file inside the session's project checkout
 - WHEN the user clicks the path
-- THEN the file opens in the Editor at line 10, or a notice reports it cannot be opened
+- THEN the file opens in the Editor at line 10
+
+#### Scenario: click a path without a line
+
+- GIVEN a terminal row showing `src/main.rs` or `/tmp/out.log`
+- WHEN the user clicks the path
+- THEN the file opens as a preview tab, or a notice reports that it does not exist
 
 #### Scenario: drag across a link
 
@@ -974,13 +1136,18 @@ Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/main
 
 ### RNC-terminal-paste
 
-The system SHALL paste the clipboard into the focused terminal pane as the paths of any copied files, else its text, else — for an image with no text, such as a screenshot or Copy Image — the path of a PNG saved under `pasted-images/` in the Goko home, each path shell-escaped like a file dropped on the pane, and bracketed when the program asked for bracketed paste so a coding agent such as Claude Code, Codex or OpenCode attaches the image; it SHALL delete saved images older than a day when it saves a new one, and show a notice, pasting nothing, when the image cannot be saved.
+The system SHALL paste into the focused terminal pane in this order: copied
+file paths, non-empty text, then the path of a saved clipboard image. Paths
+are shell-escaped, and the paste is bracketed if the terminal has that mode
+enabled. For an image, the app writes a PNG under `pasted-images/` in the
+Goko home and attempts to remove files older than a day there. If saving
+fails, it shows a notice and pastes nothing.
 
 #### Scenario: paste a screenshot into an agent
 
-- GIVEN a terminal pane running a coding agent and a clipboard holding only an image
+- GIVEN a terminal pane with bracketed paste enabled and a clipboard holding only an image
 - WHEN the user pastes
-- THEN the agent receives the saved PNG's path as a bracketed paste and attaches it as an image
+- THEN the program receives the escaped path to the saved PNG as a bracketed paste
 
 #### Scenario: text keeps pasting as text
 
@@ -1035,7 +1202,7 @@ Evidence: `apps/rune/src/panes.rs`, `apps/rune/src/term.rs`, `apps/rune/src/main
 ### RNC-terminal-splits
 
 The system SHALL let a workspace tab split into an arbitrary tree of
-terminal panes: each pane attaches its own alacritty `Terminal`
+terminal panes: each pane attaches its own Ghostty VT-backed `Terminal`
 (subscribe/replay/resize/ack lifecycle per attachment), the active pane
 receives input and the controls strip, separators drag or arrow-key the
 split ratio clamped to measured pane minimums, and closing a pane drives
@@ -1094,43 +1261,25 @@ Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`
 
 ### RNC-usage-accounts
 
-The system SHALL read the usage snapshot and the accounts view on the
-editor backend worker roughly every five seconds (`Req::Usage` carrying the
-previous snapshot, plus an idle `wake_after` so a quiet UI still refreshes),
-store them in `Data::usage`/`Data::accounts` only on successful replies,
-and render one header chip per provider that has any limit or at least two
-accounts: each present window shows its `windowLabel` and `used_pct` —
-muted "reset" once `resets_at` has passed, the rounded percentage in
-muted/warning/danger tones otherwise — and the chip tooltip lists each
-window's reset and "Updated <age|unknown>". With two or more accounts the
-chip suffixes the active account's name and opens a menu listing the
-accounts (checked on the active one, each with its own usage summary in the
-same expiry-aware form as the chips — a window that already reset reads
-"reset", not its last percentage) whose selects send `AccountSetActive`,
-plus "Manage accounts…" which opens the Settings page's Accounts section.
-Account mutations (`AccountAdd`, `AccountRename`, `AccountRemove`,
-`AccountSetActive`) run on the worker, mutate the cached view only on success
-and refresh the usage read; errors surface as the app notice.
+The system SHALL refresh the usage snapshot and account list through the editor worker roughly every five seconds and check the active account in the Agents dropdown's account selectors. Claude and Codex retain their existing selectors and expiry-aware usage summaries. On macOS and Linux the Devin selector appears whenever at least one named Devin account exists, even without quota data, and never attributes Default's meter to a named account. "Manage accounts…" opens Settings > Accounts. Account mutations run on the worker, update the account view only on success, and report failures through the existing notice.
 
-#### Scenario: quota chips render and refresh
+#### Scenario: quota windows refresh
 
-- GIVEN a usage snapshot with a `five_hour` limit at 42 %
-- WHEN the view renders
-- THEN the Claude chip shows `Claude 5h 42%` and a ~5 s later worker read
-  refreshes it
+- GIVEN a usage snapshot with a Claude five-hour limit
+- WHEN the Agents dropdown renders and the limit expires
+- THEN the meter refreshes and shows "reset" rather than the old percentage
 
-#### Scenario: elapsed window
+#### Scenario: multiple Claude accounts
 
-- GIVEN a limit whose `resets_at` is in the past
-- WHEN the view renders
-- THEN the window shows a muted "reset" instead of a percentage
+- GIVEN the Claude accounts view holds two accounts and a usage record is present
+- WHEN the Agents dropdown opens
+- THEN it checks the active account, and the user can select the other account or open Settings > Accounts
 
-#### Scenario: multiple accounts
+#### Scenario: multiple Devin accounts with no usage
 
-- GIVEN the Claude accounts view holds two accounts
-- WHEN the active account differs from the chip's current name
-- THEN the chip shows `Claude · <active name>` and its menu can activate
-  the other account or open Settings → Accounts
+- GIVEN the named Devin account `Work` and Default are available
+- WHEN the user selects `Work` in the Agents dropdown
+- THEN `Work` is checked on success and no quota is shown for it
 
 #### Scenario: failed mutation
 
@@ -1216,13 +1365,11 @@ Terminal branch identity follows the focused pane’s session cwd, without falli
 
 `main.rs`'s `view` composes `chrome::header` full-width, then a row of
 `sidebar::sidebar`, `sidebar::separator`, and a workspace column. When
-`State::view` is `Settings` the column is only a placeholder; otherwise it
+`State::view` is `Settings` the column shows `settings::view`; otherwise it
 holds `chrome::tab_bar` and the content area — `panes::terminal_workspace` for
 `Terminal`, `editor::workspace::workspace` for `Editor`. The session controls
-strip (`chrome::controls_bar`) renders only in the Terminal view, matching
-App.tsx where session controls live inside the terminal workspace; the editor
-has no session pane. Each chrome function reads `State` (`Data`, tab
-list, selection, view) and `Ink` (palette) and returns an `El` element tree;
+strip (`chrome::controls_bar`) renders only in the Terminal view. Chrome
+functions read `State` and `Ink` (palette) and return an `El` element tree;
 shared builders (`txt`, `ic`, `btn_sm`, `btn_icon`, `usage_chip`) live in
 `theme.rs`. `setup` kicks `editor.refresh_projects()` once so the sidebar's
 real data loads with the app.
@@ -1267,11 +1414,11 @@ runs on the UI thread.
 
 ## State changes
 
-In-memory only for the chrome itself: `open_tabs`, `active_tab`,
-`project_tabs` (project ID → remembered tab ID), `selected_session`, `active_workspace`, `view`, and the sidebar disclosure
-maps (`expanded`, `worktree_groups`, `worktrees_open`) mutate on tab
-press/close, New tab, Stop, Close pane, session-row presses, sidebar chevron
-and project/worktree presses, the view switch, and the settings button.
+Runtime chrome state includes `open_tabs`, `active_tab`, `project_tabs`
+(project ID → remembered tab ID), `selected_session`, `active_workspace`,
+`view`, and the sidebar disclosure maps (`expanded`, `worktree_groups`,
+`worktrees_open`). Tab and session controls, sidebar actions, and view changes
+update this state.
 `active_workspace` — the sidebar highlight — commits only inside the editor's
 post-guard `select_checkout` on a sidebar selection, and clears when the
 editor drops its checkout; session and tab presses resolve it through
@@ -1280,6 +1427,11 @@ The chrome opens no daemon, socket, or database connection of its own; its
 sidebar actions only enqueue jobs on the editor backend, which owns all
 persistence and is documented in
 [Rune editor](rune-editor.md#state-changes).
+
+The tab snapshot stores tab order, titles and split directions, not focus or
+split ratios. The app waits for both the startup settings read and the daemon's
+session list before it can save a changed layout. Normal quit makes one final
+queue attempt for any newer snapshot before the worker drains accepted writes.
 
 Project Map's open flag, query and keyboard cursor are in memory. Only the
 existing selected-workspace setting is persisted; no recent-project history is
@@ -1291,9 +1443,9 @@ agent configuration, or persisted session metadata.
 
 ## Side effects
 
-None from the chrome's session/tab controls — they render daemon session data and
-perform no I/O beyond the window. The sidebar is no longer inert, though: its
-"Add Project" button sends `Req::AddProject` (a storage write) and its
+Terminal controls send session requests to the daemon; layout snapshots are
+written through the backend settings queue. The sidebar's "Add Project"
+button sends `Req::AddProject` (a storage write) and its
 project/worktree presses commit a checkout selection whose section reads run
 Git and file jobs — all on the editor backend's worker, documented in
 [Rune editor](rune-editor.md#side-effects).
@@ -1317,9 +1469,9 @@ fires at most once per second and only while the window is unfocused.
 
 ## Authorization & constraints
 
-None for the chrome — a local prototype shell with no access checks or
-validation. Editor operations enforce their own project/checkout validation
-in `app-core`; see [Rune editor](rune-editor.md#authorization--constraints).
+The daemon connection authenticates before sending session requests.
+Editor operations enforce project and checkout validation in `app-core`;
+see [Rune editor](rune-editor.md#authorization--constraints).
 
 Project Map only selects registered IDs from the current caches and rechecks
 project ownership after a guard delay. Existing app-core checkout validation
@@ -1345,11 +1497,11 @@ reach the terminal while the menu owns input.
 ## Error paths
 
 `controls_bar` returns an empty element when no session is selected (and the
-whole strip is absent in the Editor view). Closing the active project’s last tab clears `selected_session` and shows its start screen while retaining the committed checkout highlight. Hidden tabs remain stored; `active_tab` has no valid index when the current project has no tab. `sync_selection` clears the selection when the active tab's
-title matches no session. Stop no-ops on non-live states, and the split
-buttons remain inert — real pane splits need a layout the milestone doesn't
-have — so they render dimmed and disabled, with no hover, a tooltip, and no Tab
-stop. Disconnection only dims Stop and shows the header pill. The sidebar
+whole strip is absent in the Editor view). Closing the active project's last
+tab clears `selected_session` and shows its start screen while retaining the
+committed checkout highlight. Hidden tabs remain stored. Stop no-ops on
+non-live states; split actions are disabled without a pane target or a
+daemon connection. The sidebar
 shows honest status rows — "Loading projects…", the `projects_error` text, or
 the empty-registry hint — and never fabricates a project row; a per-project
 worktree failure renders under that project's row only, and refused backend
@@ -1363,6 +1515,10 @@ workspace groups and no search results. Initial/unready data cannot activate a
 row; Retry reuses project/workspace refresh requests. A vanished target or owner
 shows a notice without changing checkout/workspace. Workspace persistence failure
 keeps the in-memory selection and reports the existing queue/write error.
+
+Terminal layout writes leave the previous snapshot acknowledged until the
+settings worker reports success. A queue refusal or write error delays the
+next attempt so an unavailable store does not cause a tight retry loop.
 
 An unavailable process command, `lsof`, session file, or busy/unreadable Devin
 database leaves the corresponding diagnostic unavailable; other copy actions
@@ -1389,11 +1545,24 @@ pane, no input target or controls for a project with no tab, editor-picker and
 Project Map switches, late create replies, and deleting the current project’s
 last tab while a foreign tab remains.
 
+Terminal layout tests in `apps/rune/src/panes.rs` cover split restore with
+missing sessions, retry after queue refusal and storage failure, and writing
+the latest tab order behind a pending write on quit.
+
 Project Map tests in `apps/rune/src/project_map.rs`, `main.rs`, and
 `editor/navigation.rs` cover grouping/filtering, stable duplicate IDs, cursor
 updates, data readiness, stale targets, guarded Save/Discard/Cancel and failed
 writes, shortcut/input/paste/IME isolation, focus return and dismissal, distant
 sidebar reveal and narrow-window bounds in light/dark themes.
+
+File preview tests cover the `file:///` URI decoder (escapes, remote hosts, NUL),
+terminal links for URIs, wrapped URIs and paths, a click on a path outside any
+project, a missing file and an image, the unchanged Editor jump for a path
+with a line, no draft guard while a preview opens, selects or closes, the
+eight-tab limit, stale-reply dropping, the menu entries by location, and the
+worker read of text, binary, non-UTF-8, over-1 MiB, symlink, folder and
+missing paths (`file_preview.rs`, `term.rs`, `view_tests.rs`,
+`editor/backend/tests.rs`).
 
 `tab_debug.rs` tests copy payloads for the clicked tab and a split's focused
 pane, every pane's debug data, unique RSS totals, stale samples and deleted
@@ -1417,14 +1586,18 @@ attributed tools without charging the shared server.
 - `apps/rune/src/chrome.rs`
 - `apps/rune/src/daemon.rs`
 - `apps/rune/src/data.rs`
+- `apps/rune/src/file_preview.rs`
 - `apps/rune/src/editor/acp.rs`
 - `apps/rune/src/editor/backend.rs`
 - `apps/rune/src/editor/backend/apply.rs`
+- `apps/rune/src/editor/backend/tests.rs`
 - `apps/rune/src/editor/find.rs`
 - `apps/rune/src/editor/navigation.rs`
 - `apps/rune/src/editor/state.rs`
 - `apps/rune/src/editor/workspace.rs`
 - `apps/rune/src/editor/worktree_form.rs`
+- `apps/rune/src/handoff.rs`
+- `apps/rune/src/handoff/tests.rs`
 - `apps/rune/src/main.rs`
 - `apps/rune/src/panes.rs`
 - `apps/rune/src/project_map.rs`
@@ -1440,6 +1613,8 @@ attributed tools without charging the shared server.
 - `crates/app-core/src/accounts.rs`
 - `crates/app-core/src/acp.rs`
 - `crates/app-core/src/agents.rs`
+- `crates/app-core/src/handoff.rs`
+- `crates/app-core/src/handoff/tests.rs`
 - `crates/app-core/src/projects.rs`
 - `crates/app-core/src/session_debug.rs`
 - `crates/app-core/src/store.rs`
