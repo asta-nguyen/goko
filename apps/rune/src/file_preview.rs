@@ -7,11 +7,14 @@ use std::path::{Path, PathBuf};
 
 use app_core::git_view::GitViewFile;
 use rune::{El, GrowthSpec, PointerPress, Tx, col, el, row};
+use rune_kit::syntax::Highlight;
 use rune_kit::{Kit, Menu, MenuItem, ScrollBar, context_menu};
 
 use crate::editor::backend::{Job, Req};
+use crate::editor::code::syntax_theme;
 use crate::editor::media::{self, Media};
 use crate::editor::navigation::{self, PendingNav};
+use crate::editor::syntax;
 use crate::theme::{self, Ink};
 use crate::{State, View};
 
@@ -40,6 +43,8 @@ pub struct Tab {
     pub content: Content,
     pub wrap: bool,
     pub line_starts: Vec<u32>,
+    /// Coloured byte ranges of the whole text; empty for an unknown language.
+    pub highlights: Vec<Highlight>,
     pub version: u64,
 }
 
@@ -85,6 +90,7 @@ impl PreviewState {
             },
             wrap: true,
             line_starts: Vec::new(),
+            highlights: Vec::new(),
             version: token,
         });
         self.active = Some(absolute);
@@ -100,6 +106,12 @@ impl PreviewState {
             tab.content = match result {
                 Ok(file) => {
                     tab.line_starts = file.text.as_deref().map(line_starts).unwrap_or_default();
+                    // shortcut: lexed on the UI thread, once per opened file (1 MiB cap);
+                    // move it to the backend lane if a preview ever stutters.
+                    tab.highlights = file.text.as_deref().map_or_else(Vec::new, |text| {
+                        let path = tab.absolute.to_string_lossy();
+                        syntax::highlight_revision(0, syntax::language_for_path(&path), text).ranges
+                    });
                     Content::Ready(file)
                 }
                 Err(error) => Content::Error(error),
@@ -131,6 +143,21 @@ impl PreviewState {
         let active = self.active.as_ref()?;
         self.tabs.iter().find(|tab| &tab.absolute == active)
     }
+}
+
+/// The part of `highlights` inside the line `start..start + len`, moved so it
+/// starts at the line. A token that spans lines (a block comment) is cut.
+fn line_highlights(highlights: &[Highlight], start: usize, len: usize) -> Vec<Highlight> {
+    let end = start + len;
+    let first = highlights.partition_point(|(range, _)| range.end <= start);
+    highlights[first..]
+        .iter()
+        .take_while(|(range, _)| range.start < end)
+        .filter_map(|(range, paint)| {
+            let (from, to) = (range.start.max(start), range.end.min(end));
+            (from < to).then(|| (from - start..to - start, *paint))
+        })
+        .collect()
 }
 
 fn line_starts(text: &str) -> Vec<u32> {
@@ -490,6 +517,7 @@ fn code_row(s: &State, index: usize) -> El {
     let mut content = rune::text(line)
         .font(theme::T12.mono().lh(19.0))
         .color(s.ink.text)
+        .spans(syntax_theme(&s.ink).spans(&line_highlights(&tab.highlights, start, line.len()), 0))
         .selectable(true)
         .grow(1.0)
         .min_w(0.0);
@@ -654,5 +682,38 @@ mod tests {
         assert_eq!(path("file:///a/%00b"), None, "a NUL");
         assert_eq!(path("file:///a/%FF"), None, "not UTF-8");
         assert_eq!(path("https://example.dev/a"), None);
+    }
+
+    #[test]
+    fn a_previewed_file_is_coloured_per_line() {
+        let mut state = PreviewState::default();
+        let token = open(&mut state, "/tmp/a.ts").unwrap().unwrap();
+        let file = GitViewFile {
+            path: "a.ts".into(),
+            kind: "text",
+            text: Some("const a = 1;\n/* x\ny */ let b;\n".into()),
+            truncated: false,
+            size: 0,
+        };
+        state.apply(token, Ok(file));
+        let tab = state.active_tab().unwrap();
+        assert!(!tab.highlights.is_empty(), "a .ts file has colours");
+        let second = line_highlights(&tab.highlights, 13, 4);
+        assert!(!second.is_empty() && second.iter().all(|(r, _)| r.end <= 4));
+        let other = line_highlights(&tab.highlights, 0, 12);
+        assert!(other.iter().all(|(r, _)| r.end <= 12));
+        let mut plain = PreviewState::default();
+        let token = open(&mut plain, "/tmp/a.unknown").unwrap().unwrap();
+        plain.apply(
+            token,
+            Ok(GitViewFile {
+                path: "a.unknown".into(),
+                kind: "text",
+                text: Some("const a = 1;\n".into()),
+                truncated: false,
+                size: 0,
+            }),
+        );
+        assert!(plain.active_tab().unwrap().highlights.is_empty());
     }
 }

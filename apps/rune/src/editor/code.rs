@@ -1942,7 +1942,7 @@ fn blame_el<S: 'static>(
 /// Token hues on the editor surface: VS Code Dark+'s on a dark palette,
 /// Light+'s on a light one — the Dark+ hues were unreadable on paper.
 /// Status-ink kinds (punctuation, diffs, parameters) follow the palette.
-fn syntax_theme(ink: &Ink) -> SyntaxTheme {
+pub(crate) fn syntax_theme(ink: &Ink) -> SyntaxTheme {
     let theme = SyntaxTheme::neutral(ink.dark);
     if ink.dark {
         theme
