@@ -1,0 +1,19 @@
+CHANGELOG.md
+  s_17d9496e982373::t_fd985d89ca4301 22-26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cf0f82de262c0d9ae84686ae652a14c9de3eed75",
+  "prompts": {},
+  "sessions": {
+    "s_17d9496e982373": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a1d54563-0559-42b9-b117-a3368d0ccebd",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
