@@ -593,6 +593,9 @@ impl EditorState {
             (Req::Blame { path }, Err(e)) => {
                 crate::editor::blame::apply_error(self, path, &e);
             }
+            (Req::ConflictSides { path }, Ok(ReplyData::ConflictSides(sides))) => {
+                crate::editor::conflict::apply_sides(self, path, sides);
+            }
             (Req::LineChanges { path }, Ok(ReplyData::LineChanges(changes))) => {
                 crate::editor::line_changes::apply(self, path, changes);
             }

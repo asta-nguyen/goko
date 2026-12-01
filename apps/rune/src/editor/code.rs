@@ -32,7 +32,7 @@ use rune::{
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{Kit, ScrollBar};
 
-use app_core::git_view::GitViewLineChange;
+use app_core::git_view::{GitViewConflictSides, GitViewLineChange};
 
 use crate::editor::blame;
 use crate::editor::comment;
@@ -144,6 +144,8 @@ pub struct CodeState {
     pub blame_enabled: bool,
     /// Why the last blame read failed — shown as the error bar.
     pub blame_error: Option<String>,
+    /// Who wrote each side of the conflict markers; `None` until read.
+    pub conflict_sides: Option<GitViewConflictSides>,
     /// Lines the working tree changed against `HEAD`; empty until the first
     /// read lands.
     pub line_changes: Vec<GitViewLineChange>,
@@ -193,6 +195,7 @@ impl CodeState {
             blame_visible: false,
             blame_enabled: true,
             blame_error: None,
+            conflict_sides: None,
             line_changes: Vec::new(),
             changes_visible: false,
             find: FindState::new(),
@@ -1017,16 +1020,22 @@ impl<S: 'static> Code<S> {
                 .gap(4.0)
                 .fill(ink.panel);
             for (label, choice) in [
-                ("Accept Current", Choice::Current),
-                ("Accept Incoming", Choice::Incoming),
-                ("Accept Both", Choice::Both),
+                (
+                    conflict::accept_label("Current", &block.current_label),
+                    Choice::Current,
+                ),
+                (
+                    conflict::accept_label("Incoming", &block.incoming_label),
+                    Choice::Incoming,
+                ),
+                ("Accept Both".to_string(), Choice::Both),
             ] {
                 let block = block.clone();
                 let revision = code.revision;
                 let get_mut = self.get_mut;
                 let changed = self.on_changed.clone();
                 actions = actions.child(
-                    theme::btn_sm(label, None, false, ink)
+                    theme::btn_sm(&label, None, false, ink)
                         .key(format!("conflict-{}-{choice:?}", block.range.start))
                         .h(CODE_STYLE.line_px())
                         .disabled(code.read_only)
@@ -1057,11 +1066,40 @@ impl<S: 'static> Code<S> {
             .items_center()
             .flex_wrap()
             .fill(ink.panel);
+        let count = code.conflicts.len();
         bar = bar.child(theme::txt(
-            &format!("{} conflicts · Current / Incoming", code.conflicts.len()),
+            &format!("{count} conflict{}", if count == 1 { "" } else { "s" }),
             T12,
             ink.warning,
         ));
+        // The colours are the washes behind each side of the markers.
+        let (current, incoming) = code
+            .conflicts
+            .first()
+            .map(|c| (c.current_label.as_str(), c.incoming_label.as_str()))
+            .unwrap_or_default();
+        let sides = code.conflict_sides.as_ref();
+        let now = crate::editor::blame::now_ms();
+        for (role, label, side, color) in [
+            (
+                "Current",
+                current,
+                sides.and_then(|s| s.current.as_ref()),
+                ink.success,
+            ),
+            (
+                "Incoming",
+                incoming,
+                sides.and_then(|s| s.incoming.as_ref()),
+                ink.accent,
+            ),
+        ] {
+            bar = bar.child(theme::txt(
+                &format!("● {}", conflict::side_text(role, label, side, now)),
+                T12,
+                color,
+            ));
+        }
         for (label, previous) in [("Previous conflict", true), ("Next conflict", false)] {
             let get_mut = self.get_mut;
             bar = bar.child(theme::btn_sm(label, None, false, ink).on_press_tx(
@@ -1207,11 +1245,11 @@ impl<S: 'static> Code<S> {
         for block in &code.conflicts {
             highlights.push(TextHighlight::new(
                 block.range.start..block.current.end,
-                ink.success.alpha(0.16),
+                ink.success.alpha(0.24),
             ));
             highlights.push(TextHighlight::new(
                 block.incoming.start..block.range.end,
-                ink.accent.alpha(0.16),
+                ink.accent.alpha(0.24),
             ));
         }
         highlights.extend(self.find_highlights(code, ink));

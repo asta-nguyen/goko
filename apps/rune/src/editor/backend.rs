@@ -330,6 +330,11 @@ pub enum Req {
     Blame {
         path: String,
     },
+    /// Who wrote each side of the open file's conflict markers. Keyed to its
+    /// path like `Blame`.
+    ConflictSides {
+        path: String,
+    },
     /// Which lines of the open file the working tree changed against `HEAD`,
     /// for the change gutter. Keyed to its path like `Blame`.
     LineChanges {
@@ -503,6 +508,8 @@ pub enum ReplyData {
     StashDiff(GitViewDiff),
     /// Per-line blame for the file the request named.
     Blame(app_core::git_view::GitViewBlame),
+    /// The commits behind the two sides of the file's conflicts.
+    ConflictSides(app_core::git_view::GitViewConflictSides),
     /// Changed-line spans for the file the request named.
     LineChanges(Vec<app_core::git_view::GitViewLineChange>),
     ExternalOpen {
@@ -1703,6 +1710,7 @@ fn is_git_request(req: &Req) -> bool {
             | Req::Stashes
             | Req::StashDiff { .. }
             | Req::Blame { .. }
+            | Req::ConflictSides { .. }
             | Req::LineChanges { .. }
             | Req::StageResolved { .. }
             | Req::Resolve { .. }
@@ -1798,6 +1806,9 @@ fn run_checkout(
             .map_err(|e| e.to_string()),
         Req::Blame { path } => git_view::blame(checkout, path)
             .map(ReplyData::Blame)
+            .map_err(|e| e.to_string()),
+        Req::ConflictSides { path } => git_view::conflict_sides(checkout, path)
+            .map(ReplyData::ConflictSides)
             .map_err(|e| e.to_string()),
         Req::LineChanges { path } => git_view::line_changes(checkout, path)
             .map(ReplyData::LineChanges)
@@ -2669,6 +2680,7 @@ fn kind_key(req: &Req) -> &'static str {
         Req::Stashes => "stashes",
         Req::StashDiff { .. } => "stashdiff",
         Req::Blame { .. } => "blame",
+        Req::ConflictSides { .. } => "conflict_sides",
         Req::LineChanges { .. } => "linechanges",
         Req::ExternalOpen { .. } => "externalopen",
         _ => "other",
