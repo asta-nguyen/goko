@@ -46,6 +46,7 @@ pub(crate) enum TeamPane {
     History,
     RunDetail,
     Work,
+    WorkerDiff,
 }
 
 #[derive(Default)]

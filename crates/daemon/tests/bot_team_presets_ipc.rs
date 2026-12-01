@@ -112,6 +112,12 @@ async fn presets_are_portable_without_copying_launch_settings_or_bot_identity() 
     let mut confirm = json!({"kind":"confirm_import","request_id":"90642651-17c6-407a-881e-444c6093f169","team":preview["result"]["team"]});
     let saved = action(&mut b, confirm.clone()).await;
     assert!(saved.get("result").is_some(), "{saved}");
+    assert_eq!(saved["result"]["lead_runs_workers"], false, "{saved}");
+    assert_eq!(saved["result"]["lead_answers_prompts"], false, "{saved}");
+    assert_eq!(saved["result"]["worker_agent_id"], "", "{saved}");
+    assert!(saved["result"]["worker_model"].is_null(), "{saved}");
+    assert!(saved["result"]["worker_effort"].is_null(), "{saved}");
+    assert!(saved["result"]["worker_permission"].is_null(), "{saved}");
     assert_eq!(
         action(&mut b, confirm.clone()).await["result"],
         saved["result"]
@@ -465,4 +471,66 @@ async fn export_keeps_the_v1_three_role_file_and_reports_omitted_team_fields() {
     .await;
     assert!(export.get("result").is_some(), "{export}");
     assert_eq!(export["result"]["omitted_team_fields"], false);
+}
+
+#[tokio::test]
+async fn save_validates_lead_switches_and_worker_defaults_then_round_trips() {
+    let home = TempDir::new("team-switches");
+    let _daemon = Daemon::start(&home);
+    let mut client = common::connect(&Paths::at(home.path()).unwrap()).await;
+    let pm = create(&mut client, "pm").await;
+    let dev = create(&mut client, "dev").await;
+    let qa = create(&mut client, "qa").await;
+    let roster = json!({
+        "pm": role(&pm), "dev": role(&dev), "qa": role(&qa),
+    });
+    let save = |extra: Value| {
+        let mut base = json!({"kind":"save","name":"Switches","roles":roster});
+        for (key, value) in extra.as_object().unwrap() {
+            base[key] = value.clone();
+        }
+        base
+    };
+    let one_member = json!({"pm": role(&pm), "dev": role(&pm), "qa": role(&pm)});
+    let rejected = [
+        save(json!({"lead_answers_prompts": true})),
+        save(json!({"lead_runs_workers": true, "roles": one_member})),
+        save(json!({"worker_agent_id": "no-such-agent"})),
+        save(json!({"worker_permission": "ask"})),
+        save(json!({"worker_agent_id": "devin", "worker_model": "bad\nvalue"})),
+    ];
+    for request in rejected {
+        let reply = action(&mut client, request).await;
+        assert!(reply.get("error").is_some(), "{reply}");
+    }
+    assert!(presets(&mut client).await.is_empty());
+
+    let reply = action(
+        &mut client,
+        save(json!({
+            "lead_runs_workers": true, "lead_answers_prompts": true,
+            "worker_agent_id": "devin", "worker_model": "deepseek-v4-flash-high",
+            "worker_effort": "high", "worker_permission": "full-access",
+        })),
+    )
+    .await;
+    assert!(reply.get("result").is_some(), "{reply}");
+    let listed = presets(&mut client).await;
+    let stored = &listed[0]["preset"];
+    assert_eq!(stored["lead_runs_workers"], true);
+    assert_eq!(stored["lead_answers_prompts"], true);
+    assert_eq!(stored["worker_agent_id"], "devin");
+    assert_eq!(stored["worker_model"], "deepseek-v4-flash-high");
+    assert_eq!(stored["worker_effort"], "high");
+    assert_eq!(stored["worker_permission"], "full-access");
+
+    let export = action(
+        &mut client,
+        json!({"kind":"export","preset_id":stored["id"],"revision":stored["revision"]}),
+    )
+    .await;
+    assert_eq!(export["result"]["omitted_team_fields"], true);
+    let text = export["result"]["text"].as_str().unwrap();
+    assert!(!text.contains("deepseek-v4-flash-high"), "{text}");
+    assert!(!text.contains("lead_runs_workers"), "{text}");
 }

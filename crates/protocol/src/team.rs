@@ -1,6 +1,6 @@
 //! Owner-facing Teams records. A preset is not a run or a launch spec.
 
-use crate::bot::{BotChatHistory, TurnStatus};
+use crate::bot::{BotChatHistory, PermissionMode, TurnStatus};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -240,6 +240,18 @@ pub struct TeamPreset {
     pub members: Vec<TeamMember>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub instructions: String,
+    #[serde(default)]
+    pub lead_runs_workers: bool,
+    #[serde(default)]
+    pub lead_answers_prompts: bool,
+    #[serde(default)]
+    pub worker_agent_id: String,
+    #[serde(default)]
+    pub worker_model: Option<String>,
+    #[serde(default)]
+    pub worker_effort: Option<String>,
+    #[serde(default)]
+    pub worker_permission: Option<PermissionMode>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -273,6 +285,22 @@ pub struct TeamThread {
     pub created_at: i64,
     pub updated_at: i64,
     pub last_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TeamTarget>,
+    /// The registered project fixed at the first post; `None` is General.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// The owner turned this project thread's skills off.
+    #[serde(default)]
+    pub project_skills_disabled: bool,
+}
+
+/// The project, base branch and checks a thread's runs use.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamTarget {
+    pub project_id: String,
+    pub base_ref: String,
+    pub checks: Vec<TeamCheck>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -364,6 +392,9 @@ pub struct TeamPost {
     /// A lead's final `goko-task` block, parsed when the post is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_brief: Option<String>,
+    /// The worker whose reply or report this post carries, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -377,6 +408,198 @@ pub struct TeamThreadDetail {
     pub runs: Vec<BotTeamRun>,
     /// The linked run that keeps this thread from starting another task.
     pub active_run: Option<String>,
+    pub target: Option<TeamTarget>,
+    /// Tasks in this thread, oldest first.
+    #[serde(default)]
+    pub tasks: Vec<TeamTask>,
+    /// Gates in this thread, oldest first.
+    #[serde(default)]
+    pub gates: Vec<TeamGate>,
+    /// Workers in this thread, oldest first.
+    #[serde(default)]
+    pub workers: Vec<TeamWorker>,
+    /// Dispatches in this thread, oldest first.
+    #[serde(default)]
+    pub dispatches: Vec<TeamDispatch>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamTaskStatus {
+    Pending,
+    Ready,
+    Dispatched,
+    Completed,
+    Failed,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamTask {
+    /// Per-thread label such as `T1`.
+    pub id: String,
+    pub thread_id: String,
+    pub title: String,
+    pub spec: String,
+    /// Derived from the stored state, dependencies, and open gates.
+    pub status: TeamTaskStatus,
+    /// Why the lead blocked the task; `None` unless blocked by the lead.
+    #[serde(default)]
+    pub block_reason: Option<String>,
+    /// Task ids that must complete before this task can dispatch.
+    pub depends_on: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamGate {
+    pub id: String,
+    pub thread_id: String,
+    pub task_id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    /// `None` while the gate is open; the first resolution wins.
+    pub resolution: Option<String>,
+    pub created_at: i64,
+    pub resolved_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamWorkerStatus {
+    Running,
+    WaitingForLead,
+    WaitingForYou,
+    Stopping,
+    Done,
+    Failed,
+    Stopped,
+    Interrupted,
+    Abandoned,
+}
+
+/// A worker runs one task in its own worktree. `label` is per-thread (`W1`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamWorker {
+    pub id: String,
+    pub thread_id: String,
+    pub label: String,
+    pub task_id: String,
+    pub bot_id: String,
+    /// `true` for a hidden bot the lead did not pick from the roster.
+    #[serde(default)]
+    pub ad_hoc: bool,
+    /// Agent identity for the ad-hoc worker, whose hidden bot is not in the roster.
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub agent_label: String,
+    pub chat_id: Option<String>,
+    pub branch: String,
+    pub path: String,
+    pub base_sha: String,
+    pub status: TeamWorkerStatus,
+    /// Hidden from the tray and header after Clear failed; its card stays.
+    #[serde(default)]
+    pub cleared: bool,
+    /// The commit the owner accepted; `None` until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_sha: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// What an owner does to a worker from its card. `Verify` and `Accept` are
+/// implemented with the check evidence.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TeamWorkerAction {
+    Stop,
+    Abandon,
+    Clear,
+    Verify,
+    Accept { sha: String },
+}
+
+/// A worker's transcript page, its pinned diff and its recorded checks.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TeamWorkerOpen {
+    pub worker: TeamWorker,
+    pub dispatches: Vec<TeamDispatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<BotChatHistory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// Check evidence keyed to the worker's current commit, newest first.
+    #[serde(default)]
+    pub checks: Vec<TeamCheckResult>,
+}
+
+/// The answer to a queued verification: the worker and the exact commit.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamWorkerVerifyReceipt {
+    pub worker: TeamWorker,
+    pub sha: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamDispatchStatus {
+    Running,
+    WaitingForLead,
+    Succeeded,
+    Failed,
+    Ended,
+}
+
+/// One attempt of a worker on a task. `outcome` is set once by a done or failed call.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TeamDispatch {
+    pub id: String,
+    pub thread_id: String,
+    pub worker_id: String,
+    pub task_id: String,
+    pub attempt: i64,
+    pub status: TeamDispatchStatus,
+    pub outcome: Option<String>,
+    pub summary: Option<String>,
+    /// Facts observed by the daemon when the attempt settled (git state, checks).
+    pub facts: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// A worker's `done` outcome. The wire form is `succeeded` or `failed`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamDispatchOutcome {
+    Succeeded,
+    Failed,
+}
+
+/// The lead's `bot.team_worker.start` fields. The daemon takes the thread from the
+/// lead's capability; exactly one of `member`/`agent` and one of `task`/`spec` is required.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamWorkerStartInput {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -391,6 +614,18 @@ pub enum TeamPresetAction {
         members: Vec<TeamMember>,
         #[serde(default)]
         instructions: String,
+        #[serde(default)]
+        lead_runs_workers: bool,
+        #[serde(default)]
+        lead_answers_prompts: bool,
+        #[serde(default)]
+        worker_agent_id: String,
+        #[serde(default)]
+        worker_model: Option<String>,
+        #[serde(default)]
+        worker_effort: Option<String>,
+        #[serde(default)]
+        worker_permission: Option<PermissionMode>,
     },
     Remove {
         preset_id: String,

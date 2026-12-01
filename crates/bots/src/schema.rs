@@ -184,6 +184,138 @@ CREATE TABLE bot_team_start_settings (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY(team_id, project_id)
 );
+", "
+ALTER TABLE bot_team_threads ADD COLUMN target TEXT;
+", "
+CREATE TABLE bot_team_tasks (
+    thread_id TEXT NOT NULL REFERENCES bot_team_threads(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('open','dispatched','blocked','completed','failed')),
+    blocked_reason TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, id)
+);
+CREATE TABLE bot_team_task_deps (
+    thread_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    depends_on TEXT NOT NULL,
+    PRIMARY KEY (thread_id, task_id, depends_on),
+    CHECK (task_id <> depends_on),
+    FOREIGN KEY (thread_id, task_id) REFERENCES bot_team_tasks(thread_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (thread_id, depends_on) REFERENCES bot_team_tasks(thread_id, id) ON DELETE CASCADE
+);
+CREATE TABLE bot_team_gates (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    options TEXT NOT NULL,
+    resolution TEXT,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER,
+    FOREIGN KEY (thread_id, task_id) REFERENCES bot_team_tasks(thread_id, id) ON DELETE CASCADE
+);
+", "
+ALTER TABLE bots ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bot_team_posts ADD COLUMN worker_id TEXT;
+CREATE TABLE bot_team_workers (
+    thread_id TEXT NOT NULL REFERENCES bot_team_threads(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    ad_hoc INTEGER NOT NULL DEFAULT 0,
+    chat_id TEXT,
+    branch TEXT NOT NULL,
+    path TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('running','waiting_for_lead','waiting_for_you','stopping','done','failed','stopped','interrupted','abandoned')),
+    request_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, id),
+    UNIQUE (thread_id, request_id)
+);
+CREATE TABLE bot_team_dispatches (
+    thread_id TEXT NOT NULL REFERENCES bot_team_threads(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('running','waiting_for_lead','succeeded','failed','ended')),
+    outcome TEXT,
+    summary TEXT,
+    facts TEXT,
+    request_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, id),
+    UNIQUE (thread_id, request_id)
+);
+", "CREATE TABLE bot_team_questions (
+    thread_id TEXT NOT NULL REFERENCES bot_team_threads(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    dispatch_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    options TEXT NOT NULL,
+    answer TEXT,
+    created_at INTEGER NOT NULL,
+    answered_at INTEGER,
+    PRIMARY KEY (thread_id, id),
+    FOREIGN KEY (thread_id, dispatch_id) REFERENCES bot_team_dispatches(thread_id, id) ON DELETE CASCADE
+);
+CREATE TABLE bot_team_worker_inbox (
+    thread_id TEXT NOT NULL REFERENCES bot_team_threads(id) ON DELETE CASCADE,
+    worker_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, worker_id)
+);
+", "CREATE TABLE bot_team_worker_messages (
+    thread_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, worker_id),
+    FOREIGN KEY (thread_id, worker_id) REFERENCES bot_team_workers(thread_id, id) ON DELETE CASCADE
+);
+", "
+ALTER TABLE bot_team_workers ADD COLUMN cleared INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bot_team_workers ADD COLUMN accepted_sha TEXT;
+CREATE TABLE bot_team_worker_checks (
+    thread_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    command_index INTEGER NOT NULL,
+    evidence TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, worker_id, sha, command_index),
+    FOREIGN KEY (thread_id, worker_id) REFERENCES bot_team_workers(thread_id, id) ON DELETE CASCADE
+);
+", "
+ALTER TABLE bot_team_workers ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0;
+", "
+ALTER TABLE bot_team_threads ADD COLUMN project_id TEXT;
+ALTER TABLE bot_team_threads ADD COLUMN project_skills_disabled INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE bot_skill_projects (
+    bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+    project_ids TEXT NOT NULL
+);
+", "
+ALTER TABLE bot_team_posts ADD COLUMN request_project_id TEXT;
+ALTER TABLE bot_team_posts ADD COLUMN request_project_skills_disabled INTEGER;
+UPDATE bot_team_posts SET request_project_id = (
+    SELECT t.project_id FROM bot_team_threads t WHERE t.id = bot_team_posts.thread_id
+) WHERE seq = 1;
+UPDATE bot_team_posts SET request_project_skills_disabled = COALESCE((
+    SELECT t.project_skills_disabled FROM bot_team_threads t WHERE t.id = bot_team_posts.thread_id
+), 0) WHERE seq = 1;
+UPDATE bot_team_posts SET request_project_skills_disabled = 0
+    WHERE request_project_skills_disabled IS NULL;
 "];
 
 /// Apply every migration the database has not seen. Reopening an up-to-date
@@ -219,7 +351,8 @@ mod tests {
             .unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
         conn.execute(
-            "INSERT INTO bot_team_threads VALUES ('thread','team','Title',1,1)",
+            "INSERT INTO bot_team_threads (id,team_id,title,created_at,updated_at)
+             VALUES ('thread','team','Title',1,1)",
             [],
         )
         .unwrap();

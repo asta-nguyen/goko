@@ -29,13 +29,17 @@ use crate::pty::{PtyError, PtyProcess, Snapshot, StreamItem, FLOW_WINDOW};
 use crate::session::{CreateSpec, SessionError, SessionManager};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use bots::service::BotService;
+use bots::capability::{BotCaller, CallerScope};
+use bots::service::{
+    BotService, DispatchOutcome, WorkerFollowUp, WorkerStart, WorkerWhat, WorkerWho,
+};
 use protocol::bot::{Author, BotCreate, BotUpdate};
 use protocol::frame::{self, Frame, FrameError, FrameKind, MAX_FRAME_PAYLOAD, PAINT_SEQ};
 use protocol::message::{
     ErrorCode, Event, Hello, HelloOk, ProtoError, Request, Response, ResponseOutcome,
 };
 use protocol::session::{SessionId, SessionInfo, SessionState};
+use protocol::team::{TeamDispatchOutcome, TeamTarget, TeamWorkerAction, TeamWorkerStartInput};
 use protocol::PROTOCOL_VERSION;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -350,7 +354,7 @@ impl Client<'_> {
             }
         };
         if let Caller::Bot(caller) = &self.caller {
-            let refusal = if !bot_request_allowed(&request) {
+            let refusal = if !scope_allows(&caller.scope, &request) {
                 Some("the bot capability cannot send this request")
             } else {
                 match request_bot_id(&request) {
@@ -597,14 +601,74 @@ impl Client<'_> {
                 thread_id,
                 message_id,
                 text,
+                project_id,
+                project_skills_disabled,
                 ..
             } => self.bots().and_then(|bots| {
-                bots.team_thread_post(&team_id, thread_id.as_deref(), &message_id, &text)
+                bots.team_thread_post(
+                    &team_id,
+                    thread_id.as_deref(),
+                    &message_id,
+                    &text,
+                    project_id.as_deref(),
+                    project_skills_disabled,
+                )
+                .map_err(Into::into)
+            }),
+            Request::BotSkillProjectsList {
+                bot_id, project_id, ..
+            } => self.bots().and_then(|bots| {
+                bots.skill_projects(&bot_id, project_id.as_deref())
+                    .map(|view| json!(view))
+                    .map_err(Into::into)
+            }),
+            Request::BotSkillProjectsSet {
+                bot_id,
+                project_id,
+                linked,
+                ..
+            } => self.bots().and_then(|bots| {
+                bots.set_skill_project(&bot_id, &project_id, linked)
+                    .map(|view| json!(view))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamThreadPreviewSkillProject { project_id, .. } => {
+                self.bots().and_then(|bots| {
+                    bots.preview_thread_skill_project(&project_id)
+                        .map(|project| json!(project))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotTeamThreadSetProjectSkills {
+                thread_id,
+                enabled,
+                ..
+            } => self.bots().and_then(|bots| {
+                bots.team_thread_set_project_skills(&thread_id, enabled)
+                    .map(|thread| json!(thread))
                     .map_err(Into::into)
             }),
             Request::BotTeamThreadStop { thread_id, .. } => self.bots().and_then(|bots| {
                 bots.team_thread_stop(&thread_id)
                     .map(|()| json!({}))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamThreadSetTarget {
+                team_id,
+                thread_id,
+                project_id,
+                base_ref,
+                checks,
+                trust,
+                ..
+            } => self.bots().and_then(|bots| {
+                let target = TeamTarget {
+                    project_id,
+                    base_ref,
+                    checks,
+                };
+                bots.team_thread_set_target(&team_id, &thread_id, &target, trust)
+                    .map(|detail| json!(detail))
                     .map_err(Into::into)
             }),
             Request::BotTeamThreadStartSettings {
@@ -648,11 +712,18 @@ impl Client<'_> {
                 chat_id,
                 request_id,
                 option_id,
+                for_worker,
                 ..
             } => self.bots().and_then(|bots| {
-                bots.permission_answer(&bot_id, &chat_id, &request_id, option_id.as_deref())
-                    .map(|()| json!({}))
-                    .map_err(Into::into)
+                bots.permission_answer(
+                    &bot_id,
+                    &chat_id,
+                    &request_id,
+                    option_id.as_deref(),
+                    for_worker,
+                )
+                .map(|()| json!({}))
+                .map_err(Into::into)
             }),
             Request::BotItemList {
                 bot_id,
@@ -772,6 +843,200 @@ impl Client<'_> {
                     "only a bot turn can ask for bot.cli.list",
                 )),
             },
+            Request::BotTeamTaskCreate {
+                title,
+                spec,
+                depends_on,
+                ..
+            } => self.lead_thread().and_then(|(bots, thread)| {
+                bots.team_task_create(&thread, &title, &spec, &depends_on)
+                    .map(|task| json!(task))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamTaskList { .. } => self.lead_thread().and_then(|(bots, thread)| {
+                bots.team_task_list(&thread)
+                    .map(|tasks| json!(tasks))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamTaskShow { task_id, .. } => {
+                self.lead_thread().and_then(|(bots, thread)| {
+                    bots.team_task_show(&thread, &task_id)
+                        .map(|task| json!(task))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotTeamTaskUpdate {
+                task_id,
+                block_reason,
+                ..
+            } => self.lead_thread().and_then(|(bots, thread)| {
+                bots.team_task_update(&thread, &task_id, block_reason)
+                    .map(|task| json!(task))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamGateCreate {
+                task_id,
+                question,
+                options,
+                ..
+            } => self.lead_thread().and_then(|(bots, thread)| {
+                bots.team_gate_create(&thread, &task_id, &question, &options)
+                    .map(|gate| json!(gate))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamGateResolve {
+                thread_id,
+                gate_id,
+                resolution,
+                ..
+            } => self
+                .lead_or_owner_thread(thread_id)
+                .and_then(|(bots, thread)| {
+                    let owner = self.caller.is_owner();
+                    bots.team_gate_resolve(&thread, &gate_id, &resolution)
+                        .map(|gate| {
+                            if owner {
+                                bots.wake_lead_for_task(&thread, &gate.task_id);
+                            }
+                            json!(gate)
+                        })
+                        .map_err(Into::into)
+                }),
+            Request::BotTeamWorkerStart { start, .. } => self.lead_worker_start(start).await,
+            Request::BotTeamWorkerList { .. } => self.lead_thread().and_then(|(bots, thread)| {
+                bots.team_worker_list(&thread)
+                    .map(|workers| json!(workers))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamWorkerShow { worker_id, .. } => {
+                self.lead_thread().and_then(|(bots, thread)| {
+                    bots.team_worker_show(&thread, &worker_id)
+                        .map(|(worker, dispatches)| {
+                            json!({ "worker": worker, "dispatches": dispatches })
+                        })
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotTeamWorkerRead { worker_id, .. } => {
+                self.lead_thread().and_then(|(bots, thread)| {
+                    bots.team_worker_read(&thread, &worker_id)
+                        .map(|text| json!({ "text": text }))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotTeamWorkerFollowUp {
+                worker_id,
+                message,
+                request_id,
+                ..
+            } => self.lead_thread().and_then(|(bots, thread)| {
+                bots.team_worker_follow_up(&thread, &worker_id, &message, &request_id)
+                    .map(|follow_up| match follow_up {
+                        WorkerFollowUp::Queued(worker) => {
+                            json!({ "queued": true, "worker": worker })
+                        }
+                        WorkerFollowUp::Started(receipt) => {
+                            json!({ "queued": false, "worker": receipt.worker, "dispatch": receipt.dispatch })
+                        }
+                    })
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamWorkerSend {
+                to,
+                message,
+                request_id,
+                ..
+            } => self.lead_thread().and_then(|(bots, thread)| {
+                bots.team_worker_send(&thread, &to, &message, &request_id)
+                    .map(|workers| json!({ "workers": workers }))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamWorkerStop { worker_id, .. } => {
+                self.lead_thread().and_then(|(bots, thread)| {
+                    bots.team_worker_stop(&thread, &worker_id)
+                        .map(|worker| json!(worker))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotTeamWorkerAbandon { worker_id, .. } => {
+                self.lead_thread().and_then(|(bots, thread)| {
+                    bots.team_worker_abandon(&thread, &worker_id)
+                        .map(|worker| json!(worker))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotTeamWorkerVerify { worker_id, .. } => {
+                self.lead_thread().and_then(|(bots, thread)| {
+                    bots.team_worker_verify(&thread, &worker_id)
+                        .map(|receipt| json!(receipt))
+                        .map_err(Into::into)
+                })
+            }
+            Request::BotTeamWorkerApprove {
+                worker_id,
+                prompt_id,
+                reason,
+                ..
+            } => self.lead_thread().and_then(|(bots, thread)| {
+                bots.team_worker_permission_answer(&thread, &worker_id, &prompt_id, true, &reason)
+                    .map(|()| json!({}))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamWorkerDeny {
+                worker_id,
+                prompt_id,
+                reason,
+                ..
+            } => self.lead_thread().and_then(|(bots, thread)| {
+                bots.team_worker_permission_answer(&thread, &worker_id, &prompt_id, false, &reason)
+                    .map(|()| json!({}))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamWorkerOpen {
+                thread_id,
+                worker_id,
+                before_seq,
+                diff,
+                ..
+            } => self.owner_thread(thread_id).and_then(|(bots, thread)| {
+                bots.team_worker_open(&thread, &worker_id, before_seq, diff)
+                    .map(|open| json!(open))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamWorkerAct {
+                thread_id,
+                worker_id,
+                action,
+                ..
+            } => self.owner_thread(thread_id).and_then(|(bots, thread)| {
+                owner_worker_act(bots, &thread, &worker_id, action)
+            }),
+            Request::BotTeamWorkerReply {
+                question_id, body, ..
+            } => self.lead_thread().and_then(|(bots, thread)| {
+                bots.team_question_worker(&thread, &question_id)
+                    .and_then(|worker| bots.team_worker_reply(&thread, &worker, &body))
+                    .map(|dispatch| json!(dispatch))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamDispatchDone {
+                outcome, summary, ..
+            } => self.worker_dispatch().and_then(|(bots, thread, dispatch)| {
+                let outcome = match outcome {
+                    TeamDispatchOutcome::Succeeded => DispatchOutcome::Succeeded,
+                    TeamDispatchOutcome::Failed => DispatchOutcome::Failed,
+                };
+                bots.team_dispatch_done(&thread, &dispatch, outcome, &summary)
+                    .map(|dispatch| json!(dispatch))
+                    .map_err(Into::into)
+            }),
+            Request::BotTeamDispatchAsk {
+                question, options, ..
+            } => self.worker_dispatch().and_then(|(bots, thread, dispatch)| {
+                bots.team_dispatch_ask(&thread, &dispatch, &question, &options)
+                    .map(|dispatch| json!(dispatch))
+                    .map_err(Into::into)
+            }),
             Request::SessionCreate {
                 argv,
                 cwd,
@@ -903,6 +1168,106 @@ impl Client<'_> {
             message: "bots are unavailable".into(),
             hint: Some("see daemon.log for the bot database error".into()),
         })
+    }
+
+    /// The bots and thread of a team lead turn; the thread comes from the capability only.
+    fn lead_thread(&self) -> Result<(Arc<BotService>, String), ProtoError> {
+        match &self.caller {
+            Caller::Bot(BotCaller {
+                scope: CallerScope::TeamLead { thread_id },
+                ..
+            }) => Ok((self.bots()?, thread_id.clone())),
+            _ => Err(proto_error(
+                ErrorCode::InvalidArgument,
+                "only a team lead turn can use this request",
+            )),
+        }
+    }
+
+    /// The thread an owner names, for owner-only requests. A bot capability never
+    /// reaches these.
+    fn owner_thread(
+        &self,
+        thread_id: Option<String>,
+    ) -> Result<(Arc<BotService>, String), ProtoError> {
+        if !self.caller.is_owner() {
+            return Err(proto_error(
+                ErrorCode::InvalidArgument,
+                "only the owner can use this request",
+            ));
+        }
+        let thread_id = thread_id
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| proto_error(ErrorCode::InvalidArgument, "thread_id is required"))?;
+        Ok((self.bots()?, thread_id))
+    }
+
+    /// The lead's thread from its capability, or the thread an owner names.
+    fn lead_or_owner_thread(
+        &self,
+        thread_id: Option<String>,
+    ) -> Result<(Arc<BotService>, String), ProtoError> {
+        match &self.caller {
+            Caller::Owner => self.owner_thread(thread_id),
+            Caller::Bot(BotCaller {
+                scope: CallerScope::TeamLead { thread_id: scoped },
+                ..
+            }) => {
+                if thread_id.is_some_and(|id| id != *scoped) {
+                    return Err(proto_error(
+                        ErrorCode::InvalidArgument,
+                        "a lead capability cannot name another thread",
+                    ));
+                }
+                Ok((self.bots()?, scoped.clone()))
+            }
+            _ => Err(proto_error(
+                ErrorCode::InvalidArgument,
+                "only a team lead turn or the owner can use this request",
+            )),
+        }
+    }
+
+    /// The bots, thread and dispatch of a worker turn; ids come only from the capability.
+    fn worker_dispatch(&self) -> Result<(Arc<BotService>, String, String), ProtoError> {
+        match &self.caller {
+            Caller::Bot(BotCaller {
+                scope:
+                    CallerScope::Worker {
+                        thread_id,
+                        dispatch_id,
+                        ..
+                    },
+                ..
+            }) => Ok((self.bots()?, thread_id.clone(), dispatch_id.clone())),
+            _ => Err(proto_error(
+                ErrorCode::InvalidArgument,
+                "only a worker turn can use this request",
+            )),
+        }
+    }
+
+    /// Start a worker for the lead's thread, then launch its dispatch on a blocking thread.
+    async fn lead_worker_start(&self, input: TeamWorkerStartInput) -> Result<Value, ProtoError> {
+        let (bots, thread_id) = self.lead_thread()?;
+        let start = worker_start(thread_id, input)?;
+        let receipt = bots
+            .team_worker_start(start)
+            .await
+            .map_err(Into::<ProtoError>::into)?;
+        let thread = receipt.worker.thread_id.clone();
+        let worker = receipt.worker.id.clone();
+        let launched =
+            tokio::task::spawn_blocking(move || bots.team_worker_launch(&thread, &worker))
+                .await
+                .map_err(|error| {
+                    proto_error(
+                        ErrorCode::Internal,
+                        format!("worker launch failed: {error}"),
+                    )
+                })?
+                .map_err(Into::<ProtoError>::into)?;
+        Ok(json!({ "worker": receipt.worker, "dispatch": launched }))
     }
 
     /// An empty `bot_id` comes from `gokoc`, which names its bot through the
@@ -1069,7 +1434,103 @@ async fn forward_bot_events(
     }
 }
 
-/// The requests a bot capability may send.
+/// The worker start the lead asked for; exactly one of member/agent and task/spec.
+fn worker_start(thread_id: String, input: TeamWorkerStartInput) -> Result<WorkerStart, ProtoError> {
+    let invalid = |message: &str| proto_error(ErrorCode::InvalidArgument, message);
+    if input.request_id.trim().is_empty() {
+        return Err(invalid("request_id is required"));
+    }
+    let who = match (input.member, input.agent) {
+        (Some(member), None) if input.model.is_none() && input.effort.is_none() => {
+            WorkerWho::Member(member)
+        }
+        (None, Some(id)) => WorkerWho::Agent {
+            id,
+            model: input.model,
+            effort: input.effort,
+        },
+        _ => {
+            return Err(invalid(
+                "give exactly one of member or agent; model and effort need agent",
+            ))
+        }
+    };
+    let what = match (input.task, input.spec) {
+        (Some(task), None) => WorkerWhat::Task(task),
+        (None, Some(spec)) => WorkerWhat::Spec(spec),
+        _ => return Err(invalid("give exactly one of task or spec")),
+    };
+    Ok(WorkerStart {
+        thread_id,
+        request_id: input.request_id,
+        who,
+        what,
+        from: input.from,
+        retry_of: input.retry_of,
+    })
+}
+
+/// One owner action on a worker's card.
+fn owner_worker_act(
+    bots: Arc<BotService>,
+    thread_id: &str,
+    worker_id: &str,
+    action: TeamWorkerAction,
+) -> Result<Value, ProtoError> {
+    let worker = match action {
+        TeamWorkerAction::Stop => bots.team_worker_stop(thread_id, worker_id),
+        TeamWorkerAction::Abandon => bots.team_worker_abandon(thread_id, worker_id),
+        TeamWorkerAction::Clear => bots.team_worker_clear(thread_id, worker_id),
+        TeamWorkerAction::Verify => {
+            return bots
+                .team_worker_verify(thread_id, worker_id)
+                .map(|receipt| json!(receipt))
+                .map_err(ProtoError::from);
+        }
+        TeamWorkerAction::Accept { sha } => {
+            return bots
+                .team_worker_accept(thread_id, worker_id, &sha)
+                .map(|worker| json!(worker))
+                .map_err(ProtoError::from);
+        }
+    }
+    .map_err(ProtoError::from)?;
+    Ok(json!(worker))
+}
+
+/// The requests a capability of `scope` may send.
+fn scope_allows(scope: &CallerScope, request: &Request) -> bool {
+    match scope {
+        CallerScope::Home => bot_request_allowed(request),
+        CallerScope::TeamLead { .. } => matches!(
+            request,
+            Request::BotTeamTaskCreate { .. }
+                | Request::BotTeamTaskList { .. }
+                | Request::BotTeamTaskShow { .. }
+                | Request::BotTeamTaskUpdate { .. }
+                | Request::BotTeamGateCreate { .. }
+                | Request::BotTeamGateResolve { .. }
+                | Request::BotTeamWorkerStart { .. }
+                | Request::BotTeamWorkerList { .. }
+                | Request::BotTeamWorkerShow { .. }
+                | Request::BotTeamWorkerRead { .. }
+                | Request::BotTeamWorkerFollowUp { .. }
+                | Request::BotTeamWorkerSend { .. }
+                | Request::BotTeamWorkerReply { .. }
+                | Request::BotTeamWorkerStop { .. }
+                | Request::BotTeamWorkerAbandon { .. }
+                | Request::BotTeamWorkerVerify { .. }
+                | Request::BotTeamWorkerApprove { .. }
+                | Request::BotTeamWorkerDeny { .. }
+        ),
+        CallerScope::Worker { .. } => matches!(
+            request,
+            Request::BotTeamDispatchDone { .. } | Request::BotTeamDispatchAsk { .. }
+        ),
+    }
+}
+
+/// The requests a Home bot capability may send.
 fn bot_request_allowed(request: &Request) -> bool {
     matches!(
         request,
@@ -1332,5 +1793,92 @@ async fn send_final(
     match reply {
         Some(reply) => stream.write_all(&encode_control(&reply)?).await,
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn request(value: Value) -> Request {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn lead() -> CallerScope {
+        CallerScope::TeamLead {
+            thread_id: "th1".into(),
+        }
+    }
+
+    fn worker() -> CallerScope {
+        CallerScope::Worker {
+            thread_id: "th1".into(),
+            worker_id: "w1".into(),
+            dispatch_id: "d1".into(),
+        }
+    }
+
+    #[test]
+    fn home_keeps_its_set_and_refuses_team_requests() {
+        let list = request(json!({"type": "bot.cli.list", "id": 1}));
+        assert!(scope_allows(&CallerScope::Home, &list));
+        let task = request(json!({"type": "bot.team_task.list", "id": 1}));
+        assert!(!scope_allows(&CallerScope::Home, &task));
+    }
+
+    #[test]
+    fn lead_reaches_only_its_eight_requests() {
+        let task = request(json!({"type": "bot.team_task.list", "id": 1}));
+        assert!(scope_allows(&lead(), &task));
+        let start = request(json!({
+            "type": "bot.team_worker.start", "id": 1,
+            "request_id": "r1", "member": "m1", "task": "t1"
+        }));
+        assert!(scope_allows(&lead(), &start));
+        let done = request(json!({
+            "type": "bot.team_dispatch.done", "id": 1,
+            "outcome": "succeeded", "summary": "ok"
+        }));
+        assert!(!scope_allows(&lead(), &done));
+        let list = request(json!({"type": "bot.cli.list", "id": 1}));
+        assert!(!scope_allows(&lead(), &list));
+    }
+
+    #[test]
+    fn worker_reaches_only_done_and_ask() {
+        let done = request(json!({
+            "type": "bot.team_dispatch.done", "id": 1,
+            "outcome": "failed", "summary": "no"
+        }));
+        assert!(scope_allows(&worker(), &done));
+        let ask = request(json!({
+            "type": "bot.team_dispatch.ask", "id": 1,
+            "question": "which?", "options": ["a", "b"]
+        }));
+        assert!(scope_allows(&worker(), &ask));
+        let task = request(json!({"type": "bot.team_task.list", "id": 1}));
+        assert!(!scope_allows(&worker(), &task));
+        let start = request(json!({
+            "type": "bot.team_worker.start", "id": 1,
+            "request_id": "r1", "member": "m1", "task": "t1"
+        }));
+        assert!(!scope_allows(&worker(), &start));
+    }
+
+    #[test]
+    fn worker_start_needs_exactly_one_who_and_one_what() {
+        let input =
+            |value: Value| -> TeamWorkerStartInput { serde_json::from_value(value).unwrap() };
+        let ok = input(json!({"request_id": "r1", "member": "m1", "task": "t1"}));
+        assert!(worker_start("th1".into(), ok).is_ok());
+        let both = input(json!({"request_id": "r1", "member": "m1", "agent": "a1", "task": "t1"}));
+        assert!(worker_start("th1".into(), both).is_err());
+        let no_what = input(json!({"request_id": "r1", "member": "m1"}));
+        assert!(worker_start("th1".into(), no_what).is_err());
+        let model_on_member =
+            input(json!({"request_id": "r1", "member": "m1", "model": "x", "spec": "s"}));
+        assert!(worker_start("th1".into(), model_on_member).is_err());
+        let blank = input(json!({"request_id": " ", "member": "m1", "task": "t1"}));
+        assert!(worker_start("th1".into(), blank).is_err());
     }
 }

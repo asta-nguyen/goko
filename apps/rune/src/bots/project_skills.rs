@@ -13,6 +13,15 @@ use crate::theme::{self, Ink, T11, T11M, T12, T12M};
 /// A bot links at most this many projects, like the daemon.
 const MAX_LINKED: usize = 20;
 
+/// The Settings section's loaded view and its in-flight picker state.
+#[derive(Default)]
+pub struct SkillsState {
+    pub loaded: Option<BotSkillProjectsView>,
+    pub error: Option<String>,
+    pub picking: bool,
+    pub pending: bool,
+}
+
 /// The section body the Settings form mounts on its card.
 pub(super) fn view(s: &State, ink: &Ink) -> El {
     let skills = &s.bots.skills;

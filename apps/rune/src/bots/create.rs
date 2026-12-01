@@ -133,6 +133,9 @@ fn form_layout(s: &State, ink: &Ink, form: &BotForm, editing: Option<&str>) -> E
         ink,
         permissions_body(ink, form, options),
     ));
+    if editing.is_some() && s.daemon.supports_bot_skills() {
+        content = content.child(section("Skills", ink, super::project_skills::view(s, ink)));
+    }
     if editing.is_some() {
         content = content.child(section(
             "Status",
@@ -340,7 +343,16 @@ fn permissions_body(ink: &Ink, form: &BotForm, options: Option<&AgentOptionsStat
         Some(options) => body.child(field(
             "Permission mode",
             "What the bot may do without asking you.",
-            permission_row(form.permission_mode, &options.permission_modes, ink),
+            permission_row(
+                Some(form.permission_mode),
+                &options.permission_modes,
+                ink,
+                |s: &mut State, mode| {
+                    if let Some(form) = s.bots.form_mut() {
+                        form.permission_mode = mode;
+                    }
+                },
+            ),
             ink,
         )),
         None => body.child(theme::txt(
@@ -349,18 +361,19 @@ fn permissions_body(ink: &Ink, form: &BotForm, options: Option<&AgentOptionsStat
             ink.muted,
         )),
     };
-    body.child(
-        row()
-            .gap(6.0)
-            .items_center()
-            .child(theme::ic(&theme::TRIANGLE_ALERT, 14.0, ink.warning))
-            .child(theme::txt(
-                "This bot acts as you: it can read your files, use your accounts, and run \
-                 commands.",
-                T12,
-                ink.muted,
-            )),
-    )
+    body.child(acts_as_you(ink))
+}
+
+pub(super) fn acts_as_you(ink: &Ink) -> El {
+    row()
+        .gap(6.0)
+        .items_center()
+        .child(theme::ic(&theme::TRIANGLE_ALERT, 14.0, ink.warning))
+        .child(theme::txt(
+            "This bot acts as you: it can read your files, use your accounts, and run commands.",
+            T12,
+            ink.muted,
+        ))
 }
 
 fn footer(s: &State, ink: &Ink, form: &BotForm, editing: bool) -> El {
@@ -481,7 +494,7 @@ fn option_select(
     .build(&s.editor.kit, layer)
 }
 
-fn mode_text(mode: PermissionMode) -> (&'static str, &'static str) {
+pub(super) fn mode_text(mode: PermissionMode) -> (&'static str, &'static str) {
     match mode {
         PermissionMode::Ask => ("Ask", "Asks you before edits and commands."),
         PermissionMode::AcceptEdits => (
@@ -503,11 +516,16 @@ fn mode_text(mode: PermissionMode) -> (&'static str, &'static str) {
     }
 }
 
-fn permission_row(current: PermissionMode, modes: &[PermissionMode], ink: &Ink) -> El {
+pub(super) fn permission_row(
+    current: Option<PermissionMode>,
+    modes: &[PermissionMode],
+    ink: &Ink,
+    pick: fn(&mut State, PermissionMode),
+) -> El {
     let mut choices = row().w_full().gap(6.0).wrap();
     for &mode in modes {
         let (label, _) = mode_text(mode);
-        let active = current == mode;
+        let active = current == Some(mode);
         let tone = if mode == PermissionMode::FullAccess {
             ink.danger
         } else {
@@ -517,29 +535,27 @@ fn permission_row(current: PermissionMode, modes: &[PermissionMode], ink: &Ink) 
         if active {
             button = button.fill(tone.alpha(0.18)).border(1.0, tone);
         }
-        choices = choices.child(button.on_press(move |s: &mut State| {
-            if let Some(form) = s.bots.form_mut() {
-                form.permission_mode = mode;
-            }
-        }));
+        choices = choices.child(button.on_press(move |s: &mut State| pick(s, mode)));
     }
     let (line, color) = if modes.is_empty() {
         (
             "This agent reports no supported permission modes.",
             ink.danger,
         )
-    } else if !modes.contains(&current) {
+    } else if current.is_some_and(|current| !modes.contains(&current)) {
         (
             "The saved permission mode is unavailable. Choose a supported mode to run this bot.",
             ink.danger,
         )
-    } else {
+    } else if let Some(current) = current {
         let color = if current == PermissionMode::FullAccess {
             ink.danger
         } else {
             ink.muted
         };
         (mode_text(current).1, color)
+    } else {
+        ("Choose a permission mode.", ink.muted)
     };
     col()
         .w_full()

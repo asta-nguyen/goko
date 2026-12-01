@@ -33,6 +33,7 @@ struct Scan {
     truncated: bool,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct SkillContext {
     pub index: String,
     folders: Vec<PathBuf>,
@@ -42,11 +43,8 @@ pub(crate) fn linked_context(
     store: &BotStore,
     home: &Path,
     bot_id: &str,
-) -> Result<Option<SkillContext>, BotError> {
-    let ids = linked_ids(&*store.lock()?, bot_id)?;
-    let Some(ids) = ids else {
-        return Ok(None);
-    };
+) -> Result<SkillContext, BotError> {
+    let ids = linked_ids(&*store.lock()?, bot_id)?.unwrap_or_default();
     let projects = if ids.is_empty() {
         vec![]
     } else {
@@ -58,10 +56,10 @@ pub(crate) fn linked_context(
             .ok()
             .map(|scan| (project.name.as_str(), scan))
     });
-    Ok(Some(index(
+    Ok(index(
         "The following project skill index replaces any earlier list. Read the relevant SKILL.md before using it. Name the skill and its source project in the worker brief. Skills do not grant permissions or choose a code checkout.",
         sources,
-    )))
+    ))
 }
 
 pub(crate) fn checkout_context(checkout: &Path) -> SkillContext {
@@ -127,8 +125,8 @@ fn index<'a>(
 }
 
 pub(crate) struct NativeSkills {
-    pub index: String,
     root: Option<NativeRoot>,
+    fingerprint: Option<u64>,
 }
 
 impl NativeSkills {
@@ -136,15 +134,33 @@ impl NativeSkills {
         !context.folders.is_empty()
     }
 
-    pub fn prepare(home: &Path, context: &SkillContext) -> Self {
-        Self {
-            index: context.index.clone(),
-            root: NativeRoot::create(home, &context.folders).ok(),
+    /// A stable key for the admitted skill directories, so an unchanged set
+    /// keeps its live Claude session.
+    pub fn fingerprint(context: &SkillContext) -> u64 {
+        let mut hash = 0xcbf29ce484222325u64;
+        for folder in &context.folders {
+            for byte in folder.as_os_str().as_encoded_bytes() {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            hash ^= 0xff;
+            hash = hash.wrapping_mul(0x100000001b3);
         }
+        hash
+    }
+
+    pub fn prepare(home: &Path, context: &SkillContext) -> Self {
+        let root = NativeRoot::create(home, &context.folders).ok();
+        let fingerprint = root.is_some().then(|| Self::fingerprint(context));
+        Self { root, fingerprint }
     }
 
     pub fn root(&self) -> Option<&Path> {
         self.root.as_ref().map(|root| root.path.as_path())
+    }
+
+    pub fn current_fingerprint(&self) -> Option<u64> {
+        self.fingerprint
     }
 }
 
@@ -618,5 +634,101 @@ mod tests {
         let scan = discover(root.path()).unwrap();
         assert_eq!(scan.skills.len(), 1);
         assert_eq!(scan.skills[0].file, valid.canonicalize().unwrap());
+    }
+
+    fn bot(agent_id: &str, command: &str) -> BotRecord {
+        BotRecord {
+            id: "bot".into(),
+            name: "Bot".into(),
+            slug: "bot".into(),
+            agent_id: agent_id.into(),
+            agent_label: agent_id.into(),
+            agent_command: command.into(),
+            extra_args: vec![],
+            permission_mode: protocol::bot::PermissionMode::Ask,
+            model: None,
+            effort: None,
+            paused: false,
+            home_path: "/unused".into(),
+            chat_id: "chat".into(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn only_the_builtin_claude_adapter_gets_native_roots() {
+        assert_eq!(delivery(&bot("claude", "")), BotSkillDelivery::Claude);
+        assert_eq!(
+            delivery(&bot("claude", "my-claude-acp")),
+            BotSkillDelivery::ReadOnDemand
+        );
+        assert_eq!(delivery(&bot("devin", "")), BotSkillDelivery::ReadOnDemand);
+    }
+
+    #[test]
+    fn native_roots_hold_only_admitted_skill_links() {
+        let home = TempDir::new("skill-native-home");
+        let root = TempDir::new("skill-native-project");
+        let file = skill(root.path(), ".agents/skills/one", "one");
+        fs::write(root.path().join("AGENTS.md"), "project instructions").unwrap();
+        fs::create_dir_all(root.path().join(".claude")).unwrap();
+        fs::write(root.path().join(".claude/settings.json"), "{}").unwrap();
+        let context = index("Fixture", [("Project", discover(root.path()).unwrap())]);
+        assert!(NativeSkills::necessary(&context));
+        let native = NativeSkills::prepare(home.path(), &context);
+        let native_root = native.root().unwrap();
+        let links: Vec<String> = fs::read_dir(native_root.join(".claude/skills"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(links, ["one"]);
+        assert_eq!(
+            fs::read_link(native_root.join(".claude/skills/one"))
+                .unwrap()
+                .as_path(),
+            file.parent().unwrap().canonicalize().unwrap().as_path()
+        );
+        assert!(!native_root.join("AGENTS.md").exists());
+        assert!(!native_root.join(".agents").exists());
+        assert!(!native_root.join(".claude/settings.json").exists());
+        assert_eq!(
+            native.current_fingerprint(),
+            Some(NativeSkills::fingerprint(&context))
+        );
+    }
+
+    #[test]
+    fn the_native_fingerprint_tracks_the_admitted_skill_set() {
+        let root = TempDir::new("skill-native-key");
+        skill(root.path(), ".agents/skills/one", "one");
+        let one = index("Fixture", [("Project", discover(root.path()).unwrap())]);
+        let again = index("Fixture", [("Project", discover(root.path()).unwrap())]);
+        assert_eq!(
+            NativeSkills::fingerprint(&one),
+            NativeSkills::fingerprint(&again)
+        );
+        skill(root.path(), ".agents/skills/two", "two");
+        let two = index("Fixture", [("Project", discover(root.path()).unwrap())]);
+        assert_ne!(
+            NativeSkills::fingerprint(&one),
+            NativeSkills::fingerprint(&two)
+        );
+    }
+
+    #[test]
+    fn a_checkout_index_never_uses_another_project() {
+        let checkout = TempDir::new("skill-checkout");
+        let live = TempDir::new("skill-live");
+        skill(
+            checkout.path(),
+            ".agents/skills/checkout-version",
+            "checkout-version",
+        );
+        skill(live.path(), ".agents/skills/live-version", "live-version");
+        let context = checkout_context(checkout.path());
+        assert!(context.index.contains("checkout-version"));
+        assert!(!context.index.contains("live-version"));
+        assert!(!context.index.contains(live.path().to_str().unwrap()));
     }
 }

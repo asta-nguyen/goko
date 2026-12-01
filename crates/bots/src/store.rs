@@ -182,6 +182,22 @@ impl BotStore {
             .ok_or_else(|| BotError::internal("the bot row vanished after its insert"))
     }
 
+    /// Create a bot hidden from `bots()`, counts and name lookups, in one
+    /// transaction so it is never visible as a normal bot.
+    pub(crate) fn insert_hidden_bot(&self, new: NewBot) -> Result<BotRecord, BotError> {
+        let id = {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let id = Self::insert_bot(&tx, new)?;
+            tx.execute("UPDATE bots SET hidden = 1 WHERE id = ?1", params![id])?;
+            tx.commit()?;
+            id
+        };
+        self.secure_side_files();
+        self.bot(&id)?
+            .ok_or_else(|| BotError::internal("the bot row vanished after its insert"))
+    }
+
     pub(crate) fn insert_bot(
         tx: &rusqlite::Transaction<'_>,
         new: NewBot,
@@ -226,7 +242,7 @@ impl BotStore {
 
     pub fn bots(&self) -> Result<Vec<BotRecord>, BotError> {
         let conn = self.lock()?;
-        let mut statement = conn.prepare(BOT_COLUMNS_SELECT)?;
+        let mut statement = conn.prepare(&format!("{BOT_COLUMNS_SELECT} WHERE hidden = 0"))?;
         let rows = statement.query_map([], row_to_bot)?;
         let mut bots = Vec::new();
         for row in rows {
@@ -251,7 +267,7 @@ impl BotStore {
         let conn = self.lock()?;
         Ok(conn
             .query_row(
-                &format!("{BOT_COLUMNS_SELECT} WHERE name = ?1 COLLATE NOCASE"),
+                &format!("{BOT_COLUMNS_SELECT} WHERE name = ?1 COLLATE NOCASE AND hidden = 0"),
                 params![name],
                 row_to_bot,
             )
@@ -363,7 +379,8 @@ impl BotStore {
     pub fn chats(&self) -> Result<Vec<BotChatInfo>, BotError> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT id, bot_id, title, kind, created_at, updated_at FROM bot_chats ORDER BY created_at",
+            "SELECT id, bot_id, title, kind, created_at, updated_at FROM bot_chats
+             WHERE bot_id IN (SELECT id FROM bots WHERE hidden = 0) ORDER BY created_at",
         )?;
         let rows = statement.query_map([], row_to_chat)?;
         let mut chats = Vec::new();
@@ -1312,6 +1329,28 @@ mod tests {
         assert!(updated.paused);
         assert_eq!(updated.permission_mode, PermissionMode::ReadOnly);
         assert_eq!(updated.agent_command, "claude --acp");
+    }
+
+    #[test]
+    fn hidden_bots_stay_out_of_lists_and_counts_but_not_by_id() {
+        let temp = TempDir::new("bot-store-hidden");
+        let (visible, hidden) = {
+            let store = BotStore::open(temp.path()).unwrap();
+            let visible = store.create_bot(new_bot("scout")).unwrap();
+            let hidden = store.insert_hidden_bot(new_bot("worker")).unwrap();
+            let ids: Vec<String> = store.bots().unwrap().into_iter().map(|b| b.id).collect();
+            assert_eq!(ids, vec![visible.id.clone()]);
+            assert_eq!(store.chats().unwrap().len(), 1);
+            assert!(store.bot_by_name("worker").unwrap().is_none());
+            assert_eq!(store.bot(&hidden.id).unwrap().unwrap().name, "worker");
+            (visible, hidden)
+        };
+        let store = BotStore::open(temp.path()).unwrap();
+        let ids: Vec<String> = store.bots().unwrap().into_iter().map(|b| b.id).collect();
+        assert_eq!(ids, vec![visible.id.clone()]);
+        assert!(store.bot(&hidden.id).unwrap().is_some());
+        assert!(store.delete_bot(&hidden.id).unwrap());
+        assert!(store.bot(&hidden.id).unwrap().is_none());
     }
 
     #[test]

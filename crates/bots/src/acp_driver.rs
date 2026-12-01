@@ -2,6 +2,7 @@
 
 use crate::error::BotError;
 use crate::launch::Launch;
+use crate::project_skills::NativeSkills;
 use crate::store::BotRecord;
 use app_core::acp::{
     AcpError, AcpSpec, ConfigOption, Connection, PermissionRequest, SessionHandle,
@@ -20,6 +21,7 @@ pub(crate) struct LiveSession {
     loaded_without_options: bool,
     defaults: [Option<String>; 2],
     configured: [bool; 2],
+    native: Option<NativeSkills>,
 }
 
 const OWNER_OPTIONS: [(&str, &str); 2] = [("model", "model"), ("thought_level", "effort")];
@@ -30,6 +32,13 @@ impl LiveSession {
             && self.launch.program == spec.program
             && self.launch.args == spec.args
             && self.launch.env == spec.env
+    }
+
+    /// The skill-only root this live Claude session was opened with.
+    pub fn native_fingerprint(&self) -> Option<u64> {
+        self.native
+            .as_ref()
+            .and_then(|native| native.current_fingerprint())
     }
 
     pub async fn close(self) {
@@ -44,7 +53,12 @@ pub(crate) async fn start(
     cwd: &Path,
     stored_session: Option<&str>,
     env: Option<[(String, String); 6]>,
+    native: Option<NativeSkills>,
 ) -> Result<(LiveSession, bool), AcpError> {
+    let meta = native
+        .as_ref()
+        .and_then(NativeSkills::root)
+        .map(|root| json!({ "additionalRoots": [root.to_string_lossy()] }));
     let mut spec = launch.spec.clone();
     let connection = if let Some(env) = env {
         spec.env.extend(env);
@@ -54,7 +68,10 @@ pub(crate) async fn start(
     };
     let loaded = if connection.supports_load_session() {
         match stored_session {
-            Some(id) => connection.load_session(id, cwd).await.ok(),
+            Some(id) => connection
+                .load_session_with_meta(id, cwd, meta.clone())
+                .await
+                .ok(),
             None => None,
         }
     } else {
@@ -63,7 +80,7 @@ pub(crate) async fn start(
     let fresh = loaded.is_none();
     let session = match loaded {
         Some(session) => session,
-        None => connection.open_session(cwd).await?,
+        None => connection.open_session_with_meta(cwd, meta).await?,
     };
     let loaded_without_options = !fresh && session.config_options().is_empty();
     let defaults = if fresh {
@@ -82,6 +99,7 @@ pub(crate) async fn start(
             loaded_without_options,
             defaults,
             configured: [false; 2],
+            native,
         },
         fresh,
     ))

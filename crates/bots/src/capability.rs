@@ -6,12 +6,28 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The bot, chat, and turn a capability authorizes.
+/// What a capability may reach. `Home` is the bot's own chat tools; the team
+/// scopes reach only their own thread, and a worker only its own dispatch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CallerScope {
+    Home,
+    TeamLead {
+        thread_id: String,
+    },
+    Worker {
+        thread_id: String,
+        worker_id: String,
+        dispatch_id: String,
+    },
+}
+
+/// The bot, chat, turn, and scope a capability authorizes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BotCaller {
     pub bot_id: String,
     pub chat_id: String,
     pub turn_id: String,
+    pub scope: CallerScope,
 }
 
 struct Entry {
@@ -32,6 +48,17 @@ impl CapabilityRegistry {
 
     /// Mint 64 hex characters from 32 random bytes and remember them.
     pub fn issue(&self, bot_id: &str, chat_id: &str, turn_id: &str) -> String {
+        self.issue_scoped(bot_id, chat_id, turn_id, CallerScope::Home)
+    }
+
+    /// Like `issue`, for a capability limited to `scope`.
+    pub fn issue_scoped(
+        &self,
+        bot_id: &str,
+        chat_id: &str,
+        turn_id: &str,
+        scope: CallerScope,
+    ) -> String {
         let mut bytes = [0_u8; 32];
         if getrandom::fill(&mut bytes).is_err() {
             // getrandom only fails where no OS entropy exists; a zero token
@@ -47,6 +74,7 @@ impl CapabilityRegistry {
             bot_id: bot_id.to_owned(),
             chat_id: chat_id.to_owned(),
             turn_id: turn_id.to_owned(),
+            scope,
         };
         self.entries.lock().unwrap().insert(
             token.clone(),
@@ -109,8 +137,53 @@ impl CapabilityRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::CapabilityRegistry;
+    use super::{CallerScope, CapabilityRegistry};
     use std::time::Duration;
+
+    fn lead() -> CallerScope {
+        CallerScope::TeamLead {
+            thread_id: "th1".into(),
+        }
+    }
+
+    #[test]
+    fn issue_defaults_to_home_and_issue_scoped_keeps_its_scope() {
+        let registry = CapabilityRegistry::new();
+        let home = registry.issue("b1", "c1", "t1");
+        assert_eq!(
+            registry.authenticate(&home).unwrap().scope,
+            CallerScope::Home
+        );
+        let scoped = registry.issue_scoped("b1", "c1", "t1", lead());
+        assert_eq!(registry.authenticate(&scoped).unwrap().scope, lead());
+    }
+
+    #[test]
+    fn rearm_keeps_the_scope_of_a_worker_token() {
+        let registry = CapabilityRegistry::new();
+        let scope = CallerScope::Worker {
+            thread_id: "th1".into(),
+            worker_id: "w1".into(),
+            dispatch_id: "d1".into(),
+        };
+        let token = registry.issue_scoped("b1", "c1", "t1", scope.clone());
+        registry.expire_after(&token, Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(registry.rearm(&token, "t2"));
+        let caller = registry.authenticate(&token).unwrap();
+        assert_eq!(caller.turn_id, "t2");
+        assert_eq!(caller.scope, scope);
+    }
+
+    #[test]
+    fn rearm_keeps_the_scope_of_a_lead_token() {
+        let registry = CapabilityRegistry::new();
+        let token = registry.issue_scoped("b1", "c1", "t1", lead());
+        registry.expire_after(&token, Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(registry.rearm(&token, "t2"));
+        assert_eq!(registry.authenticate(&token).unwrap().scope, lead());
+    }
 
     #[test]
     fn a_live_capability_authenticates_and_a_revoked_one_does_not() {

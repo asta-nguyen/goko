@@ -8,12 +8,14 @@ pub mod home;
 pub(crate) mod links;
 pub mod list;
 pub mod project_runs;
+pub(crate) mod project_skills;
 pub mod state;
 pub(crate) mod team_chat;
 pub(crate) mod team_chat_start;
 pub(crate) mod team_form;
 pub(crate) mod team_presets;
 pub(crate) mod team_runs;
+pub(crate) mod team_thread_project;
 
 pub use state::BotsState;
 

@@ -373,7 +373,19 @@ impl Daemon {
 
     pub fn supports_teams(&self) -> bool {
         self.daemon_version()
-            .is_some_and(|version| version_at_least(&version, (0, 5, 0)))
+            .is_some_and(|version| version_at_least(&version, (0, 6, 0)))
+    }
+
+    /// True when the daemon serves the bot's personal skill links.
+    pub fn supports_bot_skills(&self) -> bool {
+        self.daemon_version()
+            .is_some_and(|version| version_at_least(&version, (0, 7, 0)))
+    }
+
+    /// True when a team thread can pin its own project and skill choice.
+    pub fn supports_team_thread_projects(&self) -> bool {
+        self.daemon_version()
+            .is_some_and(|version| version_at_least(&version, (0, 8, 0)))
     }
 
     fn send(&self, cmd: Cmd) -> bool {

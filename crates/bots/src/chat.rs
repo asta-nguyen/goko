@@ -2,20 +2,21 @@
 //! persisted journal, permission cards, and the run-scoped capability.
 
 use crate::acp_driver::{self, LiveSession, Permission, Update};
-use crate::capability::CapabilityRegistry;
+use crate::capability::{CallerScope, CapabilityRegistry};
 use crate::error::BotError;
 use crate::home::{truncate, BotsHome};
 use crate::launch;
 use crate::preamble;
 use crate::project_runs::ProjectRuns;
+use crate::project_skills::{self, NativeSkills, SkillContext};
 use crate::request::{self, MarkerKind};
 use crate::store::{BotRecord, BotRequestRecord, BotStore, NewBotRequest};
 use crate::team_runs::TeamRuns;
 use app_core::acp::{AcpError, PermissionRequest, PermissionResponder, TurnItem};
 use protocol::bot::{
     BotChat, BotChatHistory, BotChatInfo, BotListEntry, BotMessage, BotPermission,
-    BotPermissionOption, BotRequestPurpose, BotRequestReceipt, BotRequestStatus, BotTurn, BotUsage,
-    MessageKind, MessageRole, TurnStatus,
+    BotPermissionOption, BotRequestPurpose, BotRequestReceipt, BotRequestStatus, BotSkillDelivery,
+    BotTurn, BotUsage, MessageKind, MessageRole, TurnStatus,
 };
 use protocol::bot::{BotProjectRun, BotProjectRunStatus, ChatKind};
 use protocol::message::Event;
@@ -43,6 +44,9 @@ const RESTART_ERROR: &str = "the daemon restarted before the bot answered";
 /// A finished request turn with no final text answers with this.
 const EMPTY_ANSWER: &str = "The bot finished without an answer.";
 
+/// Tool kinds and command text the owner allowed for a worker's chat.
+type AllowanceRules = Mutex<HashMap<String, Vec<(String, String)>>>;
+
 #[derive(Clone, Debug)]
 enum TurnOrigin {
     Owner,
@@ -56,6 +60,10 @@ enum TurnOrigin {
 struct TeamWorker {
     run_id: Option<String>,
     cwd: PathBuf,
+    /// The capability scope for `gokoc`; `None` turns get no environment.
+    scope: Option<CallerScope>,
+    /// The thread's project skill index, when this is a chat turn.
+    skills: Option<SkillContext>,
     outcome: Arc<Mutex<Option<oneshot::Sender<TeamTurnResult>>>>,
 }
 
@@ -197,6 +205,7 @@ fn slot_mut<'a>(
 struct Runtime {
     store: Arc<BotStore>,
     chats: Arc<Mutex<HashMap<String, ChatSlot>>>,
+    allowances: Arc<AllowanceRules>,
     events: broadcast::Sender<Event>,
     capabilities: Arc<CapabilityRegistry>,
     home: PathBuf,
@@ -213,6 +222,8 @@ pub struct ChatManager {
     events: broadcast::Sender<Event>,
     capabilities: Arc<CapabilityRegistry>,
     chats: Arc<Mutex<HashMap<String, ChatSlot>>>,
+    /// Tool kinds and command text the owner allowed for a worker's chat.
+    allowances: Arc<AllowanceRules>,
     idle_timeout: Duration,
     capability_grace: Duration,
 }
@@ -230,6 +241,7 @@ impl ChatManager {
             events,
             capabilities,
             chats: Arc::new(Mutex::new(HashMap::new())),
+            allowances: Arc::new(Mutex::new(HashMap::new())),
             idle_timeout: DEFAULT_IDLE,
             capability_grace: DEFAULT_CAPABILITY_GRACE,
         }
@@ -288,6 +300,7 @@ impl ChatManager {
         Runtime {
             store: Arc::clone(&self.store),
             chats: Arc::clone(&self.chats),
+            allowances: Arc::clone(&self.allowances),
             events: self.events.clone(),
             capabilities: Arc::clone(&self.capabilities),
             home: self.home.clone(),
@@ -393,6 +406,7 @@ impl ChatManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)] // the team turn's identity and scope are all required
     pub(crate) fn start_team(
         &self,
         bot: BotRecord,
@@ -400,6 +414,8 @@ impl ChatManager {
         turn_id: String,
         chat_id: String,
         cwd: PathBuf,
+        scope: Option<CallerScope>,
+        skills: Option<SkillContext>,
         text: String,
     ) -> Result<oneshot::Receiver<TeamTurnResult>, BotError> {
         if self.chat_of(&bot, &chat_id)?.kind != ChatKind::Worker {
@@ -418,6 +434,8 @@ impl ChatManager {
             TurnOrigin::Team(Box::new(TeamWorker {
                 run_id,
                 cwd,
+                scope,
+                skills,
                 outcome: Arc::new(Mutex::new(Some(send))),
             })),
             &mut slots,
@@ -745,6 +763,29 @@ impl ChatManager {
         request_id: &str,
         option_id: Option<&str>,
     ) -> Result<(), BotError> {
+        self.answer_inner(bot, chat_id, request_id, option_id, false)
+    }
+
+    /// Answer a card and also allow the identical later request from this worker
+    /// until it stops or Goko restarts.
+    pub fn answer_for_worker(
+        &self,
+        bot: &BotRecord,
+        chat_id: &str,
+        request_id: &str,
+        option_id: Option<&str>,
+    ) -> Result<(), BotError> {
+        self.answer_inner(bot, chat_id, request_id, option_id, true)
+    }
+
+    fn answer_inner(
+        &self,
+        bot: &BotRecord,
+        chat_id: &str,
+        request_id: &str,
+        option_id: Option<&str>,
+        for_worker: bool,
+    ) -> Result<(), BotError> {
         self.chat_of(bot, chat_id)?;
         let pending = {
             let mut chats = self.chats.lock().unwrap();
@@ -771,6 +812,15 @@ impl ChatManager {
         };
         match pending {
             Some(pending) => {
+                if for_worker
+                    && option_id.is_some_and(|id| {
+                        pending.card.options.iter().any(|option| {
+                            option.option_id == id && option.kind.starts_with("allow")
+                        })
+                    })
+                {
+                    Self::remember_allowance(&self.allowances, chat_id, &pending.card);
+                }
                 let _ = pending.answer.send(option_id.map(str::to_owned));
                 Ok(())
             }
@@ -778,6 +828,69 @@ impl ChatManager {
                 "the permission request is no longer pending",
             )),
         }
+    }
+
+    /// The card of a permission request still pending in `chat_id`.
+    pub(crate) fn pending_card(&self, chat_id: &str, request_id: &str) -> Option<BotPermission> {
+        self.chats
+            .lock()
+            .unwrap()
+            .get(chat_id)
+            .and_then(|slot| slot.pending.get(request_id))
+            .map(|pending| pending.card.clone())
+    }
+
+    fn remember_allowance(allowances: &AllowanceRules, chat_id: &str, card: &BotPermission) {
+        let kind = card.tool_call["kind"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let title = card.tool_call["title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if title.is_empty() {
+            return;
+        }
+        let mut allowances = allowances.lock().unwrap();
+        let rules = allowances.entry(chat_id.to_owned()).or_default();
+        if !rules
+            .iter()
+            .any(|(known_kind, known_title)| *known_kind == kind && *known_title == title)
+        {
+            rules.push((kind, title));
+        }
+    }
+
+    /// The allow option an identical later request gets, if the owner allowed it.
+    fn remembered_allow(
+        allowances: &AllowanceRules,
+        chat_id: &str,
+        request: &PermissionRequest,
+    ) -> Option<String> {
+        let kind = request.tool_call["kind"].as_str().unwrap_or_default();
+        let title = request.tool_call["title"].as_str().unwrap_or_default();
+        if title.is_empty() {
+            return None;
+        }
+        let allowances = allowances.lock().unwrap();
+        let rules = allowances.get(chat_id)?;
+        if !rules
+            .iter()
+            .any(|(known_kind, known_title)| known_kind == kind && known_title == title)
+        {
+            return None;
+        }
+        request
+            .options
+            .iter()
+            .find(|option| option.kind.starts_with("allow"))
+            .map(|option| option.option_id.clone())
+    }
+
+    /// Forget the owner's per-worker allowances for a chat, as a stop does.
+    pub(crate) fn forget_allowances(&self, chat_id: &str) {
+        self.allowances.lock().unwrap().remove(chat_id);
     }
 
     /// Cancel and kill every chat of `bot_id`, waiting up to `wait` for turns
@@ -1018,6 +1131,7 @@ impl Runtime {
         let job = TurnJob {
             store: Arc::clone(&self.store),
             chats: Arc::clone(&self.chats),
+            allowances: Arc::clone(&self.allowances),
             events: self.events.clone(),
             capabilities: Arc::clone(&self.capabilities),
             home: self.home.clone(),
@@ -1193,6 +1307,7 @@ impl Runtime {
 struct TurnJob {
     store: Arc<BotStore>,
     chats: Arc<Mutex<HashMap<String, ChatSlot>>>,
+    allowances: Arc<AllowanceRules>,
     events: broadcast::Sender<Event>,
     capabilities: Arc<CapabilityRegistry>,
     home: PathBuf,
@@ -1211,6 +1326,7 @@ impl TurnJob {
         Runtime {
             store: Arc::clone(&self.store),
             chats: Arc::clone(&self.chats),
+            allowances: Arc::clone(&self.allowances),
             events: self.events.clone(),
             capabilities: Arc::clone(&self.capabilities),
             home: self.home.clone(),
@@ -1271,17 +1387,9 @@ async fn run_turn(mut job: TurnJob) {
         &mut capability,
         &mut assistant,
     );
-    let outcome = if matches!(job.origin, TurnOrigin::Team(_)) {
-        tokio::time::timeout(Duration::from_secs(15 * 60), execution)
-            .await
-            .unwrap_or_else(|_| {
-                Err(TurnFailure::Error(BotError::internal(
-                    "Team worker timed out.",
-                )))
-            })
-    } else {
-        execution.await
-    };
+    // A worker turn is bounded by its active-time monitor, which does not
+    // count time spent waiting for the lead, a gate or a permission answer.
+    let outcome = execution.await;
     let (status, message) = match outcome {
         Ok(()) => (TurnStatus::Done, None),
         Err(TurnFailure::Cancelled) => (TurnStatus::Cancelled, None),
@@ -1390,6 +1498,24 @@ async fn execute_turn(
         );
         home.write_agent_files(&preamble_text)?;
     }
+    // Home Chat gets only the bot's personal links; a team chat turn gets its
+    // thread project's index; a project or worker turn gets its own checkout.
+    let skill_context = match &job.origin {
+        TurnOrigin::Team(team) => team.skills.clone(),
+        TurnOrigin::Project(_) => None,
+        _ => Some(project_skills::linked_context(
+            &job.store,
+            &job.home,
+            &job.bot.id,
+        )?),
+    };
+    let checkout_skills =
+        project_worker.map(|run| project_skills::checkout_context(std::path::Path::new(&run.path)));
+    let native_wanted = skill_context
+        .as_ref()
+        .filter(|_| project_skills::delivery(&job.bot) == BotSkillDelivery::Claude)
+        .filter(|context| NativeSkills::necessary(context))
+        .map(NativeSkills::fingerprint);
 
     let launch = launch::resolve(&job.bot)?;
     if live
@@ -1403,6 +1529,14 @@ async fn execute_turn(
         .is_some_and(|current| !current.connection.is_alive())
     {
         *live = None;
+    }
+    // A changed skill set refreshes the Claude launch through the existing
+    // session-resume path; the turn itself is never interrupted or replayed.
+    if live
+        .as_ref()
+        .is_some_and(|current| current.native_fingerprint() != native_wanted)
+    {
+        live.take().unwrap().close().await;
     }
     let mut reused = false;
     if live.is_some() {
@@ -1422,10 +1556,22 @@ async fn execute_turn(
         if let Some(token) = &session_token {
             job.capabilities.revoke(token);
         }
-        let env = (!worker).then(|| {
-            let token = job
-                .capabilities
-                .issue(&job.bot.id, &job.chat_id, &job.turn_id);
+        let native = if native_wanted.is_some() {
+            skill_context
+                .as_ref()
+                .map(|context| NativeSkills::prepare(&job.home, context))
+        } else {
+            None
+        };
+        let scope = match &job.origin {
+            TurnOrigin::Team(team) => team.scope.clone(),
+            TurnOrigin::Project(_) => None,
+            _ => Some(CallerScope::Home),
+        };
+        let env = scope.map(|scope| {
+            let token =
+                job.capabilities
+                    .issue_scoped(&job.bot.id, &job.chat_id, &job.turn_id, scope);
             *capability = Some(token.clone());
             [
                 ("GOKO_HOME".into(), job.home.display().to_string()),
@@ -1441,7 +1587,14 @@ async fn execute_turn(
         } else {
             job.store.chat_session(&job.chat_id)?
         };
-        let startup = acp_driver::start(&job.bot.agent_id, &launch, cwd, stored.as_deref(), env);
+        let startup = acp_driver::start(
+            &job.bot.agent_id,
+            &launch,
+            cwd,
+            stored.as_deref(),
+            env,
+            native,
+        );
         let (started, is_fresh) = if team_worker.is_some() {
             tokio::select! {
                 _ = cancel.recv() => return Err(TurnFailure::Cancelled),
@@ -1498,20 +1651,30 @@ async fn execute_turn(
             MessageKind::Context,
             &json!({"text": context}),
         )?;
-        format!("{context}\n\n{body}")
-    } else if fresh {
-        let soul = home.read_soul()?;
-        let memory = home.read_memory()?;
-        let context = preamble::compose_context(&soul, &memory, &recent);
-        job.store.append_message(
-            &job.chat_id,
-            MessageRole::System,
-            MessageKind::Context,
-            &json!({ "text": context }),
-        )?;
-        format!("{context}\n\n{body}")
+        let skills = checkout_skills
+            .as_ref()
+            .map(|skills| skills.index.as_str())
+            .unwrap_or_default();
+        format!("{context}\n\n{skills}\n\n{body}")
     } else {
-        body.to_owned()
+        let skills = skill_context
+            .as_ref()
+            .map(|skills| skills.index.as_str())
+            .unwrap_or_default();
+        if fresh {
+            let soul = home.read_soul()?;
+            let memory = home.read_memory()?;
+            let context = preamble::compose_context(&soul, &memory, &recent);
+            job.store.append_message(
+                &job.chat_id,
+                MessageRole::System,
+                MessageKind::Context,
+                &json!({ "text": context }),
+            )?;
+            format!("{context}\n\n{skills}\n\n{body}")
+        } else {
+            format!("{skills}\n\n{body}")
+        }
     };
 
     let responder = session.responder();
@@ -1620,6 +1783,22 @@ fn handle_permission(
             }),
         )?;
         return Ok(());
+    }
+    if matches!(job.origin, TurnOrigin::Team(_)) {
+        if let Some(option) = ChatManager::remembered_allow(&job.allowances, &job.chat_id, request)
+        {
+            responder.respond(&request.request_id, Some(&option));
+            job.persist(
+                MessageRole::System,
+                MessageKind::Permission,
+                json!({
+                    "request_id": request_id_text(&request.request_id),
+                    "option_id": option,
+                    "state": "auto_allowed",
+                }),
+            )?;
+            return Ok(());
+        }
     }
     match acp_driver::answer_mode(job.bot.permission_mode, request) {
         Permission::Answer(option) => responder.respond(&request.request_id, option),
@@ -2069,15 +2248,17 @@ mod tests {
     use crate::error::BotError;
     use crate::home::BotsHome;
     use crate::store::{BotChanges, BotRecord, BotRequestRecord, BotStore, NewBot, NewBotRequest};
+    use app_core::acp::PermissionRequest;
     use app_core::test_support::TempDir;
     use protocol::bot::{
-        BotMessage, BotRequestPurpose, BotRequestReceipt, BotRequestStatus, MessageKind,
-        MessageRole, PermissionMode, TurnStatus,
+        BotMessage, BotPermission, BotPermissionOption, BotRequestPurpose, BotRequestReceipt,
+        BotRequestStatus, MessageKind, MessageRole, PermissionMode, TurnStatus,
     };
     use protocol::message::Event;
-    use serde_json::Value;
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::sync::broadcast;
 
@@ -2654,6 +2835,48 @@ mod tests {
         h.manager.shutdown().await;
     }
 
+    #[test]
+    fn a_remembered_allowance_matches_only_the_identical_request() {
+        let allowances = Mutex::new(HashMap::new());
+        let card = BotPermission {
+            request_id: "p1".into(),
+            chat_id: "c1".into(),
+            tool_call: json!({"kind": "edit", "title": "Edit src/main.rs"}),
+            options: vec![BotPermissionOption {
+                option_id: "allow".into(),
+                name: "Allow".into(),
+                kind: "allow_once".into(),
+            }],
+        };
+        ChatManager::remember_allowance(&allowances, "c1", &card);
+        let request = |kind: &str, title: &str| PermissionRequest {
+            session_id: "s1".into(),
+            request_id: json!(1),
+            tool_call: json!({"kind": kind, "title": title}),
+            options: vec![app_core::acp::PermissionOption {
+                option_id: "allow".into(),
+                name: "Allow".into(),
+                kind: "allow_once".into(),
+            }],
+        };
+        assert_eq!(
+            ChatManager::remembered_allow(&allowances, "c1", &request("edit", "Edit src/main.rs")),
+            Some("allow".into())
+        );
+        assert_eq!(
+            ChatManager::remembered_allow(&allowances, "c1", &request("edit", "Edit src/lib.rs")),
+            None
+        );
+        assert_eq!(
+            ChatManager::remembered_allow(&allowances, "c1", &request("read", "Edit src/main.rs")),
+            None
+        );
+        assert_eq!(
+            ChatManager::remembered_allow(&allowances, "c2", &request("edit", "Edit src/main.rs")),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn a_permission_request_with_no_options_is_cancelled() {
         let h = Harness::new(
@@ -3043,7 +3266,9 @@ mod tests {
             .map(|entry| entry["text"].as_str().unwrap_or_default().to_owned())
             .collect();
         assert!(prompts[0].contains("<bot-context>"));
-        assert_eq!(prompts[1], "two");
+        assert!(!prompts[1].contains("<bot-context>"));
+        assert!(prompts[1].contains("No available project skills."));
+        assert!(prompts[1].ends_with("\n\ntwo"), "{}", prompts[1]);
         h.manager.shutdown().await;
     }
 

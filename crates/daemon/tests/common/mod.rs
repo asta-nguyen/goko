@@ -52,6 +52,12 @@ impl TestServer {
         Self::start_in_with(TempDir::new("server-bots"), true)
     }
 
+    /// A server with bots at a home the test already prepared, such as a
+    /// registered project checkout.
+    pub fn start_with_bots_in(home: TempDir) -> Self {
+        Self::start_in_with(home, true)
+    }
+
     /// Serve out of `home`, which may already hold files such as a stale socket.
     pub fn start_in(home: TempDir) -> Self {
         Self::start_in_with(home, false)

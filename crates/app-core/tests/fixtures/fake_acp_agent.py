@@ -45,7 +45,7 @@ _sessions = 0
 _prompts = 0
 _configs = {}
 CONFIG_CASES = ("config", "config_noload")
-OPTION_CASES = CONFIG_CASES + ("perm_options", "perm_kinds", "team_pm", "team_dev", "team_qa", "team_chat")
+OPTION_CASES = CONFIG_CASES + ("perm_options", "perm_kinds", "perm_repeat", "team_pm", "team_dev", "team_qa", "team_chat")
 
 
 def choice(value, name):
@@ -166,7 +166,8 @@ def new_session(request_id, params):
         return
     _sessions += 1
     session_id = "sess-%d" % _sessions
-    log({"event": "session_new", "sessionId": session_id, "cwd": params.get("cwd")})
+    log({"event": "session_new", "sessionId": session_id, "cwd": params.get("cwd"),
+         "meta": params.get("_meta")})
     if CASE == "hang_new":
         return
     result = {"sessionId": session_id}
@@ -181,6 +182,7 @@ def load_session(request_id, params):
             "event": "session_load",
             "sessionId": params.get("sessionId"),
             "cwd": params.get("cwd"),
+            "meta": params.get("_meta"),
         }
     )
     result = config_result(params.get("sessionId")) if CASE == "config" else {}
@@ -482,6 +484,32 @@ def prompt(request_id, params):
         )
         finish_prompt(request_id, session_id, "ok")
         return
+    if CASE == "perm_repeat":
+        ask_agent(
+            session_id,
+            [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+            ],
+        )
+        while True:
+            incoming = read_incoming()
+            if incoming is None:
+                return
+            if "method" not in incoming and incoming.get("id") == 9001:
+                log({"event": "agent_response", "response": incoming})
+                option = incoming.get("result", {}).get("outcome", {}).get("optionId")
+                if option == "deny":
+                    send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {"stopReason": "cancelled"},
+                        }
+                    )
+                else:
+                    finish_prompt(request_id, session_id, "ok")
+                return
     if CASE == "perm_second":
         _prompts += 1
         if _prompts == 1:
@@ -505,6 +533,72 @@ def prompt(request_id, params):
             ],
         )
         wait_for_answers(session_id, request_id, params)
+        return
+    if CASE == "team_worker_ask_once":
+        import subprocess
+        marker = os.path.join(
+            os.environ.get("GOKO_HOME", ""),
+            "ask-once-" + os.environ.get("GOKO_BOT_ID", ""),
+        )
+        first = not os.path.exists(marker)
+        with open(marker, "a", encoding="utf-8") as handle:
+            handle.write("1")
+        cli = os.environ.get("GOKO_CLI")
+        if cli and not os.path.exists(cli):
+            candidate = os.path.join(os.path.dirname(os.path.dirname(cli)), "gokoc")
+            if os.path.exists(candidate):
+                cli = candidate
+        if first:
+            result = subprocess.run(
+                [cli, "team", "ask", "--question", "Which base?", "--options", "main,dev"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        else:
+            result = subprocess.run(
+                [cli, "team", "done", "--outcome", "succeeded", "--summary", "Answered"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        log({"event": "gokoc", "code": result.returncode,
+             "stdout": result.stdout, "stderr": result.stderr})
+        update(session_id, "asked" if first else "reported")
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if CASE == "team_worker_silent":
+        update(session_id, "finished without reporting")
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if CASE == "team_worker_done":
+        import subprocess
+        with open("worker.txt", "w", encoding="utf-8") as handle:
+            handle.write("done\n")
+        subprocess.run(["git", "add", "--", "worker.txt"], check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+             "commit", "-m", "worker change"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        cli = os.environ.get("GOKO_CLI")
+        if cli and not os.path.exists(cli):
+            # An in-process daemon points at its test binary's directory; the
+            # workspace build keeps gokoc one level up.
+            candidate = os.path.join(os.path.dirname(os.path.dirname(cli)), "gokoc")
+            if os.path.exists(candidate):
+                cli = candidate
+        result = subprocess.run(
+            [cli, "team", "done", "--outcome", "succeeded", "--summary", "Worker done"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        log({"event": "gokoc", "code": result.returncode,
+             "stdout": result.stdout, "stderr": result.stderr})
+        update(session_id, "reported")
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return
     if CASE == "send":
         send_request(text)

@@ -19,6 +19,8 @@ use super::team_runs::{self, Pending as RunsPending, TeamPane};
 use crate::State;
 use crate::theme::{self, Ink, T11, T11M, T12, T12M, T14M};
 
+mod workers;
+
 /// The thread column's width.
 pub(super) const THREADS_WIDTH: f32 = 220.0;
 /// A thread row's height.
@@ -58,6 +60,31 @@ pub(crate) enum Pending {
         run_id: String,
         clear_draft: bool,
     },
+    WorkerAct {
+        worker_id: String,
+    },
+    Gate {
+        gate_id: String,
+    },
+    WorkerDiff {
+        worker_id: String,
+    },
+    WorkerPermissions {
+        chat_id: String,
+    },
+    ProjectPreview {
+        request: uuid::Uuid,
+    },
+    ProjectSkills {
+        request: uuid::Uuid,
+    },
+}
+
+/// A worker's base..HEAD diff, opened from its card.
+pub(crate) struct WorkerDiff {
+    pub(crate) label: String,
+    pub(crate) sha: String,
+    pub(crate) text: String,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +121,13 @@ pub(crate) struct TeamChatState {
     pub(crate) loading: bool,
     dirty: bool,
     pub(crate) new_thread: bool,
+    /// The project a draft will pin, or General.
+    pub(crate) choice: super::team_thread_project::Choice,
+    pub(crate) draft_skills_disabled: bool,
+    pub(crate) project_controls: super::team_thread_project::ProjectControls,
     pub(crate) draft: TextEdit,
+    /// Unsent text kept with its own thread or project draft.
+    drafts: HashMap<String, TextEdit>,
     submitted_post: Option<(String, String)>,
     pub(crate) posting: bool,
     pub(crate) stopping: bool,
@@ -109,6 +142,15 @@ pub(crate) struct TeamChatState {
     act_pending: bool,
     submitted_action: Option<(String, String, u64, TeamRunAction)>,
     pub(crate) start: Option<super::team_chat_start::StartSheet>,
+    /// Worker ids with an owner action in flight.
+    pub(crate) worker_actions: HashSet<String>,
+    /// Gate ids with a resolution in flight.
+    pub(crate) gate_pending: HashSet<String>,
+    /// Pending permission cards of the active workers, by chat.
+    pub(crate) worker_permissions: HashMap<String, Vec<BotPermission>>,
+    permission_pending: HashSet<String>,
+    pub(crate) worker_diff: Option<WorkerDiff>,
+    pub(crate) clearing: usize,
 }
 
 impl Default for TeamChatState {
@@ -124,7 +166,11 @@ impl Default for TeamChatState {
             loading: false,
             dirty: false,
             new_thread: false,
+            choice: super::team_thread_project::Choice::Unchosen,
+            draft_skills_disabled: false,
+            project_controls: Default::default(),
             draft: TextEdit::new(""),
+            drafts: HashMap::new(),
             submitted_post: None,
             posting: false,
             stopping: false,
@@ -138,11 +184,44 @@ impl Default for TeamChatState {
             act_pending: false,
             submitted_action: None,
             start: None,
+            worker_actions: HashSet::new(),
+            gate_pending: HashSet::new(),
+            worker_permissions: HashMap::new(),
+            permission_pending: HashSet::new(),
+            worker_diff: None,
+            clearing: 0,
         }
     }
 }
 
 impl TeamChatState {
+    fn draft_key(&self) -> String {
+        if let Some(thread_id) = &self.selected_thread {
+            format!("thread:{thread_id}")
+        } else {
+            match &self.choice {
+                super::team_thread_project::Choice::Project(project) => {
+                    format!("draft:project:{project}")
+                }
+                super::team_thread_project::Choice::General => "draft:general".into(),
+                super::team_thread_project::Choice::Unchosen => "draft:unchosen".into(),
+            }
+        }
+    }
+
+    fn stash_draft(&mut self) {
+        let key = self.draft_key();
+        let draft = std::mem::replace(&mut self.draft, TextEdit::new(""));
+        self.drafts.insert(key, draft);
+    }
+
+    fn restore_draft(&mut self) {
+        self.draft = self
+            .drafts
+            .remove(&self.draft_key())
+            .unwrap_or_else(|| TextEdit::new(""));
+    }
+
     /// Whether a run linked to `thread_id` has a permission card waiting.
     pub(super) fn has_pending_permission(&self, thread_id: &str) -> bool {
         self.run_details.values().any(|detail| {
@@ -244,6 +323,7 @@ fn open_thread(s: &mut State, thread_id: &str, before: Option<i64>) {
 pub(super) fn select_thread(s: &mut State, thread_id: &str) {
     {
         let chat = &mut s.bots.teams.thread;
+        chat.stash_draft();
         chat.selected_thread = Some(thread_id.to_owned());
         chat.new_thread = false;
         chat.detail = None;
@@ -252,6 +332,8 @@ pub(super) fn select_thread(s: &mut State, thread_id: &str) {
         chat.error = None;
         chat.start = None;
         chat.worker = None;
+        chat.project_controls = Default::default();
+        chat.restore_draft();
         chat.run_permissions.clear();
         chat.run_permission_pending.clear();
     }
@@ -259,13 +341,19 @@ pub(super) fn select_thread(s: &mut State, thread_id: &str) {
     open_thread(s, thread_id, None);
 }
 
-pub(super) fn new_thread(s: &mut State) {
+pub(crate) fn new_thread(s: &mut State) {
+    let choice = super::team_thread_project::initial_choice(s);
     let chat = &mut s.bots.teams.thread;
+    chat.stash_draft();
     chat.selected_thread = None;
     chat.detail = None;
     chat.loading = false;
     chat.dirty = false;
     chat.new_thread = true;
+    chat.choice = choice;
+    chat.draft_skills_disabled = false;
+    chat.project_controls = Default::default();
+    chat.restore_draft();
     chat.error = None;
     chat.start = None;
     chat.worker = None;
@@ -275,8 +363,21 @@ pub(super) fn new_thread(s: &mut State) {
     s.bots.teams.pane = TeamPane::Chat;
 }
 
+/// A new draft for one project, used by the editor-mismatch action.
+pub(crate) fn new_thread_for(s: &mut State, project: Option<&str>) {
+    new_thread(s);
+    if let Some(project) = project {
+        let chat = &mut s.bots.teams.thread;
+        chat.stash_draft();
+        chat.choice = super::team_thread_project::Choice::Project(project.to_owned());
+        chat.restore_draft();
+        chat.draft.focused = true;
+    }
+}
+
 pub(super) fn back_to_chat(s: &mut State) {
     s.bots.teams.pane = TeamPane::Chat;
+    s.bots.teams.thread.worker_diff = None;
     s.bots.teams.chat = None;
     s.bots.teams.chat_bot = None;
     if let Some(thread_id) = s.bots.teams.thread.selected_thread.clone() {
@@ -303,7 +404,173 @@ fn stop(s: &mut State) {
     );
 }
 
-pub(super) fn send(s: &mut State) {
+/// One owner action on a worker's card.
+fn act_on_worker(s: &mut State, worker_id: &str, action: TeamWorkerAction) {
+    let Some(thread_id) = s.bots.teams.thread.selected_thread.clone() else {
+        return;
+    };
+    if !s
+        .bots
+        .teams
+        .thread
+        .worker_actions
+        .insert(worker_id.to_owned())
+    {
+        return;
+    }
+    s.bots.teams.thread.error = None;
+    let worker = worker_id.to_owned();
+    state::call(
+        s,
+        PendingKind::Teams(RunsPending::Chat(Pending::WorkerAct {
+            worker_id: worker_id.to_owned(),
+        })),
+        move |id| Request::BotTeamWorkerAct {
+            id,
+            thread_id: Some(thread_id.clone()),
+            worker_id: worker.clone(),
+            action: action.clone(),
+        },
+    );
+}
+
+fn open_worker_diff(s: &mut State, worker_id: &str) {
+    let Some(thread_id) = s.bots.teams.thread.selected_thread.clone() else {
+        return;
+    };
+    s.bots.teams.thread.error = None;
+    let worker = worker_id.to_owned();
+    state::call(
+        s,
+        PendingKind::Teams(RunsPending::Chat(Pending::WorkerDiff {
+            worker_id: worker_id.to_owned(),
+        })),
+        move |id| Request::BotTeamWorkerOpen {
+            id,
+            thread_id: Some(thread_id.clone()),
+            worker_id: worker.clone(),
+            before_seq: None,
+            diff: true,
+        },
+    );
+}
+
+fn resolve_gate(s: &mut State, gate_id: &str, resolution: &str) {
+    let Some(thread_id) = s.bots.teams.thread.selected_thread.clone() else {
+        return;
+    };
+    if !s.bots.teams.thread.gate_pending.insert(gate_id.to_owned()) {
+        return;
+    }
+    s.bots.teams.thread.error = None;
+    let gate = gate_id.to_owned();
+    let resolution = resolution.to_owned();
+    state::call(
+        s,
+        PendingKind::Teams(RunsPending::Chat(Pending::Gate {
+            gate_id: gate_id.to_owned(),
+        })),
+        move |id| Request::BotTeamGateResolve {
+            id,
+            thread_id: Some(thread_id.clone()),
+            gate_id: gate.clone(),
+            resolution: resolution.clone(),
+        },
+    );
+}
+
+/// Hides every settled failed, stopped, interrupted or abandoned worker.
+fn clear_failed(s: &mut State) {
+    let Some(detail) = s.bots.teams.thread.detail.as_ref() else {
+        return;
+    };
+    let ids: Vec<String> = detail
+        .workers
+        .iter()
+        .filter(|worker| !worker.cleared && settled_for_clear(worker.status))
+        .map(|worker| worker.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    s.bots.teams.thread.clearing = ids.len();
+    for id in ids {
+        act_on_worker(s, &id, TeamWorkerAction::Clear);
+    }
+}
+
+fn settled_for_clear(status: TeamWorkerStatus) -> bool {
+    matches!(
+        status,
+        TeamWorkerStatus::Failed
+            | TeamWorkerStatus::Stopped
+            | TeamWorkerStatus::Interrupted
+            | TeamWorkerStatus::Abandoned
+    )
+}
+
+fn active_worker(status: TeamWorkerStatus) -> bool {
+    matches!(
+        status,
+        TeamWorkerStatus::Running
+            | TeamWorkerStatus::WaitingForLead
+            | TeamWorkerStatus::WaitingForYou
+            | TeamWorkerStatus::Stopping
+    )
+}
+
+/// Loads the pending permission cards of every active worker that has a chat.
+fn load_worker_permissions(s: &mut State) {
+    let Some(detail) = s.bots.teams.thread.detail.as_ref() else {
+        return;
+    };
+    let wanted: Vec<(String, String)> = detail
+        .workers
+        .iter()
+        .filter(|worker| active_worker(worker.status))
+        .filter_map(|worker| {
+            worker
+                .chat_id
+                .clone()
+                .map(|chat_id| (worker.bot_id.clone(), chat_id))
+        })
+        .filter(|(_, chat_id)| {
+            !s.bots.teams.thread.worker_permissions.contains_key(chat_id)
+                && !s.bots.teams.thread.permission_pending.contains(chat_id)
+        })
+        .collect();
+    for (bot_id, chat_id) in wanted {
+        request_worker_permissions(s, &bot_id, &chat_id);
+    }
+}
+
+fn request_worker_permissions(s: &mut State, bot_id: &str, chat_id: &str) {
+    if !s
+        .bots
+        .teams
+        .thread
+        .permission_pending
+        .insert(chat_id.to_owned())
+    {
+        return;
+    }
+    let (bot_id, chat_id) = (bot_id.to_owned(), chat_id.to_owned());
+    state::call(
+        s,
+        PendingKind::Teams(RunsPending::Chat(Pending::WorkerPermissions {
+            chat_id: chat_id.clone(),
+        })),
+        move |id| Request::BotChatHistory {
+            id,
+            bot_id: bot_id.clone(),
+            chat_id: chat_id.clone(),
+            before_seq: None,
+            limit: Some(50),
+        },
+    );
+}
+
+pub(crate) fn send(s: &mut State) {
     let Some(team_id) = s.bots.teams.thread.team_id.clone() else {
         return;
     };
@@ -319,6 +586,10 @@ pub(super) fn send(s: &mut State) {
         answer(s, &run_id, revision, &question_id, &text);
         return;
     }
+    if let Some(reason) = super::team_thread_project::can_send(s) {
+        s.bots.teams.thread.error = Some(reason.into());
+        return;
+    }
     let chat = &mut s.bots.teams.thread;
     if chat.posting {
         return;
@@ -331,6 +602,14 @@ pub(super) fn send(s: &mut State) {
     chat.posting = true;
     chat.error = None;
     let thread_id = chat.selected_thread.clone();
+    let (project_id, skills_disabled) = if thread_id.is_none() {
+        (
+            chat.choice.project().map(str::to_owned),
+            chat.draft_skills_disabled,
+        )
+    } else {
+        (None, false)
+    };
     state::call(
         s,
         PendingKind::Teams(RunsPending::Chat(Pending::Post {
@@ -342,6 +621,8 @@ pub(super) fn send(s: &mut State) {
             thread_id: thread_id.clone(),
             message_id: key.clone(),
             text: text.clone(),
+            project_id: project_id.clone(),
+            project_skills_disabled: skills_disabled,
         },
     );
 }
@@ -438,6 +719,21 @@ pub(super) fn run_event(s: &mut State, run_id: &str) {
 }
 
 pub(super) fn permission_requested(s: &mut State, chat_id: &str, request: &BotPermission) {
+    if worker_chat_active(s, chat_id) {
+        let permissions = s
+            .bots
+            .teams
+            .thread
+            .worker_permissions
+            .entry(chat_id.to_owned())
+            .or_default();
+        if !permissions
+            .iter()
+            .any(|known| known.request_id == request.request_id)
+        {
+            permissions.push(request.clone());
+        }
+    }
     if is_running_attempt_chat(s, chat_id) {
         let permissions = s
             .bots
@@ -471,6 +767,9 @@ pub(super) fn permission_requested(s: &mut State, chat_id: &str, request: &BotPe
 }
 
 pub(super) fn permission_closed(s: &mut State, chat_id: &str, request_id: &str) {
+    if let Some(permissions) = s.bots.teams.thread.worker_permissions.get_mut(chat_id) {
+        permissions.retain(|request| request.request_id != request_id);
+    }
     if let Some(permissions) = s.bots.teams.thread.run_permissions.get_mut(chat_id) {
         permissions.retain(|request| request.request_id != request_id);
     }
@@ -540,6 +839,14 @@ fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
 }
 
 pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, BridgeError>) {
+    if let Pending::ProjectPreview { request } = &kind {
+        super::team_thread_project::reply(s, *request, false, response);
+        return;
+    }
+    if let Pending::ProjectSkills { request } = &kind {
+        super::team_thread_project::reply(s, *request, true, response);
+        return;
+    }
     match &kind {
         Pending::Post { .. } => s.bots.teams.thread.posting = false,
         Pending::Stop => s.bots.teams.thread.stopping = false,
@@ -564,6 +871,18 @@ pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, Bridge
             let uncertain = matches!(error.code, Code::Disconnected | Code::Timeout);
             if matches!(kind, Pending::Act { .. }) && !uncertain {
                 s.bots.teams.thread.submitted_action = None;
+            }
+            if let Pending::WorkerAct { worker_id } = &kind {
+                s.bots.teams.thread.worker_actions.remove(worker_id);
+                if s.bots.teams.thread.clearing > 0 {
+                    s.bots.teams.thread.clearing -= 1;
+                }
+            }
+            if let Pending::Gate { gate_id } = &kind {
+                s.bots.teams.thread.gate_pending.remove(gate_id);
+            }
+            if let Pending::WorkerPermissions { chat_id } = &kind {
+                s.bots.teams.thread.permission_pending.remove(chat_id);
             }
             if matches!(kind, Pending::Threads { .. }) {
                 s.bots.teams.thread.threads_loading = false;
@@ -601,6 +920,7 @@ pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, Bridge
 
 fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
     match kind {
+        Pending::ProjectPreview { .. } | Pending::ProjectSkills { .. } => return Ok(()),
         Pending::Threads { team_id, before } => {
             let page: ThreadsPage = parse(value)?;
             let chat = &mut s.bots.teams.thread;
@@ -659,6 +979,8 @@ fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
                 }
             }
             sync_worker(s);
+            prune_worker_permissions(s);
+            load_worker_permissions(s);
             ensure_run_details(s);
             prune_run_permissions(s);
             refresh_run_permissions(s);
@@ -679,6 +1001,8 @@ fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
                 {
                     chat.submitted_post = None;
                 }
+                let sent_key = chat.draft_key();
+                chat.drafts.remove(&sent_key);
                 chat.draft = TextEdit::new("");
                 chat.draft.focused = true;
                 chat.selected_thread = Some(reply.thread.id.clone());
@@ -816,6 +1140,58 @@ fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
                 chat.run_permissions.remove(&chat_id);
             }
         }
+        Pending::WorkerAct { worker_id } => {
+            let chat = &mut s.bots.teams.thread;
+            chat.worker_actions.remove(&worker_id);
+            chat.error = None;
+            if chat.clearing > 0 {
+                chat.clearing -= 1;
+            }
+            if let Some(thread_id) = chat.selected_thread.clone() {
+                open_thread(s, &thread_id, None);
+            }
+        }
+        Pending::Gate { gate_id } => {
+            s.bots.teams.thread.gate_pending.remove(&gate_id);
+            s.bots.teams.thread.error = None;
+            if let Some(thread_id) = s.bots.teams.thread.selected_thread.clone() {
+                open_thread(s, &thread_id, None);
+            }
+        }
+        Pending::WorkerDiff { worker_id } => {
+            let open: TeamWorkerOpen = parse(value)?;
+            let head = open
+                .dispatches
+                .iter()
+                .rev()
+                .find_map(|dispatch| {
+                    dispatch
+                        .facts
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .and_then(|facts| {
+                            facts.get("head").and_then(Value::as_str).map(str::to_owned)
+                        })
+                })
+                .unwrap_or_else(|| open.worker.base_sha.clone());
+            s.bots.teams.thread.worker_diff = Some(WorkerDiff {
+                label: open.worker.label,
+                sha: head,
+                text: open.diff.unwrap_or_default(),
+            });
+            s.bots.teams.pane = TeamPane::WorkerDiff;
+            let _ = worker_id;
+        }
+        Pending::WorkerPermissions { chat_id } => {
+            s.bots.teams.thread.permission_pending.remove(&chat_id);
+            let history: BotChatHistory = parse(value)?;
+            let permissions = state::permissions_from(&history.messages, &chat_id);
+            s.bots
+                .teams
+                .thread
+                .worker_permissions
+                .insert(chat_id, permissions);
+        }
         Pending::Act {
             run_id,
             clear_draft,
@@ -839,6 +1215,33 @@ fn apply(s: &mut State, kind: Pending, value: Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Keeps only permission cards of workers still active in the open thread.
+fn prune_worker_permissions(s: &mut State) {
+    let Some(detail) = s.bots.teams.thread.detail.as_ref() else {
+        s.bots.teams.thread.worker_permissions.clear();
+        return;
+    };
+    let active: HashSet<String> = detail
+        .workers
+        .iter()
+        .filter(|worker| active_worker(worker.status))
+        .filter_map(|worker| worker.chat_id.clone())
+        .collect();
+    s.bots
+        .teams
+        .thread
+        .worker_permissions
+        .retain(|chat_id, _| active.contains(chat_id));
+}
+
+fn worker_chat_active(s: &State, chat_id: &str) -> bool {
+    s.bots.teams.thread.detail.as_ref().is_some_and(|detail| {
+        detail.workers.iter().any(|worker| {
+            worker.chat_id.as_deref() == Some(chat_id) && active_worker(worker.status)
+        })
+    })
 }
 
 fn sync_worker(s: &mut State) {
@@ -1101,19 +1504,6 @@ fn member_role<'a>(members: &'a [TeamMember], bot_id: &str) -> &'a str {
         .map_or("", |member| member.role.as_str())
 }
 
-fn dev_qa_missing(s: &State, preset: &TeamPreset) -> bool {
-    let missing = s
-        .bots
-        .teams
-        .presets
-        .find(&preset.id)
-        .map(|row| &row.missing);
-    preset.roles.dev.bot_id.is_empty()
-        || preset.roles.qa.bot_id.is_empty()
-        || missing
-            .is_some_and(|roles| roles.contains(&TeamRole::Dev) || roles.contains(&TeamRole::Qa))
-}
-
 fn active_run(s: &State) -> Option<&BotTeamRun> {
     let detail = s.bots.teams.thread.detail.as_ref()?;
     let id = detail.active_run.as_deref()?;
@@ -1221,7 +1611,7 @@ pub(super) fn body(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
         layer.extend(super::team_chat_start::layers(s, ink, sheet));
     }
     let right = match s.bots.teams.pane {
-        TeamPane::Chat => chat_column(s, ink),
+        TeamPane::Chat => chat_column(s, ink, layer),
         TeamPane::History => team_runs::history_view(s, ink),
         TeamPane::RunDetail => match &s.bots.teams.detail {
             Some(detail) => team_runs::detail_view(s, ink, detail),
@@ -1235,6 +1625,7 @@ pub(super) fn body(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
                 .child(theme::txt("Opening task…", T12, ink.muted)),
         },
         TeamPane::Work => work_column(s, ink),
+        TeamPane::WorkerDiff => worker_diff_column(s, ink),
     };
     row()
         .key("team-body")
@@ -1308,6 +1699,10 @@ fn thread_row(s: &State, ink: &Ink, thread: &TeamThread) -> El {
     if selected {
         item = item.fill(ink.text.alpha(0.08));
     }
+    let project = thread.project_id.as_deref().map_or_else(
+        || "General chat".to_owned(),
+        |id| super::team_thread_project::label(s, Some(id)),
+    );
     item = item.child(
         col()
             .grow(1.0)
@@ -1318,11 +1713,15 @@ fn thread_row(s: &State, ink: &Ink, thread: &TeamThread) -> El {
                     .w_full()
                     .truncate(),
             )
-            .child(theme::txt(
-                &relative_time(thread.updated_at, s.now_ms),
-                T11,
-                ink.muted,
-            )),
+            .child(
+                theme::txt(
+                    &format!("{project} · {}", relative_time(thread.updated_at, s.now_ms)),
+                    T11,
+                    ink.muted,
+                )
+                .w_full()
+                .truncate(),
+            ),
     );
     if let Some(dot) = thread_dot(s, ink, &thread.id) {
         item = item.child(dot);
@@ -1330,7 +1729,7 @@ fn thread_row(s: &State, ink: &Ink, thread: &TeamThread) -> El {
     item
 }
 
-fn chat_column(s: &State, ink: &Ink) -> El {
+fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
     let kit = &s.editor.kit;
     let Some(preset) = selected_preset(s) else {
         return col().key("team-chat").grow(1.0).min_h(0.0);
@@ -1356,6 +1755,7 @@ fn chat_column(s: &State, ink: &Ink) -> El {
         };
         return column
             .child(body.grow(1.0).min_h(0.0))
+            .child(super::team_thread_project::context(s, ink, layer))
             .child(composer_row(s, ink, preset));
     };
     let mut thread = col().w_full().max_w(chat::CHAT_WIDTH).gap(14.0);
@@ -1403,22 +1803,122 @@ fn chat_column(s: &State, ink: &Ink) -> El {
             .scroll(ScrollSpec { stick_bottom: true })
             .child(thread)
     };
+    column = column.child(target_bar(s, ink, preset, detail));
+    if let Some(tasks) = workers::tasks(ink, detail) {
+        column = column.child(tasks);
+    }
+    if let Some(context) = workers::context(s, ink, preset, detail) {
+        column = column.child(context);
+    }
     column = column.child(messages);
+    column = column.child(super::team_thread_project::context(s, ink, layer));
     if let Some(error) = &chat.error {
         column = column.child(error_row(s, ink, error));
     }
     column.child(composer_row(s, ink, preset))
 }
 
+/// The thread's target chip, or the warning that a lead who runs workers needs one.
+fn target_bar(s: &State, ink: &Ink, preset: &TeamPreset, detail: &TeamThreadDetail) -> El {
+    let mut bar = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .flex_wrap()
+        .px(20.0)
+        .pt(8.0);
+    match &detail.target {
+        Some(target) => {
+            let project = s
+                .editor
+                .projects
+                .iter()
+                .find(|view| view.project.id == target.project_id)
+                .map_or(target.project_id.as_str(), |view| {
+                    view.project.name.as_str()
+                });
+            bar = bar.child(
+                theme::txt(&format!("{project} · {}", target.base_ref), T11, ink.muted)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(6.0)
+                    .fill(ink.text.alpha(0.06)),
+            );
+        }
+        None if preset.lead_runs_workers => {
+            bar = bar.child(
+                theme::txt(
+                    "Set a project to let the lead run workers",
+                    T11,
+                    ink.warning,
+                )
+                .px(8.0)
+                .py(3.0)
+                .radius(6.0)
+                .fill(ink.warning.alpha(0.12)),
+            );
+        }
+        None => {}
+    }
+    let unavailable = super::team_thread_project::code_project_unavailable(s);
+    let mut target = Button::new("Set target")
+        .variant(ButtonVariant::Outline)
+        .on_press(super::team_chat_start::open_target);
+    if unavailable {
+        target = target
+            .disabled(true)
+            .help("This thread's project is unavailable. Start a new thread for another project.");
+    }
+    bar.child(target.build(&s.editor.kit))
+}
+
 /// The composer sits at the bottom, centred on the chat column.
 fn composer_row(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
-    col()
-        .w_full()
-        .px(20.0)
-        .pt(8.0)
-        .pb(14.0)
-        .items_center()
-        .child(composer(s, ink, preset))
+    let mut column = col().w_full().px(20.0).pt(8.0).pb(14.0).items_center();
+    if let Some(pinned) = pinned_permissions(s, ink) {
+        column = column.child(pinned.max_w(chat::CHAT_WIDTH).w_full().min_w(0.0));
+    }
+    if let Some(detail) = &s.bots.teams.thread.detail
+        && let Some(tray) = workers::tray(s, ink, preset, detail)
+    {
+        column = column.child(tray.max_w(chat::CHAT_WIDTH).w_full().min_w(0.0));
+    }
+    column.child(composer(s, ink, preset))
+}
+
+/// The pending permission cards of the active workers, pinned above the composer.
+fn pinned_permissions(s: &State, ink: &Ink) -> Option<El> {
+    let detail = s.bots.teams.thread.detail.as_ref()?;
+    let mut cards = col().key("team-pinned-permissions").w_full().gap(6.0);
+    let mut any = false;
+    for worker in detail
+        .workers
+        .iter()
+        .filter(|worker| active_worker(worker.status))
+    {
+        let Some(chat_id) = worker.chat_id.as_deref() else {
+            continue;
+        };
+        for request in s
+            .bots
+            .teams
+            .thread
+            .worker_permissions
+            .get(chat_id)
+            .into_iter()
+            .flatten()
+        {
+            cards = cards.child(chat::permission_card(
+                s,
+                ink,
+                request,
+                Some(&worker.bot_id),
+                true,
+            ));
+            any = true;
+        }
+    }
+    any.then_some(cards)
 }
 
 fn error_row(s: &State, ink: &Ink, error: &str) -> El {
@@ -1475,8 +1975,7 @@ fn empty_thread_content(ink: &Ink, preset: &TeamPreset) -> El {
         .child(
             theme::txt(
                 &format!(
-                    "Messages go to {} unless you @mention someone. Code changes start only when \
-                     you press Start task.",
+                    "Messages go to {} unless you @mention someone. Ask the lead to start workers.",
                     lead_name(preset)
                 ),
                 T12,
@@ -1497,6 +1996,15 @@ fn post_view(
 ) -> El {
     match post.kind {
         TeamPostKind::Owner => owner_post(ink, post),
+        TeamPostKind::System if post.worker_id.is_some() => {
+            let worker = s.bots.teams.thread.detail.as_ref().and_then(|detail| {
+                detail
+                    .workers
+                    .iter()
+                    .find(|worker| Some(&worker.id) == post.worker_id.as_ref())
+            });
+            worker_post(s, ink, preset, post, worker)
+        }
         TeamPostKind::System if post.run_id.is_some() => {
             let run = s.bots.teams.thread.detail.as_ref().and_then(|detail| {
                 detail
@@ -1510,7 +2018,7 @@ fn post_view(
             }
         }
         TeamPostKind::System => system_line(ink, &post.text),
-        TeamPostKind::Member => member_post(s, ink, preset, members, post),
+        TeamPostKind::Member => member_post(s, ink, members, post),
     }
 }
 
@@ -1523,25 +2031,59 @@ fn owner_post(ink: &Ink, post: &TeamPost) -> El {
         .radius(8.0)
         .fill(ink.text.alpha(0.06))
         .child(theme::txt("You", T11M, ink.muted))
-        .child(super::links::plain_text(&post.text, ink.text, ink.accent))
+        .child(
+            super::links::plain_text(&post.text, ink.text, ink.accent)
+                .w_full()
+                .wrap_anywhere(),
+        )
+}
+
+fn worker_post(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    post: &TeamPost,
+    worker: Option<&TeamWorker>,
+) -> El {
+    let attribution = worker.map_or_else(
+        || "Worker update".to_owned(),
+        |worker| {
+            format!(
+                "{} - {}",
+                worker.label,
+                workers::worker_name(s, worker, preset)
+            )
+        },
+    );
+    col()
+        .key(format!("worker-post:{}", post.id))
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .padding(10.0)
+        .radius(8.0)
+        .fill(ink.accent.alpha(0.08))
+        .child(theme::txt(&attribution, T11M, ink.muted))
+        .child(
+            theme::txt(&post.text, T12, ink.text)
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere(),
+        )
 }
 
 fn system_line(ink: &Ink, text: &str) -> El {
-    row().w_full().center().child(
+    row().w_full().min_w(0.0).center().child(
         theme::txt(text, T11, ink.muted)
+            .w_full()
+            .min_w(0.0)
             .max_w(chat::CHAT_WIDTH)
-            .wrap()
+            .wrap_anywhere()
             .center(),
     )
 }
 
-fn member_post(
-    s: &State,
-    ink: &Ink,
-    preset: &TeamPreset,
-    members: &[TeamMember],
-    post: &TeamPost,
-) -> El {
+fn member_post(s: &State, ink: &Ink, members: &[TeamMember], post: &TeamPost) -> El {
     let kit = &s.editor.kit;
     let bot_id = post.bot_id.as_deref();
     let role = bot_id.map_or("", |id| member_role(members, id));
@@ -1561,15 +2103,14 @@ fn member_post(
         .w_full()
         .gap(6.0)
         .child(author);
-    if matches!(post.status, TeamPostStatus::Done | TeamPostStatus::Running) {
-        let text = if post.task_brief.is_some() {
-            without_task_block(&post.text)
-        } else {
-            post.text.as_str()
-        };
-        if !text.trim().is_empty() {
-            block = block.child(Markdown::new(text).on_link_tx(super::links::open).build(kit));
-        }
+    if matches!(post.status, TeamPostStatus::Done | TeamPostStatus::Running)
+        && !post.text.trim().is_empty()
+    {
+        block = block.child(
+            Markdown::new(&post.text)
+                .on_link_tx(super::links::open)
+                .build(kit),
+        );
     }
     match post.status {
         TeamPostStatus::Running => {
@@ -1594,6 +2135,7 @@ fn member_post(
                         ink,
                         permission,
                         Some(&worker.bot_id),
+                        false,
                     ));
                 }
             }
@@ -1632,84 +2174,7 @@ fn member_post(
             ),
         );
     }
-    if let Some(brief) = &post.task_brief {
-        block = block.child(task_card(s, ink, preset, brief));
-    }
     block
-}
-
-/// The post's text without its final `goko-task` block, which the Code task
-/// card repeats. A block that is malformed or not last stays in the text.
-pub(crate) fn without_task_block(text: &str) -> &str {
-    const OPENER: &str = "```goko-task";
-    let body = &text[..text.trim_end().len()];
-    let mut start = None;
-    let mut offset = 0;
-    for line in body.split('\n') {
-        if line.trim() == OPENER && start.replace(offset).is_some() {
-            return text;
-        }
-        offset += line.len() + 1;
-    }
-    let Some(start) = start else {
-        return text;
-    };
-    if body.rsplit('\n').next().unwrap_or_default().trim() != "```" {
-        return text;
-    }
-    &text[..start]
-}
-
-fn task_card(s: &State, ink: &Ink, preset: &TeamPreset, brief: &str) -> El {
-    let kit = &s.editor.kit;
-    let missing = dev_qa_missing(s, preset);
-    let active = s
-        .bots
-        .teams
-        .thread
-        .detail
-        .as_ref()
-        .is_some_and(|detail| detail.active_run.is_some());
-    let card = col()
-        .key("team-task-card")
-        .w_full()
-        .gap(8.0)
-        .padding(12.0)
-        .radius(8.0)
-        .border(1.0, ink.border)
-        .child(theme::txt("Code task", T12M, ink.text))
-        .child(theme::txt(brief, T12, ink.text).w_full().wrap());
-    if missing {
-        return card.child(
-            theme::txt(
-                "Assign Dev and QA in Team settings to start tasks.",
-                T11,
-                ink.muted,
-            )
-            .w_full()
-            .wrap(),
-        );
-    }
-    if active {
-        return card.child(
-            theme::txt(
-                "Finish, approve or stop the current task in this thread first.",
-                T11,
-                ink.muted,
-            )
-            .w_full()
-            .wrap(),
-        );
-    }
-    let brief = brief.to_owned();
-    card.child(
-        Button::new("Review and start")
-            .variant(ButtonVariant::Submit)
-            .on_press(move |s: &mut State| {
-                super::team_chat_start::open(s, Some(brief.clone()));
-            })
-            .build(kit),
-    )
 }
 
 fn run_card(s: &State, ink: &Ink, run: &BotTeamRun) -> El {
@@ -1771,6 +2236,7 @@ fn run_card(s: &State, ink: &Ink, run: &BotTeamRun) -> El {
                 ink,
                 permission,
                 Some(&attempt.bot_id),
+                false,
             ));
         }
     }
@@ -2001,26 +2467,6 @@ fn composer(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
     column = column.child(field);
     let empty = draft.text.trim().is_empty();
     let busy = chat.posting || chat.act_pending;
-    let missing = dev_qa_missing(s, preset);
-    let active = chat
-        .detail
-        .as_ref()
-        .is_some_and(|detail| detail.active_run.is_some());
-    let no_thread = chat.selected_thread.is_none();
-    let mut start = Button::new("Start task")
-        .variant(ButtonVariant::Outline)
-        .icon(&theme::PLUS)
-        .disabled(missing || active || no_thread);
-    if missing {
-        start = start.help("Assign Dev and QA in Team settings");
-    } else if active {
-        start = start.help("Finish or stop the current task first");
-    } else if no_thread {
-        start = start.help("Send a message first to start a thread");
-    }
-    let start = start
-        .on_press(|s: &mut State| super::team_chat_start::open(s, None))
-        .build(kit);
     let running = chat.detail.as_ref().is_some_and(|detail| {
         detail
             .posts
@@ -2033,7 +2479,6 @@ fn composer(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
         .gap(8.0)
         .items_center()
         .child(audience_line(s, ink, preset, &members).grow(1.0).min_w(0.0));
-    actions = actions.child(start);
     if running {
         let mut stop = Button::new("Stop")
             .variant(ButtonVariant::Outline)
@@ -2123,6 +2568,57 @@ fn audience_line(s: &State, ink: &Ink, preset: &TeamPreset, members: &[TeamMembe
         Some(lead) => theme::txt(&format!("To {lead} (lead)"), T11, ink.muted).truncate(),
         None => theme::txt("No lead. Choose one in Team settings.", T11, ink.danger).truncate(),
     }
+}
+
+fn worker_diff_column(s: &State, ink: &Ink) -> El {
+    let kit = &s.editor.kit;
+    let Some(diff) = &s.bots.teams.thread.worker_diff else {
+        return col().key("team-worker-diff").grow(1.0);
+    };
+    let text = if diff.text.trim().is_empty() {
+        "No committed changes since the worker's start.".to_owned()
+    } else {
+        diff.text.clone()
+    };
+    col()
+        .key("team-worker-diff")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .w_full()
+        .padding(20.0)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    Button::new("Back to thread")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut State| back_to_chat(s))
+                        .build(kit),
+                )
+                .child(
+                    theme::txt(
+                        &format!("{} · {} to HEAD", diff.label, short_sha(&diff.sha)),
+                        T12M,
+                        ink.text,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+                ),
+        )
+        .child(
+            theme::txt(&text, T11, ink.text)
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                }),
+        )
 }
 
 fn work_column(s: &State, ink: &Ink) -> El {

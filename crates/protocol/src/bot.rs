@@ -620,6 +620,49 @@ pub struct BotItemDetail {
     pub events: Vec<BotItemEvent>,
 }
 
+/// One skill discovered in a project, from its `SKILL.md` frontmatter.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotProjectSkill {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotSkillAvailability {
+    Available,
+    Unavailable,
+}
+
+/// How the selected bot's resolved adapter is offered linked skills.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotSkillDelivery {
+    /// The built-in Claude adapter also gets skill-only `additionalRoots`.
+    Claude,
+    /// The bot reads the bounded index and the `SKILL.md` on demand.
+    ReadOnDemand,
+}
+
+/// A linked project, or the preview of one, with its bounded skill list.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotSkillProject {
+    pub project_id: String,
+    pub name: String,
+    pub availability: BotSkillAvailability,
+    pub truncated: bool,
+    pub skills: Vec<BotProjectSkill>,
+}
+
+/// `bot.skill_projects.list` and `bot.skill_projects.set` result.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BotSkillProjectsView {
+    pub linked: Vec<BotSkillProject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<BotSkillProject>,
+    pub delivery: BotSkillDelivery,
+}
+
 /// `bot.chat.send` result.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BotSendReply {

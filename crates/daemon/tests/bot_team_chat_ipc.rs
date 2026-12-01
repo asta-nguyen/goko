@@ -1153,3 +1153,706 @@ async fn only_the_leads_final_goko_task_block_becomes_a_brief() {
         "{detail}"
     );
 }
+
+#[tokio::test]
+async fn set_target_stores_project_base_and_checks_on_the_thread() {
+    let home = TempDir::new("team-chat-target");
+    let _daemon = Daemon::start(&home);
+    let mut client = common::connect(&Paths::at(home.path()).unwrap()).await;
+    let (project, _root) = repo(&home);
+    let team = team_with_roles(&mut client, &home, "Target").await;
+    let team_id = team["id"].as_str().unwrap();
+    let thread_id = thread_for(&mut client, team_id, "Ship the fix", 1).await;
+    let request = |trust: bool, base_ref: &str, team: &str| {
+        json!({
+            "type":"bot.team_thread.set_target", "id": 1, "team_id": team,
+            "thread_id": thread_id, "project_id": project, "base_ref": base_ref,
+            "checks": checks(), "trust": trust,
+        })
+    };
+
+    let reply = client
+        .request(request(false, "refs/heads/main", team_id))
+        .await;
+    assert!(reply.get("error").is_some(), "{reply}");
+    let reply = client.request(request(true, "main", team_id)).await;
+    assert!(reply.get("error").is_some(), "{reply}");
+    let reply = client
+        .request(request(true, "refs/heads/main", "other-team"))
+        .await;
+    assert!(reply.get("error").is_some(), "{reply}");
+
+    let reply = client
+        .request(request(true, "refs/heads/main", team_id))
+        .await;
+    assert_eq!(
+        reply["result"]["thread"]["target"]["project_id"],
+        json!(project)
+    );
+    assert_eq!(reply["result"]["target"]["base_ref"], "refs/heads/main");
+    assert_eq!(reply["result"]["target"]["checks"], checks());
+    assert!(
+        reply["result"]["target"].get("base_sha").is_none(),
+        "{reply}"
+    );
+
+    let detail = open(&mut client, &thread_id).await;
+    assert_eq!(detail["target"]["project_id"], json!(project));
+    assert_eq!(detail["target"]["base_ref"], "refs/heads/main");
+    let listed = result(
+        &mut client,
+        json!({"type":"bot.team_thread.list","team_id":team_id}),
+    )
+    .await;
+    assert_eq!(listed["threads"][0]["target"]["project_id"], json!(project));
+}
+
+#[tokio::test]
+async fn a_pipeline_stage_gets_no_capability() {
+    let home = TempDir::new("team-stage-scope");
+    let (project, _root) = repo(&home);
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let team = team_with_roles(&mut owner, &home, "Checkout").await;
+    let run = result(
+        &mut owner,
+        start_request(
+            &request_id(1),
+            &project,
+            &team,
+            None,
+            "Fix the checkout total",
+            checks(),
+        ),
+    )
+    .await;
+    let detail = wait_for(&mut owner, &run, "ready_for_review").await;
+    assert_eq!(detail["run"]["status"], "ready_for_review", "{detail}");
+    let log = std::fs::read_to_string(home.path().join("pm.log")).unwrap();
+    assert!(log.contains("\"event\": \"env\""), "{log}");
+    assert!(
+        !log.contains("\"GOKO_BOT_CAPABILITY\": \""),
+        "a pipeline stage got a capability: {log}"
+    );
+}
+
+async fn post_project(
+    client: &mut Client,
+    team_id: &str,
+    thread_id: Option<&str>,
+    message_id: &str,
+    text: &str,
+    project_id: Option<&str>,
+    project_skills_disabled: bool,
+) -> Value {
+    let mut request = json!({
+        "type":"bot.team_thread.post", "team_id":team_id, "thread_id":thread_id,
+        "message_id":message_id, "text":text,
+        "project_skills_disabled": project_skills_disabled,
+    });
+    if let Some(project_id) = project_id {
+        request["project_id"] = json!(project_id);
+    }
+    client.request(request).await
+}
+
+fn folder_project(home: &TempDir, name: &str) -> (String, std::path::PathBuf) {
+    let root = home.path().join(name);
+    fs::create_dir_all(&root).unwrap();
+    let registry = app_core::store::Store::open(home.path()).unwrap();
+    let view = app_core::projects::add_project(
+        &registry,
+        root.to_str().unwrap(),
+        app_core::store::DEFAULT_WORKSPACE_ID,
+    )
+    .unwrap();
+    (view.project.id, root)
+}
+
+fn write_skill(root: &Path, name: &str) {
+    let dir = root.join(".agents/skills").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: Only the {name} fixture.\n---\n"),
+    )
+    .unwrap();
+}
+
+fn prompt_texts(home: &TempDir, name: &str) -> Vec<String> {
+    fs::read_to_string(home.path().join(format!("{name}.log")))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["event"] == "prompt")
+        .filter_map(|row| row["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn wait_for_prompt(home: &TempDir, name: &str, count: usize) -> Vec<String> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let prompts = prompt_texts(home, name);
+            if prompts.len() >= count {
+                return prompts;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn bot_chat_id(client: &mut Client, bot_id: &str) -> String {
+    let list = result(client, json!({"type":"bot.list"})).await;
+    list["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["bot"]["id"] == json!(bot_id))
+        .unwrap()["bot"]["chat_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_thread_pins_its_project_and_replays_do_not_reconfigure_or_wake_it() {
+    let home = TempDir::new("team-chat-project-pin");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let lead = bot(&mut owner, &home, "Lead", "").await;
+    let dev = bot(&mut owner, &home, "Dev", "").await;
+    let team = save_team(
+        &mut owner,
+        "Checkout",
+        &[(&lead, "lead"), (&dev, "dev")],
+        &lead,
+        Some(&dev),
+        None,
+    )
+    .await;
+    let team_id = team["id"].as_str().unwrap();
+    let (a, _) = folder_project(&home, "project-a");
+    let (b, _) = folder_project(&home, "project-b");
+
+    let first = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(1),
+        "Plan A",
+        Some(&a),
+        false,
+    )
+    .await;
+    assert_eq!(first["result"]["thread"]["project_id"], json!(a), "{first}");
+    assert_eq!(first["result"]["thread"]["project_skills_disabled"], false);
+    let thread_id = first["result"]["thread"]["id"].as_str().unwrap().to_owned();
+    wait_posts(&mut owner, &thread_id, 20, |detail| {
+        of_kind(detail, "member").len() == 1 && settled(detail)
+    })
+    .await;
+    let before = prompt_count(&home, "Lead");
+
+    let replay = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(1),
+        "Plan A",
+        Some(&a),
+        false,
+    )
+    .await;
+    assert_eq!(replay["result"]["thread"]["id"], json!(thread_id));
+    assert_eq!(
+        replay["result"]["post"]["id"],
+        first["result"]["post"]["id"]
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(prompt_count(&home, "Lead"), before, "{replay}");
+
+    let off = result(
+        &mut owner,
+        json!({
+            "type":"bot.team_thread.set_project_skills","thread_id":thread_id,"enabled":false
+        }),
+    )
+    .await;
+    assert_eq!(off["project_skills_disabled"], true, "{off}");
+
+    let replay_after_toggle = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(1),
+        "Plan A",
+        Some(&a),
+        false,
+    )
+    .await;
+    assert_eq!(
+        replay_after_toggle["result"]["thread"]["id"],
+        json!(thread_id)
+    );
+    assert_eq!(
+        replay_after_toggle["result"]["thread"]["project_skills_disabled"], true,
+        "the retry must not reconfigure the thread"
+    );
+    assert_eq!(
+        replay_after_toggle["result"]["post"]["id"],
+        first["result"]["post"]["id"]
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(prompt_count(&home, "Lead"), before, "{replay_after_toggle}");
+
+    let omitted = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(1),
+        "Plan A",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(omitted["error"]["code"], "invalid_argument", "{omitted}");
+    assert!(
+        omitted["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("different project"),
+        "{omitted}"
+    );
+
+    let other_project = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(1),
+        "Plan A",
+        Some(&b),
+        false,
+    )
+    .await;
+    assert_eq!(
+        other_project["error"]["code"], "invalid_argument",
+        "{other_project}"
+    );
+    assert!(
+        other_project["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("different project"),
+        "{other_project}"
+    );
+
+    let change = post_project(
+        &mut owner,
+        team_id,
+        Some(&thread_id),
+        &message_id(2),
+        "Now B",
+        Some(&b),
+        false,
+    )
+    .await;
+    assert_eq!(change["error"]["code"], "invalid_argument", "{change}");
+    assert!(
+        change["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("fixed"),
+        "{change}"
+    );
+
+    let follow = post_project(
+        &mut owner,
+        team_id,
+        Some(&thread_id),
+        &message_id(4),
+        "Follow up",
+        None,
+        false,
+    )
+    .await;
+    assert!(follow.get("result").is_some(), "{follow}");
+    wait_posts(&mut owner, &thread_id, 20, |detail| {
+        of_kind(detail, "member").len() == 2 && settled(detail)
+    })
+    .await;
+    let follow_before = prompt_count(&home, "Lead");
+    let follow_replay = post_project(
+        &mut owner,
+        team_id,
+        Some(&thread_id),
+        &message_id(4),
+        "Follow up",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(
+        follow_replay["result"]["post"]["id"],
+        follow["result"]["post"]["id"]
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        prompt_count(&home, "Lead"),
+        follow_before,
+        "{follow_replay}"
+    );
+
+    let listed = result(
+        &mut owner,
+        json!({"type":"bot.team_thread.list","team_id":team_id}),
+    )
+    .await;
+    assert_eq!(listed["threads"][0]["project_id"], json!(a));
+
+    let general = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(3),
+        "General chat",
+        None,
+        false,
+    )
+    .await;
+    assert!(
+        general["result"]["thread"]["project_id"].is_null(),
+        "{general}"
+    );
+}
+
+#[tokio::test]
+async fn thread_skills_come_only_from_the_thread_project() {
+    let home = TempDir::new("team-chat-skill-scope");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let lead = bot(&mut owner, &home, "Lead", "").await;
+    let dev = bot(&mut owner, &home, "Dev", "").await;
+    let team = save_team(
+        &mut owner,
+        "Checkout",
+        &[(&lead, "lead"), (&dev, "dev")],
+        &lead,
+        Some(&dev),
+        None,
+    )
+    .await;
+    let team_id = team["id"].as_str().unwrap();
+    let (a, root_a) = folder_project(&home, "project-a");
+    let (b, root_b) = folder_project(&home, "project-b");
+    write_skill(&root_a, "a-only");
+    write_skill(&root_b, "b-only");
+
+    result(
+        &mut owner,
+        json!({"type":"bot.skill_projects.set","bot_id":lead,"project_id":a,"linked":true}),
+    )
+    .await;
+    let chat_id = bot_chat_id(&mut owner, &lead).await;
+    result(
+        &mut owner,
+        json!({"type":"bot.chat.send","bot_id":lead,"chat_id":chat_id,"text":"Home"}),
+    )
+    .await;
+    let prompts = wait_for_prompt(&home, "Lead", 1).await;
+    assert!(prompts[0].contains("a-only"), "{}", prompts[0]);
+    assert!(!prompts[0].contains("b-only"), "{}", prompts[0]);
+
+    let thread_a = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(1),
+        "Plan A",
+        Some(&a),
+        false,
+    )
+    .await;
+    let thread_a = thread_a["result"]["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_posts(&mut owner, &thread_a, 20, |detail| {
+        of_kind(detail, "member").len() == 1 && settled(detail)
+    })
+    .await;
+    let prompts = wait_for_prompt(&home, "Lead", 2).await;
+    assert!(prompts[1].contains("a-only"), "{}", prompts[1]);
+    assert!(!prompts[1].contains("b-only"), "{}", prompts[1]);
+
+    let thread_b = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(2),
+        "Plan B",
+        Some(&b),
+        false,
+    )
+    .await;
+    let thread_b = thread_b["result"]["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_posts(&mut owner, &thread_b, 20, |detail| {
+        of_kind(detail, "member").len() == 1 && settled(detail)
+    })
+    .await;
+    let prompts = wait_for_prompt(&home, "Lead", 3).await;
+    assert!(prompts[2].contains("b-only"), "{}", prompts[2]);
+    assert!(!prompts[2].contains("a-only"), "{}", prompts[2]);
+
+    let general = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(3),
+        "General",
+        None,
+        false,
+    )
+    .await;
+    let general = general["result"]["thread"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_posts(&mut owner, &general, 20, |detail| {
+        of_kind(detail, "member").len() == 1 && settled(detail)
+    })
+    .await;
+    let prompts = wait_for_prompt(&home, "Lead", 4).await;
+    assert!(!prompts[3].contains("a-only"), "{}", prompts[3]);
+    assert!(!prompts[3].contains("b-only"), "{}", prompts[3]);
+    assert!(
+        prompts[3].contains("No available project skills."),
+        "{}",
+        prompts[3]
+    );
+
+    let off = result(
+        &mut owner,
+        json!({
+            "type":"bot.team_thread.set_project_skills","thread_id":thread_a,"enabled":false
+        }),
+    )
+    .await;
+    assert_eq!(off["project_skills_disabled"], true, "{off}");
+    post_project(
+        &mut owner,
+        team_id,
+        Some(&thread_a),
+        &message_id(4),
+        "Skills off",
+        None,
+        true,
+    )
+    .await;
+    wait_posts(&mut owner, &thread_a, 20, |detail| {
+        of_kind(detail, "member").len() == 2 && settled(detail)
+    })
+    .await;
+    let prompts = wait_for_prompt(&home, "Lead", 5).await;
+    assert!(!prompts[4].contains("a-only"), "{}", prompts[4]);
+    assert!(
+        prompts[4].contains("No available project skills."),
+        "{}",
+        prompts[4]
+    );
+
+    let on = result(
+        &mut owner,
+        json!({
+            "type":"bot.team_thread.set_project_skills","thread_id":thread_a,"enabled":true
+        }),
+    )
+    .await;
+    assert_eq!(on["project_skills_disabled"], false, "{on}");
+    post_project(
+        &mut owner,
+        team_id,
+        Some(&thread_a),
+        &message_id(5),
+        "Skills on",
+        None,
+        false,
+    )
+    .await;
+    wait_posts(&mut owner, &thread_a, 20, |detail| {
+        of_kind(detail, "member").len() == 3 && settled(detail)
+    })
+    .await;
+    let prompts = wait_for_prompt(&home, "Lead", 6).await;
+    assert!(prompts[5].contains("a-only"), "{}", prompts[5]);
+}
+
+#[tokio::test]
+async fn preview_never_links_and_a_general_thread_cannot_toggle_skills() {
+    let home = TempDir::new("team-chat-preview");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let lead = bot(&mut owner, &home, "Lead", "").await;
+    let team = save_team(
+        &mut owner,
+        "Checkout",
+        &[(&lead, "lead")],
+        &lead,
+        None,
+        None,
+    )
+    .await;
+    let team_id = team["id"].as_str().unwrap();
+    let (a, root_a) = folder_project(&home, "project-a");
+    write_skill(&root_a, "a-only");
+
+    let preview = result(
+        &mut owner,
+        json!({"type":"bot.team_thread.preview_skill_project","project_id":a}),
+    )
+    .await;
+    assert_eq!(preview["skills"][0]["name"], "a-only", "{preview}");
+    let view = result(
+        &mut owner,
+        json!({"type":"bot.skill_projects.list","bot_id":lead}),
+    )
+    .await;
+    assert_eq!(view["linked"], json!([]), "{view}");
+
+    let general = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(1),
+        "General",
+        None,
+        false,
+    )
+    .await;
+    let thread_id = general["result"]["thread"]["id"].as_str().unwrap();
+    let reply = owner
+        .request(json!({
+            "type":"bot.team_thread.set_project_skills","thread_id":thread_id,"enabled":false
+        }))
+        .await;
+    assert_eq!(reply["error"]["code"], "invalid_argument", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("project thread"),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_or_unavailable_project_is_refused_before_a_thread_exists() {
+    let home = TempDir::new("team-chat-invalid-project");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let lead = bot(&mut owner, &home, "Lead", "").await;
+    let team = save_team(
+        &mut owner,
+        "Checkout",
+        &[(&lead, "lead")],
+        &lead,
+        None,
+        None,
+    )
+    .await;
+    let team_id = team["id"].as_str().unwrap();
+
+    let unknown = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(1),
+        "Plan",
+        Some("no-such-project"),
+        false,
+    )
+    .await;
+    assert_eq!(unknown["error"]["code"], "invalid_argument", "{unknown}");
+
+    let (a, _root) = folder_project(&home, "project-a");
+    let registry = app_core::store::Store::open(home.path()).unwrap();
+    app_core::projects::remove_project(&registry, &a).unwrap();
+    let gone = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(2),
+        "Plan",
+        Some(&a),
+        false,
+    )
+    .await;
+    assert_eq!(gone["error"]["code"], "invalid_argument", "{gone}");
+
+    let listed = result(
+        &mut owner,
+        json!({"type":"bot.team_thread.list","team_id":team_id}),
+    )
+    .await;
+    assert_eq!(listed["threads"], json!([]), "{listed}");
+}
+
+#[tokio::test]
+async fn a_code_target_or_run_cannot_change_a_project_thread() {
+    let home = TempDir::new("team-chat-target-project");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let team = team_with_roles(&mut owner, &home, "Checkout").await;
+    let team_id = team["id"].as_str().unwrap();
+    let (a, _root_a) = repo(&home);
+    let (b, _root_b) = folder_project(&home, "project-b");
+    let first = post_project(
+        &mut owner,
+        team_id,
+        None,
+        &message_id(1),
+        "Plan A",
+        Some(&a),
+        false,
+    )
+    .await;
+    let thread_id = first["result"]["thread"]["id"].as_str().unwrap().to_owned();
+    wait_posts(&mut owner, &thread_id, 20, |detail| {
+        of_kind(detail, "member").len() == 1 && settled(detail)
+    })
+    .await;
+
+    let target = owner
+        .request(json!({
+            "type":"bot.team_thread.set_target", "team_id":team_id, "thread_id":thread_id,
+            "project_id":b, "base_ref":"refs/heads/main", "checks":[], "trust":true
+        }))
+        .await;
+    assert_eq!(target["error"]["code"], "invalid_argument", "{target}");
+    let detail = open(&mut owner, &thread_id).await;
+    assert!(detail["target"].is_null(), "{detail}");
+
+    let start = owner
+        .request(start_request(
+            &request_id(1),
+            &b,
+            &team,
+            Some(&thread_id),
+            "Change project",
+            json!([]),
+        ))
+        .await;
+    assert_eq!(start["error"]["code"], "invalid_argument", "{start}");
+    let runs = result(&mut owner, json!({"type":"bot.team_run.list"})).await;
+    assert_eq!(runs["runs"], json!([]), "{runs}");
+}

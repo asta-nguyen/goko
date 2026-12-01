@@ -7,7 +7,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use app_core::error::{BridgeError, Code};
 use protocol::bot::{
     BotAgent, BotAgentOptions, BotChat, BotChatHistory, BotInfo, BotItem, BotItemDetail,
-    BotListEntry, BotMessage, BotTurn, BotUsage, MessageKind, MessageRole, PermissionMode,
+    BotListEntry, BotMessage, BotSkillProjectsView, BotTurn, BotUsage, MessageKind, MessageRole,
+    PermissionMode,
 };
 use protocol::message::Request;
 use serde_json::Value;
@@ -41,6 +42,8 @@ pub enum PendingKind {
     Delete(String),
     OpenChat(String),
     History(String),
+    SkillsList(String),
+    SkillsSet(String),
     ProjectRunStart(String),
     ProjectRunList(String),
     ProjectRunOpen(String),
@@ -293,6 +296,7 @@ pub struct BotsState {
     pub chat: Option<ChatState>,
     pub project_runs: super::project_runs::ProjectRunsState,
     pub teams: super::team_runs::TeamsState,
+    pub skills: super::project_skills::SkillsState,
     pub options: HashMap<String, AgentOptionsState>,
     pub usage: HashMap<String, BotUsage>,
     pub items: Vec<BotItem>,
@@ -483,6 +487,18 @@ pub(super) fn call(
             );
             return;
         }
+        if let PendingKind::SkillsList(bot_id) | PendingKind::SkillsSet(bot_id) = kind {
+            finish_skills(
+                s,
+                bot_id,
+                false,
+                Err(BridgeError::new(
+                    Code::Disconnected,
+                    "The daemon is not reachable.",
+                )),
+            );
+            return;
+        }
         s.bots.error = Some("the daemon is not reachable".into());
         return;
     };
@@ -516,6 +532,108 @@ pub fn open_edit(s: &mut State, bot: &BotInfo) {
     });
     s.bots.dialog_error = None;
     request_agent_options(s, false);
+    if s.daemon.supports_bot_skills() {
+        s.bots.skills = Default::default();
+        request_skill_projects(s, &bot.id, None, PendingKind::SkillsList(bot.id.clone()));
+    }
+}
+
+/// Reload the selected bot's linked projects after a Settings change.
+pub fn refresh_skill_projects(s: &mut State) {
+    let Some(bot_id) = s.bots.selected.clone() else {
+        return;
+    };
+    request_skill_projects(s, &bot_id, None, PendingKind::SkillsList(bot_id.clone()));
+}
+
+/// Show the project picker without saving anything.
+pub fn open_skill_picker(s: &mut State) {
+    let Some(bot_id) = s.bots.selected.clone() else {
+        return;
+    };
+    s.bots.skills.picking = true;
+    s.bots.skills.error = None;
+    request_skill_projects(s, &bot_id, None, PendingKind::SkillsList(bot_id.clone()));
+}
+
+/// Close the picker and drop any preview.
+pub fn close_skill_picker(s: &mut State) {
+    s.bots.skills.picking = false;
+    refresh_skill_projects(s);
+}
+
+/// Ask for one registered project's skill metadata without linking it.
+pub fn preview_skill_project(s: &mut State, project_id: &str) {
+    let Some(bot_id) = s.bots.selected.clone() else {
+        return;
+    };
+    request_skill_projects(
+        s,
+        &bot_id,
+        Some(project_id),
+        PendingKind::SkillsList(bot_id.clone()),
+    );
+}
+
+/// Link or unlink one project; the reply carries the updated list.
+pub fn set_skill_project(s: &mut State, project_id: &str, linked: bool) {
+    let Some(bot_id) = s.bots.selected.clone() else {
+        return;
+    };
+    if s.bots.skills.pending {
+        return;
+    }
+    s.bots.skills.pending = true;
+    s.bots.skills.error = None;
+    let project_id = project_id.to_owned();
+    call(s, PendingKind::SkillsSet(bot_id.clone()), move |id| {
+        Request::BotSkillProjectsSet {
+            id,
+            bot_id: bot_id.clone(),
+            project_id: project_id.clone(),
+            linked,
+        }
+    });
+}
+
+fn request_skill_projects(s: &mut State, bot_id: &str, preview: Option<&str>, kind: PendingKind) {
+    if s.bots.skills.pending {
+        return;
+    }
+    s.bots.skills.pending = true;
+    s.bots.skills.error = None;
+    let bot_id = bot_id.to_owned();
+    let preview = preview.map(str::to_owned);
+    call(s, kind, move |id| Request::BotSkillProjectsList {
+        id,
+        bot_id: bot_id.clone(),
+        project_id: preview.clone(),
+    });
+}
+
+fn finish_skills(
+    s: &mut State,
+    bot_id: String,
+    close_picker: bool,
+    reply: Result<Value, BridgeError>,
+) {
+    if s.bots.selected.as_deref() != Some(bot_id.as_str()) {
+        return;
+    }
+    s.bots.skills.pending = false;
+    match reply.and_then(|value| {
+        serde_json::from_value::<BotSkillProjectsView>(value)
+            .map_err(|_| BridgeError::new(Code::Disconnected, malformed()))
+    }) {
+        Ok(view) => {
+            s.bots.skills.loaded = Some(view);
+            s.bots.skills.error = None;
+            if close_picker {
+                s.bots.skills.picking = false;
+            }
+        }
+        Err(error) => s.bots.skills.error = Some(error.message),
+    }
 }
 
 /// Switch the selected bot's tab: Chat opens the chat, Settings loads the
@@ -597,7 +715,15 @@ pub fn switch_agent(s: &mut State, agent: &str) {
 }
 
 pub fn request_agent_options(s: &mut State, refresh: bool) {
-    let Some(agent) = selected_agent(s, s.bots.form_agent()) else {
+    let Some(agent_id) = s.bots.form_agent().map(str::to_owned) else {
+        return;
+    };
+    request_options(s, &agent_id, refresh);
+}
+
+/// Probes an agent's models, efforts and permission modes; the team form uses this too.
+pub fn request_options(s: &mut State, agent_id: &str, refresh: bool) {
+    let Some(agent) = selected_agent(s, Some(agent_id)) else {
         return;
     };
     if !refresh {
@@ -809,6 +935,14 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
         super::team_runs::reply(s, kind, result);
         return;
     }
+    if let PendingKind::SkillsList(bot_id) = kind {
+        finish_skills(s, bot_id, false, result);
+        return;
+    }
+    if let PendingKind::SkillsSet(bot_id) = kind {
+        finish_skills(s, bot_id, true, result);
+        return;
+    }
     if kind.is_project_run() {
         super::project_runs::apply_reply(s, kind, result);
         return;
@@ -931,6 +1065,9 @@ fn apply_reply(s: &mut State, kind: PendingKind, result: Result<Value, BridgeErr
         PendingKind::ProjectRunStart(_)
         | PendingKind::ProjectRunList(_)
         | PendingKind::ProjectRunOpen(_) => unreachable!("project run replies handled above"),
+        PendingKind::SkillsList(_) | PendingKind::SkillsSet(_) => {
+            unreachable!("skill replies handled above")
+        }
         PendingKind::Teams(_) => unreachable!("team replies handled above"),
         PendingKind::Items(bot_id) => {
             #[derive(serde::Deserialize)]
@@ -1260,6 +1397,28 @@ pub fn answer_permission_for(
     request_id: &str,
     option_id: Option<&str>,
 ) {
+    answer_permission_for_inner(s, bot_id, chat_id, request_id, option_id, false);
+}
+
+/// Answer a card and also allow the identical later request from this worker.
+pub fn answer_permission_for_worker(
+    s: &mut State,
+    bot_id: &str,
+    chat_id: &str,
+    request_id: &str,
+    option_id: Option<&str>,
+) {
+    answer_permission_for_inner(s, bot_id, chat_id, request_id, option_id, true);
+}
+
+fn answer_permission_for_inner(
+    s: &mut State,
+    bot_id: &str,
+    chat_id: &str,
+    request_id: &str,
+    option_id: Option<&str>,
+    for_worker: bool,
+) {
     let bot_id = bot_id.to_owned();
     let chat_id = chat_id.to_owned();
     let request_id = request_id.to_owned();
@@ -1271,6 +1430,7 @@ pub fn answer_permission_for(
             chat_id: chat_id.clone(),
             request_id: request_id.clone(),
             option_id: option_id.clone(),
+            for_worker,
         }
     });
 }

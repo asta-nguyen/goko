@@ -2,9 +2,10 @@
 
 use std::collections::HashSet;
 
-use super::state;
+use super::create;
+use super::state::{self, AgentOptionsState};
 use super::team_presets::{self, Pending};
-use protocol::bot::BotInfo;
+use protocol::bot::{BotChoice, BotInfo, PermissionMode};
 use protocol::team::*;
 use rune::edit::TextEdit;
 use rune::{El, ScrollSpec, Tx, col, el, row};
@@ -32,10 +33,21 @@ pub(crate) struct TeamDraft {
     pub(crate) dev: Option<String>,
     pub(crate) qa: Option<String>,
     pub(crate) instructions: TextEdit,
+    pub(crate) lead_runs_workers: bool,
+    pub(crate) lead_answers_prompts: bool,
+    /// Empty when no worker agent is chosen.
+    pub(crate) worker_agent_id: String,
+    pub(crate) worker_model: Option<String>,
+    pub(crate) worker_effort: Option<String>,
+    pub(crate) worker_permission: Option<PermissionMode>,
     pub(crate) pending_member: bool,
     pub(crate) confirm_delete: bool,
+    /// The optional Dev, QA, worker and instructions settings on a new team.
+    pub(crate) settings_open: bool,
     add_picker: ComboboxState,
     role_pickers: [ComboboxState; 3],
+    model_picker: ComboboxState,
+    effort_picker: ComboboxState,
 }
 
 pub(crate) struct DraftMember {
@@ -54,10 +66,19 @@ impl TeamDraft {
             dev: None,
             qa: None,
             instructions: TextEdit::new(""),
+            lead_runs_workers: false,
+            lead_answers_prompts: false,
+            worker_agent_id: String::new(),
+            worker_model: None,
+            worker_effort: None,
+            worker_permission: None,
             pending_member: false,
             confirm_delete: false,
+            settings_open: false,
             add_picker: ComboboxState::default(),
             role_pickers: Default::default(),
+            model_picker: ComboboxState::default(),
+            effort_picker: ComboboxState::default(),
         }
     }
 
@@ -103,10 +124,19 @@ impl TeamDraft {
             dev,
             qa,
             instructions: TextEdit::new(&preset.instructions),
+            lead_runs_workers: preset.lead_runs_workers,
+            lead_answers_prompts: preset.lead_answers_prompts,
+            worker_agent_id: preset.worker_agent_id.clone(),
+            worker_model: preset.worker_model.clone(),
+            worker_effort: preset.worker_effort.clone(),
+            worker_permission: preset.worker_permission,
             pending_member: false,
             confirm_delete: false,
+            settings_open: true,
             add_picker: ComboboxState::default(),
             role_pickers: Default::default(),
+            model_picker: ComboboxState::default(),
+            effort_picker: ComboboxState::default(),
         }
     }
 
@@ -130,11 +160,25 @@ impl TeamDraft {
         }
     }
 
+    /// The lead can run workers only with a lead and at least one other member.
+    fn can_run_workers(&self) -> bool {
+        self.lead.is_some() && self.members.len() > 1
+    }
+
     fn changed(&self) -> bool {
         let Some(preset) = &self.existing else {
             return true;
         };
         if self.name.text.trim() != preset.name || self.instructions.text != preset.instructions {
+            return true;
+        }
+        if self.lead_runs_workers != preset.lead_runs_workers
+            || self.lead_answers_prompts != preset.lead_answers_prompts
+            || self.worker_agent_id != preset.worker_agent_id
+            || self.worker_model != preset.worker_model
+            || self.worker_effort != preset.worker_effort
+            || self.worker_permission != preset.worker_permission
+        {
             return true;
         }
         let known_members: Vec<(&str, &str)> = if preset.members.is_empty() {
@@ -211,6 +255,9 @@ pub(crate) fn open_edit(s: &mut State, preset: &TeamPreset) {
     s.bots.teams.thread.start = None;
     s.bots.dialog = None;
     s.bots.dialog_error = None;
+    if !preset.worker_agent_id.is_empty() {
+        state::request_options(s, &preset.worker_agent_id, false);
+    }
 }
 
 pub(super) fn open_selected(s: &mut State) {
@@ -270,11 +317,15 @@ pub(crate) fn add_member(s: &mut State, bot_id: &str) {
     if form.members.iter().any(|member| member.bot_id == bot_id) {
         return;
     }
+    let first = form.members.is_empty();
     form.members.push(DraftMember {
         bot_id: bot_id.to_owned(),
         name,
         role: TextEdit::new(""),
     });
+    if first && form.existing.is_none() && form.lead.is_none() {
+        form.lead = Some(bot_id.to_owned());
+    }
 }
 
 fn remove_member(s: &mut State, bot_id: &str) {
@@ -325,6 +376,14 @@ pub(crate) fn save(s: &mut State) {
                 })
                 .collect(),
             instructions: form.instructions.text.clone(),
+            lead_runs_workers: form.lead_runs_workers && form.can_run_workers(),
+            lead_answers_prompts: form.lead_answers_prompts
+                && form.lead_runs_workers
+                && form.can_run_workers(),
+            worker_agent_id: form.worker_agent_id.clone(),
+            worker_model: form.worker_model.clone(),
+            worker_effort: form.worker_effort.clone(),
+            worker_permission: form.worker_permission,
         }
     };
     team_presets::act(s, Pending::Saved, action);
@@ -349,6 +408,49 @@ pub(crate) fn export(s: &mut State) {
 fn confirm_delete(s: &mut State) {
     if let Some(form) = &mut s.bots.teams.form {
         form.confirm_delete = true;
+    }
+}
+
+fn toggle_lead_runs_workers(s: &mut State) {
+    let first = s
+        .editor
+        .acp
+        .agents
+        .iter()
+        .find(|agent| agent.enabled)
+        .map(|agent| agent.id.clone());
+    let mut probe = None;
+    if let Some(form) = &mut s.bots.teams.form {
+        form.lead_runs_workers = !form.lead_runs_workers;
+        if !form.lead_runs_workers {
+            form.lead_answers_prompts = false;
+        } else if form.worker_agent_id.is_empty()
+            && let Some(id) = first
+        {
+            form.worker_agent_id = id.clone();
+            form.worker_permission = Some(PermissionMode::FullAccess);
+            probe = Some(id);
+        }
+    }
+    if let Some(id) = probe {
+        state::request_options(s, &id, false);
+    }
+}
+
+fn set_worker_agent(s: &mut State, agent_id: &str) {
+    if let Some(form) = &mut s.bots.teams.form
+        && form.worker_agent_id != agent_id
+    {
+        form.worker_agent_id = agent_id.to_owned();
+        form.worker_model = None;
+        form.worker_effort = None;
+    }
+    state::request_options(s, agent_id, false);
+}
+
+fn toggle_lead_answers_prompts(s: &mut State) {
+    if let Some(form) = &mut s.bots.teams.form {
+        form.lead_answers_prompts = !form.lead_answers_prompts;
     }
 }
 
@@ -476,12 +578,38 @@ pub(super) fn view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) 
         ),
     ));
     content = content.child(section("Members", ink, members_view(s, ink, form, layer)));
-    content = content.child(section("Roles", ink, roles_view(s, ink, form, layer)));
+    let full_settings = form.existing.is_some() || form.settings_open;
     content = content.child(section(
-        "Team instructions",
+        "Roles",
         ink,
-        instructions_view(s, ink, form),
+        roles_view(s, ink, form, layer, full_settings),
     ));
+    if !full_settings {
+        content = content.child(
+            row().w_full().child(
+                Button::new("Team settings (optional)")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut State| {
+                        if let Some(form) = &mut s.bots.teams.form {
+                            form.settings_open = true;
+                        }
+                    })
+                    .build(kit),
+            ),
+        );
+    } else {
+        content = content.child(section("Lead", ink, lead_view(kit, form)));
+        content = content.child(section(
+            "Worker defaults",
+            ink,
+            worker_view(s, ink, form, layer),
+        ));
+        content = content.child(section(
+            "Team instructions",
+            ink,
+            instructions_view(s, ink, form),
+        ));
+    }
     if form.existing.is_some() {
         content = content.child(section(
             "Share",
@@ -518,6 +646,231 @@ pub(super) fn view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) 
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
+}
+
+fn lead_view(kit: &rune_kit::Kit, form: &TeamDraft) -> El {
+    let can_run = form.can_run_workers();
+    col()
+        .w_full()
+        .gap(16.0)
+        .child(
+            rune_kit::Switch::new(form.lead_runs_workers && can_run)
+                .label("Lead can run workers")
+                .description("The lead can start and direct workers from this team.")
+                .disabled(!can_run)
+                .on_toggle(toggle_lead_runs_workers)
+                .build(kit),
+        )
+        .child(
+            rune_kit::Switch::new(form.lead_answers_prompts && form.lead_runs_workers)
+                .label("Lead can answer worker permission prompts")
+                .description(
+                    "The lead's model will approve commands on this computer. Your own card still shows and the first answer wins.",
+                )
+                .disabled(!form.lead_runs_workers)
+                .on_toggle(toggle_lead_answers_prompts)
+                .build(kit),
+        )
+}
+
+fn worker_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) -> El {
+    let kit = &s.editor.kit;
+    let agents: Vec<(String, String, bool)> = s
+        .editor
+        .acp
+        .agents
+        .iter()
+        .filter(|agent| agent.enabled)
+        .map(|agent| (agent.id.clone(), agent.label.clone(), agent.available))
+        .collect();
+    let agent_choices = if agents.is_empty() {
+        theme::txt("No ACP agent is enabled in Settings.", T12, ink.muted)
+    } else {
+        let mut choices = row().w_full().gap(6.0).wrap();
+        for (id, label, available) in agents {
+            let active = form.worker_agent_id == id;
+            let (glyph, _) = theme::agent_glyph(Some(&id), ink);
+            let mut button = theme::btn_sm(
+                &format!("{label}{}", if available { "" } else { " (missing)" }),
+                Some((glyph, 14.0)),
+                true,
+                ink,
+            );
+            if active {
+                button = button.fill(ink.accent.alpha(0.18)).border(1.0, ink.accent);
+            }
+            choices = choices.child(button.on_press(move |s: &mut State| {
+                set_worker_agent(s, &id);
+            }));
+        }
+        choices
+    };
+    let mut body = col().w_full().gap(14.0).child(field(
+        "Agent",
+        "The ACP agent the team's workers run on.",
+        agent_choices,
+        ink,
+    ));
+    let options = s.bots.options.get(&form.worker_agent_id);
+    match options {
+        Some(AgentOptionsState::Loading) => {
+            body = body.child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(theme::working_spinner(12.0, ink, kit))
+                    .child(theme::txt("Loading models…", T12, ink.muted)),
+            );
+        }
+        Some(AgentOptionsState::Failed(options)) => {
+            let agent_id = form.worker_agent_id.clone();
+            let mut failed = col().gap(6.0);
+            if let Some(error) = &options.error {
+                failed = failed.child(theme::txt(error, T12, ink.danger));
+            }
+            if let Some(hint) = &options.hint {
+                failed = failed.child(theme::txt(hint, T12, ink.muted));
+            }
+            body = body.child(
+                failed.child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut State| state::request_options(s, &agent_id, true))
+                        .build(kit),
+                ),
+            );
+        }
+        Some(AgentOptionsState::Ready(options)) => {
+            if !options.models.is_empty() {
+                body = body.child(field(
+                    "Model",
+                    "Agent default uses whatever model the agent picks.",
+                    worker_option_select(
+                        s,
+                        form,
+                        false,
+                        &options.models,
+                        options.current_model.as_deref(),
+                        layer,
+                    ),
+                    ink,
+                ));
+            }
+            if !options.efforts.is_empty() {
+                body = body.child(field(
+                    "Effort",
+                    "How hard the model thinks before it answers.",
+                    worker_option_select(
+                        s,
+                        form,
+                        true,
+                        &options.efforts,
+                        options.current_effort.as_deref(),
+                        layer,
+                    ),
+                    ink,
+                ));
+            }
+        }
+        None => {}
+    }
+    body = body.child(match options.and_then(AgentOptionsState::options) {
+        Some(options) => field(
+            "Permission mode",
+            "What workers may do without asking you.",
+            create::permission_row(
+                form.worker_permission,
+                &options.permission_modes,
+                ink,
+                |s: &mut State, mode| {
+                    if let Some(form) = &mut s.bots.teams.form {
+                        form.worker_permission = Some(mode);
+                    }
+                },
+            ),
+            ink,
+        ),
+        None => theme::txt(
+            "The permission modes load with the agent's options.",
+            T12,
+            ink.muted,
+        ),
+    });
+    body.child(create::acts_as_you(ink))
+}
+
+fn worker_option_select(
+    s: &State,
+    form: &TeamDraft,
+    effort: bool,
+    choices: &[BotChoice],
+    default: Option<&str>,
+    layer: &mut Vec<El>,
+) -> El {
+    let name = |value: &str| {
+        choices
+            .iter()
+            .find(|choice| choice.value == value)
+            .map(|choice| choice.name.as_str())
+    };
+    let default_name = default.and_then(name).map_or_else(
+        || "Agent default".to_owned(),
+        |name| format!("Agent default ({name})"),
+    );
+    let mut options = vec![ComboboxOption::new("", &default_name)];
+    options.extend(choices.iter().map(|choice| {
+        let mut option = ComboboxOption::new(&choice.value, &choice.name);
+        option.detail = choice.description.clone().unwrap_or_default();
+        option
+    }));
+    let (key, label, picker, current) = if effort {
+        (
+            "team-worker-effort",
+            "Effort",
+            &form.effort_picker,
+            form.worker_effort.as_deref(),
+        )
+    } else {
+        (
+            "team-worker-model",
+            "Model",
+            &form.model_picker,
+            form.worker_model.as_deref(),
+        )
+    };
+    let help = current
+        .map(|value| name(value).unwrap_or(value))
+        .unwrap_or(&default_name);
+    Combobox::new(key, picker, &options, move |s: &mut State| {
+        let form = s.bots.teams.form.as_mut().unwrap();
+        if effort {
+            &mut form.effort_picker
+        } else {
+            &mut form.model_picker
+        }
+    })
+    .current(Some(current.unwrap_or("")))
+    .placeholder(current.unwrap_or(&default_name))
+    .label(label)
+    .help(help)
+    .search_placeholder(if effort {
+        "Search effort levels"
+    } else {
+        "Search models"
+    })
+    .width(360.0)
+    .popover_width(crate::picker::list_width(360.0))
+    .on_choose(move |s: &mut State, id: &str, _: &mut Tx| {
+        if let Some(form) = &mut s.bots.teams.form {
+            let value = (!id.is_empty()).then(|| id.to_owned());
+            if effort {
+                form.worker_effort = value;
+            } else {
+                form.worker_model = value;
+            }
+        }
+    })
+    .build(&s.editor.kit, layer)
 }
 
 fn members_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) -> El {
@@ -622,7 +975,7 @@ fn members_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) -> 
     members
 }
 
-fn roles_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) -> El {
+fn roles_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>, full: bool) -> El {
     let kit = &s.editor.kit;
     let mut choices = vec![ComboboxOption::new("", "None")];
     choices.extend(
@@ -632,6 +985,9 @@ fn roles_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) -> El
     );
     let mut body = col().w_full().gap(12.0);
     for (index, (role, label)) in ROLES.into_iter().enumerate() {
+        if !full && role != TeamRole::Pm {
+            continue;
+        }
         let current = match role {
             TeamRole::Pm => form.lead.as_deref(),
             TeamRole::Dev => form.dev.as_deref(),

@@ -24,6 +24,33 @@ fn project(id: &str, name: &str, root: &str) -> ProjectView {
     }
 }
 
+fn skill_project(id: &str, name: &str, skills: &[(&str, &str)]) -> protocol::bot::BotSkillProject {
+    protocol::bot::BotSkillProject {
+        project_id: id.into(),
+        name: name.into(),
+        availability: protocol::bot::BotSkillAvailability::Available,
+        truncated: false,
+        skills: skills
+            .iter()
+            .map(|(name, description)| protocol::bot::BotProjectSkill {
+                name: (*name).into(),
+                description: (*description).into(),
+            })
+            .collect(),
+    }
+}
+
+fn skill_view(
+    linked: Vec<protocol::bot::BotSkillProject>,
+    preview: Option<protocol::bot::BotSkillProject>,
+) -> protocol::bot::BotSkillProjectsView {
+    protocol::bot::BotSkillProjectsView {
+        linked,
+        preview,
+        delivery: protocol::bot::BotSkillDelivery::ReadOnDemand,
+    }
+}
+
 fn wt(name: &str, path: &str, is_root: bool) -> WorktreeInfo {
     WorktreeInfo {
         name: name.into(),
@@ -6208,6 +6235,17 @@ fn bot_has(rt: &Runtime<State>, wanted: &str) -> bool {
     })
 }
 
+fn assert_element_fits(rt: &Runtime<State>, key: &str, width: f32) {
+    let element = els(rt)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no element with key {key}"));
+    assert!(
+        element.rect[0] + element.rect[2] <= width + 0.5,
+        "{key} overflows {width}px: {element:?}"
+    );
+}
+
 fn button_enabled(rt: &Runtime<State>, label: &str) -> bool {
     els(rt)
         .into_iter()
@@ -6252,6 +6290,12 @@ fn team_preset(id: &str, name: &str, members: &[(&str, &str)]) -> protocol::team
         },
         members,
         instructions: String::new(),
+        lead_runs_workers: false,
+        lead_answers_prompts: false,
+        worker_agent_id: String::new(),
+        worker_model: None,
+        worker_effort: None,
+        worker_permission: None,
     }
 }
 
@@ -6514,7 +6558,7 @@ fn bots_teams_are_gated_on_0_5_0() {
     assert!(bot_has(&rt, "New bot"));
 
     let mut s = bots_scene();
-    s.daemon.set_version("0.5.0");
+    s.daemon.set_version("0.6.0");
     feed_team_list(&mut s, Vec::new());
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
     rt.frame(0.0);
@@ -6525,7 +6569,7 @@ fn bots_teams_are_gated_on_0_5_0() {
 #[test]
 fn bots_teams_sidebar_lists_each_team_and_its_member_count() {
     let mut s = bots_scene();
-    s.daemon.set_version("0.5.0");
+    s.daemon.set_version("0.6.0");
     feed_team_list(
         &mut s,
         vec![(
@@ -6548,7 +6592,7 @@ fn bots_teams_sidebar_lists_each_team_and_its_member_count() {
 #[test]
 fn bots_teams_empty_section_offers_the_header_button() {
     let mut s = bots_scene();
-    s.daemon.set_version("0.5.0");
+    s.daemon.set_version("0.6.0");
     feed_team_list(&mut s, Vec::new());
     let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
     rt.frame(0.0);
@@ -6561,7 +6605,7 @@ fn bots_teams_empty_section_offers_the_header_button() {
 #[test]
 fn bots_selecting_a_team_opens_its_header_and_missing_dev_warns() {
     let mut s = bots_scene();
-    s.daemon.set_version("0.5.0");
+    s.daemon.set_version("0.6.0");
     feed_team_list(
         &mut s,
         vec![
@@ -6602,7 +6646,7 @@ fn bots_selecting_a_team_opens_its_header_and_missing_dev_warns() {
 #[test]
 fn bots_new_team_requires_name_member_and_lead_then_saves_members_and_roles() {
     let mut s = bots_scene();
-    s.daemon.set_version("0.5.0");
+    s.daemon.set_version("0.6.0");
     s.bots.list = vec![
         bot_entry("b1", "Scout", None, 0),
         bot_entry("b2", "PM", None, 0),
@@ -6615,6 +6659,13 @@ fn bots_new_team_requires_name_member_and_lead_then_saves_members_and_roles() {
     settle(&mut rt);
     assert!(bot_has(&rt, "Create team"));
     assert!(!button_enabled(&rt, "Create team"));
+    assert!(bot_has(&rt, "Team settings (optional)"));
+    assert!(!bot_has(&rt, "Team instructions"));
+    rt.state.bots.teams.form.as_mut().unwrap().settings_open = true;
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(bot_has(&rt, "Team instructions"));
+    assert!(bot_has(&rt, "Lead can run workers"));
 
     rt.state.bots.teams.form.as_mut().unwrap().name = rune::edit::TextEdit::new("Alpha");
     rt.invalidate();
@@ -6625,6 +6676,11 @@ fn bots_new_team_requires_name_member_and_lead_then_saves_members_and_roles() {
     );
 
     bots::team_form::add_member(&mut rt.state, "b1");
+    assert_eq!(
+        rt.state.bots.teams.form.as_ref().unwrap().lead.as_deref(),
+        Some("b1"),
+        "the first added bot is suggested as lead"
+    );
     bots::team_form::add_member(&mut rt.state, "b2");
     bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Pm, Some("b1"));
     rt.invalidate();
@@ -6670,6 +6726,7 @@ fn bots_new_team_requires_name_member_and_lead_then_saves_members_and_roles() {
                     roles,
                     members,
                     instructions,
+                    ..
                 } => {
                     assert_eq!(*preset_id, None);
                     assert_eq!(*revision, None);
@@ -6698,7 +6755,7 @@ fn bots_new_team_requires_name_member_and_lead_then_saves_members_and_roles() {
 #[test]
 fn bots_team_settings_prefills_fields_and_deletes_with_the_revision() {
     let mut s = bots_scene();
-    s.daemon.set_version("0.5.0");
+    s.daemon.set_version("0.6.0");
     s.bots.list = vec![
         bot_entry("b1", "Scout", None, 0),
         bot_entry("b2", "Dev", None, 0),
@@ -6757,7 +6814,7 @@ fn bots_team_settings_prefills_fields_and_deletes_with_the_revision() {
 #[test]
 fn bots_team_form_create_bot_returns_to_the_draft_with_the_new_member() {
     let mut s = bots_scene();
-    s.daemon.set_version("0.5.0");
+    s.daemon.set_version("0.6.0");
     feed_team_list(&mut s, Vec::new());
     let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
     rt.frame(0.0);
@@ -6803,7 +6860,7 @@ fn bots_team_form_create_bot_returns_to_the_draft_with_the_new_member() {
 #[test]
 fn bots_team_export_reports_the_omitted_team_fields() {
     let mut s = bots_scene();
-    s.daemon.set_version("0.5.0");
+    s.daemon.set_version("0.6.0");
     feed_team_list(
         &mut s,
         vec![(
@@ -6858,6 +6915,9 @@ fn team_thread(
         created_at: updated_at,
         updated_at,
         last_seq: 1,
+        target: None,
+        project_id: None,
+        project_skills_disabled: false,
     }
 }
 
@@ -6885,6 +6945,7 @@ fn team_post(
         created_at: seq,
         run_id: None,
         task_brief: None,
+        worker_id: None,
     }
 }
 
@@ -6931,6 +6992,11 @@ fn team_detail(
         waiting: Vec::new(),
         runs,
         active_run: active_run.map(str::to_owned),
+        tasks: Vec::new(),
+        gates: Vec::new(),
+        workers: Vec::new(),
+        dispatches: Vec::new(),
+        target: None,
     }
 }
 
@@ -7088,7 +7154,7 @@ fn team_chat_scene_at(
     viewport: (f32, f32),
 ) -> Runtime<State> {
     let mut s = bots_scene();
-    s.daemon.set_version("0.5.0");
+    s.daemon.set_version("0.6.0");
     s.bots.list = vec![
         bot_entry("b1", "Scout", None, 0),
         bot_entry("b2", "Dev", None, 0),
@@ -7184,6 +7250,37 @@ fn a_team_member_markdown_file_link_opens_a_read_only_preview() {
         "docs/plan.md"
     );
     assert!(rt.state.editor.doc.is_none());
+}
+
+#[test]
+fn a_worker_report_file_uri_stays_inert() {
+    let uri = "file:///work/a/web/src/main.rs";
+    let thread = team_thread("th1", "t1", "Read the plan", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        uri,
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.worker_id = Some("w1".into());
+    detail.posts.push(post);
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    rt.state.editor.projects = vec![project("p1", "web", "/work/a/web")];
+    let text = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(uri))
+        .expect("the worker report is visible");
+    let (x, y) = (text.rect[0] + 50.0, text.rect[1] + 7.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.view, View::Bots);
+    assert!(rt.state.notice.is_none());
 }
 
 #[test]
@@ -7285,6 +7382,483 @@ fn bots_team_chat_lists_threads_opens_one_and_renders_posts() {
         Some(protocol::message::Request::BotTeamThreadOpen { thread_id, .. }) if thread_id == "th2"
     ));
     let _ = second;
+}
+
+#[test]
+fn bots_team_chat_shows_tasks_gates_and_worker_facts_without_rendering_report_links() {
+    use protocol::team::{
+        TeamDispatch, TeamDispatchStatus, TeamGate, TeamTask, TeamTaskStatus, TeamWorker,
+        TeamWorkerStatus,
+    };
+
+    let thread = team_thread("th1", "t1", "Shipping", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.tasks.push(TeamTask {
+        id: "T1".into(),
+        thread_id: "th1".into(),
+        title: "Fix the invoice".into(),
+        spec: "Do the work".into(),
+        status: TeamTaskStatus::Blocked,
+        block_reason: Some("Waiting for an answer".into()),
+        depends_on: vec!["T0".into()],
+        created_at: 1,
+        updated_at: 2,
+    });
+    detail.gates.push(TeamGate {
+        id: "G1".into(),
+        thread_id: "th1".into(),
+        task_id: "T1".into(),
+        question: "Which currency should we use?".into(),
+        options: vec!["USD".into(), "EUR".into()],
+        resolution: None,
+        created_at: 1,
+        resolved_at: None,
+    });
+    detail.gates.push(TeamGate {
+        id: "G2".into(),
+        thread_id: "th1".into(),
+        task_id: "T1".into(),
+        question: "Choose a currency".into(),
+        options: vec!["USD".into(), "EUR".into()],
+        resolution: Some("USD".into()),
+        created_at: 2,
+        resolved_at: Some(3),
+    });
+    detail.workers.push(TeamWorker {
+        id: "hidden-worker".into(),
+        thread_id: "th1".into(),
+        label: "W1".into(),
+        task_id: "T1".into(),
+        bot_id: "hidden-bot".into(),
+        ad_hoc: true,
+        agent_id: "devin".into(),
+        agent_label: "devin".into(),
+        chat_id: None,
+        branch: "goko/worker-one".into(),
+        path: "/tmp/worker-one".into(),
+        base_sha: "abc1234".into(),
+        status: TeamWorkerStatus::Running,
+        cleared: false,
+        accepted_sha: None,
+        created_at: 1,
+        updated_at: 2,
+    });
+    detail.workers.push(TeamWorker {
+        id: "member-worker".into(),
+        thread_id: "th1".into(),
+        label: "W2".into(),
+        task_id: "T1".into(),
+        bot_id: "b2".into(),
+        ad_hoc: false,
+        agent_id: "opencode".into(),
+        agent_label: "OpenCode".into(),
+        chat_id: None,
+        branch: "goko/worker-two".into(),
+        path: "/tmp/worker-two".into(),
+        base_sha: "abc1234".into(),
+        status: TeamWorkerStatus::WaitingForYou,
+        cleared: false,
+        accepted_sha: None,
+        created_at: 2,
+        updated_at: 3,
+    });
+    detail.dispatches.push(TeamDispatch {
+        id: "d1".into(),
+        thread_id: "th1".into(),
+        worker_id: "hidden-worker".into(),
+        task_id: "T1".into(),
+        attempt: 1,
+        status: TeamDispatchStatus::Succeeded,
+        outcome: Some("succeeded".into()),
+        summary: Some("Ready for review.".into()),
+        facts: Some(
+            serde_json::json!({
+                "branch": "goko/worker-one",
+                "head": "0123456789abcdef",
+                "clean": true,
+                "changed": 3
+            })
+            .to_string(),
+        ),
+        created_at: 1,
+        updated_at: 2,
+    });
+    let report = "[click](https://example.com) is untrusted";
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        report,
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.worker_id = Some("hidden-worker".into());
+    detail.posts.push(post);
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    rt.state.editor.acp.agents.push(app_core::acp::AcpAgent {
+        id: "devin".into(),
+        label: "Devin".into(),
+        enabled: true,
+        command: "devin acp".into(),
+        prompt: String::new(),
+        available: true,
+        is_default: false,
+    });
+    rt.invalidate();
+    settle(&mut rt);
+    let lines = texts_on(&rt);
+    for text in [
+        "Fix the invoice",
+        "Waiting for an answer",
+        "Which currency should we use?",
+        "W1",
+        "Devin",
+        "Ready for review.",
+        "0123456",
+        "3 changed file(s)",
+        "after T0",
+        "Options: USD, EUR",
+        "Resolved: USD",
+        "2 workers",
+        "1 waiting on you",
+        "W2 - Dev",
+        report,
+    ] {
+        assert!(
+            lines.iter().any(|line| line.contains(text)),
+            "{text}: {lines:?}"
+        );
+    }
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("worker-post:p1")),
+        "worker report is quoted and attributed"
+    );
+    assert!(
+        !els(&rt).iter().any(|e| e.role == "link"),
+        "worker reports are quoted text, not markdown links"
+    );
+    let messages = els(&rt)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("team-messages"))
+        .expect("message column");
+    assert!(
+        messages.rect[3] > 80.0,
+        "cards leave room for the thread: {:?}",
+        messages.rect
+    );
+    assert_no_horizontal_overflow(&rt, 1100.0);
+}
+
+#[test]
+fn bots_team_chat_new_posts_stay_visible_beside_many_settled_workers() {
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Work", 100),
+        vec![team_post(
+            "fresh",
+            "th1",
+            11,
+            protocol::team::TeamPostKind::Owner,
+            None,
+            "You",
+            "Latest owner note",
+            protocol::team::TeamPostStatus::Done,
+        )],
+        Vec::new(),
+        None,
+    );
+    for number in 1..=10 {
+        detail.workers.push(protocol::team::TeamWorker {
+            id: format!("worker-{number}"),
+            thread_id: "th1".into(),
+            label: format!("W{number}"),
+            task_id: format!("T{number}"),
+            bot_id: "b2".into(),
+            ad_hoc: false,
+            agent_id: "devin".into(),
+            agent_label: "devin".into(),
+            chat_id: None,
+            branch: format!("worker-{number}"),
+            path: "/tmp/work".into(),
+            base_sha: "abc1234".into(),
+            status: protocol::team::TeamWorkerStatus::Done,
+            cleared: false,
+            accepted_sha: None,
+            created_at: i64::from(number),
+            updated_at: i64::from(number),
+        });
+    }
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let note = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("Latest owner note"))
+        .expect("latest post is mounted");
+    assert!(
+        note.visible[3] > 0.5,
+        "latest post hidden behind settled cards: {:?}",
+        note
+    );
+    assert!(
+        !bot_has(&rt, "0 workers"),
+        "settled workers should not leave an empty tray"
+    );
+    let elements = els(&rt);
+    let context = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("team-context"))
+        .expect("bounded worker cards");
+    let (x, y) = (
+        context.rect[0] + context.rect[2] / 2.0,
+        context.rect[1] + context.rect[3] / 2.0,
+    );
+    for _ in 0..5 {
+        rt.wheel_event(rune::WheelEvent::new(0.0, -320.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+    }
+    let last = els(&rt)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("team-worker:W10"))
+        .expect("last worker card mounted");
+    assert!(last.visible[3] > 0.5, "worker cards did not scroll");
+}
+
+#[test]
+fn bots_team_chat_task_list_is_bounded_with_many_tasks() {
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Work", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    for number in 0..20 {
+        detail.tasks.push(protocol::team::TeamTask {
+            id: format!("T{number}"),
+            thread_id: "th1".into(),
+            title: format!("Task number {number}"),
+            spec: String::new(),
+            status: protocol::team::TeamTaskStatus::Ready,
+            block_reason: None,
+            depends_on: Vec::new(),
+            created_at: i64::from(number),
+            updated_at: i64::from(number),
+        });
+    }
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let elements = els(&rt);
+    let list = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("team-tasks"))
+        .expect("task list");
+    let messages = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("team-messages"))
+        .expect("message pane");
+    assert!(
+        list.rect[3] <= 120.5,
+        "task list is too tall: {:?}",
+        list.rect
+    );
+    assert!(
+        list.rect[1] + list.rect[3] <= messages.rect[1] + 0.5,
+        "task list overlaps messages"
+    );
+    let last = elements
+        .iter()
+        .find(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Task number 19"))
+        })
+        .expect("last task mounted for scrolling");
+    assert!(
+        last.visible[3] < 0.5,
+        "last task should be clipped by its scroll viewport: {:?}",
+        last
+    );
+    let (x, y) = (
+        list.rect[0] + list.rect[2] / 2.0,
+        list.rect[1] + list.rect[3] / 2.0,
+    );
+    for _ in 0..3 {
+        rt.wheel_event(rune::WheelEvent::new(0.0, -160.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+    }
+    let last = els(&rt)
+        .into_iter()
+        .find(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Task number 19"))
+        })
+        .expect("last task remains mounted");
+    assert!(last.visible[3] > 0.5, "task list did not scroll to its end");
+}
+
+#[test]
+fn bots_team_chat_worker_card_keeps_a_bounded_previous_report_during_follow_up() {
+    use protocol::team::{
+        TeamDispatch, TeamDispatchStatus, TeamTask, TeamTaskStatus, TeamWorker, TeamWorkerStatus,
+    };
+
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Work", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    let long_title = "Fix a long task title ".repeat(8);
+    detail.tasks.push(TeamTask {
+        id: "T1".into(),
+        thread_id: "th1".into(),
+        title: long_title.clone(),
+        spec: String::new(),
+        status: TeamTaskStatus::Dispatched,
+        block_reason: None,
+        depends_on: Vec::new(),
+        created_at: 1,
+        updated_at: 2,
+    });
+    detail.workers.push(TeamWorker {
+        id: "worker-1".into(),
+        thread_id: "th1".into(),
+        label: "W1".into(),
+        task_id: "T1".into(),
+        bot_id: "b2".into(),
+        ad_hoc: false,
+        agent_id: "opencode".into(),
+        agent_label: "OpenCode".into(),
+        chat_id: None,
+        branch: "goko/worker".into(),
+        path: "/tmp/work".into(),
+        base_sha: "abc1234".into(),
+        status: TeamWorkerStatus::Running,
+        cleared: false,
+        accepted_sha: None,
+        created_at: 1,
+        updated_at: 2,
+    });
+    let summary = format!("Review summary: {}", "word ".repeat(1200));
+    detail.dispatches.push(TeamDispatch {
+        id: "first".into(),
+        thread_id: "th1".into(),
+        worker_id: "worker-1".into(),
+        task_id: "T1".into(),
+        attempt: 1,
+        status: TeamDispatchStatus::Succeeded,
+        outcome: Some("succeeded".into()),
+        summary: Some(summary),
+        facts: Some(
+            serde_json::json!({
+                "branch": "goko/worker",
+                "head": "deadbeef123",
+                "clean": true,
+                "changed": 1
+            })
+            .to_string(),
+        ),
+        created_at: 1,
+        updated_at: 2,
+    });
+    let mut follow_up = detail.dispatches[0].clone();
+    follow_up.id = "second".into();
+    follow_up.attempt = 2;
+    follow_up.status = TeamDispatchStatus::Running;
+    follow_up.outcome = None;
+    follow_up.summary = None;
+    follow_up.facts = None;
+    detail.dispatches.push(follow_up);
+
+    let rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let elements = els(&rt);
+    let excerpt = elements
+        .iter()
+        .find(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Review summary:"))
+        })
+        .expect("the last settled report remains on the card");
+    assert!(
+        excerpt.text.as_ref().unwrap().len() <= 283
+            && excerpt.text.as_ref().unwrap().ends_with("..."),
+        "card excerpt should be short"
+    );
+    assert!(
+        texts_on(&rt).iter().any(|text| text.contains("deadbee")),
+        "prior observed commit remains visible"
+    );
+    let title = elements
+        .iter()
+        .find(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains(&long_title))
+        })
+        .expect("full task title remains readable in the card");
+    let context = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("team-context"))
+        .expect("coordinator section");
+    assert!(
+        title.rect[0] >= context.rect[0]
+            && title.rect[0] + title.rect[2] <= context.rect[0] + context.rect[2],
+        "task title overflows its card: {:?}",
+        title.rect
+    );
+    assert_no_horizontal_overflow(&rt, 1100.0);
+}
+
+#[test]
+fn bots_team_chat_long_worker_report_stays_inside_a_narrow_thread() {
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Work", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    let report = format!("Report: {}", "unbroken_token".repeat(60));
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        &report,
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.worker_id = Some("W1".into());
+    detail.posts.push(post);
+    let rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let messages = els(&rt)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("team-messages"))
+        .expect("the message column is visible");
+    let text = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(report.as_str()))
+        .expect("worker report is visible");
+    assert!(
+        text.rect[0] >= messages.rect[0]
+            && text.rect[0] + text.rect[2] <= messages.rect[0] + messages.rect[2],
+        "report is clipped: text={:?}, messages={:?}",
+        text.rect,
+        messages.rect
+    );
+    assert!(
+        text.text_size
+            .is_some_and(|size| size[0] <= text.rect[2] + 0.5),
+        "the drawn glyphs must wrap inside the report: {:?}",
+        text.text_size
+    );
+    assert_no_horizontal_overflow(&rt, 1100.0);
 }
 
 #[test]
@@ -7431,51 +8005,86 @@ fn bots_team_chat_pm_question_routes_send_to_the_run_answer() {
 }
 
 #[test]
-fn bots_team_chat_start_is_disabled_without_dev_qa_or_with_a_task() {
-    let thread = team_thread("th1", "t1", "Plan", 100);
-    let rt = team_chat_scene(
-        team_without_dev("t1", "Alpha", &[("b1", "Scout"), ("b3", "QA")]),
-        team_detail(thread.clone(), Vec::new(), Vec::new(), None),
+fn bots_team_settings_lead_switch_prefills_worker_defaults_and_saves_them() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "Dev", None, 0),
+        bot_entry("b3", "QA", None, 0),
+    ];
+    feed_team_list(
+        &mut s,
+        vec![(
+            team_preset(
+                "t1",
+                "Alpha",
+                &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+            ),
+            Vec::new(),
+        )],
     );
-    assert!(
-        !button_enabled(&rt, "Start task"),
-        "a team without Dev cannot start code work"
-    );
+    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    settle(&mut rt);
+    click_label(&mut rt, "Team settings");
+    settle(&mut rt);
+    assert!(!rt.state.bots.teams.form.as_ref().unwrap().lead_runs_workers);
 
-    let run = team_run("r1", protocol::team::TeamRunStatus::Running, "th1");
-    let rt = team_chat_scene(
-        alpha_team(),
-        team_detail(thread, Vec::new(), vec![run], Some("r1")),
-    );
-    assert!(
-        !button_enabled(&rt, "Start task"),
-        "a thread with an active task cannot start another"
-    );
+    click_label(&mut rt, "Lead can run workers");
+    settle(&mut rt);
+    {
+        let form = rt.state.bots.teams.form.as_ref().unwrap();
+        assert!(form.lead_runs_workers);
+        assert_eq!(form.worker_agent_id, "opencode");
+        assert_eq!(
+            form.worker_permission,
+            Some(protocol::bot::PermissionMode::FullAccess)
+        );
+    }
+    click_label(&mut rt, "Save");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::Save {
+                    lead_runs_workers,
+                    worker_agent_id,
+                    worker_permission,
+                    ..
+                } => {
+                    assert!(*lead_runs_workers);
+                    assert_eq!(worker_agent_id, "opencode");
+                    assert_eq!(
+                        *worker_permission,
+                        Some(protocol::bot::PermissionMode::FullAccess)
+                    );
+                }
+                other => panic!("expected a save action, got {other:?}"),
+            }
+        }
+        other => panic!("expected bot.team_preset.act, got {other:?}"),
+    }
 }
 
 #[test]
-fn bots_team_chat_start_sheet_prefills_from_start_settings_and_requires_trust() {
-    let dir = app_core::test_support::TempDir::new("team-start-sheet");
+fn bots_team_thread_target_chip_warning_and_target_sheet_trust_gate() {
+    let dir = app_core::test_support::TempDir::new("team-target-sheet");
     std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let mut preset = alpha_team();
+    preset.lead_runs_workers = true;
     let thread = team_thread("th1", "t1", "Fix the checkout", 100);
-    let mut rt = team_chat_scene(
-        alpha_team(),
-        team_detail(thread, Vec::new(), Vec::new(), None),
-    );
+    let mut rt = team_chat_scene(preset, team_detail(thread, Vec::new(), Vec::new(), None));
     rt.state.editor.projects = vec![project("p1", "web", dir.path().to_str().unwrap())];
     rt.invalidate();
     settle(&mut rt);
-    click_label(&mut rt, "Start task");
+    assert!(bot_has(&rt, "Set a project to let the lead run workers"));
+
+    click_label(&mut rt, "Set target");
     settle(&mut rt);
-    assert!(bot_has(&rt, "Start code task"));
-    rt.state.bots.teams.thread.start.as_mut().unwrap().brief =
-        rune::edit::TextEdit::new("Fix the checkout");
-    assert!(matches!(
-        rt.state.bots.sent.last(),
-        Some(protocol::message::Request::BotTeamThreadStartSettings {
-            project_id: None,
-            ..
-        })
+    assert!(bot_has(
+        &rt,
+        "I trust this project to run these commands on this computer"
     ));
     bots::state::feed_start(
         &mut rt.state,
@@ -7484,221 +8093,65 @@ fn bots_team_chat_start_sheet_prefills_from_start_settings_and_requires_trust() 
             "project_id": "p1",
             "base_ref": "refs/heads/main",
             "checks": [{"program": "cargo", "args": ["test"]}],
-            "suggested": true,
+            "suggested": false,
         }),
     );
     rt.invalidate();
     settle(&mut rt);
     assert!(
-        bot_has(&rt, "Suggested from Cargo.toml"),
-        "{:?}",
-        texts_on(&rt)
-    );
-    assert!(bot_has(&rt, "I trust this project to run this command"));
-    assert!(
-        !button_enabled(&rt, "Start"),
-        "a suggested command needs the trust confirmation"
+        !button_enabled(&rt, "Save"),
+        "a target needs the trust confirmation"
     );
 
     rt.state.bots.teams.thread.start.as_mut().unwrap().trust = true;
     rt.invalidate();
     settle(&mut rt);
-    assert!(button_enabled(&rt, "Start"));
-    bots::team_chat_start::submit(&mut rt.state);
+    assert!(button_enabled(&rt, "Save"));
+    click_label(&mut rt, "Save");
     match rt.state.bots.sent.last() {
-        Some(protocol::message::Request::BotTeamRunStart { input, .. }) => {
-            assert_eq!(input.thread_id.as_deref(), Some("th1"));
+        Some(protocol::message::Request::BotTeamThreadSetTarget {
+            thread_id,
+            project_id,
+            base_ref,
+            checks,
+            trust,
+            ..
+        }) => {
+            assert_eq!(thread_id, "th1");
+            assert_eq!(project_id, "p1");
+            assert_eq!(base_ref, "refs/heads/main");
             assert_eq!(
-                input.checks,
-                vec![protocol::team::TeamCheck {
+                checks,
+                &vec![protocol::team::TeamCheck {
                     program: "cargo".into(),
                     args: vec!["test".into()],
                 }]
             );
-            assert_eq!(input.project_id, "p1");
-            assert_eq!(input.base_ref, "refs/heads/main");
-            assert!(matches!(
-                &input.team,
-                protocol::team::TeamSelection::Preset { preset_id, revision }
-                    if preset_id == "t1" && *revision == 3
-            ));
+            assert!(*trust);
         }
-        other => panic!("expected bot.team_run.start, got {other:?}"),
+        other => panic!("expected bot.thread.set_target, got {other:?}"),
     }
-}
 
-#[test]
-fn bots_team_chat_a_task_brief_card_opens_the_sheet_with_that_brief() {
-    let thread = team_thread("th1", "t1", "Plan", 100);
-    let mut post = team_post(
-        "p1",
-        "th1",
-        1,
-        protocol::team::TeamPostKind::Member,
-        Some("b1"),
-        "Scout",
-        "Here is the plan.",
-        protocol::team::TeamPostStatus::Done,
+    let mut saved = team_detail(
+        team_thread("th1", "t1", "Fix the checkout", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
     );
-    post.task_brief = Some("Fix the checkout total".into());
-    let mut rt = team_chat_scene(
-        alpha_team(),
-        team_detail(thread, vec![post], Vec::new(), None),
+    saved.target = Some(protocol::team::TeamTarget {
+        project_id: "p1".into(),
+        base_ref: "refs/heads/main".into(),
+        checks: Vec::new(),
+    });
+    bots::state::feed_start(
+        &mut rt.state,
+        bots::team_chat_start::Pending::Target,
+        serde_json::to_value(saved).unwrap(),
     );
-    assert!(bot_has(&rt, "Code task"), "{:?}", texts_on(&rt));
-    assert!(bot_has(&rt, "Review and start"));
-    click_label(&mut rt, "Review and start");
+    rt.invalidate();
     settle(&mut rt);
-    assert_eq!(
-        rt.state
-            .bots
-            .teams
-            .thread
-            .start
-            .as_ref()
-            .expect("the Start sheet opens")
-            .brief
-            .text,
-        "Fix the checkout total"
-    );
-}
-
-#[test]
-fn a_task_block_is_stripped_only_when_it_ends_the_post() {
-    let strip = bots::team_chat::without_task_block;
-    assert_eq!(
-        strip("Fix it.\n\n```goko-task\n{\"brief\": \"Fix checkout\"}\n```"),
-        "Fix it.\n\n",
-        "the prose before the block is kept exactly"
-    );
-    assert_eq!(
-        strip("Fix it.\n\n```goko-task\n{\"brief\": \"Fix checkout\"}\n```\n\n"),
-        "Fix it.\n\n",
-        "the block takes its trailing whitespace with it"
-    );
-    assert_eq!(
-        strip("```goko-task\n{\"brief\": \"Fix checkout\"}\n```\n\n"),
-        "",
-        "a post that is only the block has an empty body"
-    );
-    for text in [
-        "No block here.",
-        "```goko-task\n{\"brief\": \"Fix checkout\"}\n```\nThen some prose.",
-        "```goko-task\n{\"brief\": \"Fix checkout\"}",
-        "```goko-task\n{\"brief\": \"one\"}\n```\n```goko-task\n{\"brief\": \"two\"}\n```",
-    ] {
-        assert_eq!(strip(text), text, "{text}");
-    }
-}
-
-#[test]
-fn bots_team_chat_a_brief_post_hides_the_task_block_its_card_repeats() {
-    let thread = team_thread("th1", "t1", "Plan", 100);
-    let mut briefed = team_post(
-        "p1",
-        "th1",
-        1,
-        protocol::team::TeamPostKind::Member,
-        Some("b1"),
-        "Scout",
-        "Here is the plan.\n\n```goko-task\n{\"brief\": \"Fix the checkout total\"}\n```",
-        protocol::team::TeamPostStatus::Done,
-    );
-    briefed.task_brief = Some("Fix the checkout total".into());
-    let mut block_only = team_post(
-        "p2",
-        "th1",
-        2,
-        protocol::team::TeamPostKind::Member,
-        Some("b1"),
-        "Scout",
-        "```goko-task\n{\"brief\": \"Only the block\"}\n```",
-        protocol::team::TeamPostStatus::Done,
-    );
-    block_only.task_brief = Some("Only the block".into());
-    let plain = team_post(
-        "p3",
-        "th1",
-        3,
-        protocol::team::TeamPostKind::Member,
-        Some("b2"),
-        "Dev",
-        "```goko-task\n{\"brief\": \"Not a brief\"}\n```",
-        protocol::team::TeamPostStatus::Done,
-    );
-    let rt = team_chat_scene(
-        alpha_team(),
-        team_detail(thread, vec![briefed, block_only, plain], Vec::new(), None),
-    );
-    let texts = texts_on(&rt);
-    assert!(
-        texts.iter().any(|text| text.contains("Here is the plan.")),
-        "{texts:?}"
-    );
-    assert!(bot_has(&rt, "Code task"), "{texts:?}");
-    assert!(
-        !texts
-            .iter()
-            .any(|text| text.contains("\"brief\": \"Fix the checkout total\"")),
-        "the card's block is hidden: {texts:?}"
-    );
-    assert!(
-        !texts
-            .iter()
-            .any(|text| text.contains("\"brief\": \"Only the block\"")),
-        "a post that is only the block has no Markdown body: {texts:?}"
-    );
-    assert!(
-        texts
-            .iter()
-            .any(|text| text.contains("\"brief\": \"Not a brief\"")),
-        "a post without a brief keeps its block: {texts:?}"
-    );
-}
-
-#[test]
-fn bots_team_chat_a_blocked_task_card_shows_why_instead_of_the_button() {
-    let thread = team_thread("th1", "t1", "Plan", 100);
-    let briefed = || {
-        let mut post = team_post(
-            "p1",
-            "th1",
-            1,
-            protocol::team::TeamPostKind::Member,
-            Some("b1"),
-            "Scout",
-            "Here is the plan.",
-            protocol::team::TeamPostStatus::Done,
-        );
-        post.task_brief = Some("Fix the checkout total".into());
-        post
-    };
-
-    let rt = team_chat_scene(
-        team_without_dev("t1", "Alpha", &[("b1", "Scout"), ("b3", "QA")]),
-        team_detail(thread.clone(), vec![briefed()], Vec::new(), None),
-    );
-    assert!(
-        bot_has(&rt, "Assign Dev and QA in Team settings to start tasks."),
-        "{:?}",
-        texts_on(&rt)
-    );
-    assert!(!bot_has(&rt, "Review and start"));
-
-    let run = team_run("r1", protocol::team::TeamRunStatus::Running, "th1");
-    let rt = team_chat_scene(
-        alpha_team(),
-        team_detail(thread, vec![briefed()], vec![run], Some("r1")),
-    );
-    assert!(
-        bot_has(
-            &rt,
-            "Finish, approve or stop the current task in this thread first."
-        ),
-        "{:?}",
-        texts_on(&rt)
-    );
-    assert!(!bot_has(&rt, "Review and start"));
+    assert!(bot_has(&rt, "web · refs/heads/main"), "{:?}", texts_on(&rt));
+    assert!(!bot_has(&rt, "Set a project to let the lead run workers"));
 }
 
 #[test]
@@ -8746,6 +9199,249 @@ fn bots_settings_tab_edits_beside_the_list_and_tracks_changes() {
 }
 
 #[test]
+fn bots_skill_settings_are_gated_on_0_7_0() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    bots::state::set_tab(&mut s, bots::state::BotTab::Settings);
+    assert!(!s.bots.sent.iter().any(|request| matches!(
+        request,
+        protocol::message::Request::BotSkillProjectsList { .. }
+    )));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(
+        !els(&rt)
+            .iter()
+            .any(|element| element.key.as_deref() == Some("bot-skill-section"))
+    );
+
+    let mut s = bots_scene();
+    s.daemon.set_version("0.7.0");
+    s.editor.projects = vec![
+        project("p1", "Checkout", "/work/checkout"),
+        project("p2", "Payments", "/work/payments"),
+    ];
+    bots::state::set_tab(&mut s, bots::state::BotTab::Settings);
+    assert!(matches!(
+        s.bots.sent.last(),
+        Some(protocol::message::Request::BotSkillProjectsList { bot_id, .. }) if bot_id == "b1"
+    ));
+    s.bots.skills.pending = false;
+    s.bots.skills.loaded = Some(skill_view(
+        vec![skill_project(
+            "p1",
+            "Checkout",
+            &[("work-order", "Work on the fixture.")],
+        )],
+        None,
+    ));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|element| element.key.as_deref() == Some("bot-skill-section"))
+    );
+    assert!(bot_has(&rt, "Link a project"));
+    assert!(bot_has(&rt, "Checkout"));
+    assert!(bot_has(&rt, "Unlink"));
+
+    click_label(&mut rt, "Link a project");
+    bots::state::open_skill_picker(&mut rt.state);
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(rt.state.bots.skills.picking);
+    assert!(bot_has(&rt, "Choose a project"));
+    rt.state.bots.skills.pending = false;
+    bots::state::preview_skill_project(&mut rt.state, "p2");
+    rt.invalidate();
+    rt.frame(0.2);
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotSkillProjectsList {
+            project_id: Some(project_id),
+            ..
+        }) if project_id == "p2"
+    ));
+    rt.state.bots.skills.pending = false;
+    rt.state.bots.skills.loaded = Some(skill_view(
+        vec![skill_project(
+            "p1",
+            "Checkout",
+            &[("work-order", "Work on the fixture.")],
+        )],
+        Some(skill_project(
+            "p2",
+            "Payments",
+            &[("ledger", "Reconcile the ledger.")],
+        )),
+    ));
+    rt.invalidate();
+    rt.frame(0.3);
+    bots::state::set_skill_project(&mut rt.state, "p2", true);
+    rt.frame(0.4);
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotSkillProjectsSet {
+            project_id,
+            linked: true,
+            ..
+        }) if project_id == "p2"
+    ));
+}
+
+#[test]
+fn bots_team_thread_project_controls_are_gated_on_0_8_0() {
+    let thread = team_thread("th1", "t1", "Plan the work", 100);
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.7.0");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(
+        &rt,
+        "This daemon uses each bot's linked skills. Update Goko for project threads."
+    ));
+    assert!(!texts_on(&rt).iter().any(|text| text.contains("Project:")));
+
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![project("p1", "Checkout", "/work/checkout")];
+    if let Some(detail) = rt.state.bots.teams.thread.detail.as_mut() {
+        detail.thread.project_id = Some("p1".into());
+    }
+    if let Some(thread) = rt.state.bots.teams.thread.threads.first_mut() {
+        thread.project_id = Some("p1".into());
+    }
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Project: Checkout"));
+    assert!(
+        texts_on(&rt).iter().any(|text| text.contains("Checkout ·")),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(
+        texts_on(&rt)
+            .iter()
+            .any(|text| text.contains("Skills from Checkout")),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(
+        bot_has(&rt, "Chat only") || texts_on(&rt).iter().any(|text| text.contains("Chat only"))
+    );
+    click_label(&mut rt, "Skills");
+    rt.frame(0.1);
+    assert_ne!(
+        bots::team_thread_project::preview_request(&rt.state),
+        uuid::Uuid::nil()
+    );
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamThreadPreviewSkillProject { project_id, .. })
+            if project_id == "p1"
+    ));
+}
+
+#[test]
+fn bots_team_thread_drafts_stay_with_their_own_project() {
+    let thread = team_thread("th1", "t1", "Plan the work", 100);
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![
+        project("p1", "Checkout", "/work/checkout"),
+        project("p2", "Payments", "/work/payments"),
+    ];
+    rt.state.editor.project_id = Some("p1".into());
+    bots::team_chat::new_thread(&mut rt.state);
+    assert!(matches!(
+        rt.state.bots.teams.thread.choice,
+        bots::team_thread_project::Choice::Project(ref id) if id == "p1"
+    ));
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("Only for Checkout");
+    bots::team_chat::new_thread_for(&mut rt.state, Some("p2"));
+    assert_eq!(rt.state.bots.teams.thread.draft.text, "");
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("Only for Payments");
+    bots::team_chat::new_thread_for(&mut rt.state, Some("p1"));
+    assert_eq!(rt.state.bots.teams.thread.draft.text, "Only for Checkout");
+}
+
+#[test]
+fn bots_team_code_setup_uses_the_thread_project_and_resets_trust() {
+    let mut thread = team_thread("th1", "t1", "Plan the work", 100);
+    thread.project_id = Some("p1".into());
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![project("p1", "Checkout", "/work/checkout")];
+    rt.invalidate();
+    settle(&mut rt);
+    click_label(&mut rt, "Set target");
+    rt.frame(0.1);
+    let sheet = rt
+        .state
+        .bots
+        .teams
+        .thread
+        .start
+        .as_ref()
+        .expect("the target sheet is open");
+    assert_eq!(sheet.project.as_deref(), Some("p1"));
+    assert!(!sheet.trust);
+    assert!(bot_has(&rt, "This thread is fixed to this project."));
+    rt.state.bots.teams.thread.start.as_mut().unwrap().trust = true;
+    bots::team_chat_start::pick_branch_for_test(&mut rt.state, "refs/heads/main");
+    assert!(!rt.state.bots.teams.thread.start.as_ref().unwrap().trust);
+}
+
+#[test]
+fn bots_skill_and_thread_project_context_fit_a_narrow_window() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.7.0");
+    s.editor.projects = vec![project("p1", "Checkout", "/work/checkout")];
+    bots::state::set_tab(&mut s, bots::state::BotTab::Settings);
+    s.bots.skills.pending = false;
+    s.bots.skills.loaded = Some(skill_view(
+        vec![skill_project(
+            "p1",
+            "Checkout",
+            &[("work-order", "Work on the fixture.")],
+        )],
+        None,
+    ));
+    let mut rt = Runtime::new(s, view, (760.0, 480.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert_element_fits(&rt, "bot-skill-section", 760.0);
+
+    let mut thread = team_thread("th1", "t1", "Plan the work", 100);
+    thread.project_id = Some("p1".into());
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1024.0, 720.0));
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![project("p1", "Checkout", "/work/checkout")];
+    rt.invalidate();
+    settle(&mut rt);
+    assert_element_fits(&rt, "team-thread-context", 1024.0);
+    assert!(bot_has(&rt, "Project: Checkout"));
+}
+
+#[test]
+fn bots_team_thread_post_omits_project_fields_on_an_old_daemon() {
+    let thread = team_thread("th1", "t1", "Plan the work", 100);
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.7.0");
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("hello");
+    bots::team_chat::send(&mut rt.state);
+    let request = rt.state.bots.sent.last().expect("the post request");
+    let value = serde_json::to_value(request).unwrap();
+    assert_eq!(value["type"], "bot.team_thread.post", "{value}");
+    assert!(value.get("project_id").is_none(), "{value}");
+    assert!(value.get("project_skills_disabled").is_none(), "{value}");
+}
+
+#[test]
 fn bots_new_bot_form_has_no_pause_switch() {
     let rt = bots_dialog(bot_agent_options("opencode"));
     assert!(bot_has(&rt, "New bot"));
@@ -9072,24 +9768,6 @@ fn bots_chat_shows_status_answer_and_error_lines() {
 }
 
 #[test]
-fn bots_chat_an_owner_message_still_shows_you() {
-    let mut s = bots_scene();
-    let mut chat = chat_state("chat-b1");
-    chat.messages.push(bot_message(
-        "m1",
-        1,
-        protocol::bot::MessageRole::User,
-        protocol::bot::MessageKind::Text,
-        serde_json::json!({"text": "Hello there"}),
-    ));
-    s.bots.chat = Some(chat);
-    s.bots.tab = bots::state::BotTab::Chat;
-    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    assert!(bot_has(&rt, "You"));
-    assert!(bot_has(&rt, "Hello there"));
-}
-#[test]
 fn a_file_uri_can_target_a_registered_worktree_from_bot_chat() {
     let uri = "file:///work/a/web-feature/src/main.rs";
     let mut s = bots_scene();
@@ -9220,5 +9898,289 @@ fn a_bot_markdown_file_link_opens_a_preview_but_a_remote_host_does_not() {
     assert_eq!(
         rt.state.preview.active_tab().unwrap().relative,
         "docs/plan.md"
+    );
+}
+
+#[test]
+fn bots_chat_an_owner_message_still_shows_you() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({"text": "Hello there"}),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "You"));
+    assert!(bot_has(&rt, "Hello there"));
+}
+
+fn worker_entry(
+    id: &str,
+    label: &str,
+    status: protocol::team::TeamWorkerStatus,
+    ad_hoc: bool,
+) -> protocol::team::TeamWorker {
+    protocol::team::TeamWorker {
+        id: id.into(),
+        thread_id: "th1".into(),
+        label: label.into(),
+        task_id: "T1".into(),
+        bot_id: if ad_hoc { "hidden".into() } else { "b2".into() },
+        ad_hoc,
+        agent_id: "devin".into(),
+        agent_label: "Devin".into(),
+        chat_id: Some(format!("chat-{id}")),
+        branch: format!("goko/{id}"),
+        path: format!("/tmp/{id}"),
+        base_sha: "abc1234".into(),
+        status,
+        cleared: false,
+        accepted_sha: None,
+        created_at: 1,
+        updated_at: 2,
+    }
+}
+
+fn worker_dispatch(id: &str, worker: &str, head: &str) -> protocol::team::TeamDispatch {
+    protocol::team::TeamDispatch {
+        id: id.into(),
+        thread_id: "th1".into(),
+        worker_id: worker.into(),
+        task_id: "T1".into(),
+        attempt: 1,
+        status: protocol::team::TeamDispatchStatus::Succeeded,
+        outcome: Some("succeeded".into()),
+        summary: Some("Ready.".into()),
+        facts: Some(
+            serde_json::json!({"branch": "goko/worker", "head": head, "clean": true, "changed": 1})
+                .to_string(),
+        ),
+        created_at: 1,
+        updated_at: 2,
+    }
+}
+
+fn worker_scene(
+    worker: protocol::team::TeamWorker,
+    dispatch: Option<protocol::team::TeamDispatch>,
+    checks: bool,
+) -> Runtime<State> {
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Ship", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    if checks {
+        detail.target = Some(protocol::team::TeamTarget {
+            project_id: "p1".into(),
+            base_ref: "refs/heads/main".into(),
+            checks: vec![protocol::team::TeamCheck {
+                program: "python3".into(),
+                args: vec!["-c".into(), "print(1)".into()],
+            }],
+        });
+    }
+    detail.workers.push(worker);
+    if let Some(dispatch) = dispatch {
+        detail.dispatches.push(dispatch);
+    }
+    team_chat_scene(alpha_team(), detail)
+}
+
+#[test]
+fn bots_team_chat_worker_actions_send_review_checks_accept_and_stop() {
+    use protocol::team::{TeamWorkerAction, TeamWorkerStatus};
+    let done = worker_entry("w1", "W1", TeamWorkerStatus::Done, false);
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let mut rt = worker_scene(done, Some(worker_dispatch("d1", "w1", head)), true);
+    click_label(&mut rt, "Review diff");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerOpen { worker_id, diff, .. })
+            if worker_id == "w1" && *diff
+    ));
+    bots::state::feed_chat(
+        &mut rt.state,
+        bots::team_chat::Pending::WorkerDiff {
+            worker_id: "w1".into(),
+        },
+        serde_json::json!({
+            "worker": worker_entry("w1", "W1", TeamWorkerStatus::Done, false),
+            "dispatches": [worker_dispatch("d1", "w1", head)],
+            "diff": "diff --git a/x b/x\n+hello",
+            "checks": [],
+        }),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        texts_on(&rt)
+            .iter()
+            .any(|text| text.contains("diff --git a/x b/x")),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "W1 · 0123456 to HEAD"), "{:?}", texts_on(&rt));
+    click_label(&mut rt, "Back to thread");
+    rt.invalidate();
+    settle(&mut rt);
+
+    click_label(&mut rt, "Run checks");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerAct {
+            action: TeamWorkerAction::Verify,
+            ..
+        })
+    ));
+    bots::state::feed_chat(
+        &mut rt.state,
+        bots::team_chat::Pending::WorkerAct {
+            worker_id: "w1".into(),
+        },
+        serde_json::json!(worker_entry("w1", "W1", TeamWorkerStatus::Done, false)),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    click_label(&mut rt, "Accept");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerAct {
+            action: TeamWorkerAction::Accept { sha },
+            ..
+        }) if sha == head
+    ));
+
+    let running = worker_entry("w2", "W2", TeamWorkerStatus::Running, true);
+    let mut rt = worker_scene(running, None, true);
+    click_label(&mut rt, "Stop");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerAct {
+            action: TeamWorkerAction::Stop,
+            ..
+        })
+    ));
+    let interrupted = worker_entry("w3", "W3", TeamWorkerStatus::Interrupted, false);
+    let mut rt = worker_scene(interrupted, None, false);
+    click_label(&mut rt, "Abandon");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerAct {
+            action: TeamWorkerAction::Abandon,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn bots_team_chat_gate_options_resolve_and_the_tray_clears_failed() {
+    use protocol::team::{TeamGate, TeamWorkerStatus};
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Ship", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    detail.gates.push(TeamGate {
+        id: "g1".into(),
+        thread_id: "th1".into(),
+        task_id: "T1".into(),
+        question: "Which currency?".into(),
+        options: vec!["USD".into(), "EUR".into()],
+        resolution: None,
+        created_at: 1,
+        resolved_at: None,
+    });
+    detail
+        .workers
+        .push(worker_entry("w1", "W1", TeamWorkerStatus::Failed, false));
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    click_label(&mut rt, "EUR");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamGateResolve {
+            gate_id,
+            resolution,
+            thread_id: Some(_),
+            ..
+        }) if gate_id == "g1" && resolution == "EUR"
+    ));
+    assert!(bot_has(&rt, "Clear failed"), "{:?}", texts_on(&rt));
+    click_label(&mut rt, "Clear failed");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerAct {
+            action: protocol::team::TeamWorkerAction::Clear,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn bots_team_chat_pinned_permission_allows_for_this_worker() {
+    use protocol::team::TeamWorkerStatus;
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Ship", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    detail
+        .workers
+        .push(worker_entry("w1", "W1", TeamWorkerStatus::Running, false));
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.bots.teams.thread.worker_permissions.insert(
+        "chat-w1".into(),
+        vec![team_permission("p1", "chat-w1", "Edit src/main.rs")],
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Edit src/main.rs"), "{:?}", texts_on(&rt));
+    assert!(bot_has(&rt, "1 waiting on you"), "{:?}", texts_on(&rt));
+    click_label(&mut rt, "Allow for this worker");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotPermissionAnswer {
+            for_worker: true,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn bots_team_chat_has_no_start_task_or_code_task_card() {
+    let thread = team_thread("th1", "t1", "Ship", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b1"),
+        "Scout",
+        "Do it.\n\n```goko-task\n{\"brief\": \"Fix checkout\"}\n```",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.task_brief = Some("Fix checkout".into());
+    detail.posts.push(post);
+    let rt = team_chat_scene(alpha_team(), detail);
+    let lines = texts_on(&rt);
+    assert!(!lines.iter().any(|line| line == "Start task"), "{lines:?}");
+    assert!(!lines.iter().any(|line| line == "Code task"), "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line == "Review and start"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("Fix checkout")),
+        "the block is inert text, not a card: {lines:?}"
     );
 }

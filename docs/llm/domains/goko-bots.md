@@ -25,24 +25,39 @@ project and a base branch; the project currently open in the editor is not the
 execution target. A worktree is not a sandbox. A project worker gets no bot
 capability, and finishing a turn makes its work ready for review, not accepted.
 
-With `gokod` 0.5.0 or newer, teams are listed above the bots in the Bots
+With `gokod` 0.6.0 or newer, teams are listed above the bots in the Bots
 sidebar. A team has any number of member bots, a lead (its PM role), optional Dev
-and QA roles, team instructions, and a role line per member. The owner chats with
-a team in threads: a post that mentions no one goes to the lead, `@Name` or `@all`
-wakes the named members, and one owner post allows at most 12 member turns. Each
-member turn runs in that bot's home with its saved permission mode, a fresh
-session and no bot capability, and is bound to no repository. Code work starts
-only from **Start task** in a thread, which runs the PM, Dev and QA pipeline
-for a selected local Git project, base branch, task and check commands and shows
-its questions, progress and review in that thread. Checks execute candidate code
-on the host; worktrees do not sandbox it. Team file import starts no worker and
-exports only the PM, Dev and QA roles.
+and QA roles, team instructions, two worker settings and Worker defaults. The
+owner chats with a team in threads: a post that mentions no one goes to the lead,
+`@Name` or `@all` wakes the named members, and one owner post opens a work window
+of 12 turns shared by member turns, lead wakes, worker starts, follow-ups, replies
+and verifications. The owner binds a thread to one registered project, base
+branch and one to five approved test commands. With **Lead can run workers** on,
+the lead starts member or ad-hoc workers in separate worktrees, reads their
+reports and questions, steers them and asks Goko to run the approved checks on a
+worker's exact commit; the owner answers worker permission prompts unless the
+team also allows the lead, and accepts an unchanged clean commit. Goko never
+pushes, merges or deletes a worktree, and checks execute on the host. Team file
+import starts no worker and exports only the PM, Dev and QA roles.
+
+With `gokod` 0.7.0 or newer, a bot's Settings can link up to 20 registered
+local projects as skill sources for Home Chat. Discovery reads
+`.agents/skills/`, falling back to `.claude/skills/` only when the first has
+no valid skill, and admits only skill directories inside the registered root.
+A link changes neither the chat working directory nor its permissions. The
+built-in Claude adapter also receives a Goko-managed skill-only root through
+`_meta.additionalRoots`; other adapters read the bounded index on demand.
+
+With `gokod` 0.8.0 or newer, a team thread pins one registered project or
+General at its first post. The project is fixed, while the owner can turn the
+thread's project skills off and on; Team Chat never falls back to a bot's
+personal links. A code target or team run must name the thread's project.
 
 ## Requirements
 
 ### BOT-capability
 
-The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hello`, never the daemon token, issue it when a bot's Home chat agent process starts, keep it in memory keyed to the bot, the chat, and the current turn, re-arm it with the new turn id at each turn of that session, refuse it once 60 seconds have passed after a turn ends until the next turn, forget it when the session closes, and allow it only `bot.cli.status`, `bot.cli.list`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, `bot.memory.forget`, and `bot.request.send`, resolving an empty `bot_id` from the capability and refusing another bot's id.
+The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hello`, never the daemon token, issue it when a bot's Home chat agent process starts, for a team lead's thread turn when its team lets the lead run workers, and for a worker's turn, keep it in memory keyed to the bot, the chat, the current turn and, for a lead or a worker, the thread and, for a worker, its dispatch, re-arm it with the new turn id at each turn of that session, refuse it once 60 seconds have passed after a turn ends until the next turn, forget it when the session closes, and allow a Home chat capability only `bot.cli.status`, `bot.cli.list`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, `bot.memory.forget`, and `bot.request.send`, a team lead capability only `bot.cli.status` and the lead's `bot.team_task.create`, `bot.team_task.list`, `bot.team_task.show`, `bot.team_task.update`, `bot.team_worker.start`, `bot.team_worker.follow_up`, `bot.team_worker.send`, `bot.team_worker.list`, `bot.team_worker.show`, `bot.team_worker.read`, `bot.team_worker.stop`, `bot.team_worker.abandon`, `bot.team_worker.reply`, `bot.team_worker.verify`, `bot.team_worker.approve`, `bot.team_worker.deny`, `bot.team_gate.create` and `bot.team_gate.resolve` requests for its own thread, and a worker capability only `bot.team_dispatch.done` and `bot.team_dispatch.ask` for its own dispatch, resolving an empty `bot_id` from the capability and refusing another bot's id.
 
 #### Scenario: A bot capability asks for items
 
@@ -74,7 +89,19 @@ The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hel
 - WHEN the owner sends another message and the agent runs `gokoc bot status` with the token from its environment
 - THEN the daemon accepts it and reports the new turn id
 
-Evidence: `crates/bots/src/capability.rs`, `crates/bots/src/chat.rs`, `crates/daemon/src/auth.rs`, `crates/daemon/src/server.rs`, `crates/daemon/tests/bots_ipc.rs`
+#### Scenario: A team lead capability asks for something else
+
+- GIVEN a live capability for a team lead's turn in thread T
+- WHEN `gokoc` sends `bot.request.send`, `bot.item.add`, or a worker request for another thread
+- THEN the daemon refuses the request
+
+#### Scenario: A worker capability asks for something else
+
+- GIVEN a live capability for a worker's turn
+- WHEN `gokoc` sends anything but `bot.team_dispatch.done` or `bot.team_dispatch.ask` for its own dispatch
+- THEN the daemon refuses the request
+
+Evidence: `crates/bots/src/capability.rs`, `crates/bots/src/chat.rs`, `crates/daemon/src/auth.rs`, `crates/daemon/src/server.rs`, `crates/daemon/tests/bots_ipc.rs`, `crates/daemon/tests/bot_team_workers_ipc.rs`
 
 ### BOT-chat
 
@@ -292,6 +319,42 @@ The system SHALL let the owner start a single-turn project run for a bot by sele
 
 Evidence: `crates/bots/src/project_runs.rs`, `crates/bots/src/chat.rs`, `crates/app-core/src/worktrees.rs`, `crates/protocol/src/bot.rs`, `crates/daemon/tests/bots_ipc.rs`, `apps/rune/src/bots/project_runs.rs`, `apps/rune/src/view_tests.rs`
 
+### BOT-project-skills
+
+The system SHALL let the owner preview and link registered projects for Home Chat, default Team Chat to the skills of its own fixed project with a per-thread opt-out, and supply code workers with skills only from their assigned checkouts, without granting permissions through skill settings.
+
+#### Scenario: A bot has a personal link
+
+- GIVEN a bot whose owner linked a project in its Skills settings
+- WHEN the bot runs in Home Chat or answers in a General Team Chat thread
+- THEN the personal skills are available in Home Chat only, and neither turn changes its working directory or gains a capability from the link
+
+#### Scenario: A team starts a thread from a project
+
+- GIVEN Project A is available in the active editor workspace and the team can be reused across projects
+- WHEN the owner starts a draft and sends the first message with Project A displayed and skills enabled
+- THEN the thread is pinned to A and the first lead turn and later member turns receive only A's project skills without configuring each bot or authorizing code
+
+#### Scenario: The editor moves to another project
+
+- GIVEN the owner is chatting in a thread pinned to Project A
+- WHEN the editor moves to Project B and the owner starts a separate thread for B
+- THEN the original thread keeps A's identity and history, the new thread gets B's skills only, and a linked code task or target for B cannot be set on the original thread
+
+#### Scenario: Project skills are disabled or the source goes away
+
+- GIVEN a project thread was offered project skills
+- WHEN the owner turns skills off or the project becomes unavailable
+- THEN new turns no longer receive that skill source or fall back to another project, and the thread keeps its identity and chat history
+
+#### Scenario: A lead names a skill for code work
+
+- GIVEN a lead using a thread skill and a worker assigned to a checkout
+- WHEN the worker receives a brief naming the skill
+- THEN its skill index comes only from the assigned checkout, and the worker is told to report the skill missing rather than use a copy from another checkout
+
+Evidence: `crates/bots/src/project_skills.rs`, `crates/bots/src/chat.rs`, `crates/bots/src/team_chat.rs`, `crates/bots/src/team_runs.rs`, `crates/daemon/tests/bot_skill_projects_ipc.rs`, `crates/daemon/tests/bot_team_chat_ipc.rs`, `apps/rune/src/bots/project_skills.rs`, `apps/rune/src/bots/team_chat.rs`, `apps/rune/src/bots/team_thread_project.rs`, `apps/rune/src/view_tests.rs`
+
 ### BOT-request-ui
 
 The system SHALL render a bot request, status, answer, or error line in the Chat tab from the message body's `bot_request` object, centred and muted, naming both bots and the purpose, labelling the request or answer text with the sending bot's name and "(bot)" instead of "You", and showing a failed answer in the danger colour.
@@ -390,7 +453,7 @@ Evidence: `crates/bots/src/chat.rs`, `crates/bots/src/service.rs`, `crates/daemo
 
 ### BOT-team-chat
 
-The system SHALL let the owner create teams with any number of member bots, a lead, Dev and QA roles and team instructions, chat with a team in threads where an unaddressed post wakes only the lead and `@Name` or `@all` wakes the named members within a bounded number of member turns, and start the team's PM, Dev and QA run only from an explicit Start action in a thread that then shows the run's questions, progress and review in that thread.
+The system SHALL let the owner create teams with any number of member bots, a lead, Dev and QA roles, team instructions and two settings, Lead can run workers and Lead can answer worker permission prompts, both off by default, and Worker defaults (agent, model, effort and permission mode, prefilled with Full access), chat with a team in threads where an unaddressed post wakes only the lead and `@Name` or `@all` wakes the named members within a bounded number of member turns, and bind a thread to one registered project, base branch and owner-approved test commands, with the lead able to run workers only when the first setting is on and the thread is bound.
 
 #### Scenario: The owner asks the team something
 
@@ -404,17 +467,17 @@ The system SHALL let the owner create teams with any number of member bots, a le
 - WHEN twelve member turns have run for one owner post
 - THEN no further member turn starts and the thread asks the owner to reply to continue
 
-#### Scenario: The owner starts code work
+#### Scenario: The lead cannot run workers yet
 
-- GIVEN a team with Dev and QA assigned and a confirmed test command for the project
-- WHEN the owner presses Start on the thread's task card
-- THEN a team run starts for that thread, a PM question is answered from the thread composer, and the thread shows the review card for the verified commit
+- GIVEN a team whose Lead can run workers setting is off, or a thread with no bound project
+- WHEN the lead replies to a request for a code change
+- THEN the lead has no capability, and no worktree, worker or check process is created
 
-#### Scenario: Chat alone never touches a repository
+#### Scenario: The owner binds a thread
 
-- GIVEN the owner and members discuss a code change in a thread
-- WHEN no one presses Start
-- THEN no worktree, check process or team run is created
+- GIVEN the setting is on and the owner saves a project, base branch and test command with the trust confirmation
+- WHEN the lead takes its next turn in that thread
+- THEN it receives a capability limited to that thread and a list of its tasks, workers and the members it can start
 
 Evidence: `crates/bots/src/team_chat.rs`, `crates/bots/src/team_presets.rs`, `crates/daemon/tests/bot_team_chat_ipc.rs`, `apps/rune/src/bots/team_chat.rs`
 
@@ -484,6 +547,102 @@ The system SHALL let the owner start a durable one-project team run with PM, Dev
 
 Evidence: `crates/bots/src/team_runs.rs`, `crates/bots/src/team_checks.rs`, `crates/app-core/src/worktrees.rs`, `crates/daemon/tests/bot_team_runs_ipc.rs`, `apps/rune/src/bots/team_runs.rs`
 
+### BOT-team-tasks
+
+The system SHALL let the lead of an enabled and bound thread keep tasks with dependencies that become ready only when every dependency is completed and no gate is open, complete a task only from the single done report of the worker dispatched on it, fail a dispatch that ends without a report and fail the task after three failed dispatches, relay a worker's question to the lead and its answer back as the worker's next turn, and let the lead or the owner resolve a gate that blocks a task.
+
+#### Scenario: A dependent task waits
+
+- GIVEN task T2 depends on task T1
+- WHEN T1 is not yet completed
+- THEN T2 is pending and cannot be dispatched, and it becomes ready once T1 completes
+
+#### Scenario: A worker reports
+
+- GIVEN a worker dispatched on a task
+- WHEN it sends done with outcome succeeded
+- THEN the task is completed, a repeated done returns the first receipt, and Goko's observed commit state never changes the outcome
+
+#### Scenario: A worker ends without a report
+
+- GIVEN a worker turn ends with no done report and no pending question
+- WHEN Goko settles the dispatch
+- THEN the dispatch fails as ended without reporting, the task returns to ready, and after three failed dispatches the task fails
+
+#### Scenario: A worker asks the lead
+
+- GIVEN a worker sends a question and ends its turn
+- WHEN the lead replies
+- THEN the dispatch stays waiting until the reply, and the reply is delivered as the worker's next turn
+
+#### Scenario: A gate blocks a task
+
+- GIVEN the lead creates a gate on a task
+- WHEN the lead or the owner resolves it
+- THEN the task stays blocked until the first resolution, and an owner resolution wakes the lead
+
+Evidence: `crates/bots/src/team_tasks.rs`, `crates/bots/src/team_workers.rs`, `crates/daemon/tests/bot_team_workers_ipc.rs`, `apps/rune/src/bots/team_chat.rs`
+
+### BOT-team-workers
+
+The system SHALL let a team lead whose thread is enabled and bound start workers, either team member bots or ad-hoc workers of an agent with a launch spec that need no bot created first, in separate worktrees and branches of the bound project, report each worker's own outcome with Goko-observed commit state in the thread, wake the lead, steer a worker with follow-up messages including a queued message for a running worker, mark a worker stopped only when its stop is observed, run only the owner-approved test commands against a worker's exact clean commit, ask the owner for every worker permission prompt unless the owner lets the lead answer, and record owner acceptance only for an unchanged clean commit, without pushing, merging or replaying uncertain work.
+
+#### Scenario: The lead starts a worker
+
+- GIVEN an enabled team, a bound thread, a ready task and an idle member
+- WHEN the lead runs `gokoc team worker start --member Dev --task T1`
+- THEN Goko returns worker and task IDs at once, creates a worktree and branch from the pinned base commit, runs Dev there, and posts Dev's report with the observed commit and wakes the lead when Dev reports
+
+#### Scenario: A worker cannot be started
+
+- GIVEN the member is the lead, busy or paused, the agent has no launch spec or does not offer the model, both or neither of member and agent are named, the task is not ready, or four workers are already active
+- WHEN the lead tries to start it
+- THEN Goko refuses with a reason and creates no worktree
+
+#### Scenario: The lead starts an ad-hoc worker
+
+- GIVEN an enabled team, a bound thread, a ready task and Worker defaults that name an agent with a launch spec
+- WHEN the lead runs `gokoc team worker start --agent devin --task T1` and does not name a permission mode
+- THEN Goko starts the worker with the default model, effort and permission mode without creating a bot the owner sees, a Full access worker asks no permission, and the lead cannot raise or lower the mode
+
+#### Scenario: The lead steers a running worker
+
+- GIVEN a worker whose turn is running
+- WHEN the lead sends a follow-up message
+- THEN Goko queues it and delivers it as the next turn when the current turn ends, refuses a second message until then, and refuses any follow-up for an interrupted worker
+
+#### Scenario: A stop cannot be confirmed
+
+- GIVEN the owner or the lead stops a running worker
+- WHEN neither the end of its turn nor the exit of its process is observed within thirty seconds
+- THEN the worker is Interrupted with a note that the stop could not be confirmed, its worktree is kept, and it is not reported as Failed or retried automatically
+
+#### Scenario: Checks run on the exact commit
+
+- GIVEN a worker with a clean worktree and a commit beyond its base
+- WHEN the lead or the owner asks for verification
+- THEN Goko runs only the saved commands in a detached checkout of that commit, records the result for that commit, and refuses a dirty or uncommitted worker
+
+#### Scenario: A worker asks permission
+
+- GIVEN a running worker whose agent asks to run a command
+- WHEN the request arrives
+- THEN the owner sees an Allow and Deny card in the thread, the lead can answer only when the owner enabled that setting and the first answer wins, and waiting does not count toward the worker's time limit
+
+#### Scenario: The daemon restarts during a worker turn
+
+- GIVEN a worker turn was running without a saved report
+- WHEN the daemon restarts
+- THEN the worker is interrupted, its worktree and transcript remain, and Goko does not rerun the turn or wake the lead
+
+#### Scenario: The commit moves before acceptance
+
+- GIVEN the owner reviewed a worker's commit
+- WHEN the worker's HEAD changes or its worktree becomes dirty before the owner accepts
+- THEN Goko refuses the acceptance for the earlier commit
+
+Evidence: `crates/bots/src/team_workers.rs`, `crates/bots/src/team_checks.rs`, `crates/cli/src/commands.rs`, `crates/daemon/tests/bot_team_workers_ipc.rs`, `apps/rune/src/bots/team_chat.rs`
+
 ### BOT-ui
 
 The system SHALL add a Bots segment beside Terminal and Editor and render: a bot list with agent, status, and Needs-you badge; a header with the bot's name, status, agent, model, effort, and usage and Home, Chat, and Settings tabs; Home with Needs-you/In progress/Planned/Closed groups, a status dot per item, and item actions hidden on a closed item; Chat in a centred column with the owner's messages in a filled block, streamed Markdown, consecutive thoughts collapsed into one Thinking row, one tool row per `toolCallId` with its latest title and status that expands to the text of its content (20 lines or 8 KiB before Show more, the raw body only when no text can be extracted), permission cards whose first allow option is the primary button, an empty-chat greeting with the bot's purpose, and a composer (Enter sends, Shift+Enter inserts a newline) with Send, Stop, and a queued indicator; a sectioned bot form, in the Settings tab when editing and in the main panel beside the list when creating, whose Model and Effort selects and permission-mode buttons come from `bot.agent.options`, with a Pause switch (edit only), extra arguments under an Advanced section that starts closed unless the bot has some, Save enabled only when a field changed, and a Danger zone whose delete confirmation asks with a checkbox whether to delete the home folder; and disable the segment with an explanation when `gokod` is older than 0.3.0.
@@ -547,6 +706,7 @@ Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/chat.rs`, `crates/pr
 - `crates/bots/src/preamble.rs`
 - `crates/bots/src/request.rs`
 - `crates/bots/src/project_runs.rs`
+- `crates/bots/src/project_skills.rs`
 - `crates/bots/src/team_runs.rs`
 - `crates/bots/src/team_checks.rs`
 - `crates/bots/src/team_presets.rs`
@@ -564,6 +724,8 @@ Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/chat.rs`, `crates/pr
 - `crates/cli/src/commands.rs`
 - `crates/cli/tests/bots_cli.rs`
 - `crates/protocol/src/bot.rs`
+- `crates/protocol/src/message.rs`
+- `crates/protocol/src/team.rs`
 - `crates/app-core/src/acp.rs`
 - `crates/app-core/src/lsp.rs`
 - `crates/app-core/src/worktrees.rs`
@@ -588,9 +750,17 @@ Evidence: `crates/bots/src/acp_driver.rs`, `crates/bots/src/chat.rs`, `crates/pr
 - `apps/rune/src/view_tests.rs`
 - `apps/rune/src/chrome.rs`
 - `crates/bots/src/team_chat.rs`
+- `crates/bots/src/team_tasks.rs`
+- `crates/bots/src/team_workers.rs`
+- `crates/bots/src/team_dispatch.rs`
+- `crates/daemon/tests/bot_team_workers_ipc.rs`
 - `crates/daemon/tests/bot_team_chat_ipc.rs`
+- `crates/daemon/tests/bot_skill_projects_ipc.rs`
 - `apps/rune/src/bots/team_chat.rs`
 - `apps/rune/src/bots/team_chat_start.rs`
+- `apps/rune/src/bots/team_thread_project.rs`
+- `apps/rune/src/bots/project_skills.rs`
+- `apps/rune/src/bots/team_chat/workers.rs`
 - `apps/rune/src/bots/team_form.rs`
 - `apps/rune/src/editor/navigation.rs`
 - `crates/rune-kit/src/markdown.rs`

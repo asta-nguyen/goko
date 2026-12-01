@@ -215,6 +215,12 @@ impl TeamPresets {
                 roles,
                 members,
                 instructions: team_instructions,
+                lead_runs_workers,
+                lead_answers_prompts,
+                worker_agent_id,
+                worker_model,
+                worker_effort,
+                worker_permission,
             } => {
                 name(&label)?;
                 let (id, revision) = match (preset_id, revision) {
@@ -283,7 +289,44 @@ impl TeamPresets {
                     }
                 }
                 instructions(&team_instructions)?;
+                if lead_answers_prompts && !lead_runs_workers {
+                    return Err(BotError::invalid(
+                        "answering prompts needs the lead to run workers",
+                    ));
+                }
+                if lead_runs_workers
+                    && !members
+                        .iter()
+                        .any(|member| member.bot_id != resolved.pm.bot_id)
+                {
+                    return Err(BotError::invalid(
+                        "the lead runs workers only with a second team member",
+                    ));
+                }
+                if worker_permission.is_some() && worker_agent_id.is_empty() {
+                    return Err(BotError::invalid("choose a worker agent before its mode"));
+                }
+                if !worker_agent_id.is_empty() {
+                    let spec = crate::launch::spec_for(&worker_agent_id).ok_or_else(|| {
+                        BotError::invalid(format!("Unknown built-in agent: {worker_agent_id}"))
+                    })?;
+                    if let Some(mode) = worker_permission {
+                        if !spec.offered_modes().any(|offered| offered == mode) {
+                            return Err(BotError::invalid(format!(
+                                "{worker_agent_id} does not offer that worker mode"
+                            )));
+                        }
+                    }
+                }
+                validate_option("model", worker_model.as_deref())?;
+                validate_option("effort", worker_effort.as_deref())?;
                 let preset = TeamPreset {
+                    lead_runs_workers,
+                    lead_answers_prompts,
+                    worker_agent_id,
+                    worker_model,
+                    worker_effort,
+                    worker_permission,
                     id,
                     revision,
                     name: label,
@@ -327,6 +370,12 @@ impl TeamPresets {
                     ));
                 }
                 let omitted_team_fields = !preset.instructions.is_empty()
+                    || preset.lead_runs_workers
+                    || preset.lead_answers_prompts
+                    || !preset.worker_agent_id.is_empty()
+                    || preset.worker_model.is_some()
+                    || preset.worker_effort.is_some()
+                    || preset.worker_permission.is_some()
                     || preset.members.iter().any(|member| !member.role.is_empty())
                     || preset.members.iter().any(|member| {
                         !preset
@@ -481,6 +530,12 @@ fn import(service: &BotService, request: &str, team: PortableTeam) -> Result<Val
             members: members_from_roles(&roles),
             roles,
             instructions: String::new(),
+            lead_runs_workers: false,
+            lead_answers_prompts: false,
+            worker_agent_id: String::new(),
+            worker_model: None,
+            worker_effort: None,
+            worker_permission: None,
         };
         let record = encode(&preset)?;
         tx.execute(

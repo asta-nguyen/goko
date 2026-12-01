@@ -7,7 +7,10 @@ use crate::bot::{
     BotRequestPurpose, BotTurn, BotUsage, ItemStatus, PermissionMode,
 };
 use crate::session::{SessionId, SessionInfo};
-use crate::team::{BotTeamRunInput, TeamPresetAction, TeamRunAction};
+use crate::team::{
+    BotTeamRunInput, TeamCheck, TeamDispatchOutcome, TeamPresetAction, TeamRunAction,
+    TeamWorkerAction, TeamWorkerStartInput,
+};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Hello {
@@ -212,6 +215,35 @@ pub enum Request {
         thread_id: Option<String>,
         message_id: String,
         text: String,
+        /// The project a new thread is pinned to; `None` is General chat.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        /// A new thread starts with its project skills off when true.
+        #[serde(default, skip_serializing_if = "is_false")]
+        project_skills_disabled: bool,
+    },
+    #[serde(rename = "bot.skill_projects.list")]
+    BotSkillProjectsList {
+        id: u64,
+        bot_id: String,
+        /// A registered project to preview without linking it.
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    #[serde(rename = "bot.skill_projects.set")]
+    BotSkillProjectsSet {
+        id: u64,
+        bot_id: String,
+        project_id: String,
+        linked: bool,
+    },
+    #[serde(rename = "bot.team_thread.preview_skill_project")]
+    BotTeamThreadPreviewSkillProject { id: u64, project_id: String },
+    #[serde(rename = "bot.team_thread.set_project_skills")]
+    BotTeamThreadSetProjectSkills {
+        id: u64,
+        thread_id: String,
+        enabled: bool,
     },
     #[serde(rename = "bot.team_thread.stop")]
     BotTeamThreadStop { id: u64, thread_id: String },
@@ -220,6 +252,137 @@ pub enum Request {
         id: u64,
         team_id: String,
         project_id: Option<String>,
+    },
+    #[serde(rename = "bot.team_thread.set_target")]
+    BotTeamThreadSetTarget {
+        id: u64,
+        team_id: String,
+        thread_id: String,
+        project_id: String,
+        base_ref: String,
+        checks: Vec<TeamCheck>,
+        trust: bool,
+    },
+    #[serde(rename = "bot.team_task.create")]
+    BotTeamTaskCreate {
+        id: u64,
+        title: String,
+        spec: String,
+        depends_on: Vec<String>,
+    },
+    #[serde(rename = "bot.team_task.list")]
+    BotTeamTaskList { id: u64 },
+    #[serde(rename = "bot.team_task.show")]
+    BotTeamTaskShow { id: u64, task_id: String },
+    #[serde(rename = "bot.team_task.update")]
+    BotTeamTaskUpdate {
+        id: u64,
+        task_id: String,
+        /// `Some` blocks the task with that reason; `None` clears a lead block.
+        block_reason: Option<String>,
+    },
+    #[serde(rename = "bot.team_gate.create")]
+    BotTeamGateCreate {
+        id: u64,
+        task_id: String,
+        question: String,
+        options: Vec<String>,
+    },
+    #[serde(rename = "bot.team_gate.resolve")]
+    BotTeamGateResolve {
+        id: u64,
+        /// An owner names the thread; a lead's thread comes from its capability.
+        #[serde(default)]
+        thread_id: Option<String>,
+        gate_id: String,
+        resolution: String,
+    },
+    #[serde(rename = "bot.team_worker.start")]
+    BotTeamWorkerStart {
+        id: u64,
+        #[serde(flatten)]
+        start: TeamWorkerStartInput,
+    },
+    #[serde(rename = "bot.team_worker.list")]
+    BotTeamWorkerList { id: u64 },
+    #[serde(rename = "bot.team_worker.show")]
+    BotTeamWorkerShow { id: u64, worker_id: String },
+    #[serde(rename = "bot.team_worker.read")]
+    BotTeamWorkerRead { id: u64, worker_id: String },
+    #[serde(rename = "bot.team_worker.follow_up")]
+    BotTeamWorkerFollowUp {
+        id: u64,
+        worker_id: String,
+        message: String,
+        request_id: String,
+    },
+    #[serde(rename = "bot.team_worker.send")]
+    BotTeamWorkerSend {
+        id: u64,
+        to: String,
+        message: String,
+        request_id: String,
+    },
+    #[serde(rename = "bot.team_worker.stop")]
+    BotTeamWorkerStop { id: u64, worker_id: String },
+    #[serde(rename = "bot.team_worker.abandon")]
+    BotTeamWorkerAbandon { id: u64, worker_id: String },
+    #[serde(rename = "bot.team_worker.verify")]
+    BotTeamWorkerVerify { id: u64, worker_id: String },
+    #[serde(rename = "bot.team_worker.approve")]
+    BotTeamWorkerApprove {
+        id: u64,
+        worker_id: String,
+        prompt_id: String,
+        #[serde(default)]
+        reason: String,
+    },
+    #[serde(rename = "bot.team_worker.deny")]
+    BotTeamWorkerDeny {
+        id: u64,
+        worker_id: String,
+        prompt_id: String,
+        #[serde(default)]
+        reason: String,
+    },
+    #[serde(rename = "bot.team_worker.open")]
+    BotTeamWorkerOpen {
+        id: u64,
+        /// An owner names the thread; a lead's thread comes from its capability.
+        #[serde(default)]
+        thread_id: Option<String>,
+        worker_id: String,
+        #[serde(default)]
+        before_seq: Option<i64>,
+        #[serde(default)]
+        diff: bool,
+    },
+    #[serde(rename = "bot.team_worker.act")]
+    BotTeamWorkerAct {
+        id: u64,
+        /// An owner names the thread; only owner connections may act here.
+        #[serde(default)]
+        thread_id: Option<String>,
+        worker_id: String,
+        action: TeamWorkerAction,
+    },
+    #[serde(rename = "bot.team_worker.reply")]
+    BotTeamWorkerReply {
+        id: u64,
+        question_id: String,
+        body: String,
+    },
+    #[serde(rename = "bot.team_dispatch.done")]
+    BotTeamDispatchDone {
+        id: u64,
+        outcome: TeamDispatchOutcome,
+        summary: String,
+    },
+    #[serde(rename = "bot.team_dispatch.ask")]
+    BotTeamDispatchAsk {
+        id: u64,
+        question: String,
+        options: Vec<String>,
     },
     #[serde(rename = "bot.chat.history")]
     BotChatHistory {
@@ -252,6 +415,9 @@ pub enum Request {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         option_id: Option<String>,
+        /// Also allow the identical later request from this worker.
+        #[serde(default, skip_serializing_if = "is_false")]
+        for_worker: bool,
     },
     #[serde(rename = "bot.item.list")]
     BotItemList {
@@ -458,6 +624,7 @@ mod tests {
         PermissionMode, TurnStatus,
     };
     use crate::session::{SessionId, SessionInfo, SessionState};
+    use crate::team::{TeamDispatchOutcome, TeamWorkerAction, TeamWorkerStartInput};
     use serde::de::DeserializeOwned;
     use serde::Serialize;
 
@@ -612,6 +779,7 @@ mod tests {
                 chat_id: "c1".into(),
                 request_id: "r1".into(),
                 option_id: Some("allow_once".into()),
+                for_worker: true,
             },
             Request::BotItemList {
                 id: 25,
@@ -660,6 +828,121 @@ mod tests {
                 text: "take the CI job".into(),
             },
             Request::BotCliList { id: 35 },
+            Request::BotTeamTaskCreate {
+                id: 36,
+                title: "Parser".into(),
+                spec: "Write the parser".into(),
+                depends_on: vec!["t0".into()],
+            },
+            Request::BotTeamTaskList { id: 37 },
+            Request::BotTeamTaskShow {
+                id: 38,
+                task_id: "t1".into(),
+            },
+            Request::BotTeamTaskUpdate {
+                id: 39,
+                task_id: "t1".into(),
+                block_reason: Some("waiting on API".into()),
+            },
+            Request::BotTeamGateCreate {
+                id: 40,
+                task_id: "t1".into(),
+                question: "Ship it?".into(),
+                options: vec!["yes".into(), "no".into()],
+            },
+            Request::BotTeamGateResolve {
+                id: 41,
+                thread_id: None,
+                gate_id: "g1".into(),
+                resolution: "yes".into(),
+            },
+            Request::BotTeamWorkerStart {
+                id: 42,
+                start: TeamWorkerStartInput {
+                    request_id: "req-1".into(),
+                    member: None,
+                    agent: Some("claude".into()),
+                    model: Some("fast".into()),
+                    effort: None,
+                    task: None,
+                    spec: Some("Do the thing".into()),
+                    from: None,
+                    retry_of: None,
+                },
+            },
+            Request::BotTeamWorkerReply {
+                id: 43,
+                question_id: "q1".into(),
+                body: "Use the cache".into(),
+            },
+            Request::BotTeamDispatchDone {
+                id: 44,
+                outcome: TeamDispatchOutcome::Succeeded,
+                summary: "done".into(),
+            },
+            Request::BotTeamDispatchAsk {
+                id: 45,
+                question: "Which branch?".into(),
+                options: vec!["main".into()],
+            },
+            Request::BotTeamWorkerList { id: 46 },
+            Request::BotTeamWorkerShow {
+                id: 47,
+                worker_id: "W1".into(),
+            },
+            Request::BotTeamWorkerRead {
+                id: 48,
+                worker_id: "W1".into(),
+            },
+            Request::BotTeamWorkerFollowUp {
+                id: 49,
+                worker_id: "W1".into(),
+                message: "Add tests".into(),
+                request_id: "follow-1".into(),
+            },
+            Request::BotTeamWorkerSend {
+                id: 50,
+                to: "@all".into(),
+                message: "Status?".into(),
+                request_id: "send-1".into(),
+            },
+            Request::BotTeamWorkerStop {
+                id: 51,
+                worker_id: "W1".into(),
+            },
+            Request::BotTeamWorkerAbandon {
+                id: 52,
+                worker_id: "W1".into(),
+            },
+            Request::BotTeamWorkerVerify {
+                id: 55,
+                worker_id: "W1".into(),
+            },
+            Request::BotTeamWorkerApprove {
+                id: 56,
+                worker_id: "W1".into(),
+                prompt_id: "p1".into(),
+                reason: String::new(),
+            },
+            Request::BotTeamWorkerDeny {
+                id: 57,
+                worker_id: "W1".into(),
+                prompt_id: "p1".into(),
+                reason: "no".into(),
+            },
+            Request::BotTeamWorkerOpen {
+                id: 53,
+                thread_id: Some("th1".into()),
+                worker_id: "W1".into(),
+                before_seq: None,
+                diff: true,
+            },
+            Request::BotTeamWorkerAct {
+                id: 54,
+                thread_id: None,
+                worker_id: "W1".into(),
+                action: TeamWorkerAction::Stop,
+            },
         ];
 
         for request in requests {
@@ -716,6 +999,27 @@ mod tests {
         let value = serde_json::to_value(&roster).unwrap();
         assert_eq!(value["bots"][0]["turn"], "running");
         assert!(!value["bots"][1].as_object().unwrap().contains_key("turn"));
+    }
+
+    #[test]
+    fn team_worker_start_ignores_unknown_fields_like_the_other_requests() {
+        // `flatten` collects unknown keys into the outer request, so the inner
+        // `deny_unknown_fields` does not refuse them; the daemon reads only known fields.
+        let request = serde_json::json!({
+            "type": "bot.team_worker.start",
+            "id": 1,
+            "request_id": "r1",
+            "agent": "claude",
+            "spec": "x",
+            "permission_mode": "ask",
+        });
+        let Request::BotTeamWorkerStart { start, .. } =
+            serde_json::from_value::<Request>(request).unwrap()
+        else {
+            panic!("expected bot.team_worker.start");
+        };
+        assert_eq!(start.agent.as_deref(), Some("claude"));
+        assert_eq!(start.spec.as_deref(), Some("x"));
     }
 
     #[test]

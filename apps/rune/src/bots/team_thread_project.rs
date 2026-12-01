@@ -19,7 +19,7 @@ use crate::State;
 use crate::theme::{self, Ink, T11, T12, T12M, T14M};
 
 #[derive(Default, Clone, Debug)]
-pub(super) enum Choice {
+pub(crate) enum Choice {
     #[default]
     Unchosen,
     General,
@@ -36,7 +36,7 @@ impl Choice {
 }
 
 #[derive(Default)]
-pub(super) struct ProjectControls {
+pub(crate) struct ProjectControls {
     choosing: bool,
     picker: ComboboxState,
     preview: Option<Preview>,
@@ -64,6 +64,13 @@ pub(crate) fn preview_request(s: &State) -> Uuid {
 
 pub(super) fn active_project(s: &State) -> Option<&ProjectView> {
     project(s, s.active_project_in_view()?).filter(|project| !project.missing)
+}
+
+/// The draft default: the editor's registered project when it is available.
+pub(super) fn initial_choice(s: &State) -> Choice {
+    active_project(s).map_or(Choice::Unchosen, |view| {
+        Choice::Project(view.project.id.clone())
+    })
 }
 
 pub(super) fn project<'a>(s: &'a State, id: &str) -> Option<&'a ProjectView> {

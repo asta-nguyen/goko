@@ -262,7 +262,7 @@ impl Connection {
     }
 
     async fn session_turn(&self, prompt: &str, cwd: &Path) -> Result<String, AcpError> {
-        let mut session = self.open_session_inner(cwd, false).await?;
+        let mut session = self.open_session_inner(cwd, false, None).await?;
         let mut reply = String::new();
         let end = {
             let mut turn = session.prompt(prompt)?;
@@ -291,17 +291,32 @@ impl Connection {
     /// Open a session in `cwd` and keep it open across prompts. The caller's
     /// `cwd` is never removed by the session or the connection.
     pub async fn open_session(&self, cwd: &Path) -> Result<SessionHandle, AcpError> {
-        self.open_session_inner(cwd, false).await
+        self.open_session_inner(cwd, false, None).await
+    }
+
+    /// Open a session with ACP `_meta`; the Claude adapter reads
+    /// `_meta.additionalRoots` from it.
+    pub async fn open_session_with_meta(
+        &self,
+        cwd: &Path,
+        meta: Option<Value>,
+    ) -> Result<SessionHandle, AcpError> {
+        self.open_session_inner(cwd, false, meta).await
     }
 
     async fn open_session_inner(
         &self,
         cwd: &Path,
         owns_cwd: bool,
+        meta: Option<Value>,
     ) -> Result<SessionHandle, AcpError> {
         let cwd_text = path_text(cwd)?;
+        let mut params = json!({ "cwd": cwd_text, "mcpServers": [] });
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
         let result = self
-            .call("session/new", json!({ "cwd": cwd_text, "mcpServers": [] }))
+            .call("session/new", params)
             .await
             .map_err(|error| self.with_auth_hint(error))?;
         let session_id = result
@@ -332,17 +347,27 @@ impl Connection {
         session_id: &str,
         cwd: &Path,
     ) -> Result<SessionHandle, AcpError> {
+        self.load_session_with_meta(session_id, cwd, None).await
+    }
+
+    /// Reopen a known session with ACP `_meta`; `additionalRoots` is sent again
+    /// because `session/load` does not restore roots implicitly.
+    pub async fn load_session_with_meta(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        meta: Option<Value>,
+    ) -> Result<SessionHandle, AcpError> {
         let cwd_text = path_text(cwd)?;
-        let result = self
-            .call(
-                "session/load",
-                json!({
-                    "sessionId": session_id,
-                    "cwd": cwd_text,
-                    "mcpServers": [],
-                }),
-            )
-            .await?;
+        let mut params = json!({
+            "sessionId": session_id,
+            "cwd": cwd_text,
+            "mcpServers": [],
+        });
+        if let Some(meta) = meta {
+            params["_meta"] = meta;
+        }
+        let result = self.call("session/load", params).await?;
         self.session_handle(session_id.to_owned(), cwd, false, config_options(&result))
     }
 
@@ -2381,6 +2406,38 @@ mod tests {
         assert_eq!(loads.len(), 1);
         assert_eq!(loads[0]["sessionId"], session_id.as_str());
         assert_eq!(session_new_events(dir.path()).len(), 1);
+        conn.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn session_metadata_carries_additional_roots_on_new_and_load() {
+        let dir = TempDir::new("acp-meta");
+        let cwd = dir.path().join("bot-home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let conn = Connection::connect_in(&fake_spec("load", dir.path()), &cwd)
+            .await
+            .unwrap();
+        let meta = json!({"additionalRoots": ["/tmp/goko-skills"]});
+        let first = conn
+            .open_session_with_meta(&cwd, Some(meta.clone()))
+            .await
+            .unwrap();
+        let session_id = first.session_id().to_owned();
+        drop(first);
+        let second = conn
+            .load_session_with_meta(&session_id, &cwd, Some(meta.clone()))
+            .await
+            .unwrap();
+        assert_eq!(second.session_id(), session_id);
+        drop(second);
+
+        let new = session_new_events(dir.path());
+        assert_eq!(new[0]["meta"], meta);
+        let loads: Vec<Value> = log_events(dir.path())
+            .into_iter()
+            .filter(|entry| entry["event"].as_str() == Some("session_load"))
+            .collect();
+        assert_eq!(loads[0]["meta"], meta);
         conn.shutdown().await;
     }
 

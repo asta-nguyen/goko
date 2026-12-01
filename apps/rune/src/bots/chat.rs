@@ -262,7 +262,7 @@ pub(super) fn transcript(s: &State, ink: &Ink, compose: bool) -> El {
         }
     }
     for permission in &chat.permissions {
-        thread = thread.child(permission_card(s, ink, permission, None));
+        thread = thread.child(permission_card(s, ink, permission, None, false));
     }
 
     let messages = col()
@@ -685,6 +685,7 @@ pub(super) fn permission_card(
     ink: &Ink,
     request: &protocol::bot::BotPermission,
     bot_id: Option<&str>,
+    allow_for_worker: bool,
 ) -> El {
     let kit = &s.editor.kit;
     let title = request
@@ -753,6 +754,34 @@ pub(super) fn permission_card(
                         Some(&option_id),
                     ),
                     None => state::answer_permission(s, &request_id, Some(&option_id)),
+                })
+                .build(kit),
+        );
+    }
+    if allow_for_worker
+        && let (Some(bot_id), Some(allow)) = (
+            bot_id,
+            request
+                .options
+                .iter()
+                .find(|option| option.kind.starts_with("allow")),
+        )
+    {
+        let bot_id = bot_id.to_owned();
+        let chat_id = request.chat_id.clone();
+        let request_id = request.request_id.clone();
+        let option_id = allow.option_id.clone();
+        actions = actions.child(
+            Button::new("Allow for this worker")
+                .variant(ButtonVariant::Neutral)
+                .on_press(move |s: &mut State| {
+                    state::answer_permission_for_worker(
+                        s,
+                        &bot_id,
+                        &chat_id,
+                        &request_id,
+                        Some(&option_id),
+                    );
                 })
                 .build(kit),
         );

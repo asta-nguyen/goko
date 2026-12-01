@@ -1,7 +1,7 @@
 //! The daemon's bot service: admin, Home chat, items, memory, and the
 //! capability handshake.
 
-use crate::capability::{BotCaller, CapabilityRegistry};
+use crate::capability::{BotCaller, CallerScope, CapabilityRegistry};
 use crate::chat::ChatManager;
 use crate::error::BotError;
 use crate::home::{self, BotsHome};
@@ -11,12 +11,17 @@ use crate::options::OptionsProbe;
 use crate::project_runs::ProjectRuns;
 use crate::store::{BotChanges, BotRecord, BotStore, NewBot};
 use crate::team_chat::TeamChat;
+use crate::team_dispatch;
+pub use crate::team_dispatch::DispatchOutcome;
 use crate::team_presets::TeamPresets;
 use crate::team_runs::TeamRuns;
+use crate::team_tasks;
+use crate::team_workers;
+pub use crate::team_workers::{WorkerFollowUp, WorkerReceipt, WorkerStart, WorkerWhat, WorkerWho};
 use protocol::bot::{
     Author, BotAgent, BotAgentOptions, BotChat, BotChatHistory, BotCliBot, BotCliRoster,
     BotCliStatus, BotCreate, BotInfo, BotItem, BotItemDetail, BotListEntry, BotRequestPurpose,
-    BotRequestReceipt, BotUpdate, ItemStatus,
+    BotRequestReceipt, BotSkillProject, BotSkillProjectsView, BotUpdate, ItemStatus,
 };
 use protocol::bot::{BotProjectRun, BotProjectRunDetail, BotProjectRunInput, BotProjectRunStatus};
 use protocol::message::Event;
@@ -33,6 +38,7 @@ const DELETE_WAIT: Duration = Duration::from_secs(5);
 pub struct BotService {
     pub(crate) home: PathBuf,
     pub(crate) project_admission: tokio::sync::Mutex<()>,
+    pub(crate) worker_admission: tokio::sync::Mutex<()>,
     pub(crate) shutting_down: AtomicBool,
     pub(crate) bots_root: PathBuf,
     pub(crate) name_admission: std::sync::Mutex<()>,
@@ -41,7 +47,13 @@ pub struct BotService {
     events: broadcast::Sender<Event>,
     pub(crate) chats: ChatManager,
     pub(crate) team_chat: TeamChat,
-    options: OptionsProbe,
+    pub(crate) options: OptionsProbe,
+    /// How long a stop waits for the turn end before it is unconfirmed.
+    pub(crate) stop_confirm_ms: std::sync::atomic::AtomicU64,
+    /// A worker turn's active time before it is interrupted.
+    pub(crate) active_limit_ms: std::sync::atomic::AtomicU64,
+    /// How often the active-time monitor looks at the worker's state.
+    pub(crate) active_poll_ms: std::sync::atomic::AtomicU64,
 }
 
 impl BotService {
@@ -79,6 +91,7 @@ impl BotService {
         let service = Self {
             home: home.to_owned(),
             project_admission: tokio::sync::Mutex::new(()),
+            worker_admission: tokio::sync::Mutex::new(()),
             name_admission: std::sync::Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             bots_root,
@@ -88,11 +101,15 @@ impl BotService {
             chats,
             team_chat: TeamChat::new(),
             options: OptionsProbe::default(),
+            stop_confirm_ms: std::sync::atomic::AtomicU64::new(30_000),
+            active_limit_ms: std::sync::atomic::AtomicU64::new(30 * 60 * 1000),
+            active_poll_ms: std::sync::atomic::AtomicU64::new(1_000),
         };
         service.chats.mark_interrupted()?;
         ProjectRuns::recover(&service.store)?;
         TeamRuns::recover(&service.store)?;
         TeamChat::recover(&service.store)?;
+        team_workers::recover(&service.store)?;
         Ok(service)
     }
 
@@ -119,8 +136,26 @@ impl BotService {
         self.capabilities.issue(bot_id, chat_id, turn_id)
     }
 
+    /// Mint a capability limited to a team scope. The daemon tests use it as
+    /// the seam to act as a team lead or worker.
+    pub fn issue_scoped_capability(
+        &self,
+        bot_id: &str,
+        chat_id: &str,
+        turn_id: &str,
+        scope: CallerScope,
+    ) -> String {
+        self.capabilities
+            .issue_scoped(bot_id, chat_id, turn_id, scope)
+    }
+
     pub fn revoke_capability(&self, token: &str) {
         self.capabilities.revoke(token);
+    }
+
+    /// Re-arm a held capability for a new turn; the daemon tests use it as the seam.
+    pub fn rearm_capability(&self, token: &str, turn_id: &str) -> bool {
+        self.capabilities.rearm(token, turn_id)
     }
 
     pub fn expire_capability_after(&self, token: &str, grace: Duration) {
@@ -510,6 +545,47 @@ impl BotService {
         TeamChat::list(&self.store, team_id, before)
     }
 
+    /// The bot's linked projects and an optional preview of a registered project.
+    pub fn skill_projects(
+        &self,
+        bot_id: &str,
+        preview: Option<&str>,
+    ) -> Result<BotSkillProjectsView, BotError> {
+        let bot = self.bot(bot_id)?;
+        crate::project_skills::view(&self.store, &self.home, &bot, preview)
+    }
+
+    /// One atomic link or unlink, answered with the updated view.
+    pub fn set_skill_project(
+        &self,
+        bot_id: &str,
+        project_id: &str,
+        linked: bool,
+    ) -> Result<BotSkillProjectsView, BotError> {
+        let bot = self.bot(bot_id)?;
+        crate::project_skills::set(&self.store, &self.home, &bot.id, project_id, linked)?;
+        crate::project_skills::view(&self.store, &self.home, &bot, None)
+    }
+
+    /// A project's skill metadata for a thread draft, without saving anything.
+    pub fn preview_thread_skill_project(
+        &self,
+        project_id: &str,
+    ) -> Result<BotSkillProject, BotError> {
+        crate::project_skills::preview_thread_project(&self.home, project_id)
+    }
+
+    /// Turns a project thread's skills on or off and announces the thread change.
+    pub fn team_thread_set_project_skills(
+        &self,
+        thread_id: &str,
+        enabled: bool,
+    ) -> Result<TeamThread, BotError> {
+        let thread = TeamChat::set_project_skills(&self.store, thread_id, enabled)?;
+        self.emit_thread(thread_id);
+        Ok(thread)
+    }
+
     pub fn team_thread(
         &self,
         thread_id: &str,
@@ -518,18 +594,425 @@ impl BotService {
         self.team_chat.open(&self.store, thread_id, before_seq)
     }
 
+    pub fn team_worker_list(&self, thread_id: &str) -> Result<Vec<TeamWorker>, BotError> {
+        crate::team_chat::read_thread(&self.store, thread_id)?;
+        team_workers::list_workers(&self.store, thread_id)
+    }
+
+    pub fn team_worker_show(
+        &self,
+        thread_id: &str,
+        worker_ref: &str,
+    ) -> Result<(TeamWorker, Vec<TeamDispatch>), BotError> {
+        let worker = team_workers::worker_by_ref(&self.store, thread_id, worker_ref)?;
+        let dispatches = team_workers::list_dispatches(&self.store, thread_id)?
+            .into_iter()
+            .filter(|dispatch| dispatch.worker_id == worker.id)
+            .collect();
+        Ok((worker, dispatches))
+    }
+
+    pub fn team_worker_read(&self, thread_id: &str, worker_ref: &str) -> Result<String, BotError> {
+        team_workers::read_worker_output(&self.store, thread_id, worker_ref)
+    }
+
+    pub fn team_worker_send(
+        self: &Arc<Self>,
+        thread_id: &str,
+        to: &str,
+        message: &str,
+        request_id: &str,
+    ) -> Result<Vec<TeamWorker>, BotError> {
+        let workers = team_workers::team_worker_send(self, thread_id, to, message, request_id)?;
+        self.emit_thread(thread_id);
+        Ok(workers)
+    }
+
+    pub fn team_worker_follow_up(
+        self: &Arc<Self>,
+        thread_id: &str,
+        worker_ref: &str,
+        message: &str,
+        request_id: &str,
+    ) -> Result<WorkerFollowUp, BotError> {
+        let follow_up =
+            team_workers::team_worker_follow_up(self, thread_id, worker_ref, message, request_id)?;
+        self.emit_thread(thread_id);
+        Ok(follow_up)
+    }
+
+    pub fn team_task_create(
+        &self,
+        thread_id: &str,
+        title: &str,
+        spec: &str,
+        depends_on: &[String],
+    ) -> Result<TeamTask, BotError> {
+        let task = team_tasks::create(&self.store, thread_id, title, spec, depends_on)?;
+        self.emit_thread(thread_id);
+        Ok(task)
+    }
+
+    pub fn team_task_list(&self, thread_id: &str) -> Result<Vec<TeamTask>, BotError> {
+        team_tasks::list_tasks(&self.store, thread_id)
+    }
+
+    pub fn team_task_show(&self, thread_id: &str, task_id: &str) -> Result<TeamTask, BotError> {
+        team_tasks::show_task(&self.store, thread_id, task_id)
+    }
+
+    /// `Some(reason)` blocks an open task; `None` clears a lead block.
+    pub fn team_task_update(
+        &self,
+        thread_id: &str,
+        task_id: &str,
+        block_reason: Option<String>,
+    ) -> Result<TeamTask, BotError> {
+        let task = team_tasks::update(&self.store, thread_id, task_id, block_reason)?;
+        self.emit_thread(thread_id);
+        Ok(task)
+    }
+
+    // Internal stored-state changes for the dispatcher; no caller until it lands.
+    #[allow(dead_code)]
+    pub(crate) fn team_task_mark_dispatched(
+        &self,
+        thread_id: &str,
+        task_id: &str,
+    ) -> Result<TeamTask, BotError> {
+        self.team_task_step(thread_id, task_id, team_tasks::Move::Dispatch)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn team_task_mark_completed(
+        &self,
+        thread_id: &str,
+        task_id: &str,
+    ) -> Result<TeamTask, BotError> {
+        self.team_task_step(thread_id, task_id, team_tasks::Move::Complete)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn team_task_mark_failed(
+        &self,
+        thread_id: &str,
+        task_id: &str,
+    ) -> Result<TeamTask, BotError> {
+        self.team_task_step(thread_id, task_id, team_tasks::Move::Fail)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn team_task_return_to_ready(
+        &self,
+        thread_id: &str,
+        task_id: &str,
+    ) -> Result<TeamTask, BotError> {
+        self.team_task_step(thread_id, task_id, team_tasks::Move::Requeue)
+    }
+
+    #[allow(dead_code)]
+    fn team_task_step(
+        &self,
+        thread_id: &str,
+        task_id: &str,
+        step: team_tasks::Move,
+    ) -> Result<TeamTask, BotError> {
+        let task = team_tasks::transition(&self.store, thread_id, task_id, step)?;
+        self.emit_thread(thread_id);
+        Ok(task)
+    }
+
+    pub fn team_gate_create(
+        &self,
+        thread_id: &str,
+        task_id: &str,
+        question: &str,
+        options: &[String],
+    ) -> Result<TeamGate, BotError> {
+        let gate = team_tasks::create_gate(&self.store, thread_id, task_id, question, options)?;
+        self.emit_thread(thread_id);
+        Ok(gate)
+    }
+
+    pub fn team_gate_resolve(
+        &self,
+        thread_id: &str,
+        gate_id: &str,
+        resolution: &str,
+    ) -> Result<TeamGate, BotError> {
+        let gate = team_tasks::resolve_gate(&self.store, thread_id, gate_id, resolution)?;
+        self.emit_thread(thread_id);
+        Ok(gate)
+    }
+
+    pub async fn team_worker_start(&self, start: WorkerStart) -> Result<WorkerReceipt, BotError> {
+        let thread_id = start.thread_id.clone();
+        let receipt = team_workers::team_worker_start(self, start).await?;
+        self.emit_thread(&thread_id);
+        Ok(receipt)
+    }
+
+    fn dispatch_status(&self, thread_id: &str, dispatch_id: &str) -> Option<TeamDispatchStatus> {
+        let conn = self.store.lock().ok()?;
+        team_dispatch::find_dispatch(&conn, thread_id, dispatch_id)
+            .ok()
+            .map(|dispatch| dispatch.status)
+    }
+
+    /// Wakes the lead once when a worker leaves an open status (running or waiting).
+    fn wake_lead_after(
+        self: &Arc<Self>,
+        thread_id: &str,
+        dispatch: &protocol::team::TeamDispatch,
+        before: Option<TeamDispatchStatus>,
+    ) {
+        let open = matches!(
+            before,
+            Some(TeamDispatchStatus::Running | TeamDispatchStatus::WaitingForLead)
+        );
+        if open && before != Some(dispatch.status) {
+            crate::team_chat::wake_lead(self, thread_id, &dispatch.worker_id);
+        }
+    }
+
+    pub fn team_dispatch_done(
+        self: &Arc<Self>,
+        thread_id: &str,
+        dispatch_id: &str,
+        outcome: DispatchOutcome,
+        summary: &str,
+    ) -> Result<protocol::team::TeamDispatch, BotError> {
+        let before = self.dispatch_status(thread_id, dispatch_id);
+        let dispatch = team_dispatch::team_dispatch_done(
+            &self.store,
+            thread_id,
+            dispatch_id,
+            outcome,
+            summary,
+        )?;
+        self.emit_thread(thread_id);
+        self.wake_lead_after(thread_id, &dispatch, before);
+        Ok(dispatch)
+    }
+
+    pub fn team_dispatch_ended_without_report(
+        self: &Arc<Self>,
+        thread_id: &str,
+        dispatch_id: &str,
+        final_text: &str,
+    ) -> Result<protocol::team::TeamDispatch, BotError> {
+        let before = self.dispatch_status(thread_id, dispatch_id);
+        let dispatch = team_dispatch::team_dispatch_ended_without_report(
+            &self.store,
+            thread_id,
+            dispatch_id,
+            final_text,
+        )?;
+        self.emit_thread(thread_id);
+        self.wake_lead_after(thread_id, &dispatch, before);
+        Ok(dispatch)
+    }
+
+    pub fn team_dispatch_ask(
+        self: &Arc<Self>,
+        thread_id: &str,
+        dispatch_id: &str,
+        question: &str,
+        options: &[String],
+    ) -> Result<protocol::team::TeamDispatch, BotError> {
+        let before = self.dispatch_status(thread_id, dispatch_id);
+        let dispatch = team_dispatch::team_dispatch_ask(
+            &self.store,
+            thread_id,
+            dispatch_id,
+            question,
+            options,
+        )?;
+        self.emit_thread(thread_id);
+        self.wake_lead_after(thread_id, &dispatch, before);
+        Ok(dispatch)
+    }
+
+    /// The worker whose open question `question_id` is, in `thread_id`.
+    pub fn team_question_worker(
+        &self,
+        thread_id: &str,
+        question_id: &str,
+    ) -> Result<String, BotError> {
+        let conn = self.store.lock()?;
+        let found = rusqlite::OptionalExtension::optional(conn.query_row(
+            "SELECT d.worker_id FROM bot_team_questions q
+             JOIN bot_team_dispatches d ON d.thread_id=q.thread_id AND d.id=q.dispatch_id
+             WHERE q.thread_id=?1 AND q.id=?2 AND q.answer IS NULL",
+            rusqlite::params![thread_id, question_id],
+            |row| row.get::<_, String>(0),
+        ))?;
+        found.ok_or_else(|| BotError::not_found(format!("question {question_id} is not open")))
+    }
+
+    pub fn team_worker_reply(
+        self: &Arc<Self>,
+        thread_id: &str,
+        worker_id: &str,
+        answer: &str,
+    ) -> Result<protocol::team::TeamDispatch, BotError> {
+        let dispatch = crate::team_workers::team_worker_reply(self, thread_id, worker_id, answer)?;
+        self.emit_thread(thread_id);
+        Ok(dispatch)
+    }
+
+    pub fn team_worker_launch(
+        self: &Arc<Self>,
+        thread_id: &str,
+        worker_id: &str,
+    ) -> Result<protocol::team::TeamDispatch, BotError> {
+        let dispatch = crate::team_workers::team_worker_launch(self, thread_id, worker_id)?;
+        self.emit_thread(thread_id);
+        Ok(dispatch)
+    }
+
+    /// Settles a dispatch the daemon ended itself; never wakes the lead.
+    pub(crate) fn team_dispatch_ended(
+        &self,
+        thread_id: &str,
+        dispatch_id: &str,
+        ended: crate::team_dispatch::Ended,
+        note: &str,
+    ) -> Result<protocol::team::TeamDispatch, BotError> {
+        let dispatch =
+            team_dispatch::team_dispatch_ended(&self.store, thread_id, dispatch_id, ended, note)?;
+        self.emit_thread(thread_id);
+        Ok(dispatch)
+    }
+
+    pub fn team_worker_stop(
+        self: &Arc<Self>,
+        thread_id: &str,
+        worker_ref: &str,
+    ) -> Result<TeamWorker, BotError> {
+        let worker = crate::team_workers::team_worker_stop(self, thread_id, worker_ref)?;
+        self.emit_thread(thread_id);
+        Ok(worker)
+    }
+
+    pub fn team_worker_abandon(
+        self: &Arc<Self>,
+        thread_id: &str,
+        worker_ref: &str,
+    ) -> Result<TeamWorker, BotError> {
+        let worker = crate::team_workers::team_worker_abandon(self, thread_id, worker_ref)?;
+        self.emit_thread(thread_id);
+        Ok(worker)
+    }
+
+    pub fn team_worker_clear(
+        self: &Arc<Self>,
+        thread_id: &str,
+        worker_ref: &str,
+    ) -> Result<TeamWorker, BotError> {
+        let worker = crate::team_workers::team_worker_clear(self, thread_id, worker_ref)?;
+        self.emit_thread(thread_id);
+        Ok(worker)
+    }
+
+    pub fn team_worker_open(
+        &self,
+        thread_id: &str,
+        worker_ref: &str,
+        before_seq: Option<i64>,
+        diff: bool,
+    ) -> Result<TeamWorkerOpen, BotError> {
+        crate::team_workers::team_worker_open(
+            &self.home,
+            &self.store,
+            thread_id,
+            worker_ref,
+            before_seq,
+            diff,
+        )
+    }
+
+    pub fn team_worker_verify(
+        self: &Arc<Self>,
+        thread_id: &str,
+        worker_ref: &str,
+    ) -> Result<TeamWorkerVerifyReceipt, BotError> {
+        let receipt = crate::team_workers::team_worker_verify(self, thread_id, worker_ref)?;
+        self.emit_thread(thread_id);
+        Ok(receipt)
+    }
+
+    pub fn team_worker_accept(
+        self: &Arc<Self>,
+        thread_id: &str,
+        worker_ref: &str,
+        sha: &str,
+    ) -> Result<TeamWorker, BotError> {
+        let worker = crate::team_workers::team_worker_accept(self, thread_id, worker_ref, sha)?;
+        self.emit_thread(thread_id);
+        Ok(worker)
+    }
+
+    pub fn team_worker_permission_answer(
+        self: &Arc<Self>,
+        thread_id: &str,
+        worker_ref: &str,
+        prompt_id: &str,
+        allow: bool,
+        reason: &str,
+    ) -> Result<(), BotError> {
+        crate::team_workers::team_worker_permission_answer(
+            self, thread_id, worker_ref, prompt_id, allow, reason,
+        )?;
+        self.emit_thread(thread_id);
+        Ok(())
+    }
+
+    /// Queues one lead turn after an owner gate resolution, on the window of the
+    /// owner post that started the task's worker.
+    pub fn wake_lead_for_task(self: &Arc<Self>, thread_id: &str, task_id: &str) {
+        crate::team_chat::TeamChat::wake_lead_for_task(self, thread_id, task_id);
+    }
+
+    fn emit_thread(&self, thread_id: &str) {
+        if let Some(event) = TeamChat::thread_event(&self.store, thread_id) {
+            self.emit(event);
+        }
+    }
+
     pub fn team_thread_post(
         self: &Arc<Self>,
         team_id: &str,
         thread_id: Option<&str>,
         message_id: &str,
         text: &str,
+        project_id: Option<&str>,
+        project_skills_disabled: bool,
     ) -> Result<serde_json::Value, BotError> {
-        TeamChat::post(self, team_id, thread_id, message_id, text)
+        TeamChat::post(
+            self,
+            team_id,
+            thread_id,
+            message_id,
+            text,
+            project_id,
+            project_skills_disabled,
+        )
     }
 
     pub fn team_thread_stop(self: &Arc<Self>, thread_id: &str) -> Result<(), BotError> {
         TeamChat::stop(self, thread_id)
+    }
+
+    pub fn team_thread_set_target(
+        &self,
+        team_id: &str,
+        thread_id: &str,
+        target: &TeamTarget,
+        trust: bool,
+    ) -> Result<TeamThreadDetail, BotError> {
+        self.team_chat
+            .set_target(self, team_id, thread_id, target, trust)
     }
 
     pub fn team_thread_start_settings(
@@ -580,9 +1063,15 @@ impl BotService {
         chat_id: &str,
         request_id: &str,
         option_id: Option<&str>,
+        for_worker: bool,
     ) -> Result<(), BotError> {
         let bot = self.bot(bot_id)?;
-        self.chats.answer(&bot, chat_id, request_id, option_id)
+        if for_worker {
+            self.chats
+                .answer_for_worker(&bot, chat_id, request_id, option_id)
+        } else {
+            self.chats.answer(&bot, chat_id, request_id, option_id)
+        }
     }
 
     pub fn items(&self, bot_id: &str, include_closed: bool) -> Result<Vec<BotItem>, BotError> {
@@ -975,6 +1464,7 @@ mod tests {
             bot_id: sender.id.clone(),
             chat_id: sender.chat_id.clone(),
             turn_id: "turn-1".into(),
+            scope: crate::capability::CallerScope::Home,
         };
 
         let error = service
