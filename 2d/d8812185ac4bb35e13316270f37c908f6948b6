@@ -1,0 +1,29 @@
+apps/rune/src/editor/backend.rs
+  s_17d9496e982373::t_67425a2c7a47d4 333-337,511-512,1713,1810-1812,2683
+apps/rune/src/editor/backend/apply.rs
+  s_17d9496e982373::t_83e201ce95b326 596-598
+apps/rune/src/editor/blame.rs
+  s_17d9496e982373::t_0edebf5b304fd3 152-153
+apps/rune/src/editor/code.rs
+  s_17d9496e982373::t_d6390c5cf4742a 35,147-148,198,1023-1031,1038,1069,1071,1075-1102,1248,1252
+apps/rune/src/editor/conflict.rs
+  s_17d9496e982373::t_8c7c87b8c7892f 5-10,24-27,90-159,234-235,347-381
+crates/app-core/src/git_view.rs
+  s_17d9496e982373::t_28001b386a5322 1440-1502,2031-2062
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2dd8812185ac4bb35e13316270f37c908f6948b6",
+  "prompts": {},
+  "sessions": {
+    "s_17d9496e982373": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a1d54563-0559-42b9-b117-a3368d0ccebd",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
