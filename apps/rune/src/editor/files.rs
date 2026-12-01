@@ -18,6 +18,7 @@ use crate::State;
 use crate::editor::backend::Req;
 use crate::editor::code::VimCommand;
 use crate::editor::draft::{self, DocKind};
+use crate::editor::go_to_definition;
 use crate::editor::history_layout::PaneKind;
 use crate::editor::keyboard;
 use crate::editor::navigation::{self, PendingNav};
@@ -1584,6 +1585,47 @@ fn code_get_mut(s: &mut State) -> &mut crate::editor::code::CodeState {
         .unwrap_or(&mut s.editor.scratch_code)
 }
 
+/// A press on a preview link: web links go to the OS, anything else is a file
+/// in the checkout and opens in the editor.
+fn open_markdown_link(s: &mut State, url: &str, tx: &mut Tx) {
+    if is_web_link(url) {
+        crate::panes::open_url(url);
+    } else if let Some(path) = s.editor.doc.as_ref().and_then(|d| local_link(&d.path, url)) {
+        open_doc(s, &path, None, tx);
+    } else if !url.starts_with(['#', '?']) {
+        // `#`/`?` are in-page anchors: they name no file, and there is no
+        // scrolling support yet, so they stay silent.
+        s.notice = Some("That link does not name a file in this checkout".into());
+    }
+}
+
+fn is_web_link(url: &str) -> bool {
+    url.starts_with("//")
+        || url
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|h| h.contains(':'))
+}
+
+/// The checkout path a markdown link names, from the doc at `from`: relative
+/// to its directory, or to the checkout root when it starts with `/`. `None`
+/// for a `#anchor` (no in-page scrolling yet) or a path climbing out of the checkout.
+fn local_link(from: &str, url: &str) -> Option<String> {
+    // `uri_path` decodes `%20` and drops `?query`/`#fragment`.
+    let path = crate::file_preview::uri_path(&format!("file:///{url}"))?;
+    let path = path.to_string_lossy();
+    // Nothing before the `#`/`?`: it names no file, and would join to the directory.
+    if path == "/" {
+        return None;
+    }
+    let base = if url.starts_with('/') {
+        ""
+    } else {
+        go_to_definition::dirname(from)
+    };
+    go_to_definition::join(base, &path)
+}
+
 /// Rendered markdown for `.md` previews (raw source stays in `doc.code.edit`).
 fn markdown_surface(s: &State, k: &Kit) -> El {
     let text = s
@@ -1593,7 +1635,7 @@ fn markdown_surface(s: &State, k: &Kit) -> El {
         .map(|d| d.code.edit.text.clone())
         .unwrap_or_default();
     rune_kit::markdown::Markdown::new(text)
-        .on_link(|_s: &mut State, url: &str| crate::panes::open_url(url))
+        .on_link_tx(open_markdown_link)
         .build(k)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
@@ -3035,6 +3077,28 @@ mod tests {
                     .all(|j| !matches!(&j.req, Req::ReloadFile { .. })),
                 "{want}: the inert reload sends nothing"
             );
+        }
+    }
+
+    #[test]
+    fn markdown_links_resolve_against_the_open_doc() {
+        let at = |url| local_link("docs/a.md", url);
+        assert_eq!(at("b.md").as_deref(), Some("docs/b.md"));
+        assert_eq!(at("./sub/b.md#top").as_deref(), Some("docs/sub/b.md"));
+        assert_eq!(at("../README.md").as_deref(), Some("README.md"));
+        assert_eq!(at("/src/x.rs?plain=1").as_deref(), Some("src/x.rs"));
+        assert_eq!(at("my%20file.md").as_deref(), Some("docs/my file.md"));
+        assert_eq!(at("#top"), None);
+        assert_eq!(at("../../x.md"), None);
+    }
+
+    #[test]
+    fn web_links_are_recognised() {
+        for url in ["https://x.dev/a", "mailto:a@b.c", "//cdn.x/y"] {
+            assert!(is_web_link(url), "{url}");
+        }
+        for url in ["b.md", "../a.md", "/a.md", "#top", "docs/a:b.md"] {
+            assert!(!is_web_link(url), "{url}");
         }
     }
 
