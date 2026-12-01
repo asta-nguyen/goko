@@ -17,6 +17,8 @@ same entry. Keep each link on one line: What's new shows it as its text. The
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-01
+
 ### Added
 
 - The Editor's conflict bar names each side of a conflict: the branch from the
@@ -44,9 +46,23 @@ same entry. Keep each link on one line: What's new shows it as its text. The
   Claude Code, Codex and Devin; both open a terminal in that profile so you can
   see which login it holds or switch it. By
   [@asta-nguyen](https://github.com/asta-nguyen) in `31fdf1d`.
+- Clicking a `file:///` link or a file path in terminal output opens the file
+  as a read-only preview tab beside the terminal tabs, with syntax colours, for
+  any file on disk, even outside your projects. Images, video and audio open in
+  the Editor's media pane. A link an agent's reply wrapped onto the next row is
+  joined again when the pieces name a file. By [@asta-nguyen](https://github.com/asta-nguyen)
+  in `d0c2803`, `c84c7dd` and `8b2b263`.
+- Pressing Editor from a terminal opens that terminal's checkout, asking before
+  it leaves unsaved edits. The Editor remembers each checkout's section, open
+  tabs and scroll positions, and the last checkout across launches. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `edb5819`.
 
 ### Changed
 
+- The blame note now sits at the end of the line the caret is on, instead of in
+  a column beside the code. By [@asta-nguyen](https://github.com/asta-nguyen) in `0422a6b`.
+- A worktree's branch sits on its own line under its name in the selector, so a
+  long name no longer cuts it in the middle. By [@asta-nguyen](https://github.com/asta-nguyen) in `d431abd`.
 - Settings fills the page instead of a narrow column; the account form shows a
   per-agent folder example and a Use suggested button, and Sign in switches to
   the terminal tab it opens. Right-clicking a terminal pane now opens the tab
@@ -55,6 +71,11 @@ same entry. Keep each link on one line: What's new shows it as its text. The
 
 ### Fixed
 
+- Typing Vietnamese with Telex in the terminal no longer doubles the space
+  between words, and the input method's text is underlined instead of boxed. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `c26410a`.
+- Moving the highlight in the Editor's sidebar no longer changes the checkout
+  the Editor shows. By [@asta-nguyen](https://github.com/asta-nguyen) in `b212561`.
 - Terminal tab layout saves retry when the settings worker refuses or fails,
   so a saved layout is not lost. By
   [@asta-nguyen](https://github.com/asta-nguyen) in `4121630`.
