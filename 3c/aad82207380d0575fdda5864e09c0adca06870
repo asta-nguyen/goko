@@ -1,0 +1,28 @@
+crates/app-core/src/opencode.rs
+  s_0a6b61e09338e6::t_70ae35bf5fb147 252
+  s_0a6b61e09338e6::t_c5a394843e9876 235-244,246-247,260-262,264-287
+  s_0a6b61e09338e6::t_a5b3b94c3470e0 245,248-249,253-259,263
+  s_0a6b61e09338e6::t_c13b12d654c4a4 234
+  s_0a6b61e09338e6::t_51cadcdae01302 250
+  s_0a6b61e09338e6::t_7587f641f85a2e 251
+crates/app-core/src/session_debug.rs
+  s_0a6b61e09338e6::t_fbefe8e3a4e668 573,575-576,579-587,589-596,598-604
+  s_0a6b61e09338e6::t_c9350683b9cc98 577-578,588,597
+  s_0a6b61e09338e6::t_cc079827b374ca 571-572,574
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3caad82207380d0575fdda5864e09c0adca06870",
+  "prompts": {},
+  "sessions": {
+    "s_0a6b61e09338e6": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "button-lynx",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
