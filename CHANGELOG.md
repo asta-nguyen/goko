@@ -19,6 +19,11 @@ same entry. Keep each link on one line: What's new shows it as its text. The
 
 ### Added
 
+- The Editor's conflict bar names each side of a conflict: the branch from the
+  conflict markers, the author, the commit subject and how long ago, in the
+  colour of that side's wash. The Accept Current and Accept Incoming buttons
+  carry the branch name too. By [@asta-nguyen](https://github.com/asta-nguyen)
+  in `2dd8812`.
 - The Needs you picker beside the workspace selector lists agents waiting for
   you across workspaces and opens the chosen terminal through the draft guard.
   By [@asta-nguyen](https://github.com/asta-nguyen) in `4d474c0`.
