@@ -1,0 +1,21 @@
+apps/rune/src/editor/navigation.rs
+  s_17d9496e982373::t_4ad36bcf456444 2146
+apps/rune/src/editor/session.rs
+  s_17d9496e982373::t_692fad476cf7ad 651-654,672-675,926-929,987-990
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e0a90e99ace2eb2bd3b5a744b63c5280fe124bb7",
+  "prompts": {},
+  "sessions": {
+    "s_17d9496e982373": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a1d54563-0559-42b9-b117-a3368d0ccebd",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
