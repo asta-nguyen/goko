@@ -1,34 +1,50 @@
-//! Read-only file previews, independent of terminal sessions and Editor drafts.
+//! Read-only file tabs beside the terminal tabs, independent of terminal
+//! sessions and Editor drafts. A tab shows text, or the image/video/audio the
+//! Editor's media pane shows, for a file the user clicked in terminal output.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use app_core::git_view::GitViewFile;
 use rune::{El, GrowthSpec, PointerPress, Tx, col, el, row};
+use rune_kit::syntax::Highlight;
 use rune_kit::{Kit, Menu, MenuItem, ScrollBar, context_menu};
 
 use crate::editor::backend::{Job, Req};
+use crate::editor::code::syntax_theme;
+use crate::editor::media::{self, Media};
 use crate::editor::navigation::{self, PendingNav};
+use crate::editor::syntax;
 use crate::theme::{self, Ink};
 use crate::{State, View};
 
 const MAX_TABS: usize = 8;
+const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub enum Content {
     Loading(u64),
     Ready(GitViewFile),
+    Media(Media),
     Error(String),
+}
+
+/// Where a previewed file sits in a registered project: what Open in Editor
+/// and Copy Relative Path need. A file elsewhere has none.
+#[derive(Clone)]
+pub struct Located {
+    pub project_id: String,
+    pub checkout: PathBuf,
+    pub relative: String,
 }
 
 pub struct Tab {
     pub absolute: PathBuf,
-    pub checkout: PathBuf,
-    pub project_id: String,
-    pub relative: String,
-    pub failure_view: View,
+    pub located: Option<Located>,
     pub content: Content,
     pub wrap: bool,
     pub line_starts: Vec<u32>,
+    /// Coloured byte ranges of the whole text; empty for an unknown language.
+    pub highlights: Vec<Highlight>,
     pub version: u64,
 }
 
@@ -46,20 +62,16 @@ pub struct PreviewState {
 }
 
 impl PreviewState {
-    /// Existing files are focused without another read; a new tab gets a
-    /// unique token so an old reply cannot fill a reopened tab.
+    /// An open file is focused without another read; a new tab gets a unique
+    /// token so an old reply cannot fill a reopened tab. `media` is a ready
+    /// image or player, which needs no read.
     pub fn open(
         &mut self,
-        project_id: String,
-        checkout: PathBuf,
-        relative: String,
-        failure_view: View,
+        absolute: PathBuf,
+        located: Option<Located>,
+        media: Option<Media>,
     ) -> Result<Option<u64>, &'static str> {
-        let absolute = checkout.join(&relative);
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.absolute == absolute) {
-            if matches!(tab.content, Content::Loading(_)) {
-                tab.failure_view = failure_view;
-            }
+        if self.tabs.iter().any(|tab| tab.absolute == absolute) {
             self.active = Some(absolute);
             return Ok(None);
         }
@@ -68,19 +80,21 @@ impl PreviewState {
         }
         self.next_token = self.next_token.wrapping_add(1);
         let token = self.next_token;
+        let reads = media.is_none();
         self.tabs.push(Tab {
             absolute: absolute.clone(),
-            checkout,
-            project_id,
-            relative,
-            failure_view,
-            content: Content::Loading(token),
+            located,
+            content: match media {
+                Some(media) => Content::Media(media),
+                None => Content::Loading(token),
+            },
             wrap: true,
             line_starts: Vec::new(),
+            highlights: Vec::new(),
             version: token,
         });
         self.active = Some(absolute);
-        Ok(Some(token))
+        Ok(reads.then_some(token))
     }
 
     pub fn apply(&mut self, token: u64, result: Result<GitViewFile, String>) {
@@ -92,23 +106,17 @@ impl PreviewState {
             tab.content = match result {
                 Ok(file) => {
                     tab.line_starts = file.text.as_deref().map(line_starts).unwrap_or_default();
+                    // shortcut: lexed on the UI thread, once per opened file (1 MiB cap);
+                    // move it to the backend lane if a preview ever stutters.
+                    tab.highlights = file.text.as_deref().map_or_else(Vec::new, |text| {
+                        let path = tab.absolute.to_string_lossy();
+                        syntax::highlight_revision(0, syntax::language_for_path(&path), text).ranges
+                    });
                     Content::Ready(file)
                 }
                 Err(error) => Content::Error(error),
             };
         }
-    }
-
-    pub fn reject(&mut self, token: u64) -> Option<(bool, View)> {
-        let tab = self
-            .tabs
-            .iter()
-            .find(|tab| matches!(&tab.content, Content::Loading(t) if *t == token))?;
-        let path = tab.absolute.clone();
-        let failure_view = tab.failure_view;
-        let was_active = self.active.as_ref() == Some(&path);
-        self.close(&path);
-        Some((was_active, failure_view))
     }
 
     pub fn close(&mut self, absolute: &PathBuf) {
@@ -137,6 +145,21 @@ impl PreviewState {
     }
 }
 
+/// The part of `highlights` inside the line `start..start + len`, moved so it
+/// starts at the line. A token that spans lines (a block comment) is cut.
+fn line_highlights(highlights: &[Highlight], start: usize, len: usize) -> Vec<Highlight> {
+    let end = start + len;
+    let first = highlights.partition_point(|(range, _)| range.end <= start);
+    highlights[first..]
+        .iter()
+        .take_while(|(range, _)| range.start < end)
+        .filter_map(|(range, paint)| {
+            let (from, to) = (range.start.max(start), range.end.min(end));
+            (from < to).then(|| (from - start..to - start, *paint))
+        })
+        .collect()
+}
+
 fn line_starts(text: &str) -> Vec<u32> {
     let mut starts = vec![0];
     starts.extend(
@@ -147,15 +170,134 @@ fn line_starts(text: &str) -> Vec<u32> {
     starts
 }
 
-pub fn show(s: &mut State, project_id: &str, checkout: PathBuf, relative: String, tx: &mut Tx) {
-    let absolute = checkout.join(&relative);
+/// The local path a `file:///` URI names: percent escapes decoded, a query or
+/// fragment dropped. A remote host (`file://host/…`), a malformed escape, a NUL
+/// or bytes that are not UTF-8 name nothing.
+pub fn uri_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file:///")?.as_bytes();
+    let mut bytes = vec![b'/'];
+    let mut at = 0;
+    while at < rest.len() {
+        match rest[at] {
+            b'%' => {
+                let hex = std::str::from_utf8(rest.get(at + 1..at + 3)?).ok()?;
+                bytes.push(u8::from_str_radix(hex, 16).ok()?);
+                at += 3;
+            }
+            b'?' | b'#' => break,
+            byte => {
+                bytes.push(byte);
+                at += 1;
+            }
+        }
+    }
+    if bytes.contains(&0) {
+        return None;
+    }
+    #[allow(unused_mut)]
+    let mut text = String::from_utf8(bytes).ok()?;
+    #[cfg(windows)]
+    if text.as_bytes().get(2) == Some(&b':') {
+        text.remove(0);
+    }
+    Some(PathBuf::from(text))
+}
+
+/// A click on a `file:///` link: preview the file it names.
+pub fn open_uri(s: &mut State, url: &str, tx: &mut Tx) {
+    let Some(path) = uri_path(url) else {
+        s.notice = Some("That file link does not name a local file".into());
+        return;
+    };
+    match std::fs::canonicalize(&path) {
+        Ok(file) if file.is_file() => show(s, file, tx),
+        Ok(_) => s.notice = Some(format!("{}: not a file", path.display())),
+        Err(_) => s.notice = Some(format!("{}: no such file", path.display())),
+    }
+}
+
+/// The registered project root or listed worktree holding `absolute`, with the
+/// path inside it, or `None` for a file elsewhere or one inside `.git`.
+fn located(s: &State, absolute: &Path) -> Option<Located> {
+    let mut best: Option<(usize, Located)> = None;
+    for project in s.editor.projects.iter().filter(|p| !p.missing) {
+        let id = &project.project.id;
+        let listed = s
+            .editor
+            .sidebar_worktrees
+            .get(id)
+            .and_then(|entry| entry.list.as_ref())
+            .into_iter()
+            .flat_map(|list| list.worktrees.iter())
+            .filter(|wt| !wt.missing)
+            .map(|wt| wt.path.as_str());
+        for checkout in std::iter::once(project.project.root.as_str()).chain(listed) {
+            let Ok(real) = std::fs::canonicalize(checkout) else {
+                continue;
+            };
+            let Ok(inside) = absolute.strip_prefix(&real) else {
+                continue;
+            };
+            let mut relative = inside.to_string_lossy().into_owned();
+            if cfg!(windows) {
+                relative = relative.replace('\\', "/");
+            }
+            if relative.is_empty() || relative.split('/').any(|c| c.eq_ignore_ascii_case(".git")) {
+                continue;
+            }
+            let depth = real.components().count();
+            if best.as_ref().is_none_or(|(deepest, _)| depth > *deepest) {
+                best = Some((
+                    depth,
+                    Located {
+                        project_id: id.clone(),
+                        checkout: PathBuf::from(checkout),
+                        relative,
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, located)| located)
+}
+
+/// The image or player for `absolute` when the Editor's media pane shows that
+/// type, or `None` when it is read as text. Image decoding is bounded by size.
+fn open_media(s: &State, name: &str, absolute: &Path) -> Result<Option<Media>, String> {
+    if !media::previews(name) {
+        return Ok(None);
+    }
+    let Some(host) = s.editor.media_host.as_ref() else {
+        return Ok(None);
+    };
+    let lower = name.to_ascii_lowercase();
+    let image = [".png", ".jpg", ".jpeg"]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    if image && std::fs::metadata(absolute).is_ok_and(|meta| meta.len() > MAX_IMAGE_BYTES) {
+        return Err(format!("{name} is larger than 64 MiB; not previewed"));
+    }
+    Ok(Media::open(name, absolute, host))
+}
+
+/// Open or focus `absolute` (an existing regular file, canonical) as a preview
+/// tab beside the terminal tabs and show it.
+pub fn show(s: &mut State, absolute: PathBuf, tx: &mut Tx) {
+    let name = absolute
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let media = match open_media(s, &name, &absolute) {
+        Ok(media) => media,
+        Err(message) => {
+            s.notice = Some(message);
+            return;
+        }
+    };
     let previous = s.preview.active.clone();
-    let token = match s.preview.open(
-        project_id.to_owned(),
-        checkout.clone(),
-        relative.clone(),
-        s.view,
-    ) {
+    let located = located(s, &absolute);
+    let token = match s.preview.open(absolute.clone(), located, media) {
         Ok(token) => token,
         Err(message) => {
             s.notice = Some(message.into());
@@ -163,15 +305,10 @@ pub fn show(s: &mut State, project_id: &str, checkout: PathBuf, relative: String
         }
     };
     if let Some(token) = token
-        && !s.editor.backend.send(Job::read(
-            project_id,
-            checkout.clone(),
-            crate::editor::state::checkout_key(project_id, &checkout),
-            Req::PreviewFile {
-                path: relative,
-                token,
-            },
-        ))
+        && !s.editor.backend.send(Job::project(Req::PreviewPath {
+            path: absolute.to_string_lossy().into_owned(),
+            token,
+        }))
     {
         s.preview.close(&absolute);
         s.preview.active = previous;
@@ -185,13 +322,19 @@ pub fn show(s: &mut State, project_id: &str, checkout: PathBuf, relative: String
 }
 
 pub fn tab_el(tab: &Tab, s: &State, ink: &Ink) -> El {
-    let title = tab.relative.rsplit('/').next().unwrap_or(&tab.relative);
+    let shown = tab.absolute.to_string_lossy();
+    let title = tab
+        .absolute
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&shown)
+        .to_owned();
     let active = s.view == View::Preview && s.preview.active.as_ref() == Some(&tab.absolute);
     let close_path = tab.absolute.clone();
     let select_path = close_path.clone();
     let menu_path = close_path.clone();
     row()
-        .key(format!("preview:{}", tab.absolute.display()))
+        .key(format!("preview:{shown}"))
         .h(32.0)
         .gap(6.0)
         .items_center()
@@ -202,21 +345,21 @@ pub fn tab_el(tab: &Tab, s: &State, ink: &Ink) -> El {
         .hover(ink.text.alpha(0.06))
         .press(ink.text.alpha(0.10))
         .role("tab")
-        .label(format!("File preview: {}", tab.relative))
+        .label(format!("File preview: {shown}"))
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
         .child(
             theme::txt(
-                title,
+                &title,
                 theme::T12M.lh(16.0),
                 if active { ink.text } else { ink.muted },
             )
             .max_w(160.0)
             .truncate_middle()
-            .help_when_truncated(tab.relative.clone()),
+            .help_when_truncated(shown.to_string()),
         )
         .child(
-            el().key(format!("close-preview:{}", tab.absolute.display()))
+            el().key(format!("close-preview:{shown}"))
                 .size(20.0, 20.0)
                 .center()
                 .radius(6.0)
@@ -265,6 +408,7 @@ pub fn view(s: &State, ink: &Ink, k: &Kit) -> El {
     let body = match &tab.content {
         Content::Loading(_) => theme::txt("Loading file preview...", theme::T12, ink.muted),
         Content::Error(error) => theme::txt(error, theme::T12, ink.warning),
+        Content::Media(media) => media::view(media, ink),
         Content::Ready(file) if file.kind == "text" => {
             let rows = col()
                 .key("preview-lines")
@@ -373,6 +517,7 @@ fn code_row(s: &State, index: usize) -> El {
     let mut content = rune::text(line)
         .font(theme::T12.mono().lh(19.0))
         .color(s.ink.text)
+        .spans(syntax_theme(&s.ink).spans(&line_highlights(&tab.highlights, start, line.len()), 0))
         .selectable(true)
         .grow(1.0)
         .min_w(0.0);
@@ -405,36 +550,33 @@ pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         .tabs
         .iter()
         .find(|tab| tab.absolute == target.absolute)?;
-    let menu = match target.at {
+    let mut menu = match target.at {
         Some((x, y)) => context_menu("file-preview", el(), Some(PointerPress { x, y })),
         None => Menu::new("file-preview")
             .anchor("file-preview-options")
             .open(true),
     };
-    let (project_id, checkout, relative) = (
-        tab.project_id.clone(),
-        tab.checkout.clone(),
-        tab.relative.clone(),
-    );
-    let reveal_path = tab.absolute.clone();
-    let absolute = reveal_path.to_string_lossy().into_owned();
-    let wrap_path = tab.absolute.clone();
-    let relative_copy = relative.clone();
-    Some(
-        menu.item(MenuItem::new("Open in Editor").on_select_tx(
+    if let Some(located) = tab.located.clone() {
+        menu = menu.item(MenuItem::new("Open in Editor").on_select_tx(
             move |s: &mut State, tx: &mut Tx| {
                 s.preview.menu = None;
                 navigation::external_open(
                     s,
-                    &project_id,
-                    &checkout.to_string_lossy(),
-                    &relative,
+                    &located.project_id,
+                    &located.checkout.to_string_lossy(),
+                    &located.relative,
                     None,
                     tx,
                 );
+                navigation::navigate(s, PendingNav::SetView(View::Editor), tx);
             },
-        ))
-        .separator()
+        ));
+        menu = menu.separator();
+    }
+    let reveal_path = tab.absolute.clone();
+    let absolute = reveal_path.to_string_lossy().into_owned();
+    let wrap_path = tab.absolute.clone();
+    menu = menu
         .item(
             MenuItem::new("Reveal in Finder").on_select(move |s: &mut State| {
                 s.preview.menu = None;
@@ -447,32 +589,36 @@ pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
                 tx.copy(absolute.clone());
                 s.notice = Some("Copied to clipboard".into());
             }),
-        )
-        .item(MenuItem::new("Copy Relative Path").on_select_tx(
+        );
+    if let Some(located) = tab.located.clone() {
+        menu = menu.item(MenuItem::new("Copy Relative Path").on_select_tx(
             move |s: &mut State, tx: &mut Tx| {
                 s.preview.menu = None;
-                tx.copy(relative_copy.clone());
+                tx.copy(located.relative.clone());
                 s.notice = Some("Copied to clipboard".into());
             },
-        ))
-        .separator()
-        .item(
-            MenuItem::new("Word Wrap")
-                .checked(tab.wrap)
-                .on_select(move |s: &mut State| {
-                    s.preview.menu = None;
-                    if let Some(tab) = s
-                        .preview
-                        .tabs
-                        .iter_mut()
-                        .find(|tab| tab.absolute == wrap_path)
-                    {
-                        tab.wrap = !tab.wrap;
-                    }
-                }),
-        )
-        .on_close(|s: &mut State| s.preview.menu = None)
-        .build(&s.editor.kit, layer),
+        ));
+    }
+    if matches!(&tab.content, Content::Ready(file) if file.kind == "text") {
+        menu =
+            menu.separator()
+                .item(MenuItem::new("Word Wrap").checked(tab.wrap).on_select(
+                    move |s: &mut State| {
+                        s.preview.menu = None;
+                        if let Some(tab) = s
+                            .preview
+                            .tabs
+                            .iter_mut()
+                            .find(|tab| tab.absolute == wrap_path)
+                        {
+                            tab.wrap = !tab.wrap;
+                        }
+                    },
+                ));
+    }
+    Some(
+        menu.on_close(|s: &mut State| s.preview.menu = None)
+            .build(&s.editor.kit, layer),
     )
 }
 
@@ -480,21 +626,16 @@ pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
 mod tests {
     use super::*;
 
-    fn open(state: &mut PreviewState, name: &str) -> Result<Option<u64>, &'static str> {
-        state.open(
-            "project".into(),
-            "/repo".into(),
-            name.into(),
-            View::Terminal,
-        )
+    fn open(state: &mut PreviewState, path: &str) -> Result<Option<u64>, &'static str> {
+        state.open(path.into(), None, None)
     }
 
     #[test]
-    fn preview_read_drops_a_reply_after_close_and_reopen() {
+    fn a_read_reply_after_close_and_reopen_is_dropped() {
         let mut state = PreviewState::default();
-        let old = open(&mut state, "file.txt").unwrap().unwrap();
-        state.close(&"/repo/file.txt".into());
-        let current = open(&mut state, "file.txt").unwrap().unwrap();
+        let old = open(&mut state, "/tmp/file.txt").unwrap().unwrap();
+        state.close(&"/tmp/file.txt".into());
+        let current = open(&mut state, "/tmp/file.txt").unwrap().unwrap();
         assert_ne!(old, current);
         state.apply(old, Err("stale".into()));
         assert!(
@@ -507,42 +648,72 @@ mod tests {
     }
 
     #[test]
-    fn preview_tabs_reuse_files_limit_memory_and_keep_a_neighbor() {
+    fn tabs_reuse_files_limit_memory_and_keep_a_neighbour() {
         let mut state = PreviewState::default();
         for i in 0..MAX_TABS {
-            open(&mut state, &format!("{i}.txt")).unwrap();
+            open(&mut state, &format!("/tmp/{i}.txt")).unwrap();
         }
-        assert!(open(&mut state, "other.txt").is_err());
-        assert_eq!(open(&mut state, "7.txt").unwrap(), None);
+        assert!(open(&mut state, "/tmp/other.txt").is_err());
+        assert_eq!(open(&mut state, "/tmp/7.txt").unwrap(), None);
         assert_eq!(state.tabs.len(), MAX_TABS);
-        state.close(&"/repo/7.txt".into());
-        assert_eq!(state.active_tab().unwrap().relative, "6.txt");
-        assert!(open(&mut state, "other.txt").unwrap().is_some());
+        state.close(&"/tmp/7.txt".into());
+        assert_eq!(
+            state.active_tab().unwrap().absolute,
+            Path::new("/tmp/6.txt")
+        );
+        assert!(open(&mut state, "/tmp/other.txt").unwrap().is_some());
     }
 
     #[test]
-    fn a_duplicate_loading_link_returns_to_the_last_source_if_refused() {
-        let mut state = PreviewState::default();
-        let token = state
-            .open(
-                "project".into(),
-                "/repo".into(),
-                "file.txt".into(),
-                View::Bots,
-            )
-            .unwrap()
-            .unwrap();
+    fn a_file_uri_names_a_local_path_or_nothing() {
+        let path = |url: &str| uri_path(url);
         assert_eq!(
-            state
-                .open(
-                    "project".into(),
-                    "/repo".into(),
-                    "file.txt".into(),
-                    View::Terminal
-                )
-                .unwrap(),
-            None
+            path("file:///work/docs/plan%20a.md"),
+            Some(PathBuf::from("/work/docs/plan a.md"))
         );
-        assert_eq!(state.reject(token), Some((true, View::Terminal)));
+        assert_eq!(
+            path("file:///tmp/%E1%BB%87.txt#L4"),
+            Some(PathBuf::from("/tmp/\u{1ec7}.txt"))
+        );
+        assert_eq!(path("file:///a/b.rs?x=1"), Some(PathBuf::from("/a/b.rs")));
+        assert_eq!(path("file://host/private/a.txt"), None, "a remote host");
+        assert_eq!(path("file:///a/%zz"), None, "a malformed escape");
+        assert_eq!(path("file:///a/%"), None, "a cut escape");
+        assert_eq!(path("file:///a/%00b"), None, "a NUL");
+        assert_eq!(path("file:///a/%FF"), None, "not UTF-8");
+        assert_eq!(path("https://example.dev/a"), None);
+    }
+
+    #[test]
+    fn a_previewed_file_is_coloured_per_line() {
+        let mut state = PreviewState::default();
+        let token = open(&mut state, "/tmp/a.ts").unwrap().unwrap();
+        let file = GitViewFile {
+            path: "a.ts".into(),
+            kind: "text",
+            text: Some("const a = 1;\n/* x\ny */ let b;\n".into()),
+            truncated: false,
+            size: 0,
+        };
+        state.apply(token, Ok(file));
+        let tab = state.active_tab().unwrap();
+        assert!(!tab.highlights.is_empty(), "a .ts file has colours");
+        let second = line_highlights(&tab.highlights, 13, 4);
+        assert!(!second.is_empty() && second.iter().all(|(r, _)| r.end <= 4));
+        let other = line_highlights(&tab.highlights, 0, 12);
+        assert!(other.iter().all(|(r, _)| r.end <= 12));
+        let mut plain = PreviewState::default();
+        let token = open(&mut plain, "/tmp/a.unknown").unwrap().unwrap();
+        plain.apply(
+            token,
+            Ok(GitViewFile {
+                path: "a.unknown".into(),
+                kind: "text",
+                text: Some("const a = 1;\n".into()),
+                truncated: false,
+                size: 0,
+            }),
+        );
+        assert!(plain.active_tab().unwrap().highlights.is_empty());
     }
 }

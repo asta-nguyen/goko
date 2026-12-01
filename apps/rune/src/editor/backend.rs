@@ -301,11 +301,6 @@ pub enum Req {
         token: u64,
         line: Option<u64>,
     },
-    /// Read-only file tab; the app owns its reply, not EditorState.doc.
-    PreviewFile {
-        path: String,
-        token: u64,
-    },
     /// Explicit "reload from disk" for the open doc (the guard dialog's
     /// escape hatch after a failed save). Same `git_view::file` read as
     /// `File`, but the reply replaces the whole `OpenDoc` — baseline AND
@@ -335,6 +330,11 @@ pub enum Req {
     Blame {
         path: String,
     },
+    /// Who wrote each side of the open file's conflict markers. Keyed to its
+    /// path like `Blame`.
+    ConflictSides {
+        path: String,
+    },
     /// Which lines of the open file the working tree changed against `HEAD`,
     /// for the change gutter. Keyed to its path like `Blame`.
     LineChanges {
@@ -348,6 +348,12 @@ pub enum Req {
         checkout_path: String,
         path: String,
         line: Option<u64>,
+    },
+    /// A file tab's text for a path the user clicked, anywhere on disk. It is
+    /// tied to no checkout; the app, not `EditorState`, owns the reply.
+    PreviewPath {
+        path: String,
+        token: u64,
     },
     // writes (serialized on the same lane)
     SaveFile {
@@ -502,6 +508,8 @@ pub enum ReplyData {
     StashDiff(GitViewDiff),
     /// Per-line blame for the file the request named.
     Blame(app_core::git_view::GitViewBlame),
+    /// The commits behind the two sides of the file's conflicts.
+    ConflictSides(app_core::git_view::GitViewConflictSides),
     /// Changed-line spans for the file the request named.
     LineChanges(Vec<app_core::git_view::GitViewLineChange>),
     ExternalOpen {
@@ -1252,6 +1260,7 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
                 line: *line,
             })
         }),
+        Req::PreviewPath { path, .. } => preview_path(Path::new(path)).map(ReplyData::File),
         Req::Highlight {
             path,
             revision,
@@ -1701,6 +1710,7 @@ fn is_git_request(req: &Req) -> bool {
             | Req::Stashes
             | Req::StashDiff { .. }
             | Req::Blame { .. }
+            | Req::ConflictSides { .. }
             | Req::LineChanges { .. }
             | Req::StageResolved { .. }
             | Req::Resolve { .. }
@@ -1750,12 +1760,11 @@ fn run_checkout(
         } => git_view::diff(checkout, layer, path.as_deref(), commit.as_deref())
             .map(ReplyData::Diff)
             .map_err(|e| e.to_string()),
-        Req::File { path, .. }
-        | Req::PreviewFile { path, .. }
-        | Req::ReloadFile { path, .. }
-        | Req::CheckFile { path, .. } => git_view::file(checkout, path)
-            .map(ReplyData::File)
-            .map_err(|e| e.to_string()),
+        Req::File { path, .. } | Req::ReloadFile { path, .. } | Req::CheckFile { path, .. } => {
+            git_view::file(checkout, path)
+                .map(ReplyData::File)
+                .map_err(|e| e.to_string())
+        }
         Req::History { skip, branch } => git_view::history(checkout, *skip, branch.as_deref())
             .map(ReplyData::History)
             .map_err(|e| e.to_string()),
@@ -1797,6 +1806,9 @@ fn run_checkout(
             .map_err(|e| e.to_string()),
         Req::Blame { path } => git_view::blame(checkout, path)
             .map(ReplyData::Blame)
+            .map_err(|e| e.to_string()),
+        Req::ConflictSides { path } => git_view::conflict_sides(checkout, path)
+            .map(ReplyData::ConflictSides)
             .map_err(|e| e.to_string()),
         Req::LineChanges { path } => git_view::line_changes(checkout, path)
             .map(ReplyData::LineChanges)
@@ -1888,8 +1900,25 @@ fn run_checkout(
         | Req::Activity { .. }
         | Req::Subagents { .. }
         | Req::ExternalOpen { .. }
+        | Req::PreviewPath { .. }
         | Req::Highlight { .. } => Err("non-checkout request on checkout lane".into()),
     }
+}
+
+/// The file behind a clicked path, read for a preview tab with the bounds
+/// every checkout read has (1 MiB; text, binary and non-UTF-8 are told apart).
+/// The path may lie anywhere, but only a regular file is opened, so a device
+/// or a pipe cannot hang the worker; a symlink is followed to its target.
+fn preview_path(path: &Path) -> Result<GitViewFile, String> {
+    let file =
+        std::fs::canonicalize(path).map_err(|_| format!("{}: no such file", path.display()))?;
+    if !std::fs::metadata(&file).is_ok_and(|meta| meta.is_file()) {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else {
+        return Err(format!("{}: not a readable path", path.display()));
+    };
+    git_view::file(dir, name).map_err(|e| e.to_string())
 }
 
 /// The desktop `loadAliases` scan, worker-side: walk the ordered candidates
@@ -2105,6 +2134,9 @@ impl EditorState {
         // never let it land on the new one.
         self.doc_reload = None;
         self.tabs.open(&mut self.doc, doc);
+        // A fresh document starts at its own top; the previous document's
+        // viewport offset must not leak into it.
+        self.scroll_restore = Some([0.0, 0.0]);
         self.activate_files();
         // The blame annotations describe the file on disk — ask for them
         // now that the document is open.
@@ -2134,6 +2166,18 @@ impl EditorState {
         }
         self.after_active_change();
         true
+    }
+
+    /// Apply the pending scroll offset to the active document's viewport.
+    /// The viewport key includes the document path, so the request lands on
+    /// the viewport this frame mounts instead of the previous document's.
+    pub fn restore_active_scroll(&mut self, tx: &mut rune::Tx) {
+        let Some(pos) = self.scroll_restore.take() else {
+            return;
+        };
+        if let Some(doc) = self.doc.as_ref() {
+            tx.scroll_to_instant(doc.code.scroll_key(), pos[0], pos[1]);
+        }
     }
 
     /// Close the tab `path`; the caller guards dirty tabs first. The active
@@ -2166,6 +2210,8 @@ impl EditorState {
             doc.highlight_inflight = false;
             doc.code.vim.set_enabled(self.vim_enabled);
         }
+        // A parked tab returns to the scroll offset it was left at.
+        self.scroll_restore = self.doc.as_ref().map(|d| d.code.scroll_offset());
         crate::editor::blame::sync_visibility(self);
         crate::editor::blame::request(self);
         crate::editor::line_changes::sync_visibility(self);
@@ -2627,7 +2673,6 @@ fn kind_key(req: &Req) -> &'static str {
         Req::ConfigFiles { .. } => "configfiles",
         Req::Highlight { .. } => "highlight",
         Req::File { .. } => "file",
-        Req::PreviewFile { .. } => "previewfile",
         Req::ReloadFile { .. } => "reloadfile",
         // Own lane: a doc open or reload in flight must never be superseded
         // by the disk-check probe (a dropped File reply strands `doc_load`).
@@ -2635,6 +2680,7 @@ fn kind_key(req: &Req) -> &'static str {
         Req::Stashes => "stashes",
         Req::StashDiff { .. } => "stashdiff",
         Req::Blame { .. } => "blame",
+        Req::ConflictSides { .. } => "conflict_sides",
         Req::LineChanges { .. } => "linechanges",
         Req::ExternalOpen { .. } => "externalopen",
         _ => "other",

@@ -32,6 +32,12 @@
 
 - [Bot team chat](changes/archive/bot-team-chat/design.md) ([tasks](changes/archive/bot-team-chat/tasks.md), [delta](changes/archive/bot-team-chat/delta.md))
 - [Bot-to-bot requests: status, question, and handoff](changes/archive/2026-11-24-bot-to-bot/design.md) ([tasks](changes/archive/2026-11-24-bot-to-bot/tasks.md), [delta](changes/archive/2026-11-24-bot-to-bot/delta.md), [decisions](changes/archive/2026-11-24-bot-to-bot/decisions.md))
+- [Terminal file preview: click a path or file link to open a read-only tab](changes/archive/terminal-file-preview/delta.md)
+
+- [Editor session memory and terminal-to-editor checkout](changes/archive/editor-session-memory/design.md) ([tasks](changes/archive/editor-session-memory/tasks.md), [delta](changes/archive/editor-session-memory/delta.md))
+
+- [Editor tab scroll: each document keeps its own viewport offset](changes/archive/editor-tab-scroll/delta.md)
+
 - [Editor keeps its checkout when a terminal moves the sidebar highlight](changes/archive/editor-keeps-checkout/delta.md)
 
 - [Inline blame at the end of the caret's line](changes/archive/inline-blame-line-end/delta.md)

@@ -23,6 +23,7 @@ use crate::editor::draft::OpenDoc;
 use crate::editor::indent::UnitChoice;
 use crate::editor::lsp::Lsp;
 use crate::editor::navigation::{self, Guard};
+use crate::editor::session::SessionState;
 use crate::editor::table::TableState;
 use crate::editor::tabs::Tabs;
 use crate::editor::{history_layout, quit_guard};
@@ -540,9 +541,14 @@ pub struct EditorState {
     /// The active document — one of the open tabs. Every other open file
     /// is parked in `tabs` with its buffer, undo history and caret intact.
     pub doc: Option<OpenDoc>,
+    /// A scroll offset to apply to the active document's viewport on the next
+    /// frame — a tab switch must not inherit the previous document's scroll.
+    pub scroll_restore: Option<[f32; 2]>,
     /// Every open tab: open order, most-recently-used order and the parked
     /// documents. No limit on the number of tabs.
     pub tabs: Tabs,
+    /// Clean checkout/section/tab paths, saved on the settings lane.
+    pub session: SessionState,
     /// What a media preview needs (image cache, app waker), set in `setup`.
     pub media_host: Option<crate::editor::media::Host>,
     /// Scratch `CodeState` for the `Code` view's accessors when no document
@@ -748,7 +754,9 @@ impl EditorState {
                 merge_prefilled: false,
             },
             doc: None,
+            scroll_restore: None,
             tabs: Tabs::default(),
+            session: SessionState::default(),
             media_host: None,
             scratch_code: CodeState::new("", ""),
             indent_choice: UnitChoice::Auto,

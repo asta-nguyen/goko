@@ -32,7 +32,7 @@ use rune::{
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{Kit, ScrollBar};
 
-use app_core::git_view::GitViewLineChange;
+use app_core::git_view::{GitViewConflictSides, GitViewLineChange};
 
 use crate::editor::blame;
 use crate::editor::comment;
@@ -144,6 +144,8 @@ pub struct CodeState {
     pub blame_enabled: bool,
     /// Why the last blame read failed — shown as the error bar.
     pub blame_error: Option<String>,
+    /// Who wrote each side of the conflict markers; `None` until read.
+    pub conflict_sides: Option<GitViewConflictSides>,
     /// Lines the working tree changed against `HEAD`; empty until the first
     /// read lands.
     pub line_changes: Vec<GitViewLineChange>,
@@ -193,6 +195,7 @@ impl CodeState {
             blame_visible: false,
             blame_enabled: true,
             blame_error: None,
+            conflict_sides: None,
             line_changes: Vec::new(),
             changes_visible: false,
             find: FindState::new(),
@@ -284,7 +287,7 @@ impl CodeState {
         }
         let y = self.reveal_scroll_y(idx, self.scroll_size.get()[1]);
         let x = self.scroll_pos.get()[0];
-        tx.scroll_to_instant(SCROLL_KEY, x, y);
+        tx.scroll_to_instant(self.scroll_key(), x, y);
     }
 
     /// `line` (1-based) clamped into `[0, line_count)` as a 0-based index.
@@ -331,7 +334,7 @@ impl CodeState {
             }
         }
         if (x - pos[0]).abs() > 0.5 || (y - pos[1]).abs() > 0.5 {
-            tx.scroll_to_instant(SCROLL_KEY, x, y);
+            tx.scroll_to_instant(self.scroll_key(), x, y);
         }
     }
 
@@ -499,7 +502,7 @@ impl CodeState {
             vim::Scroll::Bottom => top + line_px - viewport,
         }
         .max(0.0);
-        tx.scroll_to_instant(SCROLL_KEY, pos[0], y);
+        tx.scroll_to_instant(self.scroll_key(), pos[0], y);
     }
 
     /// The Visual selection's byte range for the view's highlight, or `None`
@@ -568,7 +571,7 @@ impl CodeState {
     /// highlight into view.
     fn select_match(&mut self, range: &Range<usize>, tx: &mut Tx) {
         self.select_range(range.clone(), tx);
-        tx.scroll_into_view_in(SCROLL_KEY, FIND_MATCH_KEY);
+        tx.scroll_into_view_in(self.scroll_key(), FIND_MATCH_KEY);
     }
 
     fn select_range(&mut self, range: Range<usize>, tx: &mut Tx) {
@@ -602,6 +605,23 @@ impl CodeState {
 
     pub fn gutter_text(&self) -> &str {
         &self.gutter_text
+    }
+
+    /// The scroll viewport key for this document: the shared prefix plus a
+    /// stable hash of the path. Switching documents mounts a fresh viewport at
+    /// its own offset instead of inheriting the previous document's scroll.
+    pub fn scroll_key(&self) -> String {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in self.path.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        format!("{SCROLL_KEY}:{hash:016x}")
+    }
+
+    /// The viewport offset last reported for this document.
+    pub fn scroll_offset(&self) -> [f32; 2] {
+        self.scroll_pos.get()
     }
 
     pub fn gutter_width(&self) -> f32 {
@@ -965,7 +985,7 @@ impl<S: 'static> Code<S> {
         let scroll_pos = code.scroll_pos.clone();
         let scroll_size = code.scroll_size.clone();
         let scroll = col()
-            .key(SCROLL_KEY)
+            .key(code.scroll_key())
             .grow(1.0)
             .min_w(0.0)
             .h_full()
@@ -1000,16 +1020,22 @@ impl<S: 'static> Code<S> {
                 .gap(4.0)
                 .fill(ink.panel);
             for (label, choice) in [
-                ("Accept Current", Choice::Current),
-                ("Accept Incoming", Choice::Incoming),
-                ("Accept Both", Choice::Both),
+                (
+                    conflict::accept_label("Current", &block.current_label),
+                    Choice::Current,
+                ),
+                (
+                    conflict::accept_label("Incoming", &block.incoming_label),
+                    Choice::Incoming,
+                ),
+                ("Accept Both".to_string(), Choice::Both),
             ] {
                 let block = block.clone();
                 let revision = code.revision;
                 let get_mut = self.get_mut;
                 let changed = self.on_changed.clone();
                 actions = actions.child(
-                    theme::btn_sm(label, None, false, ink)
+                    theme::btn_sm(&label, None, false, ink)
                         .key(format!("conflict-{}-{choice:?}", block.range.start))
                         .h(CODE_STYLE.line_px())
                         .disabled(code.read_only)
@@ -1040,11 +1066,40 @@ impl<S: 'static> Code<S> {
             .items_center()
             .flex_wrap()
             .fill(ink.panel);
+        let count = code.conflicts.len();
         bar = bar.child(theme::txt(
-            &format!("{} conflicts · Current / Incoming", code.conflicts.len()),
+            &format!("{count} conflict{}", if count == 1 { "" } else { "s" }),
             T12,
             ink.warning,
         ));
+        // The colours are the washes behind each side of the markers.
+        let (current, incoming) = code
+            .conflicts
+            .first()
+            .map(|c| (c.current_label.as_str(), c.incoming_label.as_str()))
+            .unwrap_or_default();
+        let sides = code.conflict_sides.as_ref();
+        let now = crate::editor::blame::now_ms();
+        for (role, label, side, color) in [
+            (
+                "Current",
+                current,
+                sides.and_then(|s| s.current.as_ref()),
+                ink.success,
+            ),
+            (
+                "Incoming",
+                incoming,
+                sides.and_then(|s| s.incoming.as_ref()),
+                ink.accent,
+            ),
+        ] {
+            bar = bar.child(theme::txt(
+                &format!("● {}", conflict::side_text(role, label, side, now)),
+                T12,
+                color,
+            ));
+        }
         for (label, previous) in [("Previous conflict", true), ("Next conflict", false)] {
             let get_mut = self.get_mut;
             bar = bar.child(theme::btn_sm(label, None, false, ink).on_press_tx(
@@ -1190,11 +1245,11 @@ impl<S: 'static> Code<S> {
         for block in &code.conflicts {
             highlights.push(TextHighlight::new(
                 block.range.start..block.current.end,
-                ink.success.alpha(0.16),
+                ink.success.alpha(0.24),
             ));
             highlights.push(TextHighlight::new(
                 block.incoming.start..block.range.end,
-                ink.accent.alpha(0.16),
+                ink.accent.alpha(0.24),
             ));
         }
         highlights.extend(self.find_highlights(code, ink));
@@ -1925,7 +1980,7 @@ fn blame_el<S: 'static>(
 /// Token hues on the editor surface: VS Code Dark+'s on a dark palette,
 /// Light+'s on a light one — the Dark+ hues were unreadable on paper.
 /// Status-ink kinds (punctuation, diffs, parameters) follow the palette.
-fn syntax_theme(ink: &Ink) -> SyntaxTheme {
+pub(crate) fn syntax_theme(ink: &Ink) -> SyntaxTheme {
     let theme = SyntaxTheme::neutral(ink.dark);
     if ink.dark {
         theme
@@ -2649,7 +2704,7 @@ mod tests {
             let viewport = rt
                 .elements()
                 .into_iter()
-                .find(|e| e.key.as_deref() == Some(SCROLL_KEY))
+                .find(|e| e.key.as_deref() == Some(rt.state.code.scroll_key().as_str()))
                 .unwrap();
             assert!(
                 field.rect[3] >= viewport.rect[3],
@@ -2808,5 +2863,38 @@ mod tests {
         assert_eq!(rt.state.code.edit.text, "one\ntwo");
         assert_eq!(rt.state.code.revision, rev);
         assert_eq!(rt.state.changed, 0, "read-only fires no change callback");
+    }
+
+    #[test]
+    fn a_document_swap_uses_the_new_documents_scroll_offset() {
+        let long = "line\n".repeat(300);
+        let mut rt = Runtime::new(
+            EditS {
+                code: CodeState::new("a.rs", &long),
+                changed: 0,
+            },
+            edit_view,
+            (800.0, 600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let viewport = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(rt.state.code.scroll_key().as_str()))
+            .unwrap();
+        rt.wheel(viewport.rect[0] + 50.0, viewport.rect[1] + 100.0, -600.0);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.code.scroll_pos.get()[1] > 0.0);
+        // A parked tab keeps its own offset; a fresh document starts at 0.
+        rt.update(|s, _| s.code = CodeState::new("b.rs", &long));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.code.scroll_pos.get()[1],
+            0.0,
+            "the new document inherited the old scroll offset"
+        );
     }
 }

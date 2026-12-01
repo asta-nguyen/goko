@@ -1310,8 +1310,9 @@ pub enum LinkKind {
 /// an unbalanced closing bracket. A file token needs an extension and either a
 /// `/` or a line suffix.
 // ponytail: a bare `README.md` is not linked (too many false hits such as
-// `node.js`). A URL the terminal wrapped is joined by `term_lines_el`; one a
-// program broke with its own newline is still cut at the row end.
+// `node.js`). A URL the terminal wrapped is joined by `row_links`, and so is a
+// `file:///` one a program broke with its own newline when the pieces name a
+// file; any other URL a program broke is still cut at the row end.
 pub fn find_links(text: &str) -> Vec<(std::ops::Range<usize>, LinkKind)> {
     let mut out: Vec<(std::ops::Range<usize>, LinkKind)> = Vec::new();
     let mut from = 0;
@@ -1561,24 +1562,10 @@ fn term_line_el(
 // cursor, laid out on the monospace cell grid.
 // ---------------------------------------------------------------------------
 
-/// What an input method's commit types. Telex ends a word on space, but
-/// the window swallows that key (only the commit arrives), so a committed
-/// Latin word gets its space back. Other scripts (CJK candidates) are typed
-/// as they are.
-// ponytail: punctuation or Enter that commits a word is lost either way; a
-// commit by Enter now leaves a trailing space.
+/// Only the committed text belongs to the IME event. Rune forwards a Telex
+/// word-ending Space as a separate key event; adding one here would double it.
 pub fn committed_text(text: &str) -> String {
-    let latin = |c: char| {
-        c.is_ascii()
-            || ('\u{00C0}'..='\u{024F}').contains(&c)
-            || ('\u{0300}'..='\u{036F}').contains(&c)
-            || ('\u{1E00}'..='\u{1EFF}').contains(&c)
-    };
-    let mut typed = text.to_string();
-    if text.chars().all(latin) && text.chars().last().is_some_and(char::is_alphanumeric) {
-        typed.push(' ');
-    }
-    typed
+    text.to_owned()
 }
 
 /// What a paste of `text` types: newlines become CR (what Enter sends), and a
@@ -1737,7 +1724,70 @@ pub(crate) fn row_links(
         }
         first = last + 1;
     }
+    join_broken_file_links(lines, &mut links, session);
     links
+}
+
+/// A `file:///` link a program cut with its own newline: an agent wraps its
+/// reply and indents the rest on the next row, which the terminal never marks
+/// as wrapped. The pieces are joined only when the whole thing names a file on
+/// disk, so prose after a link is never glued onto it.
+// shortcut: only rows the program broke are rejoined (up to `BROKEN_ROWS`), not
+// ones the terminal wrapped as well; a http link cut this way stays cut.
+fn join_broken_file_links(
+    lines: &[TermLine],
+    links: &mut [Vec<(std::ops::Range<usize>, String)>],
+    session: &str,
+) {
+    const BROKEN_ROWS: usize = 6;
+    let texts: Vec<String> = lines.iter().map(TermLine::text).collect();
+    for (i, line) in lines.iter().enumerate() {
+        let tail = texts[i].trim_end();
+        let Some(start) = tail.rfind("file:///").filter(|_| !line.wrapped) else {
+            continue;
+        };
+        if tail[start..].contains(|c: char| c.is_whitespace() || "<>\"'`".contains(c)) {
+            continue;
+        }
+        let mut url = tail[start..].to_string();
+        let mut pieces = vec![(i, start..tail.len())];
+        for (j, next) in texts.iter().enumerate().skip(i + 1).take(BROKEN_ROWS) {
+            let indent = next.len() - next.trim_start().len();
+            let token = next[indent..]
+                .find(char::is_whitespace)
+                .unwrap_or(next.len() - indent);
+            if indent == 0 || token == 0 {
+                break;
+            }
+            let candidate = format!("{url}{}", &next[indent..indent + token]);
+            // Trimmed like a one-row URL (a closing bracket, a full stop).
+            let Some(end) = find_links(&candidate)
+                .into_iter()
+                .find(|(r, k)| r.start == 0 && *k == LinkKind::Url)
+                .map(|(r, _)| r.end)
+                .filter(|end| *end > url.len())
+            else {
+                break;
+            };
+            let used = end - url.len();
+            url = candidate[..end].to_string();
+            pieces.push((j, indent..indent + used));
+            let names_a_file = crate::file_preview::uri_path(&url)
+                .and_then(|path| std::fs::metadata(path).ok())
+                .is_some_and(|meta| meta.is_file());
+            if names_a_file {
+                let id = link_id(&LinkKind::Url, &url, session);
+                for (row, range) in pieces {
+                    links[row].retain(|(r, _)| !(r.start < range.end && range.start < r.end));
+                    links[row].push((range, id.clone()));
+                }
+                break;
+            }
+            if used < token {
+                break; // the link ended inside this row and is not a file
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1908,16 +1958,25 @@ mod tests {
         assert_eq!(term.revision(), rev + 2, "a resize reflows the text");
     }
     #[test]
-    fn a_committed_latin_word_gets_the_swallowed_space_back() {
-        assert_eq!(committed_text("con"), "con ");
-        assert_eq!(committed_text("việt"), "việt ");
-        assert_eq!(committed_text("tốt"), "tốt ");
-        // Decomposed marks stay one word.
-        assert_eq!(
-            committed_text("vie\u{0323}\u{302}t"),
-            "vie\u{0323}\u{302}t "
-        );
-        // Other scripts and non-words are typed as they are.
+    fn a_telex_commit_and_forwarded_space_type_one_separator() {
+        let space = key_bytes(&rune::KeyEvent {
+            key: rune::Key::Text(" ".into()),
+            mods: rune::Mods::default(),
+        })
+        .unwrap();
+        let typed = [committed_text("việt").as_bytes(), space.as_slice()].concat();
+        assert_eq!(typed, "việt ".as_bytes());
+        assert_eq!(committed_text("việt "), "việt ");
+        assert_eq!(committed_text("你好"), "你好");
+    }
+
+    #[test]
+    fn an_ime_commit_does_not_invent_a_delimiter() {
+        assert_eq!(committed_text("con"), "con");
+        assert_eq!(committed_text("việt"), "việt");
+        assert_eq!(committed_text("tốt"), "tốt");
+        assert_eq!(committed_text("vie\u{0323}\u{302}t"), "vie\u{0323}\u{302}t");
+        assert_eq!(committed_text("me\u{0323}"), "me\u{0323}");
         assert_eq!(committed_text("你好"), "你好");
         assert_eq!(committed_text(" "), " ");
         assert_eq!(committed_text(""), "");
@@ -2002,6 +2061,49 @@ mod tests {
         let ids = row_links(&lines, "s");
         assert_eq!(ids[0][0].1, format!("u\t{url}"));
         assert_eq!(ids[0][0].1, ids[1][0].1);
+    }
+
+    #[test]
+    fn a_file_uri_a_program_broke_with_its_own_newline_is_rejoined_when_it_names_a_file() {
+        let dir = std::env::temp_dir().join(format!("rune-broken-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("docs/changes")).unwrap();
+        std::fs::write(dir.join("docs/changes/delta.md"), "x").unwrap();
+        let url = format!("file://{}/docs/changes/delta.md", dir.display());
+        let cut = url.find("docs").unwrap();
+        let (mut term, tx) = terminal();
+        term.resize(300, 8);
+        let (head, rest) = url.split_at(cut);
+        tx.send(Output {
+            seq: 0,
+            data: format!(
+                "see ({head}\r\n  {rest}) now\r\nno ({head}\r\n  nothing/here.md) now\r\n"
+            )
+            .into_bytes(),
+        })
+        .unwrap();
+        term.feed();
+        let lines = settled_lines(&mut term, &ink());
+        assert!(
+            !lines[0].wrapped,
+            "the program broke the row, not the terminal"
+        );
+        let ids = row_links(&lines, "s");
+        let id = format!("u\t{url}");
+        assert_eq!(ids[0].last().unwrap().1, id, "the first piece");
+        assert_eq!(ids[1].len(), 1);
+        assert_eq!(
+            ids[1][0].1, id,
+            "the indented rest, closing bracket left out"
+        );
+        let rest_row = lines[1].text();
+        let end = ids[1][0].0.end;
+        assert_eq!(&rest_row[end..end + 1], ")");
+        let cut_id = &ids[2].last().expect("the first piece is still a link").1;
+        assert!(
+            ids[3].iter().all(|(_, id)| id != cut_id),
+            "text that does not complete a file stays apart"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

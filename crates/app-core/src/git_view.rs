@@ -1465,6 +1465,69 @@ pub fn blame(checkout: &Path, path: &str) -> Result<GitViewBlame, BridgeError> {
     })
 }
 
+/// The last commit that touched a conflicted file on one side of the merge.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct GitViewConflictSide {
+    pub commit: String,
+    pub author: String,
+    /// Commit time, epoch milliseconds.
+    pub time: u64,
+    pub subject: String,
+}
+
+/// Who wrote each side of a conflicted file: `current` is `HEAD`, `incoming`
+/// the commit being merged, replayed, picked or reverted. A side is `None`
+/// when Git has no such commit (no operation in progress, or a new file).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct GitViewConflictSides {
+    pub current: Option<GitViewConflictSide>,
+    pub incoming: Option<GitViewConflictSide>,
+}
+
+/// The commits behind the two sides of `path`'s conflict markers. This is the
+/// last commit that touched the file on each side, not a per-line blame: with
+/// markers in the file there is no line mapping to blame. For a rebase or a
+/// cherry-pick the incoming side is exactly the commit being applied.
+pub fn conflict_sides(checkout: &Path, path: &str) -> Result<GitViewConflictSides, BridgeError> {
+    let rel = relative_path(path)?;
+    let rel_text = rel.to_string_lossy().into_owned();
+    let side = |rev: &str| -> Option<GitViewConflictSide> {
+        let out = worktrees::git(
+            checkout,
+            &[
+                "log",
+                "-1",
+                "--format=%H%x1f%an%x1f%ct%x1f%s",
+                rev,
+                "--",
+                &rel_text,
+            ],
+        )
+        .ok()?;
+        let text = lossy(&out);
+        let mut parts = text.trim_end().splitn(4, '\u{1f}');
+        Some(GitViewConflictSide {
+            commit: parts.next().filter(|c| !c.is_empty())?.to_string(),
+            author: parts.next()?.to_string(),
+            time: parts.next()?.parse::<u64>().ok()? * 1000,
+            subject: parts.next()?.to_string(),
+        })
+    };
+    let incoming = [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ]
+    .into_iter()
+    .find(|name| worktrees::git(checkout, &["rev-parse", "-q", "--verify", name]).is_ok())
+    .and_then(side);
+    Ok(GitViewConflictSides {
+        current: side("HEAD"),
+        incoming,
+    })
+}
+
 /// Which lines of a file the working tree changed against `HEAD`, for the
 /// editor's change gutter. An untracked file has no baseline and reports none.
 pub fn line_changes(checkout: &Path, path: &str) -> Result<Vec<GitViewLineChange>, BridgeError> {
@@ -1991,6 +2054,38 @@ mod tests {
         fs::write(root.join(name), content).unwrap();
         git_ok(root, &["add", name]);
         git_ok(root, &["commit", "-qm", "c"]);
+    }
+
+    #[test]
+    fn conflict_sides_name_the_last_commit_on_each_side() {
+        let (_dir, root) = repository("conflict-sides");
+        git_ok(&root, &["switch", "-qc", "topic"]);
+        fs::write(root.join("tracked.txt"), "topic\n").unwrap();
+        git_ok(
+            &root,
+            &["-c", "user.name=Linh", "commit", "-qam", "topic edit"],
+        );
+        git_ok(&root, &["switch", "-q", "main"]);
+        fs::write(root.join("tracked.txt"), "main\n").unwrap();
+        git_ok(&root, &["commit", "-qam", "main edit"]);
+
+        let calm = conflict_sides(&root, "tracked.txt").unwrap();
+        assert_eq!(calm.incoming, None, "no operation, no incoming side");
+        assert_eq!(calm.current.unwrap().subject, "main edit");
+
+        git_fails(&root, &["merge", "topic"]);
+        let sides = conflict_sides(&root, "tracked.txt").unwrap();
+        let (current, incoming) = (sides.current.unwrap(), sides.incoming.unwrap());
+        assert_eq!(
+            (current.author.as_str(), current.subject.as_str()),
+            ("Tester", "main edit")
+        );
+        assert_eq!(
+            (incoming.author.as_str(), incoming.subject.as_str()),
+            ("Linh", "topic edit")
+        );
+        assert!(incoming.time >= 1_000_000_000_000, "epoch milliseconds");
+        assert!(conflict_sides(&root, "../outside").is_err());
     }
 
     #[test]

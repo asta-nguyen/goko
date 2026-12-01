@@ -203,41 +203,78 @@ The system SHALL show, in the Terminal view with no open tab, one start button p
 
 Evidence: `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`
 
-### RNC-file-preview-tabs
+### RNC-file-preview
 
-The system SHALL show bounded, read-only file preview tabs beside live terminal tabs without replacing or stopping their sessions, open local `file:///` links from chat or terminal output only for files in registered project checkouts, reject escape paths, and offer explicit Open in Editor, Reveal in Finder, Copy Path, Copy Relative Path, and per-tab Word Wrap actions.
+The system SHALL open a read-only file tab beside the terminal tabs when a `file:///` URI, or a file path without a line suffix, is clicked in terminal output — showing numbered selectable text (read on the backend worker, cut at 1 MiB with a notice) or the image, video or audio the Editor's media pane shows, for any regular file on disk including one outside every registered project — keeping terminal sessions, Editor drafts and Editor tabs untouched, raising no draft guard to open, select or close a tab from the Terminal or another preview (leaving the Editor for a preview still asks about an unsaved draft), holding at most eight tabs, and offering Open in Editor and Copy Relative Path only for a file inside a registered project root or listed worktree.
 
-#### Scenario: Keep the terminal beside a preview
+#### Scenario: Click a path outside any project
 
-- GIVEN a live terminal tab and a chat link to a registered text file
-- WHEN the owner opens the file and then selects the terminal tab
-- THEN the file preview and terminal keep separate tabs, and the terminal session remains live
+- GIVEN a terminal row showing `/tmp/dbp/rev3/notes.txt`, a file in no registered project
+- WHEN the user clicks the path
+- THEN a preview tab named `notes.txt` opens beside the terminal tab and shows the file's numbered lines, the Terminal segment stays selected, and the terminal session keeps running
 
-#### Scenario: Preview a local terminal link
+#### Scenario: Click a file URI
 
-- GIVEN a live terminal prints `file:///work/project/docs/plan.md` for a registered project
-- WHEN the owner clicks the URI
-- THEN a read-only file preview opens beside the terminal without replacing its session or changing an Editor draft
+- GIVEN a terminal row showing `file:///work/docs/plan%20a.md`
+- WHEN the user clicks it
+- THEN `/work/docs/plan a.md` opens as a preview tab; a missing file shows a notice and opens nothing, and `file://host/…` is not a link
 
-#### Scenario: Refuse an unregistered terminal file
+#### Scenario: Image
 
-- GIVEN a terminal prints `file:///etc/hosts` outside every registered checkout
-- WHEN the owner clicks the URI
-- THEN no preview opens, the terminal remains active, and a notice explains the refusal
+- GIVEN a terminal row showing the path of a PNG or JPEG
+- WHEN the user clicks it
+- THEN the tab shows the image and no text read is issued
 
-#### Scenario: Choose a file action
+#### Scenario: A draft stays put
 
-- GIVEN a preview tab for `docs/plan.md`
-- WHEN the owner chooses Copy Relative Path or toggles Word Wrap
-- THEN the clipboard receives `docs/plan.md` or only that preview's line wrapping changes
+- GIVEN the Editor holds an unsaved draft and the Terminal is showing
+- WHEN a preview tab is opened, selected, or closed
+- THEN no Save, Discard or Cancel dialog appears and the draft stays unchanged
 
-#### Scenario: Bound and refuse file reads
+#### Scenario: Tab limit and close
 
-- GIVEN a symlink outside the checkout, a binary file, a text file over 1 MiB, or eight existing preview tabs
-- WHEN the owner tries to open another file
-- THEN the symlink is refused, binary content is not rendered as text, oversize text is labeled truncated, and a ninth distinct tab is refused without closing another tab
+- GIVEN eight preview tabs are open
+- WHEN a ninth distinct file is clicked, or the only open preview is closed
+- THEN a notice asks for a tab to be closed first, or the terminal view returns
 
-Evidence: `apps/rune/src/file_preview.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/main.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/term.rs`, `apps/rune/src/bots/links.rs`, `apps/rune/src/view_tests.rs`, `crates/app-core/src/git_view.rs`
+#### Scenario: File menu
+
+- GIVEN a preview tab of a file inside a registered project and one outside every project
+- WHEN each tab's menu opens
+- THEN both offer Reveal in Finder and Copy Path, only the first offers Open in Editor and Copy Relative Path, and text tabs add Word Wrap
+
+Evidence: `apps/rune/src/file_preview.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/term.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/main.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/view_tests.rs`, `apps/rune/src/editor/backend/tests.rs`
+
+### RNC-chat-file-links
+
+The system SHALL open a local `file:///` link in a bot or team chat message as a read-only file preview tab only for a regular file that, after resolving symbolic links, is still inside a registered project checkout or one of its worktrees, open `http(s)` and `mailto` links externally, and refuse a `file://` link naming another host, a missing file, a file outside every registered checkout, or a symbolic link that leaves its checkout, with a notice.
+
+#### Scenario: Open a file link from a chat
+
+- GIVEN a registered project and a chat message containing `file:///<project>/src/main.rs`
+- WHEN the owner clicks the link
+- THEN a read-only preview tab opens for that file beside the terminal tabs, and the owner's Editor draft is unchanged
+
+#### Scenario: Open a link into a worktree
+
+- GIVEN a registered project with a worktree and a chat link to a file in that worktree
+- WHEN the owner clicks the link
+- THEN the preview opens and its Open in Editor action targets the worktree checkout
+
+#### Scenario: Refuse a link outside the registered projects
+
+- GIVEN a chat link to a file outside every registered checkout, or to a symbolic link inside one that points outside it
+- WHEN the owner clicks the link
+- THEN no preview opens and a notice says file links open only inside an added project
+
+#### Scenario: Refuse a remote host
+
+- GIVEN a chat message with `file://host/private.txt`
+- WHEN the owner clicks the link
+- THEN nothing opens and a notice says the link is not a local path
+
+Evidence: `apps/rune/src/bots/links.rs`, `apps/rune/src/file_preview.rs`, `crates/rune-kit/src/markdown/autolink.rs`, `apps/rune/src/view_tests.rs`
+
 
 ### RNC-header-status
 
@@ -1107,13 +1144,19 @@ Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/main
 
 ### RNC-terminal-links
 
-The system SHALL mark http(s) URLs, local `file:///` URIs, and path-like tokens in terminal rows as links, opening web URLs externally, registered local file URIs in read-only preview tabs, and path-with-line links in the Editor at their line on a click — a press that begins and ends on the same link — while a drag that starts on a link and ends elsewhere still selects text, a repeated click on the same link within 700 ms opens once, and links take no keyboard focus.
+The system SHALL mark http(s) URLs, `file:///` URIs and file paths (with a `/` or a line suffix) in terminal rows as links, opening a URL in the browser, a `file:///` URI or a path without a line suffix as a preview tab ([RNC-file-preview](#rnc-file-preview)), a path with a line suffix inside the session's project checkout in the Editor at its line, and a type only the system can show in the system's default app, on a click — a press that begins and ends on the same link — while a drag that starts on a link and ends elsewhere still selects text, a repeated click on the same link within 700 ms opens once, and links take no keyboard focus.
 
-#### Scenario: click a file link
+#### Scenario: click a file link with a line
 
-- GIVEN a terminal row showing `src/main.rs:10`
+- GIVEN a terminal row showing `src/main.rs:10` for a file inside the session's project checkout
 - WHEN the user clicks the path
-- THEN the file opens in the Editor at line 10, or a notice reports it cannot be opened
+- THEN the file opens in the Editor at line 10
+
+#### Scenario: click a path without a line
+
+- GIVEN a terminal row showing `src/main.rs` or `/tmp/out.log`
+- WHEN the user clicks the path
+- THEN the file opens as a preview tab, or a notice reports that it does not exist
 
 #### Scenario: click a local file URI
 
@@ -1550,6 +1593,15 @@ updates, data readiness, stale targets, guarded Save/Discard/Cancel and failed
 writes, shortcut/input/paste/IME isolation, focus return and dismissal, distant
 sidebar reveal and narrow-window bounds in light/dark themes.
 
+File preview tests cover the `file:///` URI decoder (escapes, remote hosts, NUL),
+terminal links for URIs, wrapped URIs and paths, a click on a path outside any
+project, a missing file and an image, the unchanged Editor jump for a path
+with a line, no draft guard while a preview opens, selects or closes, the
+eight-tab limit, stale-reply dropping, the menu entries by location, and the
+worker read of text, binary, non-UTF-8, over-1 MiB, symlink, folder and
+missing paths (`file_preview.rs`, `term.rs`, `view_tests.rs`,
+`editor/backend/tests.rs`).
+
 `tab_debug.rs` tests copy payloads for the clicked tab and a split's focused
 pane, every pane's debug data, unique RSS totals, stale samples and deleted
 targets. Its Rune runtime test secondary-clicks an inactive tab, checks menu
@@ -1573,9 +1625,11 @@ attributed tools without charging the shared server.
 - `apps/rune/src/chrome.rs`
 - `apps/rune/src/daemon.rs`
 - `apps/rune/src/data.rs`
+- `apps/rune/src/file_preview.rs`
 - `apps/rune/src/editor/acp.rs`
 - `apps/rune/src/editor/backend.rs`
 - `apps/rune/src/editor/backend/apply.rs`
+- `apps/rune/src/editor/backend/tests.rs`
 - `apps/rune/src/editor/find.rs`
 - `apps/rune/src/editor/navigation.rs`
 - `apps/rune/src/editor/state.rs`

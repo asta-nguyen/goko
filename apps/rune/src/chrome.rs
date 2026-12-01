@@ -785,14 +785,14 @@ pub fn tab_bar(s: &State, ink: &Ink) -> El {
             &theme::COLUMNS_2,
             "Split side by side",
             panes::Direction::SideBySide,
-            s.view == View::Terminal && s.can_split(),
+            !matches!(s.view, View::Preview | View::Bots) && s.can_split(),
             ink,
         ))
         .child(split_button(
             &theme::ROWS_2,
             "Split stacked",
             panes::Direction::Stacked,
-            s.view == View::Terminal && s.can_split(),
+            !matches!(s.view, View::Preview | View::Bots) && s.can_split(),
             ink,
         ))
         .child(view_switch(s, ink))
@@ -882,7 +882,7 @@ fn split_button(
 /// follows the pointer, its neighbours step aside, and the drop moves the tab. A press
 /// that doesn't move is still a click.
 fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &Ink) -> El {
-    let active = s.view == View::Terminal && index == s.active_tab;
+    let active = !matches!(s.view, View::Preview | View::Bots) && index == s.active_tab;
     let lifted = s.tab_reorder.dragging() == Some(pos);
     let title = tab.title.clone();
     let tab_id = tab.id.clone();

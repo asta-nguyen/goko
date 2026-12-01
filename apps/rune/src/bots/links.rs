@@ -83,9 +83,17 @@ fn open_file(s: &mut State, url: &str, tx: &mut Tx) {
                 .then_some((id, root, rel))
         })
         .max_by_key(|(_, root, _)| root.as_os_str().len());
-    let Some((id, checkout, rel)) = candidate else {
+    let Some((_, checkout, _)) = candidate else {
         s.notice = Some("File links open only inside an added project.".into());
         return;
     };
-    crate::file_preview::show(s, &id, checkout, rel, tx);
+    // The preview takes a canonical regular file: resolve symlinks and require that
+    // the real path is still inside the project, so a link cannot escape it.
+    let root = std::fs::canonicalize(&checkout).unwrap_or(checkout);
+    match std::fs::canonicalize(&file) {
+        Ok(real) if real.is_file() && real.starts_with(&root) => {
+            crate::file_preview::show(s, real, tx);
+        }
+        _ => s.notice = Some("File links open only inside an added project.".into()),
+    }
 }

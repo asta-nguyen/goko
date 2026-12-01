@@ -149,6 +149,8 @@ pub fn line_label(blame: &Blame, number: u64, now_ms: u64) -> Option<String> {
 /// project, or a full queue) — the caller retries later. A dirty buffer or
 /// disabled blame asks for nothing: neither can be annotated.
 pub fn request(ed: &mut EditorState) -> bool {
+    // Same lifecycle points as the blame read: open, activate, reload, save.
+    crate::editor::conflict::request_sides(ed);
     if !ed.blame_enabled || ed.folder_project {
         return false;
     }

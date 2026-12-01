@@ -996,336 +996,7 @@ fn a_tab_pill_opens_its_terminal_from_the_editor() {
 }
 
 #[test]
-fn preview_tabs_keep_the_terminal_session_and_close_back_to_it() {
-    let mut s = sidebar_scene();
-    let session = seed_session(&mut s, "shell", "/work/a/web");
-    s.focus_session_tab(&session);
-    let terminal = s.open_tabs[s.active_tab].id.clone();
-    let token = s
-        .preview
-        .open(
-            "p1".into(),
-            "/work/a/web".into(),
-            "src/main.rs".into(),
-            View::Terminal,
-        )
-        .unwrap()
-        .unwrap();
-    s.preview.apply(
-        token,
-        Ok(GitViewFile {
-            path: "src/main.rs".into(),
-            kind: "text",
-            text: Some("fn main() {}\n".into()),
-            truncated: false,
-            size: 13,
-        }),
-    );
-    s.view = View::Preview;
-    let file_key = "preview:/work/a/web/src/main.rs";
-    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    let tabs: Vec<String> = els(&rt)
-        .iter()
-        .filter(|e| e.role == "tab")
-        .filter_map(|e| e.key.clone())
-        .collect();
-    let position = tabs
-        .iter()
-        .position(|key| key == &format!("tab:{terminal}"))
-        .unwrap();
-    assert_eq!(
-        tabs[position + 1],
-        file_key,
-        "the file sits beside the terminal"
-    );
-    assert!(
-        els(&rt)
-            .iter()
-            .any(|e| e.text.as_deref() == Some("fn main() {}"))
-    );
-    click_key(&mut rt, &format!("tab:{terminal}"));
-    assert_eq!(rt.state.view, View::Terminal);
-    assert_eq!(
-        rt.state.focused_session_key().as_deref(),
-        Some(session.as_str())
-    );
-    assert_eq!(rt.state.open_tabs.len(), 1);
-    click_key(&mut rt, file_key);
-    assert_eq!(rt.state.view, View::Preview);
-    assert_eq!(
-        rt.state.preview.active_tab().unwrap().relative,
-        "src/main.rs"
-    );
-    click_key(&mut rt, "close-preview:/work/a/web/src/main.rs");
-    assert_eq!(rt.state.view, View::Terminal);
-    assert!(rt.state.preview.tabs.is_empty());
-    assert_eq!(
-        rt.state.focused_session_key().as_deref(),
-        Some(session.as_str())
-    );
-}
-
-#[test]
-fn preview_tabs_scroll_in_a_narrow_window() {
-    let mut s = sidebar_scene();
-    let session = seed_session(&mut s, "shell", "/work/a/web");
-    s.focus_session_tab(&session);
-    for n in 0..8 {
-        s.preview
-            .open(
-                "p1".into(),
-                "/work/a/web".into(),
-                format!("docs/long-filename-{n}.md"),
-                View::Terminal,
-            )
-            .unwrap();
-    }
-    s.view = View::Preview;
-    let mut rt = Runtime::new(s, view, (760.0, 500.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    assert_no_horizontal_overflow(&rt, 760.0);
-    assert_eq!(rt.state.preview.tabs.len(), 8);
-}
-
-fn preview_scene(text: &str, truncated: bool) -> State {
-    let mut s = sidebar_scene();
-    let token = s
-        .preview
-        .open(
-            "p1".into(),
-            "/work/a/web".into(),
-            "docs/plan.md".into(),
-            View::Terminal,
-        )
-        .unwrap()
-        .unwrap();
-    s.preview.apply(
-        token,
-        Ok(GitViewFile {
-            path: "docs/plan.md".into(),
-            kind: "text",
-            text: Some(text.into()),
-            truncated,
-            size: text.len() as u64,
-        }),
-    );
-    s.view = View::Preview;
-    s
-}
-
-#[test]
-fn preview_view_numbers_selectable_lines_and_labels_truncation() {
-    let s = preview_scene("first\nsecond\n", true);
-    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    let elements = els(&rt);
-    let texts: Vec<&str> = elements.iter().filter_map(|e| e.text.as_deref()).collect();
-    assert!(
-        texts.contains(&"first") && texts.contains(&"second"),
-        "{texts:?}"
-    );
-    assert!(texts.contains(&"1") && texts.contains(&"2"), "{texts:?}");
-    assert!(texts.iter().any(|t| t.contains("preview truncated")));
-    assert!(
-        els(&rt)
-            .iter()
-            .any(|e| e.label.as_deref() == Some("File options"))
-    );
-}
-
-#[test]
-fn preview_menu_copies_both_paths_and_toggles_wrap_per_tab() {
-    let mut rt = Runtime::new(
-        preview_scene("long-line\n", false),
-        view,
-        (1100.0, 700.0),
-        Env::new(true, 2.0),
-    );
-    rt.frame(0.0);
-    click_key(&mut rt, "file-preview-options");
-    let labels: Vec<String> = els(&rt).iter().filter_map(|e| e.label.clone()).collect();
-    for label in [
-        "Open in Editor",
-        "Reveal in Finder",
-        "Copy Path",
-        "Copy Relative Path",
-        "Word Wrap",
-    ] {
-        assert!(
-            labels.iter().any(|value| value == label),
-            "{label} absent: {labels:?}"
-        );
-    }
-    click_key(&mut rt, "file-preview-item4");
-    assert_eq!(
-        rt.copy_request
-            .as_ref()
-            .map(|request| request.content().text()),
-        Some("docs/plan.md")
-    );
-    click_key(&mut rt, "file-preview-options");
-    click_key(&mut rt, "file-preview-item3");
-    assert_eq!(
-        rt.copy_request
-            .as_ref()
-            .map(|request| request.content().text()),
-        Some("/work/a/web/docs/plan.md")
-    );
-    click_key(&mut rt, "file-preview-options");
-    click_key(&mut rt, "file-preview-item6");
-    assert!(!rt.state.preview.active_tab().unwrap().wrap);
-}
-
-#[test]
-fn preview_menu_editor_navigation_cancel_keeps_the_draft_and_preview() {
-    let mut s = dirty_scene();
-    let token = s
-        .preview
-        .open(
-            "p1".into(),
-            "/work/a/web".into(),
-            "docs/plan.md".into(),
-            View::Editor,
-        )
-        .unwrap()
-        .unwrap();
-    s.preview.apply(
-        token,
-        Ok(GitViewFile {
-            path: "docs/plan.md".into(),
-            kind: "text",
-            text: Some("preview\n".into()),
-            truncated: false,
-            size: 8,
-        }),
-    );
-    s.view = View::Preview;
-    let mut tx = Tx::default();
-    editor::navigation::navigate(
-        &mut s,
-        PendingNav::ExternalOpen {
-            project_id: "p2".into(),
-            checkout: PathBuf::from("/work/b/api"),
-            path: "other.rs".into(),
-            line: None,
-        },
-        &mut tx,
-    );
-    assert!(s.editor.guard.is_some());
-    assert_eq!(s.view, View::Preview);
-    editor::navigation::resolve_guard(&mut s, GuardAction::Cancel, &mut tx);
-    assert_eq!(s.view, View::Preview);
-    assert_eq!(s.preview.active_tab().unwrap().relative, "docs/plan.md");
-    assert!(s.editor.doc.as_ref().unwrap().dirty());
-}
-
-#[test]
-fn preview_navigation_keeps_a_dirty_editor_draft_without_a_guard() {
-    let mut s = sidebar_scene();
-    let session = seed_session(&mut s, "shell", "/work/a/web");
-    s.focus_session_tab(&session);
-    let terminal = s.open_tabs[s.active_tab].id.clone();
-    s.editor.doc = Some(dirty_doc());
-    s.view = View::Editor;
-    s.preview
-        .open(
-            "p1".into(),
-            "/work/a/web".into(),
-            "docs/plan.md".into(),
-            View::Editor,
-        )
-        .unwrap();
-    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    rt.update(|s, tx| {
-        editor::navigation::navigate(
-            s,
-            PendingNav::SelectPreview {
-                path: PathBuf::from("/work/a/web/docs/plan.md"),
-            },
-            tx,
-        );
-    });
-    assert_eq!(rt.state.view, View::Preview);
-    assert!(rt.state.editor.guard.is_none());
-    assert!(rt.state.editor.doc.as_ref().unwrap().dirty());
-    click_key(&mut rt, &format!("tab:{terminal}"));
-    assert_eq!(rt.state.view, View::Terminal);
-    assert!(rt.state.editor.guard.is_none());
-    assert_eq!(
-        rt.state.focused_session_key().as_deref(),
-        Some(session.as_str())
-    );
-    click_key(&mut rt, "preview:/work/a/web/docs/plan.md");
-    assert_eq!(rt.state.view, View::Preview);
-    assert!(rt.state.editor.guard.is_none());
-    assert!(rt.state.editor.doc.as_ref().unwrap().dirty());
-}
-
-#[test]
-fn preview_worker_refusal_returns_to_chat_without_an_error_tab() {
-    let mut s = sidebar_scene();
-    let token = s
-        .preview
-        .open(
-            "p1".into(),
-            "/work/a/web".into(),
-            "docs/plan.md".into(),
-            View::Bots,
-        )
-        .unwrap()
-        .unwrap();
-    s.view = View::Preview;
-    s.apply_reply(reply(
-        Req::PreviewFile {
-            path: "docs/plan.md".into(),
-            token,
-        },
-        Err("checkout is no longer registered".into()),
-    ));
-    assert!(s.preview.tabs.is_empty());
-    assert_eq!(s.view, View::Bots);
-    assert_eq!(
-        s.notice.as_deref(),
-        Some("checkout is no longer registered")
-    );
-}
-
-#[test]
-fn preview_worker_refusal_returns_to_the_live_terminal() {
-    let mut s = sidebar_scene();
-    let session = seed_session(&mut s, "shell", "/work/a/web");
-    s.focus_session_tab(&session);
-    let token = s
-        .preview
-        .open(
-            "p1".into(),
-            "/work/a/web".into(),
-            "docs/plan.md".into(),
-            View::Terminal,
-        )
-        .unwrap()
-        .unwrap();
-    s.view = View::Preview;
-    s.apply_reply(reply(
-        Req::PreviewFile {
-            path: "docs/plan.md".into(),
-            token,
-        },
-        Err("checkout is no longer registered".into()),
-    ));
-    assert!(s.preview.tabs.is_empty());
-    assert_eq!(s.view, View::Terminal);
-    assert!(s.session_by_key(&session).is_some());
-    assert_eq!(
-        s.notice.as_deref(),
-        Some("checkout is no longer registered")
-    );
-}
-
-#[test]
-fn returning_to_the_editor_after_a_terminal_tab_keeps_the_open_file() {
+fn returning_to_the_editor_after_a_terminal_tab_remembers_the_previous_file() {
     let mut s = sidebar_scene();
     s.view = View::Editor;
     s.editor.project_id = Some("p1".into());
@@ -1349,10 +1020,16 @@ fn returning_to_the_editor_after_a_terminal_tab_keeps_the_open_file() {
     assert!(doc.code.find.open);
     assert!(!doc.code.find.matches.is_empty());
     s.editor.doc = Some(doc);
-    // A terminal in another worktree of the same project: clicking it must
-    // not move the editor's checkout when the user comes back.
+    s.editor.tabs.order.push("src/a.rs".into());
+    // A terminal in another worktree of the same project now determines
+    // the Editor checkout; the previous clean tab belongs to the old root.
     let key = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
     s.focus_session_tab(&key);
+    assert_eq!(s.focused_session_key().as_deref(), Some(key.as_str()));
+    assert_eq!(
+        s.session_workspace(s.session_by_key(&key).expect("session")),
+        crate::data::checkout_key("p1", "/work/a/feat-a")
+    );
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let tab = rt.state.open_tabs[0].id.clone();
@@ -1361,17 +1038,299 @@ fn returning_to_the_editor_after_a_terminal_tab_keeps_the_open_file() {
     click_key(&mut rt, "view:Editor");
     assert_eq!(rt.state.view, View::Editor);
     assert!(
-        rt.state.editor.doc.is_some(),
-        "returning to the Editor dropped the open file"
+        rt.state.editor.doc.is_none(),
+        "old checkout's doc stays out of the new one"
     );
-    let doc = rt.state.editor.doc.as_ref().unwrap();
-    assert!(doc.code.find.open, "the find bar survived the view switch");
-    assert_eq!(doc.code.find.query.text, "main");
-    assert!(!doc.code.find.matches.is_empty());
     assert_eq!(
         rt.state.editor.checkout,
-        Some(PathBuf::from("/work/a/web")),
-        "a terminal tab must not move the editor's checkout"
+        Some(PathBuf::from("/work/a/feat-a")),
+        "the focused terminal checkout must win"
+    );
+    let root = crate::editor::state::checkout_key("p1", &PathBuf::from("/work/a/web"));
+    assert_eq!(
+        rt.state.editor.session.doc.checkouts[&root].tabs,
+        vec!["src/a.rs"]
+    );
+    assert_eq!(
+        rt.state.editor.session.doc.checkouts[&root]
+            .active
+            .as_deref(),
+        Some("src/a.rs")
+    );
+}
+
+#[test]
+fn editor_button_from_terminal_enters_the_focused_checkout() {
+    let mut s = sidebar_scene();
+    s.editor.projects[1].project.workspace_id = "other-workspace".into();
+    s.editor.project_id = Some("p2".into());
+    s.editor.checkout = Some(PathBuf::from("/work/b/api"));
+    s.editor.checkout_key = Some(crate::editor::state::checkout_key(
+        "p2",
+        &PathBuf::from("/work/b/api"),
+    ));
+    let key = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
+    s.focus_session_tab(&key);
+    assert_eq!(s.focused_session_key().as_deref(), Some(key.as_str()));
+    assert_eq!(
+        s.session_workspace(s.session_by_key(&key).expect("session")),
+        crate::data::checkout_key("p1", "/work/a/feat-a")
+    );
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_key(&mut rt, "view:Editor");
+    assert_eq!(rt.state.view, View::Editor);
+    assert_eq!(rt.state.editor.project_id.as_deref(), Some("p1"));
+    assert_eq!(
+        rt.state.editor.checkout,
+        Some(PathBuf::from("/work/a/feat-a"))
+    );
+}
+
+#[test]
+fn editor_from_other_project_waits_for_dirty_draft_decision() {
+    let mut s = sidebar_scene();
+    s.editor.projects[1].project.workspace_id = "other-workspace".into();
+    s.editor.project_id = Some("p2".into());
+    s.editor.checkout = Some(PathBuf::from("/work/b/api"));
+    s.editor.checkout_key = Some(crate::editor::state::checkout_key(
+        "p2",
+        &PathBuf::from("/work/b/api"),
+    ));
+    s.editor.doc = Some(dirty_doc());
+    s.editor.tabs.order.push("src/a.rs".into());
+    let key = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
+    s.focus_session_tab(&key);
+    let mut tx = rune::Tx::default();
+    crate::editor::navigation::navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
+    assert_eq!(s.view, View::Terminal);
+    assert!(s.editor.guard.is_some());
+    assert!(s.editor.doc.as_ref().unwrap().dirty());
+    crate::editor::navigation::resolve_guard(
+        &mut s,
+        crate::editor::navigation::GuardAction::Cancel,
+        &mut tx,
+    );
+    assert_eq!(s.view, View::Terminal);
+    assert_eq!(s.editor.project_id.as_deref(), Some("p2"));
+    assert!(s.editor.doc.as_ref().unwrap().dirty());
+    crate::editor::navigation::navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
+    let other = seed_session_in(&mut s, "/work/a/feat-b", Some("p1"));
+    s.focus_session_tab(&other);
+    crate::editor::navigation::resolve_guard(
+        &mut s,
+        crate::editor::navigation::GuardAction::Discard,
+        &mut tx,
+    );
+    assert_eq!(s.view, View::Editor);
+    assert_eq!(s.editor.project_id.as_deref(), Some("p1"));
+    assert_eq!(
+        s.editor.checkout.as_deref(),
+        Some(std::path::Path::new("/work/a/feat-a")),
+        "the pending guard keeps the original pane's target"
+    );
+    let previous = crate::editor::state::checkout_key("p2", &PathBuf::from("/work/b/api"));
+    assert_eq!(
+        s.editor.session.doc.checkouts[&previous].tabs,
+        vec!["src/a.rs"]
+    );
+}
+
+#[test]
+fn editor_entry_waits_for_worktrees_and_uses_the_captured_terminal() {
+    let mut s = sidebar_scene();
+    s.editor.projects[1].project.workspace_id = "other-workspace".into();
+    s.editor.project_id = Some("p2".into());
+    s.editor.checkout = Some(PathBuf::from("/work/b/api"));
+    s.editor.checkout_key = Some(crate::editor::state::checkout_key(
+        "p2",
+        &PathBuf::from("/work/b/api"),
+    ));
+    s.editor.sidebar_worktrees.get_mut("p1").unwrap().list = None;
+    let selected = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
+    s.focus_session_tab(&selected);
+    let (backend, jobs) = crate::editor::backend::channel_backend();
+    s.editor.backend = backend;
+    let mut tx = rune::Tx::default();
+    crate::editor::navigation::navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
+    assert_eq!(
+        s.view,
+        View::Terminal,
+        "do not open the project's root early"
+    );
+    assert_eq!(s.editor.project_id.as_deref(), Some("p2"));
+    assert!(
+        matches!(jobs.try_recv().unwrap().req, crate::editor::backend::Req::Worktrees(ref pid) if pid == "p1")
+    );
+    assert_eq!(
+        s.editor.session.pending_terminal.as_ref().unwrap().cwd,
+        "/work/a/feat-a"
+    );
+    let other = seed_session_in(&mut s, "/work/a/feat-b", Some("p1"));
+    s.focus_session_tab(&other);
+    s.apply_reply(crate::editor::backend::Reply {
+        req: crate::editor::backend::Req::Worktrees("p1".into()),
+        checkout_key: None,
+        generation: 0,
+        result: Ok(crate::editor::backend::ReplyData::Worktrees(WorktreeList {
+            repo: true,
+            worktrees: vec![
+                wt("web", "/work/a/web", true),
+                wt("feat-a", "/work/a/feat-a", false),
+                wt("feat-b", "/work/a/feat-b", false),
+            ],
+        })),
+    });
+    assert!(crate::editor::session::try_terminal_entry(&mut s, &mut tx));
+    assert_eq!(s.view, View::Editor);
+    assert_eq!(
+        s.editor.checkout.as_deref(),
+        Some(std::path::Path::new("/work/a/feat-a"))
+    );
+}
+
+#[test]
+fn editor_entry_with_unregistered_target_keeps_previous_checkout_and_warns() {
+    let mut s = sidebar_scene();
+    s.editor.projects[1].project.workspace_id = "other-workspace".into();
+    s.editor.project_id = Some("p2".into());
+    s.editor.checkout = Some(PathBuf::from("/work/b/api"));
+    s.editor.checkout_key = Some(crate::editor::state::checkout_key(
+        "p2",
+        &PathBuf::from("/work/b/api"),
+    ));
+    let key = seed_session_in(&mut s, "/work/a/vanished", Some("p1"));
+    s.focus_session_tab(&key);
+    let mut tx = rune::Tx::default();
+    crate::editor::navigation::navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
+    assert_eq!(s.view, View::Editor);
+    assert_eq!(s.editor.project_id.as_deref(), Some("p2"));
+    assert_eq!(
+        s.editor.checkout.as_deref(),
+        Some(std::path::Path::new("/work/b/api"))
+    );
+    assert!(
+        s.notice
+            .as_deref()
+            .is_some_and(|text| text.contains("no longer registered"))
+    );
+}
+
+#[test]
+fn vanished_checkout_while_guard_is_open_cannot_discard_previous_draft() {
+    let mut s = sidebar_scene();
+    s.editor.projects[1].project.workspace_id = "other-workspace".into();
+    s.editor.project_id = Some("p2".into());
+    s.editor.checkout = Some(PathBuf::from("/work/b/api"));
+    s.editor.checkout_key = Some(crate::editor::state::checkout_key(
+        "p2",
+        &PathBuf::from("/work/b/api"),
+    ));
+    s.editor.doc = Some(dirty_doc());
+    s.editor.tabs.order.push("src/a.rs".into());
+    let key = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
+    s.focus_session_tab(&key);
+    let mut tx = rune::Tx::default();
+    crate::editor::navigation::navigate(&mut s, PendingNav::SetView(View::Editor), &mut tx);
+    assert!(s.editor.guard.is_some());
+    let other = seed_session_in(&mut s, "/work/a/feat-b", Some("p1"));
+    s.focus_session_tab(&other);
+    s.editor
+        .sidebar_worktrees
+        .get_mut("p1")
+        .unwrap()
+        .list
+        .as_mut()
+        .unwrap()
+        .worktrees
+        .retain(|wt| wt.path != "/work/a/feat-a");
+    crate::editor::navigation::resolve_guard(
+        &mut s,
+        crate::editor::navigation::GuardAction::Discard,
+        &mut tx,
+    );
+    assert_eq!(s.view, View::Terminal);
+    assert_eq!(s.editor.project_id.as_deref(), Some("p2"));
+    assert!(s.editor.doc.as_ref().unwrap().dirty());
+    assert!(
+        s.notice
+            .as_deref()
+            .is_some_and(|text| text.contains("no longer registered"))
+    );
+}
+
+/// Open `path` as the active document with `text` through the real
+/// `Req::File` reply shape, using a channel backend so no worker answers.
+fn open_doc_with_text(rt: &mut Runtime<State>, path: &str, text: &str) {
+    rt.update(|s, _| {
+        crate::editor::files::request_doc_load(s, path, None);
+        let (token, _) = s.editor.doc_load.clone().expect("file load armed");
+        s.editor.apply_reply(crate::editor::backend::Reply {
+            req: crate::editor::backend::Req::File {
+                path: path.into(),
+                token,
+                line: None,
+            },
+            generation: 0,
+            checkout_key: s.editor.checkout_key.clone(),
+            result: Ok(crate::editor::backend::ReplyData::File(GitViewFile {
+                path: path.into(),
+                kind: "text",
+                text: Some(text.into()),
+                truncated: false,
+                size: text.len() as u64,
+            })),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn switching_tabs_restores_each_documents_scroll_offset() {
+    let mut s = editor_scene();
+    let (backend, _jobs) = crate::editor::backend::channel_backend();
+    s.editor.backend = backend;
+    let long = "line\n".repeat(300);
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    open_doc_with_text(&mut rt, "src/a.rs", &long);
+
+    let key = rt.state.editor.doc.as_ref().unwrap().code.scroll_key();
+    let viewport = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key.as_str()))
+        .expect("the code viewport mounts");
+    rt.wheel(viewport.rect[0] + 50.0, viewport.rect[1] + 100.0, -600.0);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    let a_scroll = rt.state.editor.doc.as_ref().unwrap().code.scroll_offset()[1];
+    assert!(a_scroll > 0.0, "the first document scrolled");
+
+    // A different file opens at its own top, not the previous offset.
+    open_doc_with_text(&mut rt, "src/b.rs", &long);
+    assert_eq!(
+        rt.state.editor.doc.as_ref().unwrap().code.scroll_offset()[1],
+        0.0,
+        "the new document inherited the old scroll offset"
+    );
+
+    // Switching back returns the first tab to where it was left.
+    rt.update(|s, tx| {
+        crate::editor::navigation::navigate(
+            s,
+            PendingNav::SwitchTab {
+                path: "src/a.rs".into(),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let restored = rt.state.editor.doc.as_ref().unwrap().code.scroll_offset()[1];
+    assert!(
+        (restored - a_scroll).abs() < 0.5,
+        "the parked tab's scroll returned: expected {a_scroll}, got {restored}"
     );
 }
 
@@ -5423,70 +5382,6 @@ fn a_terminal_link_opens_on_click_and_never_takes_tab() {
 }
 
 #[test]
-fn a_terminal_file_uri_click_opens_a_preview_beside_the_live_session() {
-    let mut s = sidebar_scene();
-    let key = seed_session(&mut s, "shell", "/work/a/web");
-    s.focus_session_tab(&key);
-    let terminal_tab = s.open_tabs[s.active_tab].id.clone();
-    let session = s.session_id(&key).unwrap();
-    let (tx, rx) = mpsc::channel();
-    let (_ready_tx, ready_rx) = mpsc::channel();
-    let mut terminal = term::Terminal::new(session, rx, ready_rx);
-    tx.send(daemon::Output {
-        seq: 0,
-        data: b"see file:///work/a/web/docs/plan.md\r\n".to_vec(),
-    })
-    .unwrap();
-    terminal.feed();
-    attach(&mut s, &key, terminal);
-    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
-    rt.poll = Some(poll);
-    for _ in 0..6 {
-        rt.frame(1.0 / 60.0);
-    }
-    rt.poll = None;
-    let row = rt
-        .elements()
-        .iter()
-        .find(|e| {
-            e.text
-                .as_deref()
-                .is_some_and(|t| t.starts_with("see file:///"))
-        })
-        .map(|e| e.rect)
-        .expect("the terminal file link is visible");
-    let (cell_w, _) = term::cell_metrics();
-    let (x, y) = (row[0] + cell_w * 8.0, row[1] + row[3] / 2.0);
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.view, View::Preview);
-    assert_eq!(
-        rt.state.preview.active_tab().unwrap().relative,
-        "docs/plan.md"
-    );
-    assert_eq!(rt.state.open_tabs[rt.state.active_tab].id, terminal_tab);
-    assert!(rt.state.session_by_key(&key).is_some());
-    assert!(rt.state.editor.doc.is_none());
-}
-
-#[test]
-fn a_terminal_file_uri_outside_registered_projects_stays_in_the_terminal() {
-    let mut s = sidebar_scene();
-    let session = seed_session(&mut s, "shell", "/work/a/web");
-    s.focus_session_tab(&session);
-    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
-    rt.update(|s, tx| s.open_terminal_link("u\tfile:///etc/hosts", tx));
-    assert_eq!(rt.state.view, View::Terminal);
-    assert!(rt.state.preview.tabs.is_empty());
-    assert_eq!(
-        rt.state.notice.as_deref(),
-        Some("File links open only inside an added project.")
-    );
-    assert!(rt.state.session_by_key(&session).is_some());
-}
-
-#[test]
 fn an_input_method_composes_at_the_cursor_and_commits_into_the_session() {
     let mut s = State::new(test_handle());
     let key = seed_session(&mut s, "claude", "/work/repo");
@@ -7217,8 +7112,28 @@ fn a_team_member_file_uri_opens_only_within_a_registered_project() {
     );
 }
 
+/// A real project directory and a sibling worktree, each with `src/main.rs` and
+/// `docs/plan.md`: a file link is resolved on disk before it previews.
+fn chat_link_dirs(name: &str) -> (String, String) {
+    let base = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("rune-{name}-{}", std::process::id()));
+    let (web, feature) = (base.join("web"), base.join("web-feature"));
+    for dir in [&web, &feature] {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("docs/plan.md"), "# plan\n").unwrap();
+    }
+    (
+        web.to_string_lossy().into_owned(),
+        feature.to_string_lossy().into_owned(),
+    )
+}
+
 #[test]
 fn a_team_member_markdown_file_link_opens_a_read_only_preview() {
+    let (web, _) = chat_link_dirs("team-link");
     let thread = team_thread("th1", "t1", "Read the plan", 100);
     let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
     detail.posts.push(team_post(
@@ -7228,11 +7143,11 @@ fn a_team_member_markdown_file_link_opens_a_read_only_preview() {
         protocol::team::TeamPostKind::Member,
         Some("b2"),
         "Dev",
-        "[source](file:///work/a/web/docs/plan.md)",
+        &format!("[source](file://{web}/docs/plan.md)"),
         protocol::team::TeamPostStatus::Done,
     ));
     let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
-    rt.state.editor.projects = vec![project("p1", "web", "/work/a/web")];
+    rt.state.editor.projects = vec![project("p1", "web", &web)];
     let link = els(&rt)
         .into_iter()
         .find(|e| e.role == "link" && e.text.as_deref() == Some("source"))
@@ -7246,10 +7161,17 @@ fn a_team_member_markdown_file_link_opens_a_read_only_preview() {
     rt.frame(0.0);
     assert_eq!(rt.state.view, View::Preview);
     assert_eq!(
-        rt.state.preview.active_tab().unwrap().relative,
-        "docs/plan.md"
+        rt.state
+            .preview
+            .active_tab()
+            .unwrap()
+            .located
+            .as_ref()
+            .map(|l| l.relative.as_str()),
+        Some("docs/plan.md")
     );
     assert!(rt.state.editor.doc.is_none());
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&web).parent().unwrap());
 }
 
 #[test]
@@ -9769,15 +9691,17 @@ fn bots_chat_shows_status_answer_and_error_lines() {
 
 #[test]
 fn a_file_uri_can_target_a_registered_worktree_from_bot_chat() {
-    let uri = "file:///work/a/web-feature/src/main.rs";
+    let (web, feature) = chat_link_dirs("worktree-link");
+    let uri = format!("file://{feature}/src/main.rs");
+    let uri = uri.as_str();
     let mut s = bots_scene();
-    s.editor.projects = vec![project("p1", "web", "/work/a/web")];
+    s.editor.projects = vec![project("p1", "web", &web)];
     s.editor.sidebar_worktrees.insert(
         "p1".into(),
         crate::editor::state::SidebarWorktrees {
             list: Some(WorktreeList {
                 repo: true,
-                worktrees: vec![wt("feature", "/work/a/web-feature", false)],
+                worktrees: vec![wt("feature", &feature, false)],
             }),
             ..Default::default()
         },
@@ -9804,17 +9728,21 @@ fn a_file_uri_can_target_a_registered_worktree_from_bot_chat() {
     rt.frame(0.0);
     assert_eq!(rt.state.view, View::Preview);
     let tab = rt.state.preview.active_tab().expect("worktree file tab");
-    assert_eq!(tab.checkout, PathBuf::from("/work/a/web-feature"));
-    assert_eq!(tab.relative, "src/main.rs");
+    let located = tab.located.as_ref().expect("a file inside a project");
+    assert_eq!(located.checkout, PathBuf::from(&feature));
+    assert_eq!(located.relative, "src/main.rs");
     assert!(rt.state.notice.is_none());
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&web).parent().unwrap());
 }
 
 #[test]
 fn a_file_uri_in_the_owners_bot_chat_opens_the_registered_project() {
-    let uri = "file:///work/a/web/src/main.rs";
+    let (web, _) = chat_link_dirs("owner-link");
+    let uri = format!("file://{web}/src/main.rs");
+    let uri = uri.as_str();
     let mut s = bots_scene();
-    s.editor.projects = vec![project("p1", "web", "/work/a/web")];
-    let session = seed_session(&mut s, "shell", "/work/a/web");
+    s.editor.projects = vec![project("p1", "web", &web)];
+    let session = seed_session(&mut s, "shell", &web);
     s.focus_session_tab(&session);
     let mut chat = chat_state("chat-b1");
     chat.messages.push(bot_message(
@@ -9842,8 +9770,14 @@ fn a_file_uri_in_the_owners_bot_chat_opens_the_registered_project() {
         "clicking the link opens a read-only file tab"
     );
     assert_eq!(
-        rt.state.preview.active_tab().unwrap().relative,
-        "src/main.rs"
+        rt.state
+            .preview
+            .active_tab()
+            .unwrap()
+            .located
+            .as_ref()
+            .map(|l| l.relative.as_str()),
+        Some("src/main.rs")
     );
     assert_eq!(rt.state.open_tabs.len(), 1);
     let terminal = rt.state.open_tabs[0].id.clone();
@@ -9853,12 +9787,14 @@ fn a_file_uri_in_the_owners_bot_chat_opens_the_registered_project() {
         rt.state.focused_session_key().as_deref(),
         Some(session.as_str())
     );
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&web).parent().unwrap());
 }
 
 #[test]
 fn a_bot_markdown_file_link_opens_a_preview_but_a_remote_host_does_not() {
+    let (web, _) = chat_link_dirs("bot-link");
     let mut s = bots_scene();
-    s.editor.projects = vec![project("p1", "web", "/work/a/web")];
+    s.editor.projects = vec![project("p1", "web", &web)];
     let mut chat = chat_state("chat-b1");
     chat.messages.push(bot_message(
         "m1",
@@ -9866,7 +9802,7 @@ fn a_bot_markdown_file_link_opens_a_preview_but_a_remote_host_does_not() {
         protocol::bot::MessageRole::Assistant,
         protocol::bot::MessageKind::Text,
         serde_json::json!({
-            "text": "[source](file:///work/a/web/docs/plan.md) [remote](file://host/private.txt)"
+            "text": &format!("[source](file://{web}/docs/plan.md) [remote](file://host/private.txt)")
         }),
     ));
     s.bots.chat = Some(chat);
@@ -9896,9 +9832,16 @@ fn a_bot_markdown_file_link_opens_a_preview_but_a_remote_host_does_not() {
     click(&mut rt, "source");
     assert_eq!(rt.state.view, View::Preview);
     assert_eq!(
-        rt.state.preview.active_tab().unwrap().relative,
-        "docs/plan.md"
+        rt.state
+            .preview
+            .active_tab()
+            .unwrap()
+            .located
+            .as_ref()
+            .map(|l| l.relative.as_str()),
+        Some("docs/plan.md")
     );
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&web).parent().unwrap());
 }
 
 #[test]
@@ -10183,4 +10126,329 @@ fn bots_team_chat_has_no_start_task_or_code_task_card() {
         lines.iter().any(|line| line.contains("Fix checkout")),
         "the block is inert text, not a card: {lines:?}"
     );
+}
+
+/// A terminal showing `line` for a session in `cwd`, laid out and ready to click.
+fn terminal_with_row(cwd: &str, line: &str) -> (Runtime<State>, String) {
+    let mut s = State::new(test_handle());
+    let key = seed_session(&mut s, "claude", cwd);
+    s.focus_session_tab(&key);
+    let session = s.session_id(&key).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (_ready_tx, ready_rx) = mpsc::channel();
+    let mut terminal = term::Terminal::new(session, rx, ready_rx);
+    tx.send(daemon::Output {
+        seq: 0,
+        data: format!("{line}\r\n").into_bytes(),
+    })
+    .unwrap();
+    terminal.feed();
+    attach(&mut s, &key, terminal);
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    rt.poll = Some(poll);
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    (rt, key)
+}
+
+/// Click the `col`th cell of the row that starts with `prefix`.
+fn click_row_cell(rt: &mut Runtime<State>, prefix: &str, col: f32) {
+    let row = rt
+        .elements()
+        .iter()
+        .find(|e| e.text.as_deref().is_some_and(|t| t.starts_with(prefix)))
+        .map(|e| e.rect)
+        .expect("the row is laid out");
+    let (cell_w, _) = term::cell_metrics();
+    let (x, y) = (row[0] + cell_w * col, row[1] + row[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+}
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rune-preview-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::canonicalize(&dir).unwrap()
+}
+
+fn tab_pending_token(rt: &Runtime<State>, path: &std::path::Path) -> u64 {
+    match rt
+        .state
+        .preview
+        .tabs
+        .iter()
+        .find(|tab| tab.absolute == path)
+        .map(|tab| &tab.content)
+    {
+        Some(crate::file_preview::Content::Loading(token)) => *token,
+        _ => panic!("the preview of {} is loading", path.display()),
+    }
+}
+
+fn preview_reply(path: &std::path::Path, token: u64, text: &str) -> backend::Reply {
+    backend::Reply {
+        req: backend::Req::PreviewPath {
+            path: path.to_string_lossy().into_owned(),
+            token,
+        },
+        generation: 0,
+        checkout_key: None,
+        result: Ok(backend::ReplyData::File(GitViewFile {
+            path: "notes.txt".into(),
+            kind: "text",
+            text: Some(text.into()),
+            truncated: false,
+            size: text.len() as u64,
+        })),
+    }
+}
+
+#[test]
+fn clicking_a_terminal_path_opens_a_preview_tab_for_a_file_outside_any_project() {
+    let dir = scratch_dir("path");
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "alpha\nbeta\n").unwrap();
+    let (mut rt, key) = terminal_with_row("/work/repo", &format!("wrote {}", file.display()));
+    click_row_cell(&mut rt, "wrote ", 10.0);
+    assert_eq!(
+        rt.state.view,
+        View::Preview,
+        "the click leaves the terminal"
+    );
+    assert_eq!(rt.state.preview.tabs.len(), 1);
+    assert_eq!(rt.state.preview.active.as_deref(), Some(file.as_path()));
+    let token = tab_pending_token(&rt, &file);
+    rt.update(|s, _| s.apply_reply(preview_reply(&file, token, "alpha\nbeta\n")));
+    rt.frame(1.0 / 60.0);
+    let lines: Vec<_> = els(&rt)
+        .into_iter()
+        .filter_map(|e| e.text)
+        .filter(|t| t == "alpha" || t == "beta")
+        .collect();
+    assert_eq!(lines, ["alpha", "beta"], "the text is shown line by line");
+
+    // The tab sits in the strip; the terminal tab brings its session back.
+    let preview_key = format!("preview:{}", file.display());
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|e| e.key.as_deref() == Some(&preview_key))
+    );
+    let tab_id = rt.state.open_tabs[0].id.clone();
+    click_key(&mut rt, &format!("tab:{tab_id}"));
+    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(
+        rt.state.focused_session_key().as_deref(),
+        Some(key.as_str())
+    );
+    assert_eq!(rt.state.preview.tabs.len(), 1, "the tab stays for later");
+    click_key(&mut rt, &preview_key);
+    assert_eq!(rt.state.view, View::Preview);
+
+    // Closing the only preview returns to the terminal.
+    click_key(&mut rt, &format!("close-preview:{}", file.display()));
+    assert!(rt.state.preview.tabs.is_empty());
+    assert_eq!(rt.state.view, View::Terminal);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn clicking_a_file_uri_decodes_it_and_a_missing_file_only_warns() {
+    let dir = scratch_dir("uri");
+    let file = dir.join("plan a.md");
+    std::fs::write(&file, "# plan\n").unwrap();
+    let uri = format!("file://{}", file.to_string_lossy().replace(' ', "%20"));
+    let (mut rt, _) = terminal_with_row("/work/repo", &format!("see {uri} now"));
+    click_row_cell(&mut rt, "see ", 8.0);
+    assert_eq!(rt.state.view, View::Preview);
+    assert_eq!(rt.state.preview.active.as_deref(), Some(file.as_path()));
+
+    let gone = dir.join("gone.md");
+    let (mut rt, _) =
+        terminal_with_row("/work/repo", &format!("see file://{} now", gone.display()));
+    click_row_cell(&mut rt, "see ", 8.0);
+    assert_eq!(rt.state.view, View::Terminal, "nothing opened");
+    assert!(rt.state.preview.tabs.is_empty());
+    assert!(
+        rt.state
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.ends_with("gone.md: no such file")),
+        "{:?}",
+        rt.state.notice
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn opening_a_preview_never_asks_about_or_drops_an_editor_draft() {
+    let dir = scratch_dir("draft");
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    let (mut rt, _) = terminal_with_row("/work/repo", &format!("wrote {}", file.display()));
+    rt.update(|s, _| {
+        s.editor.doc = Some(dirty_doc());
+        s.editor.tabs.order.push("src/a.rs".into());
+    });
+    click_row_cell(&mut rt, "wrote ", 10.0);
+    assert_eq!(rt.state.view, View::Preview);
+    assert!(rt.state.editor.guard.is_none(), "no Save/Discard/Cancel");
+    assert!(rt.state.editor.doc.as_ref().is_some_and(|d| d.dirty()));
+    // Back to the terminal is as quiet; the Editor still asks when it is left.
+    let tab_id = rt.state.open_tabs[0].id.clone();
+    click_key(&mut rt, &format!("tab:{tab_id}"));
+    assert_eq!(rt.state.view, View::Terminal);
+    assert!(rt.state.editor.guard.is_none());
+    assert!(rt.state.editor.doc.as_ref().is_some_and(|d| d.dirty()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_path_with_a_line_in_the_session_checkout_still_opens_the_editor_at_that_line() {
+    let dir = scratch_dir("line");
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+    let root = dir.to_string_lossy().into_owned();
+    let mut s = sidebar_scene();
+    s.editor.projects = vec![project("p1", "web", &root)];
+    s.editor.sidebar_worktrees.insert(
+        "p1".into(),
+        crate::editor::state::SidebarWorktrees {
+            list: Some(WorktreeList {
+                repo: true,
+                worktrees: vec![wt("web", &root, true)],
+            }),
+            loading: false,
+            error: None,
+        },
+    );
+    let key = seed_session_in(&mut s, &root, Some("p1"));
+    s.focus_session_tab(&key);
+    let session = s.session_id(&key).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (_ready_tx, ready_rx) = mpsc::channel();
+    let mut terminal = term::Terminal::new(session, rx, ready_rx);
+    tx.send(daemon::Output {
+        seq: 0,
+        data: b"at main.rs:3 and ./main.rs\r\n".to_vec(),
+    })
+    .unwrap();
+    terminal.feed();
+    attach(&mut s, &key, terminal);
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    rt.poll = Some(poll);
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    // With a line: the Editor (its open request goes to the worker).
+    click_row_cell(&mut rt, "at main.rs", 4.0);
+    assert!(
+        rt.state.preview.tabs.is_empty(),
+        "a line jumps in the Editor"
+    );
+    assert_eq!(rt.state.view, View::Editor);
+    // Without one: the same file is only previewed.
+    rt.update(|s, tx| {
+        crate::editor::navigation::navigate(s, PendingNav::SetView(View::Terminal), tx);
+        s.last_link_open = None;
+    });
+    rt.frame(1.0 / 60.0);
+    click_row_cell(&mut rt, "at main.rs", 20.0);
+    assert_eq!(rt.state.view, View::Preview);
+    assert_eq!(
+        rt.state.preview.active.as_deref(),
+        Some(dir.join("main.rs").as_path())
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_preview_menu_offers_the_editor_only_for_a_file_inside_a_project() {
+    let dir = scratch_dir("menu");
+    let inside = dir.join("inside.txt");
+    std::fs::write(&inside, "in\n").unwrap();
+    let elsewhere_dir = scratch_dir("menu-elsewhere");
+    let elsewhere = elsewhere_dir.join("out.txt");
+    std::fs::write(&elsewhere, "out\n").unwrap();
+    let root = dir.to_string_lossy().into_owned();
+    let mut s = State::new(test_handle());
+    s.editor.projects = vec![project("p1", "web", &root)];
+    let mut tx = rune::Tx::default();
+    crate::file_preview::show(&mut s, inside.clone(), &mut tx);
+    crate::file_preview::show(&mut s, elsewhere.clone(), &mut tx);
+    let located = |path: &std::path::Path| {
+        s.preview
+            .tabs
+            .iter()
+            .find(|tab| tab.absolute == path)
+            .map(|tab| tab.located.as_ref().map(|l| l.relative.clone()))
+    };
+    assert_eq!(located(&inside), Some(Some("inside.txt".to_string())));
+    assert_eq!(located(&elsewhere), Some(None));
+
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    let menu_labels = |rt: &mut Runtime<State>, path: &std::path::Path| {
+        let path = path.to_path_buf();
+        rt.update(move |s, _| {
+            s.preview.menu = Some(crate::file_preview::MenuTarget {
+                absolute: path,
+                at: None,
+            })
+        });
+        rt.frame(1.0 / 60.0);
+        let labels: Vec<_> = els(rt)
+            .into_iter()
+            .filter(|e| e.role == "menuitem")
+            .filter_map(|e| e.label)
+            .collect();
+        rt.update(|s, _| s.preview.menu = None);
+        labels
+    };
+    let inside_menu = menu_labels(&mut rt, &inside);
+    assert!(
+        inside_menu.contains(&"Open in Editor".to_string()),
+        "{inside_menu:?}"
+    );
+    assert!(inside_menu.contains(&"Copy Relative Path".to_string()));
+    let elsewhere_menu = menu_labels(&mut rt, &elsewhere);
+    assert!(
+        !elsewhere_menu.contains(&"Open in Editor".to_string()),
+        "{elsewhere_menu:?}"
+    );
+    assert!(!elsewhere_menu.contains(&"Copy Relative Path".to_string()));
+    assert!(
+        elsewhere_menu.contains(&"Copy Path".to_string()),
+        "{elsewhere_menu:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(elsewhere_dir);
+}
+
+#[test]
+fn a_png_previews_as_an_image_without_a_text_read() {
+    // A 1x1 PNG.
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 96, 248, 95, 15,
+        0, 2, 135, 1, 128, 235, 71, 186, 146, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let dir = scratch_dir("png");
+    let file = dir.join("sheet_01.png");
+    std::fs::write(&file, PNG).unwrap();
+    let mut s = State::new(test_handle());
+    let waker: rune::Waker = std::sync::Arc::new(|| {});
+    s.editor.media_host = Some((rune::ImageCache::new(waker.clone()), waker));
+    let mut tx = rune::Tx::default();
+    crate::file_preview::show(&mut s, file.clone(), &mut tx);
+    let tab = s.preview.tabs.first().expect("the image tab opened");
+    let crate::file_preview::Content::Media(crate::editor::media::Media::Image(image)) =
+        &tab.content
+    else {
+        panic!("a PNG is shown as an image, not read as text");
+    };
+    assert_eq!(image.wait().unwrap(), [1, 1], "the preview decodes");
+    assert_eq!(s.view, View::Preview);
+    let _ = std::fs::remove_dir_all(dir);
 }

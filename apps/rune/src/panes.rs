@@ -822,10 +822,11 @@ impl State {
         self.write_terminal(session, &bytes);
     }
 
-    /// A click on a terminal link: web URLs open externally, local file URIs
-    /// preview inside Goko, and path-with-line links open in the Editor.
-    /// Rune only reports the link when the press
-    /// began and ended on it, so a drag that selects still selects.
+    /// A click on a terminal link: a web URL opens in the browser, a local
+    /// file URI or path opens as a preview tab, and a path with a line number
+    /// in the session's checkout opens in the Editor at that line. Rune only
+    /// reports the link when the press began and ended on it, so a drag that
+    /// selects still selects.
     pub fn open_terminal_link(&mut self, id: &str, tx: &mut Tx) {
         // A double-click reports the link twice; one open per moment is plenty.
         if self
@@ -839,7 +840,7 @@ impl State {
         let mut parts = id.split('\t');
         match (parts.next(), parts.next(), parts.next(), parts.next()) {
             (Some("u"), Some(url), ..) if url.starts_with("file://") => {
-                crate::bots::links::open(self, url, tx);
+                crate::file_preview::open_uri(self, url, tx);
             }
             (Some("u"), Some(url), ..) => open_url(url),
             (Some("f"), Some(session), Some(path), line) => {
@@ -852,8 +853,9 @@ impl State {
         }
     }
 
-    /// Open `path` (relative to the session's cwd, `~/`, or absolute) in the
-    /// Editor when it is a file inside the session's project checkout.
+    /// Open `path` (relative to the session's cwd, `~/`, or absolute): at its
+    /// line in the Editor when it has one and lies in the session's project
+    /// checkout, otherwise as a read-only preview tab.
     fn open_terminal_file(
         &mut self,
         session: &str,
@@ -877,17 +879,37 @@ impl State {
             open_url(&file.to_string_lossy());
             return Ok(());
         }
-        let project_id = view
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.project_id.clone())
-            .ok_or("this session is not in a project")?;
+        // A path with a line number inside the session's checkout jumps there in
+        // the Editor; every other file opens as a read-only preview tab.
+        if line.is_some()
+            && let Some((project_id, checkout, rel)) = self.session_checkout_file(session, &file)
+        {
+            crate::editor::navigation::external_open(self, &project_id, &checkout, &rel, line, tx);
+            crate::editor::navigation::navigate(
+                self,
+                crate::editor::navigation::PendingNav::SetView(crate::View::Editor),
+                tx,
+            );
+            return Ok(());
+        }
+        crate::file_preview::show(self, file, tx);
+        Ok(())
+    }
+
+    /// The project, checkout and checkout-relative path of `file` when it lies
+    /// inside the checkout the session runs in.
+    fn session_checkout_file(
+        &self,
+        session: &str,
+        file: &std::path::Path,
+    ) -> Option<(String, String, String)> {
+        let view = self.session_by_key(session)?;
+        let project_id = view.meta.as_ref()?.project_id.clone()?;
         let project = self
             .editor
             .projects
             .iter()
-            .find(|project| project.project.id == project_id)
-            .ok_or("this session's project is not registered")?;
+            .find(|project| project.project.id == project_id)?;
         let list = self
             .editor
             .sidebar_worktrees
@@ -898,21 +920,12 @@ impl State {
             .and_then(|list| crate::data::checkout_for_cwd(&list.worktrees, &view.info.cwd))
             .map(str::to_owned)
             .unwrap_or_else(|| project.project.root.clone());
-        let rel = std::fs::canonicalize(&checkout)
-            .ok()
-            .and_then(|root| {
-                file.strip_prefix(root)
-                    .ok()
-                    .map(|rel| rel.to_string_lossy().into_owned())
-            })
-            .ok_or_else(|| format!("{path} is outside the project checkout"))?;
-        crate::editor::navigation::external_open(self, &project_id, &checkout, &rel, line, tx);
-        crate::editor::navigation::navigate(
-            self,
-            crate::editor::navigation::PendingNav::SetView(crate::View::Editor),
-            tx,
-        );
-        Ok(())
+        let rel = std::fs::canonicalize(&checkout).ok().and_then(|root| {
+            file.strip_prefix(root)
+                .ok()
+                .map(|rel| rel.to_string_lossy().into_owned())
+        })?;
+        Some((project_id, checkout, rel))
     }
 
     /// A paste into `session`'s terminal, bracketed when its program asked.
@@ -2555,10 +2568,10 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
 }
 
 /// The marked text an input method is composing, over the cursor's cell.
+/// Only an underline marks it: no wash, no box.
 fn preedit_el(text: &str, ink: &Ink) -> El {
-    el().fill(ink.accent.alpha(0.25))
-        .border(1.0, ink.accent.alpha(0.6))
-        .child(theme::txt(text, PANE_FONT, ink.text))
+    theme::txt(text, PANE_FONT, ink.text)
+        .spans(vec![rune::Span::new(0, text.len()).underline(ink.accent)])
 }
 
 /// The pane's close progress: "Closing", the last error with Retry, and

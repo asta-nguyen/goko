@@ -1919,7 +1919,19 @@ mod tests {
             let viewport = rt
                 .elements()
                 .into_iter()
-                .find(|e| e.key.as_deref() == Some(crate::editor::code::SCROLL_KEY))
+                .find(|e| {
+                    e.key.as_deref()
+                        == Some(
+                            rt.state
+                                .editor
+                                .doc
+                                .as_ref()
+                                .unwrap()
+                                .code
+                                .scroll_key()
+                                .as_str(),
+                        )
+                })
                 .unwrap();
             let field = rt
                 .elements()

@@ -779,58 +779,6 @@ fn config_files_stale_generation_and_foreign_checkout_drop() {
 
 // -- external open + refresh refusal ------------------------------------
 
-#[test]
-fn preview_read_revalidates_the_project_and_bounded_file() {
-    let home = TempDir::new("preview-read");
-    let root = home.path().join("project");
-    std::fs::create_dir(&root).unwrap();
-    let root = root.canonicalize().unwrap();
-    std::fs::write(root.join("small.txt"), "preview\n").unwrap();
-    std::fs::write(root.join("large.txt"), "x".repeat(1024 * 1024 + 2)).unwrap();
-    std::fs::write(home.path().join("outside.txt"), "secret").unwrap();
-    let storage = Some(Storage::open(home.path()));
-    let project = app_core::projects::add_project(
-        storage.as_ref().unwrap().get().unwrap(),
-        root.to_str().unwrap(),
-        app_core::store::DEFAULT_WORKSPACE_ID,
-    )
-    .unwrap();
-    let read = |checkout: PathBuf, path: &str| {
-        run_job(
-            &storage,
-            &Job::read(
-                &project.project.id,
-                checkout.clone(),
-                checkout_key(&project.project.id, &checkout),
-                Req::PreviewFile {
-                    path: path.into(),
-                    token: 1,
-                },
-            ),
-        )
-        .result
-    };
-    assert!(matches!(
-        read(root.clone(), "small.txt"),
-        Ok(ReplyData::File(GitViewFile { text: Some(text), .. })) if text == "preview\n"
-    ));
-    assert!(matches!(
-        read(root.clone(), "large.txt"),
-        Ok(ReplyData::File(GitViewFile {
-            truncated: true,
-            ..
-        }))
-    ));
-    assert!(read(root.clone(), "../outside.txt").is_err());
-    assert!(read(root.clone(), ".git/config").is_err());
-    assert!(read(home.path().to_path_buf(), "small.txt").is_err());
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(home.path(), root.join("escape")).unwrap();
-        assert!(read(root, "escape/outside.txt").is_err());
-    }
-}
-
 fn external_open_reply(project_id: &str, checkout: &str, path: &str, line: Option<u64>) -> Reply {
     reply(
         Req::ExternalOpen {
@@ -1346,6 +1294,59 @@ fn a_binary_image_gets_a_preview_and_a_binary_blob_does_not() {
     assert_eq!(image.wait().unwrap(), [1, 1], "the preview decodes");
     e.install_doc("blob.bin".into(), binary("blob.bin"), None);
     assert!(e.doc.as_ref().unwrap().media.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn preview_path_reads_any_regular_file_with_the_checkout_bounds() {
+    let dir = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("rune-preview-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("notes.txt"), "alpha\nbeta\n").unwrap();
+    std::fs::write(dir.join("blob.bin"), [0u8, 1, 2]).unwrap();
+    std::fs::write(dir.join("latin1.txt"), [0xE9u8, b'a']).unwrap();
+    std::fs::write(dir.join("big.txt"), vec![b'x'; 1024 * 1024 + 10]).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("notes.txt"), dir.join("link.txt")).unwrap();
+
+    // No project owns the folder: the file reads all the same.
+    let text = preview_path(&dir.join("notes.txt")).unwrap();
+    assert_eq!(
+        (text.kind, text.text.as_deref()),
+        ("text", Some("alpha\nbeta\n"))
+    );
+    assert_eq!(preview_path(&dir.join("blob.bin")).unwrap().kind, "binary");
+    assert_eq!(
+        preview_path(&dir.join("latin1.txt")).unwrap().kind,
+        "nonutf8"
+    );
+    let big = preview_path(&dir.join("big.txt")).unwrap();
+    assert!(big.truncated, "a file over 1 MiB is cut, never read whole");
+    assert_eq!(big.text.as_ref().map(|t| t.len()), Some(1024 * 1024));
+    #[cfg(unix)]
+    assert_eq!(
+        preview_path(&dir.join("link.txt")).unwrap().text.as_deref(),
+        Some("alpha\nbeta\n"),
+        "a symlink is followed to its target"
+    );
+    // `..` is resolved before anything is read.
+    let up = dir.join("sub").join("..").join("notes.txt");
+    assert_eq!(preview_path(&up).unwrap().kind, "text");
+    // A folder, a missing path and a `.git` file are refused, not read.
+    assert!(
+        preview_path(&dir.join("sub"))
+            .unwrap_err()
+            .contains("not a regular file")
+    );
+    assert!(
+        preview_path(&dir.join("gone.txt"))
+            .unwrap_err()
+            .contains("no such file")
+    );
+    std::fs::write(dir.join(".git"), "gitdir: /elsewhere\n").unwrap();
+    assert!(preview_path(&dir.join(".git")).is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
 

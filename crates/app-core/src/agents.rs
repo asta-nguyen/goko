@@ -308,7 +308,8 @@ pub fn original_statusline(settings_path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[cfg(not(windows))]
+// Compiled everywhere: its callers sit behind DEVIN_ACCOUNTS_SUPPORTED, a runtime
+// constant that is false on Windows.
 pub(crate) fn devin_profile_argv(binary: &Path, dir: &Path) -> Vec<String> {
     vec![
         "/usr/bin/env".to_owned(),
@@ -324,6 +325,7 @@ pub(crate) fn devin_profile_argv(binary: &Path, dir: &Path) -> Vec<String> {
     ]
 }
 
+#[cfg(not(windows))]
 fn claude_statusline_command(path: &Path, original: Option<&str>) -> Result<String, BridgeError> {
     let quote = |value: &str| shell_quote(value, "statusline");
     let path = quote(&path.display().to_string())?;
