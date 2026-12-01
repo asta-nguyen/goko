@@ -1,0 +1,23 @@
+CHANGELOG.md
+  s_17d9496e982373::t_e929d3434e56ae 20-21,49-58,62-65,74-78
+Cargo.lock
+  s_17d9496e982373::t_f1c18e864f1068 186,1297,2858,4267
+Cargo.toml
+  s_17d9496e982373::t_1e0120c52f660e 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a39d903041fdf81edcc74cfbc537918f0c6be3bd",
+  "prompts": {},
+  "sessions": {
+    "s_17d9496e982373": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a1d54563-0559-42b9-b117-a3368d0ccebd",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
