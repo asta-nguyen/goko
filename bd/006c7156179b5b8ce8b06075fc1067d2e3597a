@@ -1,0 +1,36 @@
+apps/rune/src/editor/files.rs
+  s_4a1debaa50799a::t_9a43bb16fde1c6 1591-1595,1598-1608,1627
+  s_4a1debaa50799a::t_e271f69fa0beae 3083,3095-3102
+  s_4a1debaa50799a::t_8eca22a9b2ecba 1596-1597
+  s_4a1debaa50799a::t_8e249275c78eed 1588-1590
+  s_4a1debaa50799a::t_2fa80f5e952484 1609-1611,1624-1626
+  s_4a1debaa50799a::t_c914197bde5fb3 1628
+  s_4a1debaa50799a::t_fa35ca94737eb6 3084-3086,3092-3094
+  s_4a1debaa50799a::t_25ac20fea3416d 3103-3104
+apps/rune/src/editor/go_to_definition.rs
+  s_5b443f4558b76d::t_35c10604df2046 253,261
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bd006c7156179b5b8ce8b06075fc1067d2e3597a",
+  "prompts": {},
+  "sessions": {
+    "s_4a1debaa50799a": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "intriguing-mail",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_5b443f4558b76d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "91a54139-ad35-4090-8326-fb19e75907be",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
