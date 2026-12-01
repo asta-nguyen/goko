@@ -231,4 +231,58 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn a_stop_requests_one_fresh_route_report() {
+        let home = TempDir::new("opencode-route");
+        let channel = channel(home.path()).unwrap();
+        // An old report is never reused: with no plugin answering, Stop
+        // refuses instead of naming a conversation the TUI may have left.
+        std::fs::write(&channel.route, "10 ses_old\n").unwrap();
+        assert!(request_route(&channel.route).is_err());
+
+        let route = channel.route.clone();
+        // The plugin answers every request it sees, as the real one does.
+        let plugin = std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut answered = String::new();
+            let mut last = String::new();
+            while started.elapsed() < Duration::from_millis(400) {
+                let nonce = std::fs::read_to_string(route.with_extension("request")).ok();
+                if let Some(nonce) = nonce.filter(|nonce| !nonce.is_empty() && *nonce != answered) {
+                    std::fs::write(
+                        route.with_extension("response"),
+                        format!("{nonce} 10 ses_new"),
+                    )
+                    .unwrap();
+                    answered = nonce.clone();
+                    last = nonce;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            last
+        });
+        assert_eq!(request_route(&channel.route).unwrap(), "10 ses_new");
+        assert!(!plugin.join().unwrap().is_empty());
+        // A response that echoes another request is not this one's answer.
+        std::fs::write(channel.route.with_extension("response"), "other 10 ses_old").unwrap();
+        assert!(request_route(&channel.route).is_err());
+    }
+
+    #[test]
+    fn a_route_report_must_be_a_small_plain_file() {
+        let home = TempDir::new("opencode-route-file");
+        let channel = channel(home.path()).unwrap();
+        assert!(read_route(&channel.route).is_err());
+        std::fs::write(&channel.route, "x".repeat(161)).unwrap();
+        assert!(read_route(&channel.route).is_err());
+        std::fs::write(&channel.route, "10 ses_1\n").unwrap();
+        assert_eq!(read_route(&channel.route).unwrap(), "10 ses_1\n");
+        #[cfg(unix)]
+        {
+            let linked = channel.dir.join("linked");
+            std::os::unix::fs::symlink(&channel.route, &linked).unwrap();
+            assert!(read_route(&linked).is_err());
+        }
+    }
 }

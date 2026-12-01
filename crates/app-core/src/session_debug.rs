@@ -568,6 +568,40 @@ mod tests {
         assert_eq!(file_id("codex", &rollout).as_deref(), Some(id));
     }
 
+    /// The Stop entry point proves the live conversation: the ID a resumed
+    /// pane's argv still names is never used when no process file backs it.
+    #[test]
+    fn a_stop_capture_needs_a_live_process_and_its_own_profile() {
+        let home = crate::test_support::TempDir::new("debug-stop-capture");
+        let old = "01a230db-ae59-7c30-8b84-08cf0c694aff";
+        // A pid no process can hold, so no live file can back the launch ID.
+        let mut s = session("codex", 4_000_000);
+        s.argv = vec![
+            "/bin/codex".into(),
+            "--no-daemon".into(),
+            "resume".into(),
+            old.into(),
+        ];
+        // Diagnostics keep the recorded ID for an exited pane...
+        assert_eq!(launch_identity(&s.argv).unwrap().id, old);
+        // ...but Stop needs the pane's own process and its own file.
+        let (rows, _) = parse_processes("4000000 1 100 /bin/codex --no-daemon\n");
+        let folders = Folders {
+            codex: Some(home.path().to_path_buf()),
+            ..Folders::default()
+        };
+        let refused = capture_for_stop(&s, &rows, &folders, Path::new("/tmp")).unwrap_err();
+        assert!(refused.contains("PID-linked"), "{refused}");
+        assert!(!refused.contains(old), "{refused}");
+        // A pane whose process is gone is refused too.
+        let (rows, _) = parse_processes("4000001 1 100 /bin/codex --no-daemon\n");
+        assert!(capture_for_stop(&s, &rows, &folders, Path::new("/tmp"))
+            .unwrap_err()
+            .contains("no live process"));
+        // So is a pane whose launch profile cannot be resolved.
+        assert!(capture_for_stop(&s, &rows, &Folders::default(), Path::new("/tmp")).is_err());
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn opencode_identity_comes_only_from_its_own_fresh_route_channel() {
