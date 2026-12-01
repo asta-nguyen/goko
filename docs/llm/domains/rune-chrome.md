@@ -66,6 +66,24 @@ The system SHALL let the user hand off the focused pane of a registered project'
 
 Evidence: `apps/rune/src/handoff.rs`, `apps/rune/src/tab_debug.rs`, `apps/rune/src/main.rs`, `apps/rune/src/sessions.rs`, `apps/rune/src/editor/backend.rs`, `crates/app-core/src/handoff.rs`, `crates/app-core/src/accounts.rs`, `crates/app-core/src/agents.rs`, `crates/app-core/src/session_debug.rs`
 
+### RNC-agent-resume
+
+The system SHALL capture the exact active conversation when stopping a Codex, Devin, OpenCode, or Antigravity preset pane, and offer Resume in that pane to reopen only that verified conversation with its original profile and checkout.
+
+#### Scenario: stop and resume a verified conversation
+
+- GIVEN an agent preset pane exposes its active conversation and the conversation is saved in the original profile and checkout
+- WHEN the user presses Stop and then Resume
+- THEN the replacement PTY resumes that exact ID without changing the pane, tab, split layout, or workspace
+
+#### Scenario: the original conversation cannot be verified
+
+- GIVEN the identity is missing, stale, ambiguous, or no longer verifies against the original profile and checkout
+- WHEN the user presses Stop and then Resume
+- THEN Stop still ends the process, and Resume keeps the stopped pane and shows why it cannot reopen rather than guessing an ID or opening a new conversation
+
+Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/sidebar.rs`, `apps/rune/src/sessions.rs`, `apps/rune/src/editor/backend.rs`, `crates/app-core/src/agents.rs`, `crates/app-core/src/session_debug.rs`, `crates/app-core/src/handoff.rs`
+
 ### RNC-alt-shortcuts
 
 The system SHALL bind `⌥1`–`⌥9` to the Nth visible tab, `⌥←`/`⌥→` to the previous/next visible tab wrapping around, and `⌥↑`/`⌥↓` to walk the sidebar's actionable rows in render order — projects and their root checkouts, session rows, worktree groups and worktree checkouts, and Unassigned — highlighting the landed row and running the same action its press runs, in the Terminal view only and under the same owned-input rules as the `⌘` shortcuts, leaving the chord to the terminal when its target does not exist.
@@ -108,13 +126,32 @@ The system SHALL bind `⌘T` to a new shell tab, `⌘1`–`⌘9` to the Nth visi
 
 Evidence: `apps/rune/src/main.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/chrome.rs`
 
+### RNC-claude-resume
+
+The system SHALL offer Resume for an ended Claude preset pane, verifying its recorded conversation in the original account and checkout before starting a new PTY with `claude --resume <id>` in that same pane, without opening a tab or falling back to another conversation.
+
+#### Scenario: stop and continue the same Claude conversation
+
+- GIVEN a Claude preset pane has a saved conversation and its terminal process has ended
+- WHEN the user presses Resume in the terminal controls
+- THEN the original account and checkout are used to resume that conversation, the pane, tab and split layout stay in place, and the old PTY is retired
+
+#### Scenario: resume is unavailable
+
+- GIVEN the pane's recorded conversation is missing, cannot be verified, or its replacement PTY cannot start
+- WHEN the user presses Resume
+- THEN the pane keeps its stopped session and shows the reason without opening a fresh conversation
+
+Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`, `crates/app-core/src/handoff.rs`, `crates/app-core/src/handoff/tests.rs`
+
 ### RNC-controls-bar
 
 The system SHALL render the controls strip only in the Terminal view while a
 daemon session is selected. It shows the breadcrumb from `SessionInfo` and
 stored `SessionMeta`, the state badge (an activity spinner while the session
-works), elapsed time, and Stop and Close pane buttons. Stop is disabled when
-the state is not controllable or the daemon is disconnected.
+works), elapsed time, and Close pane beside Stop (Resume for an ended Claude,
+Codex, Devin, OpenCode, or Antigravity preset pane). Stop is disabled when the
+state is not controllable or the daemon is disconnected.
 
 #### Scenario: session selected in Terminal view
 
@@ -1450,6 +1487,14 @@ project/worktree presses commit a checkout selection whose section reads run
 Git and file jobs — all on the editor backend's worker, documented in
 [Rune editor](rune-editor.md#side-effects).
 
+Stop captures provider identity on the backend worker, with a one-second
+deadline before sending Stop even if no ID was found. Resume checks the
+recorded executable, profile and checkout and reads the saved history from
+that profile. The captured identity is in memory only. OpenCode uses a
+per-launch TUI plugin under Goko's state directory and requests a fresh
+report from the TUI before Stop. A launch with an explicit
+`OPENCODE_TUI_CONFIG` keeps that setting and has no Goko route channel.
+
 Project Map delegates selected-workspace persistence to the existing worker
 `SetSetting` path and checkout reads to the existing editor refresh path. It
 sends no session create/stop/delete request and changes no workspace membership
@@ -1485,7 +1530,9 @@ inside the CLI can change them. Multiple candidate IDs disable agent copying.
 Shared session databases, directory matches and creation times alone are not
 used to guess an ID. In particular, a fresh OpenCode or Codex CLI using only a
 shared store/server may expose no attributable ID; a known explicit resume ID
-is still available. Shell has no conversation ID of its own.
+is still available to diagnostics. Stop never uses a prior launch ID in place
+of the current conversation, except for Claude's recorded-ID flow. Shell has
+no conversation ID of its own.
 
 RAM is approximate local RSS, displayed in decimal MB. Each PID is summed once
 per tab, but pages shared between different processes may still be counted
@@ -1615,6 +1662,7 @@ attributed tools without charging the shared server.
 - `crates/app-core/src/agents.rs`
 - `crates/app-core/src/handoff.rs`
 - `crates/app-core/src/handoff/tests.rs`
+- `crates/app-core/src/opencode.rs`
 - `crates/app-core/src/projects.rs`
 - `crates/app-core/src/session_debug.rs`
 - `crates/app-core/src/store.rs`

@@ -1218,6 +1218,28 @@ pub fn controls_bar(s: &State, ink: &Ink) -> El {
         }
         crate::yield_focus(s, tx);
     });
+    let action = if sv.ended() && sv.agent_id().is_some_and(app_core::agents::resumable) {
+        let pending = s.resume_pending(&info.id);
+        let mut resume = theme::btn_sm(
+            if pending { "Resuming..." } else { "Resume" },
+            None,
+            true,
+            ink,
+        )
+        .key("resume-session");
+        if !s.data.connected || pending || !s.can_resume_pane(&info.id) {
+            resume = resume.opacity(0.5).disabled(true);
+        } else {
+            let key = info.id.clone();
+            resume = resume.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.request_resume(&key);
+                crate::yield_focus(s, tx);
+            });
+        }
+        resume
+    } else {
+        stop
+    };
 
     // Close pane closes the focused pane: its session is stopped (force),
     // deleted once it exits, and the split collapses around it — the
@@ -1242,7 +1264,7 @@ pub fn controls_bar(s: &State, ink: &Ink) -> El {
         .child(badge)
         .child(elapsed)
         .child(spacer())
-        .child(row().gap(8.0).items_center().child(stop).child(close))
+        .child(row().gap(8.0).items_center().child(action).child(close))
 }
 
 #[cfg(test)]

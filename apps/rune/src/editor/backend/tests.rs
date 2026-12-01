@@ -2959,8 +2959,13 @@ fn handoff_backend_launches(
         assert!(
             !argv
                 .iter()
-                .any(|word| word.contains("CONFIG_DIR=") || word.contains("CODEX_HOME="))
+                .any(|word| word.starts_with("CLAUDE_CONFIG_DIR="))
         );
+        #[cfg(not(windows))]
+        if agent == "codex" {
+            let dir = app_core::accounts::default_dir("codex").unwrap();
+            assert!(argv.contains(&format!("CODEX_HOME={}", dir.display())));
+        }
         assert_eq!(cwd, root.display().to_string());
     }
     let Ok(ReplyData::HandoffArgv { argv, .. }) = launch("claude", claude_id, None) else {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use protocol::session::{SessionInfo, SessionState};
 
+use crate::handoff::{source_profile, Folders};
 use crate::subagents::{descendants, ProcessRow, SubagentMap};
 
 #[derive(Clone, Debug, Default)]
@@ -101,6 +102,36 @@ pub fn live(state: SessionState) -> bool {
     !matches!(state, SessionState::Exited | SessionState::Failed)
 }
 
+/// A Stop sample proves the current conversation, not the ID in launch argv.
+pub fn capture_for_stop(
+    session: &SessionInfo,
+    rows: &[ProcessRow],
+    folders: &Folders,
+    checkout: &Path,
+) -> Result<Identity, String> {
+    let root = session.pid.ok_or("Session has no process ID")?;
+    if !live(session.state) || !rows.iter().any(|row| row.pid == root) {
+        return Err("the pane has no live process to sample".into());
+    }
+    let kind = agent(&session.argv).ok_or("this pane has no recognized agent")?;
+    // Antigravity does not expose a saved worktree path. Bind its live
+    // presence proof to the worktree the daemon reports for this pane.
+    if kind == "agy" {
+        let cwd = Path::new(&session.cwd).canonicalize().ok();
+        if cwd.is_none() || cwd != checkout.canonicalize().ok() {
+            return Err("Antigravity is no longer running in the original checkout".into());
+        }
+    }
+    let profile = source_profile(kind, &session.argv, folders)
+        .ok_or("the pane's original profile is unavailable")?;
+    let files = if kind == "opencode" {
+        HashMap::new()
+    } else {
+        open_files(&HashSet::from([root]))
+    };
+    find_identity(session, rows, &files, Some(&profile))
+}
+
 /// Sum the union, so overlapping panes and attributed tools are counted once.
 pub fn memory_kib(snapshot: &Snapshot, sessions: &[String]) -> Option<u64> {
     let mut seen = HashSet::new();
@@ -189,6 +220,15 @@ fn identity(
     rows: &[ProcessRow],
     files: &HashMap<u32, Vec<PathBuf>>,
 ) -> Result<Identity, String> {
+    find_identity(session, rows, files, None)
+}
+
+fn find_identity(
+    session: &SessionInfo,
+    rows: &[ProcessRow],
+    files: &HashMap<u32, Vec<PathBuf>>,
+    stop_profile: Option<&Path>,
+) -> Result<Identity, String> {
     if !live(session.state) {
         return Err("Session is not running; current agent ID is unavailable".into());
     }
@@ -200,6 +240,12 @@ fn identity(
             .iter()
             .filter_map(|row| shlex::split(&row.command).map(|argv| (row.pid, argv))),
     );
+    // OpenCode's conversation is its TUI's active route, reported to Goko's
+    // own per-launch channel; nothing it holds open names it.
+    if kind == Some("opencode") {
+        let pids: HashSet<u32> = processes.iter().map(|(pid, _)| *pid).collect();
+        return opencode_identity(session, &pids, stop_profile.is_some());
+    }
     let mut candidates = Vec::new();
     let mut has_agent = kind.is_some();
     for (pid, argv) in &processes {
@@ -212,6 +258,9 @@ fn identity(
         }
         has_agent = true;
         for file in files.get(pid).into_iter().flatten() {
+            if stop_profile.is_some_and(|profile| !in_profile(process_kind, file, profile)) {
+                continue;
+            }
             if let Some(id) = file_id(process_kind, file) {
                 candidates.push(Identity {
                     agent: process_kind.into(),
@@ -228,19 +277,31 @@ fn identity(
         0 => {}
         _ => return Err("Multiple agent sessions; active conversation ID is unknown".into()),
     }
-    if let Some(kind) = kind {
-        if let Some(id) = launch_id(kind, &session.argv) {
-            return Ok(Identity {
-                agent: kind.into(),
-                id,
-                source: "Launch ID; may change inside the CLI".into(),
-            });
-        }
+    if let (None, Some(identity)) = (stop_profile, launch_identity(&session.argv)) {
+        return Ok(identity);
     }
     Err(if has_agent {
         "No PID-linked ID; shared session lists are ambiguous".into()
     } else {
         "Shell has no agent conversation ID".into()
+    })
+}
+
+fn in_profile(kind: &str, file: &Path, profile: &Path) -> bool {
+    let roots: &[&str] = match kind {
+        "codex" => &["sessions", "thread-writer-locks"],
+        "devin" => &["devin/cli/session_locks"],
+        "agy" => &["presence"],
+        _ => return false,
+    };
+    let Ok(file) = file.canonicalize() else {
+        return false;
+    };
+    roots.iter().any(|root| {
+        profile
+            .join(root)
+            .canonicalize()
+            .is_ok_and(|dir| file.starts_with(dir))
     })
 }
 
@@ -250,6 +311,11 @@ fn file_id(kind: &str, path: &Path) -> Option<String> {
     let uuid = |id: &str| uuid::Uuid::parse_str(id).ok().map(|id| id.to_string());
     match kind {
         "claude" if path.extension()? == "jsonl" && parent.parent()?.file_name()? == "projects" => {
+            uuid(stem)
+        }
+        // A local Codex thread holds its own writer lock for as long as it
+        // writes the rollout; the shared server would hold it otherwise.
+        "codex" if parent.file_name()? == "thread-writer-locks" && path.extension()? == "lock" => {
             uuid(stem)
         }
         "codex" if path.extension()? == "jsonl" && stem.starts_with("rollout-") => {
@@ -293,6 +359,44 @@ fn file_id(kind: &str, path: &Path) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// OpenCode's own TUI reports the route it shows to a Goko-owned channel for
+/// this launch. Stop requests a fresh report; diagnostics can read the most
+/// recently published route.
+fn opencode_identity(
+    session: &SessionInfo,
+    pids: &HashSet<u32>,
+    for_stop: bool,
+) -> Result<Identity, String> {
+    let (_, route) = crate::opencode::channel_of(&session.argv)
+        .ok_or("this OpenCode pane has no Goko route channel")?;
+    let text = if for_stop {
+        crate::opencode::request_route(&route)
+    } else {
+        crate::opencode::read_route(&route)
+    }?;
+    let text = text.trim_end_matches('\n');
+    let (pid, id) = text
+        .split_once(' ')
+        .ok_or("this OpenCode pane's route report is malformed")?;
+    let pid: u32 = pid
+        .parse()
+        .map_err(|_| "this OpenCode pane's route report is malformed")?;
+    if !pids.contains(&pid) {
+        return Err("the reported OpenCode route belongs to another process".into());
+    }
+    if id.is_empty() {
+        return Err("OpenCode has no session open in this pane".into());
+    }
+    if !valid_id(id) {
+        return Err("the reported OpenCode session ID is not valid".into());
+    }
+    Ok(Identity {
+        agent: "opencode".into(),
+        id: id.to_owned(),
+        source: "Goko's OpenCode TUI route".into(),
+    })
 }
 
 fn open_files(pids: &HashSet<u32>) -> HashMap<u32, Vec<PathBuf>> {
@@ -450,6 +554,50 @@ mod tests {
         assert!(file_id("devin", &locks.join("unknown.lock")).is_none());
     }
 
+    #[test]
+    fn codex_writer_lock_and_rollout_both_name_the_pane_conversation() {
+        let id = "01a230db-ae59-7c30-8b84-08cf0c694aff";
+        let lock = Path::new("/tmp/codex/thread-writer-locks").join(format!("{id}.lock"));
+        assert_eq!(file_id("codex", &lock).as_deref(), Some(id));
+        // The lock must be Codex's own, in its own folder, and name a UUID.
+        assert!(file_id("codex", Path::new("/tmp/locks/not-a-uuid.lock")).is_none());
+        assert!(file_id("devin", &lock).is_none());
+        assert!(file_id("codex", Path::new("/tmp/thread-writer-locks/readme")).is_none());
+        let rollout = Path::new("/tmp/codex/sessions/2026/12/01")
+            .join(format!("rollout-2026-12-01T16-07-13-{id}.jsonl"));
+        assert_eq!(file_id("codex", &rollout).as_deref(), Some(id));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn opencode_identity_comes_only_from_its_own_fresh_route_channel() {
+        let home = crate::test_support::TempDir::new("debug-opencode");
+        let channel = crate::opencode::channel(home.path()).unwrap();
+        let mut s = session("opencode", 10);
+        s.argv = vec!["/usr/bin/env".into()];
+        s.argv.extend(channel.env_words());
+        s.argv.push("/bin/opencode".into());
+        assert!(identity(&s, &[], &HashMap::new())
+            .unwrap_err()
+            .contains("has not reported"));
+        std::fs::write(&channel.route, "10 ses_abc123\n").unwrap();
+        assert_eq!(identity(&s, &[], &HashMap::new()).unwrap().id, "ses_abc123");
+        // A report from another process, an empty (home) route, or a bad ID
+        // never names this pane's conversation.
+        std::fs::write(&channel.route, "99 ses_abc123\n").unwrap();
+        assert!(identity(&s, &[], &HashMap::new())
+            .unwrap_err()
+            .contains("another process"));
+        std::fs::write(&channel.route, "10 \n").unwrap();
+        assert!(identity(&s, &[], &HashMap::new())
+            .unwrap_err()
+            .contains("no session open"));
+        std::fs::write(&channel.route, "10 --continue\n").unwrap();
+        assert!(identity(&s, &[], &HashMap::new())
+            .unwrap_err()
+            .contains("not valid"));
+    }
+
     fn session(kind: &str, pid: u32) -> SessionInfo {
         SessionInfo {
             id: protocol::session::SessionId::new(),
@@ -483,14 +631,39 @@ mod tests {
         assert!(identity(&s, &[], &files).unwrap_err().contains("Multiple"));
         s.state = SessionState::Exited;
         assert!(identity(&s, &[], &HashMap::new()).is_err());
-        for kind in ["codex", "opencode", "devin", "agy"] {
+        for kind in ["codex", "devin", "agy"] {
             assert!(identity(&session(kind, 10), &[], &HashMap::new())
                 .unwrap_err()
                 .contains("PID-linked"));
         }
+        // OpenCode's conversation is its TUI route, not an open file.
+        assert!(identity(&session("opencode", 10), &[], &HashMap::new())
+            .unwrap_err()
+            .contains("route channel"));
         assert!(identity(&session("/bin/zsh", 10), &[], &HashMap::new())
             .unwrap_err()
             .contains("Shell"));
+    }
+
+    #[test]
+    fn stop_capture_does_not_reuse_a_previous_resume_id() {
+        for (kind, flag, old) in [
+            ("codex", "resume", "00000000-0000-0000-0000-000000000001"),
+            ("devin", "--resume", "private-peanut"),
+            (
+                "agy",
+                "--conversation",
+                "00000000-0000-0000-0000-000000000001",
+            ),
+        ] {
+            let mut pane = session(kind, 10);
+            pane.argv.extend([flag.into(), old.into()]);
+            assert!(
+                find_identity(&pane, &[], &HashMap::new(), Some(Path::new("/tmp"))).is_err(),
+                "{kind}"
+            );
+            assert_eq!(identity(&pane, &[], &HashMap::new()).unwrap().id, old);
+        }
     }
 
     #[test]

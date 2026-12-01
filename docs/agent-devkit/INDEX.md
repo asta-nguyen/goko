@@ -17,6 +17,10 @@
 
 ## Archived changes
 
+- [Resume agent conversations in place](changes/archive/multi-provider-resume/design.md) ([tasks](changes/archive/multi-provider-resume/tasks.md), [delta](changes/archive/multi-provider-resume/delta.md))
+
+- [Resume Claude after Stop](changes/archive/claude-resume/delta.md)
+
 - [Terminal file preview: click a path or file link to open a read-only tab](changes/archive/terminal-file-preview/delta.md)
 
 - [Editor session memory and terminal-to-editor checkout](changes/archive/editor-session-memory/design.md) ([tasks](changes/archive/editor-session-memory/tasks.md), [delta](changes/archive/editor-session-memory/delta.md))

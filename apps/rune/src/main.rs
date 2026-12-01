@@ -236,8 +236,15 @@ pub struct State {
     /// The launches waiting for their agent's argv, each with its own
     /// token so concurrent requests never steal each other's answer.
     pending_argv: Vec<sessions::PendingArgv>,
-    /// The next launch token — monotonic, so a reply always names exactly
-    /// one request.
+    /// Stopped agent panes whose saved conversation is being checked.
+    resume_preparing: HashSet<String>,
+    /// The conversation each stopped pane showed, sampled before Stop, by
+    /// session key — what Resume reopens.
+    resume_identity: HashMap<String, app_core::session_debug::Identity>,
+    /// Polite stops waiting for their pane's conversation sample: request
+    /// token and app-clock deadline.
+    stop_captures: HashMap<String, (u64, f64)>,
+    /// Monotonic token for in-flight launches and Stop captures.
     argv_token: u64,
     /// When each session entered the stopping state, so the force kill can
     /// be offered once a stop has hung.
@@ -396,6 +403,9 @@ impl State {
             workspace_token: 0,
             workspace_pending: None,
             pending_argv: Vec::new(),
+            resume_preparing: HashSet::new(),
+            resume_identity: HashMap::new(),
+            stop_captures: HashMap::new(),
             argv_token: 0,
             stopping_since: HashMap::new(),
             auto_forced: HashSet::new(),
@@ -812,6 +822,29 @@ impl State {
             return;
         }
         match &reply.req {
+            backend::Req::SessionIdentity { session, token, .. } => {
+                let key = session.id.as_uuid().to_string();
+                let result = reply.result.and_then(|data| match data {
+                    backend::ReplyData::AgentIdentity(identity) => identity,
+                    _ => Err("unexpected conversation sample".into()),
+                });
+                self.apply_stop_capture(&key, *token, result);
+                return;
+            }
+            backend::Req::AgentResume {
+                session,
+                agent,
+                cwd,
+                ..
+            } => {
+                let (session, agent, cwd) = (session.clone(), agent.clone(), cwd.clone());
+                let result = reply.result.and_then(|data| match data {
+                    backend::ReplyData::AgentArgv(argv) => Ok(argv),
+                    _ => Err("unexpected resume response".into()),
+                });
+                self.apply_resume(&session, &cwd, &agent, result);
+                return;
+            }
             backend::Req::PrepareHandoff { token, .. } => {
                 let token = *token;
                 let result = match reply.result {
@@ -1598,6 +1631,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // Closing panes drive their own stop→delete lifecycle.
     changed |= s.poll_closes();
+    // A polite stop whose conversation sample has not landed yet goes out at
+    // its deadline, so a slow or missing sample never blocks Stop.
+    changed |= s.poll_stop_captures();
     changed |= s.poll_stop_escalation();
     // Every pane of the active tab holds its own terminal attachment;
     // panes that left the view detach.
@@ -1623,6 +1659,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // would otherwise close it at the next idle tick, late.
     if let Some(remaining) = s.notice_remaining(now) {
         tx.wake_after(std::time::Duration::from_secs_f64(remaining.max(0.05)));
+    }
+    // A pending stop sample wakes the window at its deadline: an idle app
+    // would otherwise stop the pane at the next idle tick, late.
+    if let Some(remaining) = s.capture_remaining(now) {
+        tx.wake_after(std::time::Duration::from_secs_f64(remaining.max(0.01)));
     }
     editor::quit_guard::poll_install();
     editor::navigation::reopen_if_cancelled(s);

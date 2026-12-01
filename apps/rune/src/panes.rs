@@ -121,6 +121,8 @@ pub enum Placement {
         pane: String,
         direction: Direction,
     },
+    /// Replace an ended session without moving its tab or pane.
+    Resume { session: String },
 }
 
 /// One pane's live terminal: the grid, its rendered rows and the size the
@@ -977,11 +979,9 @@ impl State {
             .any(|tab| layout_has_session(&tab.layout, key))
     }
 
-    /// Where a created session lands: its own tab, or a new pane splitting
-    /// the named pane. A placement whose tab or pane moved while the
-    /// create flew falls back to a fresh tab — the desktop's `splitPane`
-    /// does the same.
-    pub fn place_session(&mut self, key: &str, title: &str, placement: Placement) {
+    /// Place a created session. A split whose target vanished opens a new
+    /// tab; a resume never opens a tab if its target vanished.
+    pub fn place_session(&mut self, key: &str, title: &str, placement: Placement) -> bool {
         match placement {
             Placement::Tab => {
                 if self.session_placed(key) {
@@ -1013,8 +1013,31 @@ impl State {
                     self.push_session_tab(key, title);
                 }
             }
+            Placement::Resume { session } => {
+                if !self.can_resume_pane(&session)
+                    || !each_pane_mut(&mut self.open_tabs, &session, &mut |pane| {
+                        pane.session = key.to_owned();
+                    })
+                {
+                    return false;
+                }
+                // The pane kept its identity and geometry, so Rune may not
+                // report a new measurement when the PTY changes.
+                if let Some(grid) = self.pane_grids.remove(&session) {
+                    self.pane_grids.insert(key.to_owned(), grid);
+                }
+            }
         }
         self.sync_selection();
+        true
+    }
+
+    /// Whether the source pane is still open and available for Resume.
+    pub fn can_resume_pane(&self, key: &str) -> bool {
+        self.open_tabs
+            .iter()
+            .find_map(|tab| pane_by_session(&tab.layout, key))
+            .is_some_and(|pane| pane.closing_at.is_none())
     }
 
     /// Open `key`'s session in a fresh tab and make it active.
@@ -1572,6 +1595,9 @@ impl State {
             self.daemon.detach_output(att.term.session);
         }
         self.session_metas.remove(key);
+        self.resume_preparing.remove(key);
+        self.resume_identity.remove(key);
+        self.stop_captures.remove(key);
         backend::enqueue(
             &mut self.editor.backend,
             Job::project(Req::DeleteSessionMeta(key.to_string())),

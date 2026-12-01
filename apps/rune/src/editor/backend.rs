@@ -122,6 +122,25 @@ pub enum Req {
         /// starts.
         token: u64,
     },
+    /// Check the exact saved conversation a stopped pane showed, then build
+    /// the launch words that reopen it in the same profile and checkout.
+    AgentResume {
+        /// The stopped pane the reply belongs to.
+        session: String,
+        agent: String,
+        argv: Vec<String>,
+        cwd: String,
+        /// The conversation sampled from the pane's process before Stop;
+        /// Claude keeps its recorded-ID path and passes `None`.
+        identity: Option<app_core::session_debug::Identity>,
+    },
+    /// Sample a running pane's process-owned conversation identity before
+    /// Stop asks the daemon to end it.
+    SessionIdentity {
+        session: protocol::session::SessionInfo,
+        checkout: String,
+        token: u64,
+    },
     /// A handoff review for one pane: its freshly sampled conversation
     /// identity (or an exited pane's launch ID), the exact saved history
     /// from its own profile, and a short Git picture of its checkout.
@@ -448,6 +467,8 @@ pub enum ReplyData {
     Agents(Vec<AgentInfo>),
     /// The resolved launch argv of one agent.
     AgentArgv(Vec<String>),
+    /// A pane's sampled conversation identity, or why it has none.
+    AgentIdentity(Result<app_core::session_debug::Identity, String>),
     /// The handoff review (draft, history status, fork source) and the
     /// Claude accounts whose history a fork of that source can resume.
     HandoffPrepared {
@@ -1068,6 +1089,40 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
             &default_shell(),
         ))),
         Req::AgentArgv { agent, .. } => agent_argv(storage, agent),
+        Req::AgentResume {
+            agent,
+            argv,
+            cwd,
+            identity,
+            ..
+        } => {
+            let checkout = Path::new(cwd);
+            if checkout.is_dir() {
+                app_core::handoff::resume_argv(
+                    agent,
+                    argv,
+                    identity.as_ref(),
+                    checkout,
+                    &app_core::handoff::Folders::from_env(),
+                    &agent_home(),
+                )
+                .map(ReplyData::AgentArgv)
+            } else {
+                Err("the original checkout is no longer available".into())
+            }
+        }
+        Req::SessionIdentity {
+            session, checkout, ..
+        } => {
+            let (rows, _) = process_table();
+            let identity = app_core::session_debug::capture_for_stop(
+                session,
+                &rows,
+                &app_core::handoff::Folders::from_env(),
+                Path::new(checkout),
+            );
+            Ok(ReplyData::AgentIdentity(identity))
+        }
         Req::PrepareHandoff {
             session,
             agent,
@@ -1544,8 +1599,7 @@ pub fn default_shell() -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// Where Claude's usage and activity hooks write. Tests use a temp
-/// directory so no real `GOKO_HOME` is touched.
+/// Where Claude hooks and the OpenCode route channel write.
 fn agent_home() -> PathBuf {
     #[cfg(not(test))]
     {
@@ -1600,6 +1654,8 @@ fn account_argv(
         let original =
             config_dir.and_then(|dir| agents::original_statusline(&dir.join("settings.json")));
         (agent_home(), original)
+    } else if agent == "opencode" {
+        (agent_home(), None)
     } else {
         (PathBuf::new(), None)
     };
@@ -1881,6 +1937,8 @@ fn run_checkout(
         | Req::DeleteSessionMeta(_)
         | Req::Agents
         | Req::AgentArgv { .. }
+        | Req::AgentResume { .. }
+        | Req::SessionIdentity { .. }
         | Req::PrepareHandoff { .. }
         | Req::HandoffArgv { .. }
         | Req::Usage { .. }
