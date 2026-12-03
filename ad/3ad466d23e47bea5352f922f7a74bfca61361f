@@ -1,0 +1,33 @@
+apps/rune/src/editor/autorefresh.rs
+  s_70ae943f1a97e6::t_bbc393812188e0 114-120,352-382
+apps/rune/src/editor/backend.rs
+  s_70ae943f1a97e6::t_522e4f19dba8bf 2478,2499-2531
+apps/rune/src/editor/backend/apply.rs
+  s_70ae943f1a97e6::t_cd42bd80651fdc 456-459,461-462,464-474,1081,1085-1093
+apps/rune/src/editor/backend/tests.rs
+  s_70ae943f1a97e6::t_b64379bb054030 886-1076
+apps/rune/src/editor/history.rs
+  s_70ae943f1a97e6::t_9980e68648f41b 507,858-860,1009,1013-1015,1017-1018,1370-1375,1382,1412-1415,1430,1440,1450,1501,1514,1574-1575,1585-1588,1596-1612,1617-1622,1624,1630-1653,1655,1673-1676,1678-1679,2029-2051,2404,2423,2428-2445,3425-3754
+docs/agent-devkit/INDEX.md
+  s_70ae943f1a97e6::t_146351e0b64c04 5-6
+docs/agent-devkit/changes/history-refresh-branch-pills/delta.md
+  s_70ae943f1a97e6::t_01dd7a02d3f16b 1-109
+docs/llm/domains/rune-editor.md
+  s_70ae943f1a97e6::t_731f868d3cccd7 725,733-750,761,775
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ad3ad466d23e47bea5352f922f7a74bfca61361f",
+  "prompts": {},
+  "sessions": {
+    "s_70ae943f1a97e6": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "beaded-sturgeon",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
