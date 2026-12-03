@@ -2475,32 +2475,7 @@ impl EditorState {
                     }
                 }
             }
-            Section::History => {
-                if self.history.checkout.as_deref() != Some(key.as_str())
-                    || self.history.commits.is_empty()
-                {
-                    self.history.loading = true;
-                    self.history.error = None;
-                    if !self.enqueue_read(
-                        checkout.clone(),
-                        key.clone(),
-                        Req::History {
-                            skip: 0,
-                            branch: self.history.branch.clone(),
-                        },
-                    ) {
-                        self.history.loading = false;
-                        queue_full_refresh(
-                            &mut self.history.error,
-                            &mut self.notice,
-                            !self.history.commits.is_empty(),
-                        );
-                    }
-                    // Branches carry no loading flag and their Err replies
-                    // are already ignored — a refusal needs no unwind.
-                    self.enqueue_read(checkout, key, Req::Branches);
-                }
-            }
+            Section::History => self.refresh_history(),
             Section::Stashes => {
                 if self.stashes.checkout.as_deref() != Some(key.as_str()) {
                     self.stashes.loading = true;
@@ -2519,6 +2494,39 @@ impl EditorState {
             // the worker lane.
             Section::Servers => {}
         }
+    }
+
+    /// Reload History's first page for the current checkout and branch
+    /// filter, keeping the cached rows visible while the read flies. Every
+    /// entry, Refresh/Retry and push re-reads through here, so a commit made
+    /// outside Goko (or a rebase) can no longer leave the graph stale. A
+    /// pending "load more" is dropped: its skip offset describes the list
+    /// this reload replaces.
+    pub fn refresh_history(&mut self) {
+        let (Some(checkout), Some(key)) = (self.checkout.clone(), self.checkout_key.clone()) else {
+            return;
+        };
+        self.history.loading = true;
+        self.history.error = None;
+        self.history.loading_more = false;
+        if !self.enqueue_read(
+            checkout.clone(),
+            key.clone(),
+            Req::History {
+                skip: 0,
+                branch: self.history.branch.clone(),
+            },
+        ) {
+            self.history.loading = false;
+            queue_full_refresh(
+                &mut self.history.error,
+                &mut self.notice,
+                !self.history.commits.is_empty(),
+            );
+        }
+        // Branches carry no loading flag and their Err replies are already
+        // ignored — a refusal needs no unwind.
+        self.enqueue_read(checkout, key, Req::Branches);
     }
 
     /// Consume `history.layout_dirty`: persist the current layout JSON once.

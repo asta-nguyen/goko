@@ -504,11 +504,7 @@ fn history_view_impl(s: &State, ink: &Ink, k: &Kit) -> El {
         if let Some(err) = &h.error {
             return error_pane(err, ink);
         }
-        return empty_pane(
-            ink,
-            "No commits yet",
-            "This repository has no commits on its local, remote-tracking, or tag refs.",
-        );
+        return empty_history_pane(ink);
     }
     if h.loading && h.commits.is_empty() && h.error.is_none() {
         return loading_pane("Loading history…", ink);
@@ -859,7 +855,9 @@ fn select_commit(s: &mut State, id: &str, tx: &mut Tx) {
 /// active branch filter; backend appends and refreshes `next_skip`.
 fn load_more(s: &mut State) {
     let h = &s.editor.history;
-    if h.loading_more {
+    // A page queued while page one reloads would be read at offsets the
+    // reload is about to replace.
+    if h.loading || h.loading_more {
         return;
     }
     let (Some(skip), Some(checkout), Some(key)) = (
@@ -1008,12 +1006,16 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
         st.editor.history.detail_loading = false;
         st.editor.history.filter.text.clear();
         st.editor.history.loading = true;
+        st.editor.history.loading_more = false;
         st.editor.history.error = None;
         if let (Some(checkout), Some(key)) =
             (st.editor.checkout.clone(), st.editor.checkout_key.clone())
+            && !st
+                .editor
+                .enqueue_read(checkout, key, Req::History { skip: 0, branch })
         {
-            st.editor
-                .enqueue_read(checkout, key, Req::History { skip: 0, branch });
+            st.editor.history.loading = false;
+            st.editor.history.error = Some("Backend queue is full — try again".into());
         }
     });
     bar = bar.child(select.build(k, layer));
@@ -1365,12 +1367,19 @@ fn table_view(s: &State, ink: &Ink, k: &Kit) -> El {
         .name("Commit history");
 
     let ink_c = *ink;
+    let remote_refs: HashSet<String> = h
+        .branches
+        .iter()
+        .filter(|b| b.remote)
+        .map(|b| b.name.clone())
+        .collect();
     let ctx = CellCtx {
         matches,
         now,
         ink: ink_c,
         graph,
         graph_w,
+        remote_refs,
         font: cell_font,
         mono: cell_mono,
     };
@@ -1400,6 +1409,10 @@ struct CellCtx {
     ink: Ink,
     graph: std::sync::Arc<GraphLayout>,
     graph_w: f32,
+    /// Display names of the checkout's remote-tracking branches. `git log
+    /// %D` prints them as `origin/main`, indistinguishable from a local
+    /// branch by text alone, so this list identifies the remote pills.
+    remote_refs: HashSet<String>,
     /// The table style's text faces, so `Cell::text` arms converted to
     /// `Cell::el` (needed to carry the row's context-menu handler) keep the
     /// exact kit styling: font, truncate, tooltip, shrink.
@@ -1414,6 +1427,7 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
         ink,
         graph,
         graph_w,
+        remote_refs,
         ..
     } = ctx;
     let (now, graph_w) = (*now, *graph_w);
@@ -1423,7 +1437,7 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
             "desc" => Cell::el(
                 row().w_full().h_full().items_center().child(
                     btn_sm(
-                        if h.loading_more {
+                        if h.loading || h.loading_more {
                             "Loading…"
                         } else {
                             "Load more commits"
@@ -1433,7 +1447,7 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
                         ink,
                     )
                     .w_full()
-                    .disabled(h.loading_more)
+                    .disabled(h.loading || h.loading_more)
                     .on_press_tx(|st: &mut State, _tx: &mut Tx| load_more(st)),
                 ),
             ),
@@ -1484,7 +1498,7 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
             // branch tips line up down the column instead of hugging the far
             // edge.
             if c.head || !c.refs.is_empty() {
-                let mut badges = row().items_center().gap(4.0).shrink();
+                let mut badges = row().items_center().gap(4.0).shrink().clip_soft(0.0);
                 if c.head {
                     badges = badges.child(
                         el().px(6.0)
@@ -1497,7 +1511,7 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
                             .child(txt("HEAD", T11MN_BADGE, ink.white)),
                     );
                 }
-                for pill in fuse_refs(&c.refs) {
+                for pill in fuse_refs(&c.refs, remote_refs) {
                     badges = badges.child(ref_badge_el(&pill, paint, ink, color));
                 }
                 content = content.child(badges);
@@ -1557,7 +1571,8 @@ fn cell_text(t: String, mono: bool, color: Color, ctx: &CellCtx) -> El {
 
 /// Table ref badge: desktop colours every badge's text and border with the
 /// row's lane `paint` (its Badge variant only changes the fill — `warning`
-/// for tags, `outline` for remotes, `secondary` for locals).
+/// for tags, `outline` for remotes, `secondary` for locals). A branch pill
+/// copies its full display name on press, Enter or Space.
 fn ref_badge_el(pill: &RefPill, paint: Color, ink: &Ink, color: impl Fn(Color) -> Color) -> El {
     let RefPill {
         name,
@@ -1567,8 +1582,10 @@ fn ref_badge_el(pill: &RefPill, paint: Color, ink: &Ink, color: impl Fn(Color) -
         remotes,
     } = pill;
     // Desktop `ui/badge.tsx`: 20pt rounded-full pill (HistoryTable shrinks
-    // only the font). The full ref name stays on `.label` for a11y/tooltips
-    // while the visible text truncates.
+    // only the font). 240pt is as wide as a branch name may run before
+    // middle ellipsis — a long name stays readable without crowding the
+    // subject out of a narrow table.
+    let copy = (!is_tag).then(|| label.clone());
     let mut badge = row()
         .px(6.0)
         .h(20.0)
@@ -1576,27 +1593,66 @@ fn ref_badge_el(pill: &RefPill, paint: Color, ink: &Ink, color: impl Fn(Color) -
         .radius(10.0)
         .items_center()
         .justify_center()
-        .border(1.0, color(paint))
-        .label(name)
-        .child(
-            txt(label, T11MN_BADGE, color(paint))
-                .max_w(112.0)
-                .truncate_middle()
-                .help_when_truncated(label.clone()),
-        );
+        .shrink()
+        .min_w(0.0)
+        .clip_soft(0.0)
+        .border(1.0, color(paint));
+    let mut text = txt(label, T11MN_BADGE, color(paint))
+        .max_w(240.0)
+        .shrink()
+        .truncate_middle();
+    match &copy {
+        Some(_) => badge = badge.help(format!("{label} (click to copy)")),
+        // A tag has no copy action, so it keeps the plain full-name hint.
+        None => {
+            badge = badge.label(name);
+            text = text.help_when_truncated(label.clone());
+        }
+    }
+    badge = badge.child(text);
     // A remote-tracking twin rides on the local pill as a quieter suffix.
     for remote in remotes {
         badge = badge
             .child(el().w(1.0).h(12.0).fill(color(paint.alpha(0.5))))
-            .child(txt(remote, T11MN_BADGE, color(ink.muted)));
+            .child(
+                txt(remote, T11MN_BADGE, color(ink.muted))
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate_middle(),
+            );
     }
-    if *is_tag {
+    badge = if *is_tag {
         badge.fill(color(ink.warning.alpha(0.15)))
     } else if *is_remote {
         badge
     } else {
         badge.fill(color(paint.alpha(0.16)))
+    };
+    if let Some(value) = copy {
+        let key_value = value.clone();
+        badge = badge
+            .role("button")
+            .label(format!("Copy branch {label}"))
+            .cursor(Cursor::Pointer)
+            .hover(ink.text.alpha(0.06))
+            .press(ink.text.alpha(0.12))
+            .focusable(true)
+            .focus_ring(2.0, 1.0, ink.accent)
+            .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+                tx.copy(value.clone());
+                st.notice = Some("Copied to clipboard".into());
+            })
+            .on_key(move |st: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+                if commit_detail::activate_key(ev) {
+                    tx.copy(key_value.clone());
+                    st.notice = Some("Copied to clipboard".into());
+                    true
+                } else {
+                    false
+                }
+            });
     }
+    badge
 }
 
 /// One ref pill: a ref name, plus the remotes whose tracking ref of the same
@@ -1614,9 +1670,13 @@ struct RefPill {
 /// A commit's refs as pills. A remote-tracking ref whose local branch of the
 /// same name is on the commit too folds into that branch's pill instead of
 /// taking a second one: `main` + `origin/main` reads `main | origin`.
-fn fuse_refs(refs: &[String]) -> Vec<RefPill> {
+/// `remote_refs` is the checkout's remote-branch display names: `git log
+/// %D` prints `origin/main` without a `remotes/` marker, so the loaded
+/// branch list is what distinguishes it from a local branch containing `/`.
+fn fuse_refs(refs: &[String], remote_refs: &HashSet<String>) -> Vec<RefPill> {
     let pill = |name: &String| {
-        let (label, is_tag, is_remote) = ref_badge(name);
+        let (label, is_tag, has_remotes_prefix) = ref_badge(name);
+        let is_remote = !is_tag && (has_remotes_prefix || remote_refs.contains(&label));
         RefPill {
             name: name.clone(),
             label,
@@ -1963,6 +2023,29 @@ pub(crate) fn error_pane(err: &str, ink: &Ink) -> El {
             btn_sm("Retry", None, true, ink).on_press_tx(|st: &mut State, _tx: &mut Tx| {
                 st.editor.refresh_active();
             }),
+        )
+}
+
+/// The initial empty repository: the first commit can land outside Goko
+/// (a terminal), so the pane offers the same reload as the toolbar — there
+/// is no table to hang a Refresh button on yet.
+fn empty_history_pane(ink: &Ink) -> El {
+    col()
+        .grow(1.0)
+        .items_center()
+        .justify_center()
+        .gap(8.0)
+        .px(24.0)
+        .child(txt("No commits yet", T12M, ink.text))
+        .child(txt(
+            "This repository has no commits on its local, remote-tracking, or tag refs.",
+            T12,
+            ink.muted,
+        ))
+        .child(
+            btn_sm("Refresh", None, true, ink)
+                .label("Refresh history")
+                .on_press_tx(|st: &mut State, _tx: &mut Tx| st.editor.refresh_history()),
         )
 }
 
@@ -2318,7 +2401,7 @@ mod tests {
         ]
         .map(String::from)
         .into();
-        let pills = fuse_refs(&refs);
+        let pills = fuse_refs(&refs, &HashSet::new());
         let shown: Vec<(&str, &[String])> = pills
             .iter()
             .map(|p| (p.label.as_str(), p.remotes.as_slice()))
@@ -2337,9 +2420,27 @@ mod tests {
     #[test]
     fn fuse_refs_does_not_fold_into_a_tag_of_the_same_name() {
         let refs = ["tag: main".to_string(), "remotes/origin/main".to_string()];
-        let pills = fuse_refs(&refs);
+        let pills = fuse_refs(&refs, &HashSet::new());
         assert_eq!(pills.len(), 2);
         assert!(pills.iter().all(|p| p.remotes.is_empty()));
+    }
+
+    /// `git log %D` names remote branches `origin/main`, without the
+    /// internal `remotes/` prefix: the loaded remote-branch names are what
+    /// make the twin fold (and keep a slashy local branch local).
+    #[test]
+    fn fuse_refs_folds_a_real_origin_decoration() {
+        let refs = ["main".to_string(), "origin/main".to_string()];
+        let remote_refs = HashSet::from(["origin/main".to_string()]);
+        let pills = fuse_refs(&refs, &remote_refs);
+        assert_eq!(pills.len(), 1);
+        assert_eq!(pills[0].label, "main");
+        assert_eq!(pills[0].remotes, ["origin".to_string()]);
+        assert!(!pills[0].is_remote, "the fused pill copies the local name");
+        // A slashy local branch with no remote twin stays a local pill.
+        let local = fuse_refs(&["feature/x".to_string()], &remote_refs);
+        assert_eq!(local.len(), 1);
+        assert!(!local[0].is_remote);
     }
 
     #[test]
@@ -3320,5 +3421,335 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.editor.history.branch_picker.open);
         assert_eq!(options(&rt), 3, "All branches + local + remote");
+    }
+
+    fn pill_branch(name: &str, remote: bool) -> app_core::git_view::GitViewBranch {
+        app_core::git_view::GitViewBranch {
+            ref_name: format!(
+                "refs/{}",
+                if remote {
+                    format!("remotes/{name}")
+                } else {
+                    format!("heads/{name}")
+                }
+            ),
+            name: name.into(),
+            remote,
+            current: false,
+        }
+    }
+
+    fn pill_scene() -> State {
+        use crate::View;
+
+        let mut s = State::new(crate::test_handle());
+        s.view = View::Editor;
+        s.editor.project_id = Some("p1".into());
+        let co = PathBuf::from("/tmp/goko-qa-pills");
+        s.editor.checkout_key = Some(checkout_key("p1", &co));
+        s.editor.checkout = Some(co);
+        s.editor.section = Section::History;
+        s.editor.history.branches = vec![
+            pill_branch("main", false),
+            pill_branch("origin/main", true),
+            pill_branch("origin/dev", true),
+        ];
+        let mut head = commit("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &[], true);
+        head.subject = "Head commit".into();
+        head.refs = vec!["main".into(), "origin/main".into(), "tag: v1.0".into()];
+        let mut dev = commit(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            &["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            false,
+        );
+        dev.subject = "Dev commit".into();
+        dev.refs = vec!["origin/dev".into()];
+        s.editor.history.commits = vec![head, dev];
+        s.editor.history.selected = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
+        s
+    }
+
+    fn click(rt: &mut rune::Runtime<State>, label: &str) {
+        let el = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.label.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("{label:?} mounted"));
+        let (x, y) = (el.rect[0] + el.rect[2] / 2.0, el.rect[1] + el.rect[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// A pill copies its full display name: the fused local pill copies the
+    /// short local name, a standalone remote pill copies `origin/name`
+    /// (never the internal `remotes/` prefix), and a tag has no copy action.
+    /// The press does not steal the row selection.
+    #[test]
+    fn branch_pills_copy_their_display_name() {
+        use rune::{Env, Runtime};
+
+        let s = pill_scene();
+        let mut rt = Runtime::new(s, crate::view, (1200.0, 800.0), Env::new(true, 2.0));
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "Copy branch main");
+        assert_eq!(clip.text().as_deref().map(String::as_str), Some("main"));
+        assert_eq!(
+            rt.state.editor.history.selected.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "copying a pill does not change the selected commit"
+        );
+
+        click(&mut rt, "Copy branch origin/dev");
+        assert_eq!(
+            clip.text().as_deref().map(String::as_str),
+            Some("origin/dev")
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.label.as_deref() == Some("Copy branch v1.0")),
+            "tags are not copyable"
+        );
+
+        // Keyboard activation on the focused pill copies too.
+        clip.set_text("");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            clip.text().as_deref().map(String::as_str),
+            Some("origin/dev")
+        );
+        assert_eq!(
+            rt.state.notice.as_deref(),
+            Some("Copied to clipboard"),
+            "the shared copy notice fires"
+        );
+    }
+
+    /// A long branch name runs to 240pt before middle ellipsis instead of
+    /// the old 112pt cap, while the narrow layout still keeps the subject.
+    #[test]
+    fn a_long_branch_pill_runs_to_240_points() {
+        use rune::{Env, Runtime};
+
+        let name = "feature/a-branch-name-far-longer-than-the-old-one-hundred-and-twelve-point-cap";
+        let mut s = pill_scene();
+        // The table needs the full width for the Description cell to reach
+        // the 240pt pill cap; the default Right detail narrows it.
+        s.editor.history.layout.detail_position = DetailPosition::Bottom;
+        s.editor.history.commits[0].refs = vec![name.into()];
+        s.editor.history.commits.truncate(1);
+        let mut rt = Runtime::new(s, crate::view, (1200.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let text = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some(name))
+            .expect("long pill text mounted");
+        assert!(
+            text.rect[2] > 112.0,
+            "wider than the old cap: {:?}",
+            text.rect
+        );
+        assert!(
+            text.rect[2] <= 241.0,
+            "capped at 240pt, got {:?}",
+            text.rect
+        );
+    }
+
+    /// The Description column's 200pt minimum leaves 184pt of content at the
+    /// narrow width. Long branch pills, a fused remote suffix and two pills in
+    /// one row must all stay inside that content box and end before the
+    /// subject starts; the branch text middle-ellipsizes within its pill and
+    /// a press still copies the exact name. Bounds are the real cell's, not a
+    /// guess from the window width.
+    #[test]
+    fn a_long_branch_pill_stays_inside_the_description_cell() {
+        use rune::{Env, Runtime};
+
+        let name = "feature/a-branch-name-far-longer-than-the-old-one-hundred-and-twelve-point-cap";
+        let other = "release/another-branch-name-long-enough-to-need-middle-ellipsis-too";
+        let mut s = pill_scene();
+        s.editor.history.commits[0].refs = vec![name.into(), format!("remotes/origin/{name}")];
+        s.editor.history.commits[1].refs = vec![other.into(), "release/second".into()];
+        let mut rt = Runtime::new(s, crate::view, (620.0, 700.0), Env::new(true, 2.0));
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+
+        let elements = rt.elements();
+        let cell_for = |subject: &rune::ElementInfo| {
+            elements
+                .iter()
+                .find(|c| {
+                    c.role == "gridcell"
+                        && c.rect[0] <= subject.rect[0] + subject.rect[2] / 2.0
+                        && c.rect[0] + c.rect[2] >= subject.rect[0] + subject.rect[2] / 2.0
+                        && c.rect[1] <= subject.rect[1] + subject.rect[3] / 2.0
+                        && c.rect[1] + c.rect[3] >= subject.rect[1] + subject.rect[3] / 2.0
+                })
+                .unwrap_or_else(|| panic!("Description gridcell for {:?} mounted", subject.text))
+                .clone()
+        };
+        let check_row = |subject_text: &str, pills: &[&str]| {
+            let subject = elements
+                .iter()
+                .find(|e| !e.exiting && e.text.as_deref() == Some(subject_text))
+                .unwrap_or_else(|| panic!("{subject_text:?} mounted"))
+                .clone();
+            let cell = cell_for(&subject);
+            let left = cell.rect[0] + CELL_PAD;
+            let right = cell.rect[0] + cell.rect[2] - CELL_PAD;
+            assert!(
+                cell.rect[2] >= 200.0,
+                "Description keeps its 200pt minimum: {:?}",
+                cell.rect
+            );
+            assert!(
+                subject.rect[2] >= 96.0,
+                "subject keeps a usable width: {:?}",
+                subject.rect
+            );
+            let mut edge = left;
+            for label in pills {
+                let pill_label = format!("Copy branch {label}");
+                let pill = elements
+                    .iter()
+                    .find(|e| !e.exiting && e.label.as_deref() == Some(pill_label.as_str()))
+                    .unwrap_or_else(|| panic!("pill {label:?} mounted"))
+                    .clone();
+                assert!(
+                    pill.rect[0] >= left - 0.5,
+                    "pill starts inside the cell content: {:?}",
+                    pill.rect
+                );
+                assert!(
+                    pill.rect[0] + pill.rect[2] <= right + 0.5,
+                    "pill ends inside the cell content: {:?}",
+                    pill.rect
+                );
+                let text = elements
+                    .iter()
+                    .find(|e| !e.exiting && e.text.as_deref() == Some(*label))
+                    .expect("pill text mounted");
+                assert!(
+                    text.rect[0] >= pill.rect[0] - 0.5
+                        && text.rect[0] + text.rect[2] <= pill.rect[0] + pill.rect[2] + 0.5,
+                    "branch text stays inside its pill: {:?} in {:?}",
+                    text.rect,
+                    pill.rect
+                );
+                assert!(
+                    text.rect[2] > 0.0 && text.rect[2] <= 240.5,
+                    "branch text uses the space and respects the 240pt cap: {:?}",
+                    text.rect
+                );
+                edge = edge.max(pill.rect[0] + pill.rect[2]);
+            }
+            assert!(
+                subject.rect[0] >= edge - 0.5,
+                "the subject never sits under a pill: subject {:?} after pills ending at {edge}",
+                subject.rect
+            );
+            assert!(
+                subject.rect[0] + subject.rect[2] <= right + 0.5,
+                "the subject stays inside the cell: {:?}",
+                subject.rect
+            );
+        };
+        check_row("Head commit", &[name]);
+        check_row("Dev commit", &[other, "release/second"]);
+
+        // The middle-ellipsized pill is still a real target: a press at this
+        // width copies the exact name the tooltip shows.
+        let pill_label = format!("Copy branch {name}");
+        let pill = elements
+            .iter()
+            .find(|e| !e.exiting && e.label.as_deref() == Some(pill_label.as_str()))
+            .expect("long pill mounted");
+        let (x, y) = (
+            pill.rect[0] + pill.rect[2] / 2.0,
+            pill.rect[1] + pill.rect[3] / 2.0,
+        );
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            clip.text().as_deref().map(String::as_str),
+            Some(name),
+            "the narrow pill still copies its full name"
+        );
+    }
+
+    /// An empty repository (no commits, no branch filter) shows no table, so
+    /// the first commit made elsewhere must still be reachable: the empty
+    /// pane carries Refresh and re-reads page one plus the branch list.
+    #[test]
+    fn an_empty_repository_offers_a_refresh() {
+        use rune::{Env, Runtime};
+
+        let mut s = State::new(crate::test_handle());
+        s.view = crate::View::Editor;
+        s.editor.project_id = Some("p1".into());
+        let co = PathBuf::from("/tmp/goko-qa-empty");
+        s.editor.checkout_key = Some(checkout_key("p1", &co));
+        s.editor.checkout = Some(co);
+        s.editor.section = Section::History;
+        let (backend, jobs) = crate::editor::backend::channel_backend();
+        s.editor.backend = backend;
+        let mut rt = Runtime::new(s, crate::view, (900.0, 600.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        click(&mut rt, "Refresh history");
+        assert!(rt.state.editor.history.loading, "the reload is in flight");
+        let mut page = None;
+        let mut branches = false;
+        while let Ok(job) = jobs.try_recv() {
+            match job.req {
+                Req::History { skip, branch } => {
+                    assert_eq!(skip, 0);
+                    assert_eq!(branch, None);
+                    page = Some(());
+                }
+                Req::Branches => branches = true,
+                _ => {}
+            }
+        }
+        assert!(page.is_some(), "page one queued from the empty pane");
+        assert!(branches, "the branch list is re-read too");
+    }
+
+    /// A page-one reload is in flight: a "Load more" press must not enqueue a
+    /// page read at offsets the reload will replace.
+    #[test]
+    fn load_more_waits_for_a_page_one_reload() {
+        let mut s = state_on_history();
+        let (backend, jobs) = crate::editor::backend::channel_backend();
+        s.editor.backend = backend;
+        s.editor.project_id = Some("p1".into());
+        let co = PathBuf::from("/tmp/goko-qa-page");
+        s.editor.checkout = Some(co.clone());
+        s.editor.checkout_key = Some(checkout_key("p1", &co));
+        s.editor.history.next_skip = Some(100);
+        s.editor.history.loading = true;
+        load_more(&mut s);
+        assert!(jobs.try_recv().is_err(), "no page queued");
+        assert!(!s.editor.history.loading_more);
     }
 }

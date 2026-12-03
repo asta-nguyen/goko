@@ -2,6 +2,8 @@
 
 ## Changes
 
+- [History refresh and branch pills](changes/history-refresh-branch-pills/delta.md)
+
 - [Needs you: jump to a waiting terminal](changes/needs-you/delta.md)
 
 - [Current branch in Terminal](changes/terminal-current-branch/delta.md)

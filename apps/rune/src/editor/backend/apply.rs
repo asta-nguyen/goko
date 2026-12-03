@@ -453,19 +453,28 @@ impl EditorState {
             (Req::History { skip, branch }, Ok(ReplyData::History(page))) => {
                 let matches_filter = self.history.branch == *branch;
                 if matches_filter {
-                    if *skip == 0 {
+                    // A page applies only at the offset it was read from: a
+                    // reload can replace the list while a slower page flies,
+                    // and appending that page would splice two snapshots.
+                    let applied = if *skip == 0 {
                         self.history.commits = page.commits;
-                    } else {
+                        true
+                    } else if *skip as usize == self.history.commits.len() {
                         self.history.commits.extend(page.commits);
+                        true
+                    } else {
+                        false
+                    };
+                    if applied {
+                        self.history.graph = Some(std::sync::Arc::new(
+                            crate::editor::history_graph::layout_graph(&self.history.commits),
+                        ));
+                        self.history.next_skip = page.next_skip;
+                        self.history.checkout = current.clone();
+                        self.history.error = None;
                     }
-                    self.history.graph = Some(std::sync::Arc::new(
-                        crate::editor::history_graph::layout_graph(&self.history.commits),
-                    ));
-                    self.history.next_skip = page.next_skip;
-                    self.history.checkout = current.clone();
                     self.history.loading = false;
                     self.history.loading_more = false;
-                    self.history.error = None;
                 }
             }
             (Req::History { .. }, Err(e)) => {
@@ -1069,18 +1078,19 @@ impl EditorState {
         match what {
             "commit" => {
                 self.enqueue_read(checkout.clone(), key.clone(), Req::Changes);
-                self.enqueue_read(
-                    checkout.clone(),
-                    key.clone(),
-                    Req::History {
-                        skip: 0,
-                        branch: self.history.branch.clone(),
-                    },
-                );
-                self.enqueue_read(checkout, key, Req::Branches);
+                self.refresh_history();
             }
             "push" => {
                 self.enqueue_read(checkout.clone(), key.clone(), Req::Changes);
+                // A push moves remote-tracking refs, which the graph's ref
+                // pills and the All-branches walk show. Refresh now when
+                // History is on screen; otherwise invalidate the snapshot so
+                // the next History entry reloads it.
+                if self.section == Section::History {
+                    self.refresh_history();
+                } else {
+                    self.history.checkout = None;
+                }
             }
             _ => {
                 self.enqueue_read(checkout.clone(), key.clone(), Req::Changes);
