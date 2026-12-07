@@ -1,0 +1,41 @@
+apps/rune/src/editor/backend.rs
+  s_59d10361d92e68::t_c9b5e8f0f74542 412-416,551,727,1900-1916,2103,2117-2118,2727
+apps/rune/src/editor/backend/apply.rs
+  s_59d10361d92e68::t_017fd3405cb16f 13-14,504,517-537,541,717-724,913-943,953-959,963-986,1045-1046
+apps/rune/src/editor/backend/tests.rs
+  s_59d10361d92e68::t_c4010a34c8ef9b 1699,1701,1720-1722,1724,1922-2020
+apps/rune/src/editor/changes.rs
+  s_59d10361d92e68::t_90aede2595594a 507-523,1221-1223,1226-1227,1233,1241-1249,1495,1762-1795,2514-2612
+apps/rune/src/editor/files.rs
+  s_59d10361d92e68::t_624ad03304b390 14-15,28,36-39,45,58,70-71,115-132,137-138,140-142,144-233,236,242,246-248,254,264-265,328,345,361,368-373,430,435-436,447-454,458,469-475,491,520-596,599,602-642,664,703-708,714-715,756-757,762-765,770,779-848,954,978,990-1014,2335,2399,2446,4111-4112,4118-4129,4136,4164-4171,4174,4202-4330,4422,4424-4426,4488-4494,4497-4506
+apps/rune/src/editor/state.rs
+  s_59d10361d92e68::t_33151578bdf1f9 173-174,181,193-198,683-684,686
+crates/app-core/Cargo.toml
+  s_59d10361d92e68::t_de1a44aa3936f2 24
+crates/app-core/src/git_view.rs
+  s_59d10361d92e68::t_53540836025b19 14,809,815,818,823-831,1301-1324,1326-1347,1349-1351,1353-1369,2763-2764,2778,3286-3287,3305-3406
+crates/app-core/src/platform.rs
+  s_59d10361d92e68::t_6e4953b2314ac3 10-63
+crates/rune-kit/src/tree/view.rs
+  s_59d10361d92e68::t_89e1a3990c8fce 326,336,345-355,372-376,389,407-410
+docs/agent-devkit/changes/archive/2026-12-07-36-editor-file-move/delta.md
+  s_59d10361d92e68::t_62a0e9b95aa646 1-76
+docs/llm/domains/rune-editor.md
+  s_59d10361d92e68::t_72734b6ce1b075 358,362,403,675-705,1042-1059
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e66e0c5a1badafcd52ba24fd6182234e057cd697",
+  "prompts": {},
+  "sessions": {
+    "s_59d10361d92e68": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "puzzling-danger",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
