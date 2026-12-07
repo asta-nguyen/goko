@@ -513,6 +513,8 @@ pub fn set_section(s: &mut State, section: Section) {
     // from wherever the user went.
     if section != Section::Files {
         s.editor.go_to = None;
+        s.editor.files.actions_open = false;
+        s.editor.files.drag = None;
     }
     // The Changes section hosts the ACP commit panel: leaving it abandons
     // any in-flight generate (uses the still-current identity).
@@ -591,6 +593,12 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     s.editor.save_resume = None;
     s.editor.files.model_checkout = None;
     s.editor.files.paths.clear();
+    s.editor.files.reveal = None;
+    s.editor.files.scroll_to = None;
+    s.editor.files.drag = None;
+    s.editor.files.menu = None;
+    s.editor.files.actions_open = false;
+    s.editor.files.delete_prompt = None;
     s.editor.changes.reset();
     s.editor.branch = Default::default();
     s.editor.history.commits.clear();
@@ -683,6 +691,12 @@ fn clear_checkout(s: &mut State) {
     s.editor.save_resume = None;
     s.editor.files.model_checkout = None;
     s.editor.files.paths.clear();
+    s.editor.files.reveal = None;
+    s.editor.files.scroll_to = None;
+    s.editor.files.drag = None;
+    s.editor.files.menu = None;
+    s.editor.files.actions_open = false;
+    s.editor.files.delete_prompt = None;
     s.editor.changes.reset();
     s.editor.branch = Default::default();
     s.editor.history.commits.clear();
@@ -1854,11 +1868,16 @@ mod tests {
         let mut s = checkout_state();
         s.editor.commit.committing = true;
         s.editor.commit.pushing = true;
+        s.editor.files.reveal = Some("a.txt".into());
         // p2's checkout key can't prefix-match p1's → clear_checkout runs.
         select_project(&mut s, "p2".into());
         assert!(!s.editor.commit.committing);
         assert!(!s.editor.commit.pushing);
         assert!(s.editor.checkout.is_none());
+        assert!(
+            s.editor.files.reveal.is_none(),
+            "deferred reveal dies with the checkout"
+        );
     }
 
     #[test]
@@ -3103,11 +3122,16 @@ mod tests {
         let mut s = checkout_state();
         open_tab(&mut s, "a.txt", "orig");
         open_tab(&mut s, "b.txt", "two");
+        s.editor.files.reveal = Some("a.txt".into());
         let mut tx = Tx::default();
         navigate(&mut s, switch_checkout(), &mut tx);
         assert!(s.editor.tabs.order.is_empty());
         assert!(s.editor.tabs.parked.is_empty());
         assert!(s.editor.doc.is_none());
+        assert!(
+            s.editor.files.reveal.is_none(),
+            "deferred reveal dies with the checkout"
+        );
     }
 
     // -- Quit and window close with several dirty tabs -------------------------

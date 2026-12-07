@@ -1696,11 +1696,9 @@ fn a_media_file_in_an_ignored_folder_opens_with_a_preview() {
     );
 }
 
-/// Opening the only ignored child of an open folder merges the two rows
-/// (`public` + `assets` → `public/assets`): the merged row opens, and a
-/// later rebuild keeps it open instead of dropping the stale id.
+/// The sole child is still a separate folder, even after loading ignored entries.
 #[test]
-fn a_folder_merged_by_opening_its_only_child_stays_open_across_rebuilds() {
+fn a_single_child_folder_keeps_its_row_and_expansion_across_rebuilds() {
     let mut e = editor();
     select(&mut e);
     let key = e.checkout_key.clone().unwrap();
@@ -1719,10 +1717,11 @@ fn a_folder_merged_by_opening_its_only_child_stays_open_across_rebuilds() {
         ])),
     ));
     let m = &e.files.model;
-    assert!(
-        m.contains("public/assets") && !m.contains("public"),
-        "merged row"
+    assert_eq!(
+        m.children(Some("public")).collect::<Vec<_>>(),
+        ["public/assets"]
     );
+    assert!(m.is_expanded("public"));
     assert!(m.is_expanded("public/assets"));
     assert_eq!(
         m.children(Some("public/assets")).collect::<Vec<_>>(),
@@ -1917,6 +1916,105 @@ fn a_rename_reply_refreshes_and_moves_a_clean_open_doc() {
         e.notice
             .as_ref()
             .is_some_and(|n| n.text.contains("lib/a.txt"))
+    );
+}
+
+#[test]
+fn a_move_refreshes_both_views_and_reveals_the_new_path_without_staging() {
+    let (_dir, root, storage, project) = concept_storage("move-refresh");
+    let destination = root.join("ignored/dest");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+    let (backend, jobs) = channel_backend();
+    let mut e = editor();
+    e.backend = backend;
+    let key = checkout_key(&project, &root);
+    e.project_id = Some(project.clone());
+    e.checkout = Some(root.clone());
+    e.checkout_key = Some(key.clone());
+    e.section = Section::Files;
+    let refresh = run_job(
+        &storage,
+        &Job::write(
+            &project,
+            root.clone(),
+            key,
+            Req::MovePath {
+                path: "a.txt".into(),
+                directory: destination,
+            },
+        ),
+    );
+    assert!(matches!(&refresh.result, Ok(ReplyData::Renamed(to)) if to == "ignored/dest/a.txt"));
+    e.apply_reply(refresh);
+    let refresh: Vec<_> = jobs.try_iter().collect();
+    assert_eq!(refresh.len(), 2);
+    assert!(refresh.iter().any(|j| matches!(j.req, Req::FileList)));
+    assert!(refresh.iter().any(|j| matches!(j.req, Req::Changes)));
+    for job in refresh {
+        e.apply_reply(run_job(&storage, &job));
+    }
+    for expected in ["ignored", "ignored/dest"] {
+        let job = jobs.try_recv().unwrap();
+        assert!(matches!(&job.req, Req::IgnoredChildren { dir } if dir == expected));
+        e.apply_reply(run_job(&storage, &job));
+    }
+    assert_eq!(e.files.model.cursor(), Some("ignored/dest/a.txt"));
+    assert!(!e.files.model.contains("a.txt"), "no ghost from the index");
+    assert!(!root.join("a.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("ignored/dest/a.txt")).unwrap(),
+        "tracked needle\n"
+    );
+    let changes = e.changes.data.unwrap();
+    assert!(changes.staged.is_empty());
+    assert!(
+        changes
+            .unstaged
+            .iter()
+            .any(|entry| entry.path == "a.txt" && entry.status == "deleted")
+    );
+}
+
+#[test]
+fn moving_the_only_child_to_the_root_keeps_the_empty_parent_in_files() {
+    let (_dir, root, storage, project) = concept_storage("move-to-root");
+    std::fs::create_dir_all(root.join("a/child")).unwrap();
+    std::fs::write(root.join("a/child/note.txt"), "move me").unwrap();
+    let (backend, jobs) = channel_backend();
+    let mut e = editor();
+    e.backend = backend;
+    let key = checkout_key(&project, &root);
+    e.project_id = Some(project.clone());
+    e.checkout = Some(root.clone());
+    e.checkout_key = Some(key.clone());
+    e.section = Section::Files;
+    e.apply_reply(run_job(
+        &storage,
+        &Job::read(&project, root.clone(), key.clone(), Req::FileList),
+    ));
+    e.apply_reply(run_job(
+        &storage,
+        &Job::write(
+            &project,
+            root.clone(),
+            key,
+            Req::MovePath {
+                path: "a/child".into(),
+                directory: root.clone(),
+            },
+        ),
+    ));
+    let read = jobs.try_recv().unwrap();
+    assert!(matches!(read.req, Req::FileList));
+    e.apply_reply(run_job(&storage, &read));
+    assert_eq!(e.files.model.cursor(), Some("child"));
+    assert!(e.files.model.contains("a"));
+    assert!(!e.files.model.contains("a/child"));
+    assert!(root.join("a").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(root.join("child/note.txt")).unwrap(),
+        "move me"
     );
 }
 

@@ -10,7 +10,8 @@ use app_core::git_view::{GitViewDiff, GitViewFile};
 
 use super::{Reply, ReplyData, Req, kind_key};
 use crate::editor::state::{
-    EditorState, GoToStage, Notice, Patch, Section, SidebarWorktrees, search_state::SearchMode,
+    EditorState, FileMark, GoToStage, Notice, Patch, Section, SidebarWorktrees,
+    search_state::SearchMode,
 };
 
 impl EditorState {
@@ -500,10 +501,7 @@ impl EditorState {
                 self.files.loading = false;
                 self.files.error = None;
                 self.rebuild_file_model();
-                if let Some(path) = self.files.reveal.take() {
-                    self.files.model.expand_to(&path);
-                    self.files.model.select(&path);
-                }
+                self.finish_file_reveal();
                 // A same-count path swap leaves `matched_len`/checkout
                 // untouched, so `quick_open::poll` can't see it — an open
                 // palette recomputes here instead of offering removed
@@ -516,11 +514,31 @@ impl EditorState {
                 self.files.ignored_open.insert(dir.clone(), children);
                 self.rebuild_file_model();
                 self.files.model.set_expanded(dir, true);
-                self.files.model.select(dir);
+                if self
+                    .files
+                    .reveal
+                    .as_ref()
+                    .is_some_and(|path| path.starts_with(&format!("{dir}/")))
+                {
+                    self.finish_file_reveal();
+                } else {
+                    self.files.model.select(dir);
+                }
             }
-            (Req::IgnoredChildren { .. }, Err(e)) => self.notice = Some(err_notice(&e)),
+            (Req::IgnoredChildren { dir }, Err(e)) => {
+                if self
+                    .files
+                    .reveal
+                    .as_ref()
+                    .is_some_and(|p| p.starts_with(&format!("{dir}/")))
+                {
+                    self.files.reveal = None;
+                }
+                self.notice = Some(err_notice(&e));
+            }
             (Req::FileList, Err(e)) => {
                 self.files.loading = false;
+                self.files.reveal = None;
                 if self.files.paths.is_empty() {
                     self.files.error = Some(e);
                 } else {
@@ -696,10 +714,15 @@ impl EditorState {
             (Req::SaveFile { path, .. } | Req::OverwriteFile { path, .. }, Err(e)) => {
                 self.finish_save(path.clone(), Err(e));
             }
-            (Req::RenamePath { path, .. }, Ok(ReplyData::Renamed(to))) => {
-                self.finish_rename(path, to);
+            (
+                Req::RenamePath { path, .. } | Req::MovePath { path, .. },
+                Ok(ReplyData::Renamed(to)),
+            ) => {
+                self.finish_rename(path, to, matches!(reply.req, Req::MovePath { .. }));
             }
-            (Req::RenamePath { .. }, Err(e)) => self.notice = Some(err_notice(&e)),
+            (Req::RenamePath { .. } | Req::MovePath { .. }, Err(e)) => {
+                self.notice = Some(err_notice(&e));
+            }
             (Req::CreateEntry { folder, .. }, Ok(ReplyData::Created(path))) => {
                 self.finish_create(path, *folder);
             }
@@ -887,18 +910,37 @@ impl EditorState {
         });
     }
 
-    /// Refresh the checkout data a completed write affects, keyed to the
-    /// checkout the write ran on — if the user has since switched, the
-    /// replies drop on the staleness check instead of clobbering the new
-    /// selection.
-    /// A file or folder was renamed on disk: the tree and Changes re-read.
-    /// Inactive clean tabs under the entry close; the active clean tab
-    /// reopens at its new path (the same reload as before tabs). A tab
-    /// that is dirty or mid-save keeps its old path with a notice — the
-    /// submit-time refusal makes that the race case only. A pending
-    /// install aimed at a moved path is dropped so its reply cannot
-    /// reopen the old name.
-    fn finish_rename(&mut self, from: &str, to: String) {
+    fn finish_file_reveal(&mut self) {
+        let Some(path) = self.files.reveal.take() else {
+            return;
+        };
+        if self.files.model.contains(&path) {
+            self.files.model.expand_to(&path);
+            self.files.model.select(&path);
+            self.files.scroll_to = Some(path);
+            return;
+        }
+        // A move can put a tracked file inside a collapsed ignored subtree.
+        if let Some(dir) = super::expand_ignored(&self.files.ignored, &self.files.ignored_open)
+            .into_iter()
+            .find_map(|entry| {
+                let dir = entry.strip_suffix('/')?;
+                (path.starts_with(&entry) && !self.files.ignored_open.contains_key(dir))
+                    .then(|| dir.to_owned())
+            })
+            && let (Some(checkout), Some(key)) = (self.checkout.clone(), self.checkout_key.clone())
+            && self.enqueue_write(checkout, key, Req::IgnoredChildren { dir })
+        {
+            self.files.reveal = Some(path);
+        } else if self.section == Section::Files {
+            self.notice = Some(err_notice(&format!("{path} is not visible in Files")));
+        }
+    }
+
+    /// Refresh the views after Move or Rename. Close clean parked tabs and
+    /// reload the active clean tab at its new path, but keep any draft that
+    /// changed while the worker was moving the entry.
+    fn finish_rename(&mut self, from: &str, to: String, moved: bool) {
         let inside = format!("{from}/");
         self.files.empty_dirs = std::mem::take(&mut self.files.empty_dirs)
             .into_iter()
@@ -908,11 +950,40 @@ impl EditorState {
                 None => d,
             })
             .collect();
+        self.files.ignored_open.retain(|dir, _| {
+            let prefix = format!("{dir}/");
+            dir != from
+                && !dir.starts_with(&inside)
+                && !from.starts_with(&prefix)
+                && !to.starts_with(&prefix)
+        });
         let (Some(checkout), Some(key)) = (self.checkout.clone(), self.checkout_key.clone()) else {
             return;
         };
-        self.enqueue_read(checkout.clone(), key.clone(), Req::FileList);
-        self.enqueue_read(checkout.clone(), key.clone(), Req::Changes);
+        if self.enqueue_read(checkout.clone(), key.clone(), Req::FileList) {
+            if moved {
+                self.files.filter = rune::edit::TextEdit::new("");
+                self.files.search.open = false;
+                self.files.reveal = Some(to.clone());
+                // Git stops listing the old folder once its last entry moves out.
+                if let Some((parent, _)) = from.rsplit_once('/') {
+                    self.files.empty_dirs.insert(parent.to_owned());
+                }
+                if self.files.model.get(from).is_some_and(|node| {
+                    node.dir || matches!(node.data, Some(FileMark::IgnoredDir | FileMark::EmptyDir))
+                }) {
+                    self.files.empty_dirs.insert(to.clone());
+                }
+                self.notice = None;
+            }
+        } else {
+            self.notice = Some(stale_notice(
+                "The file changed, but the Files refresh could not be queued",
+            ));
+        }
+        if !self.folder_project {
+            self.enqueue_read(checkout.clone(), key.clone(), Req::Changes);
+        }
         let new_of = |p: &str| {
             if p == from {
                 Some(to.clone())
@@ -971,7 +1042,8 @@ impl EditorState {
         if let Some(old) = kept {
             let new = new_of(&old).unwrap_or_default();
             self.notice = Some(err_notice(&format!(
-                "{old} was renamed to {new} — the open draft still points at the old path"
+                "{old} {} to {new} — the open draft still points at the old path",
+                if moved { "moved" } else { "was renamed" },
             )));
         }
         if let Some((_, load_path)) = &self.doc_load

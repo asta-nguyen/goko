@@ -409,6 +409,11 @@ pub enum Req {
         path: String,
         new_name: String,
     },
+    /// Move an entry without changing its name. The worker validates the folder.
+    MovePath {
+        path: String,
+        directory: PathBuf,
+    },
     /// Stage a conflicted file after the worker rechecks its text against
     /// `expected`; `allow_markers` is set only by the confirmation dialog,
     /// never by the plain Mark Resolved flow.
@@ -543,7 +548,7 @@ pub enum ReplyData {
     IgnoredChildren(Vec<String>),
     /// The checkout-relative path of a file or folder just created.
     Created(String),
-    /// The new checkout-relative path after a rename.
+    /// The new checkout-relative path after a rename or move.
     Renamed(String),
     /// The config lookup's answer: `paths` aliases parsed worker-side from
     /// the nearest `tsconfig`/`jsconfig` candidate that defined any
@@ -719,6 +724,7 @@ fn is_mutating(req: &Req) -> bool {
             | Req::SaveFile { .. }
             | Req::OverwriteFile { .. }
             | Req::RenamePath { .. }
+            | Req::MovePath { .. }
             | Req::TrashPath { .. }
             | Req::CreateEntry { .. }
             | Req::StageResolved { .. }
@@ -1891,9 +1897,23 @@ fn run_checkout(
             .map_err(|e| e.to_string())
             .and_then(|entry| crate::editor::trash::move_to_trash(&entry))
             .map(|_| ReplyData::Ok),
-        Req::RenamePath { path, new_name } => git_view::rename_path(checkout, path, new_name)
-            .map(ReplyData::Renamed)
-            .map_err(|e| e.to_string()),
+        Req::RenamePath { path, .. } | Req::MovePath { path, .. } => {
+            storage_req(storage, |store| {
+                let change = match req {
+                    Req::RenamePath { new_name, .. } => git_view::PathChange::Rename(new_name),
+                    Req::MovePath { directory, .. } => git_view::PathChange::MoveTo(directory),
+                    _ => unreachable!(),
+                };
+                let projects = store.list_projects()?;
+                git_view::relocate_entry(
+                    checkout,
+                    path,
+                    change,
+                    projects.iter().map(|project| Path::new(&project.root)),
+                )
+                .map(ReplyData::Renamed)
+            })
+        }
         Req::StageResolved {
             path,
             expected,
@@ -2080,6 +2100,7 @@ impl EditorState {
         let open = expanded_ids(&self.files.model);
         let cursor = self.files.model.cursor().map(str::to_string);
         let mut model = rune_kit::FileTree::new()
+            .compact_folders(false)
             .dirs_first(true)
             .build(tracked.chain(ignored).chain(empty));
         // Folders first — including an ignored or empty folder, which is a
@@ -2093,22 +2114,8 @@ impl EditorState {
                 .cmp(&folder(a))
                 .then_with(|| rune_kit::natural_cmp(&a.name, &b.name))
         });
-        // The kit merges a folder whose only child is a folder into one row
-        // (`public` + `assets` → `public/assets`), so a row's id can change
-        // between rebuilds: a folder stays open when its own path, or a
-        // folder it merged, was open.
-        let open_paths: std::collections::HashSet<&str> = open
-            .iter()
-            .flat_map(|id| {
-                id.match_indices('/')
-                    .map(|(i, _)| &id[..i])
-                    .chain([id.as_str()])
-            })
-            .collect();
-        for id in folder_ids(&model) {
-            if open_paths.contains(id.as_str()) {
-                model.set_expanded(&id, true);
-            }
+        for id in open {
+            model.set_expanded(&id, true);
         }
         if let Some(id) = cursor.filter(|id| model.contains(id)) {
             model.select(&id);
@@ -2676,8 +2683,6 @@ impl EditorState {
     }
 }
 
-/// Request-kind key for generation tracking; writes and project calls map
-/// to kinds that never carry a generation.
 /// The ignored entries with every opened directory replaced by its entries
 /// (an opened directory with nothing in it stays a leaf).
 fn expand_ignored(
@@ -2719,6 +2724,7 @@ fn expanded_ids(model: &rune_kit::TreeModel<rune_kit::FileNode<FileMark>>) -> Ve
     ids
 }
 
+/// Request-kind key for generation tracking.
 fn kind_key(req: &Req) -> &'static str {
     match req {
         Req::Changes => "changes",

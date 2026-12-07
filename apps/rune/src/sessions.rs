@@ -2144,7 +2144,7 @@ mod tests {
         assert_eq!(s.open_tabs.len(), 1);
         assert_eq!(s.open_tabs[0].id, tab);
         assert_eq!(s.open_tabs[0].active_pane, pane);
-        assert_eq!(pane_sessions(&s), [key.clone()]);
+        assert_eq!(pane_sessions(&s), std::slice::from_ref(&key));
         assert!(
             s.notice
                 .as_deref()
@@ -2169,7 +2169,7 @@ mod tests {
             Err("no Antigravity conversation was captured for this pane before it stopped".into()),
         );
         assert!(s.notice.as_deref().unwrap().contains("Antigravity"));
-        assert_eq!(pane_sessions(&s), [key.clone()]);
+        assert_eq!(pane_sessions(&s), std::slice::from_ref(&key));
     }
 
     #[test]

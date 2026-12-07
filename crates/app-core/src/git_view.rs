@@ -11,6 +11,7 @@ use crate::worktrees;
 use protocol::message::ErrorCode;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -805,21 +806,29 @@ fn verify_branch_ref(checkout: &Path, branch: &str) -> Result<(), BridgeError> {
     Ok(())
 }
 
-/// Every tracked and untracked (non-ignored) path, sorted, for the Files filter.
+/// Every present tracked and untracked (non-ignored) path, sorted.
 pub fn file_list(checkout: &Path) -> Result<Vec<String>, BridgeError> {
     let out = worktrees::git(
         checkout,
         &[
             "ls-files",
+            "-t",
             "-z",
             "--cached",
+            "--deleted",
             "--others",
             "--exclude-standard",
         ],
     )?;
-    let mut paths: Vec<String> = out
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
+    let records = out.split(|byte| *byte == 0);
+    // Git emits both a cached and a deleted record for a missing tracked file.
+    let deleted: HashSet<_> = records
+        .clone()
+        .filter_map(|r| r.strip_prefix(b"R "))
+        .collect();
+    let mut paths: Vec<String> = records
+        .filter_map(|r| r.get(2..))
+        .filter(|path| !deleted.contains(path))
         .map(lossy)
         .collect();
     paths.sort();
@@ -1289,33 +1298,75 @@ pub fn entry_path(checkout: &Path, path: &str) -> Result<PathBuf, BridgeError> {
     Ok(parent.join(rel.file_name().unwrap_or_default()))
 }
 
-/// Rename a file or folder to `new_name` inside its own directory and return
-/// the new checkout-relative path. The name is a plain name (no separators),
-/// never `.git`, and never an existing entry — a case-only change of the same
-/// entry is the one exception, as a case-insensitive disk reports it as taken.
-pub fn rename_path(checkout: &Path, path: &str, new_name: &str) -> Result<String, BridgeError> {
-    let rel = relative_path(path)?;
-    let name = plain_name(new_name)?;
-    let from = checkout.join(&rel);
-    std::fs::symlink_metadata(&from)
-        .map_err(|_| not_found(format!("{} is not available", rel.display())))?;
-    let parent = from.parent().unwrap_or(checkout);
-    let parent = std::fs::canonicalize(parent)
-        .map_err(|_| not_found(format!("{} is not available", rel.display())))?;
-    if !parent.starts_with(checkout) {
-        return Err(invalid("the path resolves outside the checkout"));
+pub enum PathChange<'a> {
+    Rename(&'a str),
+    MoveTo(&'a Path),
+}
+
+/// Rename in place or move into an existing directory of the same checkout.
+/// A symlink source is moved as an entry, not followed.
+pub fn relocate_entry<'a>(
+    checkout: &Path,
+    path: &str,
+    change: PathChange<'_>,
+    project_roots: impl IntoIterator<Item = &'a Path>,
+) -> Result<String, BridgeError> {
+    let from = entry_path(checkout, path)?;
+    checkout_entry_name(checkout, &from)?;
+    if std::fs::symlink_metadata(&from).is_ok_and(|metadata| metadata.is_dir()) {
+        let root = std::fs::canonicalize(&from)
+            .map_err(|e| invalid(format!("the source folder is unavailable: {e}")))?;
+        if project_roots
+            .into_iter()
+            .any(|project| project.starts_with(&root))
+        {
+            return Err(invalid("the entry contains a registered project root"));
+        }
     }
-    let to_rel = rel.with_file_name(name);
+    let (parent, name) = match change {
+        PathChange::Rename(name) => {
+            let name = OsStr::new(plain_name(name)?);
+            if Path::new(name).file_name() != Some(name)
+                || (cfg!(windows) && name.to_string_lossy().contains(':'))
+            {
+                return Err(invalid("enter a plain file name"));
+            }
+            (from.parent().unwrap_or(checkout).to_path_buf(), name)
+        }
+        PathChange::MoveTo(directory) => {
+            let parent = std::fs::canonicalize(directory)
+                .map_err(|e| invalid(format!("destination folder is unavailable: {e}")))?;
+            if !parent.is_dir() || !parent.starts_with(checkout) {
+                return Err(invalid("choose a destination folder inside the checkout"));
+            }
+            if parent.starts_with(&from) {
+                return Err(invalid("a folder cannot be moved into itself"));
+            }
+            (parent, from.file_name().unwrap_or_default())
+        }
+    };
     let to = parent.join(name);
-    let case_only = rel
-        .file_name()
-        .is_some_and(|old| old != name && old.to_string_lossy().eq_ignore_ascii_case(name));
-    if !case_only && std::fs::symlink_metadata(&to).is_ok() {
-        return Err(invalid(format!("{name} already exists")));
+    let to_rel = checkout_entry_name(checkout, &to)?;
+    if from == to {
+        return Err(invalid("the entry is already at that path"));
     }
-    std::fs::rename(parent.join(rel.file_name().unwrap_or_default()), &to)
-        .map_err(|e| invalid(format!("cannot rename: {e}")))?;
-    Ok(rel_str(&to_rel)?.to_owned())
+    crate::platform::rename_exclusive(&from, &to).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            invalid(format!("{to_rel} already exists"))
+        } else {
+            invalid(format!("cannot move or rename {path}: {e}"))
+        }
+    })?;
+    Ok(to_rel)
+}
+
+fn checkout_entry_name(checkout: &Path, path: &Path) -> Result<String, BridgeError> {
+    let rel = path
+        .strip_prefix(checkout)
+        .map_err(|_| invalid("the path resolves outside the checkout"))?;
+    let name = rel_str(rel)?.replace(std::path::MAIN_SEPARATOR, "/");
+    relative_path(&name)?;
+    Ok(name)
 }
 
 fn current_text(path: &Path) -> Result<Vec<u8>, BridgeError> {
@@ -2709,6 +2760,8 @@ mod tests {
         fs::create_dir_all(root.join("a")).unwrap();
         commit(&root, "b.txt", "b\n");
         commit(&root, "a/z.txt", "z\n");
+        commit(&root, "moved.txt", "original name\n");
+        fs::rename(root.join("moved.txt"), root.join("renamed.txt")).unwrap();
         fs::write(root.join("loose.txt"), "l\n").unwrap();
         fs::create_dir_all(root.join("ignored")).unwrap();
         fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
@@ -2722,6 +2775,7 @@ mod tests {
                 "a/z.txt",
                 "b.txt",
                 "loose.txt",
+                "renamed.txt",
                 "second.txt",
                 "tracked.txt"
             ]
@@ -3229,7 +3283,8 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/a.txt"), "a").unwrap();
         fs::write(root.join("src/b.txt"), "b").unwrap();
-        let rename = |path: &str, name: &str| rename_path(&root, path, name);
+        let rename =
+            |path: &str, name: &str| relocate_entry(&root, path, PathChange::Rename(name), []);
         assert_eq!(rename("src/a.txt", "c.txt").unwrap(), "src/c.txt");
         assert!(root.join("src/c.txt").is_file() && !root.join("src/a.txt").exists());
         assert_eq!(rename("src", "lib").unwrap(), "lib", "a folder renames too");
@@ -3245,6 +3300,108 @@ mod tests {
         assert!(rename("../x", "y").is_err());
         assert!(rename("lib/missing", "y").is_err());
         assert!(rename(".git/HEAD", "y").is_err());
+    }
+
+    #[test]
+    fn relocate_refuses_to_replace_a_distinct_case_match() {
+        let dir = TempDir::new("rename-case");
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("one"), "original").unwrap();
+        let upper = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.join("ONE"));
+        if let Ok(mut upper) = upper {
+            upper.write_all(b"distinct").unwrap();
+            assert!(relocate_entry(&root, "one", PathChange::Rename("ONE"), []).is_err());
+            assert_eq!(fs::read_to_string(root.join("one")).unwrap(), "original");
+            assert_eq!(fs::read_to_string(root.join("ONE")).unwrap(), "distinct");
+        } else {
+            assert_eq!(upper.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            relocate_entry(&root, "one", PathChange::Rename("ONE"), []).unwrap();
+            assert_eq!(
+                fs::read_dir(&root)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                "ONE"
+            );
+        }
+    }
+
+    #[test]
+    fn relocate_moves_entries_without_overwriting_or_moving_registered_roots() {
+        let checkout = TempDir::new("move-path");
+        let outside = TempDir::new("move-outside");
+        let root = checkout.path().canonicalize().unwrap();
+        let target = root.join("target");
+        let protected = root.join("src/repo");
+        fs::create_dir_all(&protected).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(root.join("src/file"), "source").unwrap();
+        fs::write(target.join("file"), "destination").unwrap();
+        let move_to = |source: &str, to: &Path| {
+            relocate_entry(&root, source, PathChange::MoveTo(to), [protected.as_path()])
+        };
+        for (source, to) in [
+            ("src/file", target.as_path()),
+            ("src/file", outside.path()),
+            ("src", target.as_path()),
+            ("src/repo", target.as_path()),
+            ("src", protected.as_path()),
+            ("target", target.as_path()),
+        ] {
+            assert!(move_to(source, to).is_err(), "{source} -> {to:?}");
+        }
+        assert!(relocate_entry(
+            &root,
+            "src",
+            PathChange::Rename("new"),
+            [protected.as_path()]
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(target.join("file")).unwrap(),
+            "destination"
+        );
+        assert_eq!(fs::read_to_string(root.join("src/file")).unwrap(), "source");
+
+        let dir = root.join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("nested"), "folder contents").unwrap();
+        assert_eq!(move_to("dir", &target).unwrap(), "target/dir");
+        assert_eq!(move_to("src/file", &root).unwrap(), "file");
+        assert_eq!(
+            fs::read_to_string(target.join("dir/nested")).unwrap(),
+            "folder contents"
+        );
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "source");
+        assert!(!dir.exists() && !root.join("src/file").exists());
+        assert!(protected.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocate_refuses_symlink_destinations_outside_checkout_or_into_git() {
+        use std::os::unix::fs::symlink;
+
+        let checkout = TempDir::new("move-link");
+        let outside = TempDir::new("move-link-outside");
+        let root = checkout.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join("file"), "keep").unwrap();
+        symlink(outside.path(), root.join("outside")).unwrap();
+        symlink(root.join(".git"), root.join("metadata")).unwrap();
+        for dir in ["outside", "metadata"] {
+            assert!(
+                relocate_entry(&root, "file", PathChange::MoveTo(&root.join(dir)), []).is_err()
+            );
+        }
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "keep");
+        assert!(!outside.path().join("file").exists());
+        assert!(!root.join(".git/file").exists());
     }
 
     #[cfg(unix)]

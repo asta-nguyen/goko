@@ -170,12 +170,15 @@ pub struct FilesState {
     pub empty_dirs: std::collections::BTreeSet<String>,
     /// An entry to open the tree on once the next file list lands.
     pub reveal: Option<String>,
+    pub scroll_to: Option<String>,
+    pub drag: Option<FileDrag>,
     /// The entry awaiting a Move-to-Trash confirmation.
     pub delete_prompt: Option<String>,
     /// The path awaiting the "stage with conflict markers" confirmation.
     pub stage_prompt: Option<String>,
     /// The row context menu: the entry it was opened on and where.
     pub menu: Option<FileMenu>,
+    pub actions_open: bool,
     /// The code surface's context menu: where the secondary press landed.
     pub code_menu: Option<(f32, f32)>,
 }
@@ -185,6 +188,12 @@ pub struct FileMenu {
     pub id: String,
     pub x: f32,
     pub y: f32,
+}
+
+pub struct FileDrag {
+    pub checkout_key: String,
+    pub source: String,
+    pub target: Option<String>,
 }
 
 /// Search bookkeeping kept beside the files section: the debounced query and
@@ -671,7 +680,10 @@ impl EditorState {
                 stage_prompt: None,
                 empty_dirs: Default::default(),
                 reveal: None,
+                scroll_to: None,
+                drag: None,
                 menu: None,
+                actions_open: false,
                 code_menu: None,
             },
             indexer,

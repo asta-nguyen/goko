@@ -1620,6 +1620,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= s.drain_pending();
     changed |= editor::session::try_restore_last(s);
     changed |= editor::session::try_terminal_entry(s, tx);
+    if let Some(path) = s.editor.files.scroll_to.take()
+        && s.view == View::Editor
+        && s.editor.section == editor::state::Section::Files
+    {
+        tx.scroll_into_view_in("files", path);
+    }
     // A file installed or a tab activated this tick returns to its own
     // scroll offset instead of the previous document's.
     s.editor.restore_active_scroll(tx);

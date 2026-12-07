@@ -355,11 +355,11 @@ The system SHALL edit the open document in a rune-kit native text surface with a
 Evidence: `apps/rune/src/editor/code.rs`, `apps/rune/src/editor/find.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/draft.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/indent.rs`
 
 ### RNE-concept-search
-The system SHALL, when the Files toolbar's search box is in Context mode, rank text chunks of the checkout's tracked and non-ignored untracked files by how well they match the query's words, matching identifier words across `snake_case` and `camelCase`, and open a selected result at its matching line through the unsaved-draft guard, while Text mode remains a literal search.
+The system SHALL, when the Files search box is in Context mode, rank text chunks of the checkout's tracked and non-ignored untracked files by how well they match the query's words, matching identifier words across `snake_case` and `camelCase`, and open a selected result at its matching line through the unsaved-draft guard, while Text mode remains a literal search.
 #### Scenario: The search box is always available
 - GIVEN the Files section is open
 - WHEN the user has pressed no shortcut
-- THEN the search box and its `Text | Context` switch are visible under the file filter with Text selected, and typing two characters searches
+- THEN the search box and its `Text | Context` switch are visible above the Files split with Text selected, and typing two characters searches
 #### Scenario: Words match identifiers
 - GIVEN Context mode is active and one chunk defines `reconnect_backoff_ms` while another only mentions "backoff" in a comment
 - WHEN the user searches `reconnect backoff`
@@ -400,7 +400,7 @@ Evidence: `crates/app-core/src/code_index.rs`, `apps/rune/src/editor/search.rs`,
 
 ### RNE-content-search
 
-The system SHALL keep a filename filter on the file tree and a search box, both always visible in the Files toolbar, and, in the search box's Text mode, search the checkout's file contents literally only after the trimmed query reaches two characters and 250 ms pass without typing, opening a selected result at its matching line through the unsaved-draft guard.
+The system SHALL keep a filename filter in the Files aside and a separate search box above the split, both always visible in Files, and, in the search box's Text mode, search the checkout's file contents literally only after the trimmed query reaches two characters and 250 ms pass without typing, opening a selected result at its matching line through the unsaved-draft guard.
 
 #### Scenario: Debounced content search
 
@@ -671,6 +671,37 @@ The system SHALL open complete UTF-8 text files up to the shared 1 MiB cap for e
 - THEN the file renders as markdown while the raw source stays in the edit buffer; other extensions get no preview
 
 Evidence: `apps/rune/src/editor/draft.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/code.rs`, `crates/app-core/src/git_view.rs`
+
+### RNE-file-move
+
+The system SHALL let the user move a file or folder without renaming it by choosing `Move…` in the row menu or Files actions menu and picking a destination folder, or by dragging it onto a highlighted folder or the pinned checkout root in Files in the same checkout, without staging changes or replacing an existing destination.
+
+#### Scenario: Move to a folder
+
+- GIVEN a file or folder in Files and an available destination folder inside the same checkout
+- WHEN the user selects the destination in the picker or drops the entry onto its highlighted row
+- THEN Files reloads and selects the new path, and Changes reloads for a Git checkout without changing the index
+
+#### Scenario: Move a folder up or out to the root
+
+- GIVEN a folder is nested in the checkout, even as its parent's only child folder
+- WHEN the user drags its own row onto an ancestor other than the current parent, or onto the pinned checkout root
+- THEN the folder moves to that location at the same level as the destination's existing children
+- AND the old parent remains visible in the current Files tree even if it is now empty
+
+#### Scenario: A protected or invalid move
+
+- GIVEN the entry contains an unsaved draft or a registered project root, the destination is occupied or outside the checkout, or the user targets the folder itself or one of its descendants
+- WHEN the user attempts to move the entry
+- THEN no path is changed and no draft is discarded
+
+#### Scenario: The move is cancelled
+
+- GIVEN the folder picker or an internal drag is active
+- WHEN the user cancels, drops outside a valid folder, or switches checkout before the operation is submitted
+- THEN no move is sent to the worker
+
+Evidence: `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/backend/apply.rs`, `crates/app-core/src/git_view.rs`
 
 ### RNE-folder-project
 
@@ -1007,6 +1038,24 @@ The system SHALL open a `⌘P`/`Ctrl+P` modal palette that fuzzy-ranks the cache
 - THEN stale matches are invalidated rather than opening a wrong-checkout path, and an empty cache triggers the normal Files refresh
 
 Evidence: `apps/rune/src/editor/quick_open.rs`, `apps/rune/src/editor/keyboard.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/state.rs`
+
+### RNE-reveal-changed-file
+
+The system SHALL offer `Open in Files` on non-conflict Changes rows whose path exists in the working tree, selecting that exact path in the Files tree without opening a document or discarding an unsaved draft.
+
+#### Scenario: Find a changed path in Files
+
+- GIVEN a normal changed-file row names a file still present in the current checkout
+- WHEN the user chooses `Open in Files`
+- THEN Files shows the tree, expands the path's parents, and selects the file without opening a tab or changing existing draft text
+
+#### Scenario: Conflict actions remain separate
+
+- GIVEN a changed-file row is conflicted or only names a removed file
+- WHEN the user opens its context menu
+- THEN `Open in Files` is not offered, and the existing `Open File` and applicable conflict actions remain
+
+Evidence: `apps/rune/src/editor/changes.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/backend/apply.rs`
 
 ### RNE-section-views
 
