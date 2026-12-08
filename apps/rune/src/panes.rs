@@ -566,13 +566,10 @@ enum CloseStep {
 
 impl State {
     /// Whether a tab shows in the tab bar. With the active project in the
-    /// selected workspace: that project's tabs only. Otherwise (no project,
-    /// or one in another workspace): every tab of the selected workspace,
-    /// its own terminals started outside any project included — so a shell
-    /// opened from `+` in a new workspace shows. A pane whose session has
-    /// not arrived yet counts as here.
+    /// selected workspace: that project's tabs only. Otherwise, show only
+    /// the workspace's standalone terminals. A pane whose session has not
+    /// arrived yet counts as here.
     fn tab_in_active_project(&self, tab: &Tab) -> bool {
-        let workspace = self.workspace_id();
         let active = self.active_project_in_view();
         collect_panes(&tab.layout).iter().all(|pane| {
             let Some(view) = self.session_by_key(&pane.session) else {
@@ -585,7 +582,7 @@ impl State {
                         .and_then(|meta| meta.project_id.as_deref())
                         == Some(project_id)
                 }
-                None => self.session_in_workspace(view, workspace),
+                None => self.loose_in_selected_workspace(view),
             }
         })
     }
@@ -985,7 +982,12 @@ impl State {
         match placement {
             Placement::Tab => {
                 if self.session_placed(key) {
-                    self.focus_session_tab(key);
+                    if self
+                        .visible_tabs()
+                        .any(|(_, tab)| layout_has_session(&tab.layout, key))
+                    {
+                        self.focus_session_tab(key);
+                    }
                 } else {
                     self.push_session_tab(key, title);
                 }
@@ -1100,6 +1102,7 @@ impl State {
     /// fresh tab when the session isn't placed yet — the desktop's
     /// `openSession`/`focusSession` path.
     pub fn focus_session_tab(&mut self, key: &str) {
+        self.select_terminal_project_for_session(key);
         for (index, tab) in self.open_tabs.iter().enumerate() {
             if let Some(pane) = pane_by_session(&tab.layout, key) {
                 let pane_id = pane.id.clone();
@@ -1135,9 +1138,7 @@ impl State {
     pub fn sync_selection(&mut self) {
         if self.current_tab().is_none() {
             let remembered = self
-                .editor
-                .project_id
-                .as_ref()
+                .active_project_in_view()
                 .and_then(|id| self.project_tabs.get(id));
             let active_tab = self
                 .visible_tabs()
@@ -1146,8 +1147,8 @@ impl State {
                 .map_or(usize::MAX, |(index, _)| index);
             self.active_tab = active_tab;
         }
-        if let (Some(project), Some(tab)) = (&self.editor.project_id, self.current_tab()) {
-            self.project_tabs.insert(project.clone(), tab.id.clone());
+        if let (Some(project), Some(tab)) = (self.active_project_in_view(), self.current_tab()) {
+            self.project_tabs.insert(project.to_owned(), tab.id.clone());
         }
         let found = self.current_tab().and_then(|tab| {
             Self::focused_pane(tab)
@@ -1207,22 +1208,18 @@ impl State {
         }
         // A split shares the focused session's checkout — "another shell
         // here", not a new workspace.
-        let cwd = self
-            .session_by_key(&session_key)
+        let target = self
+            .active_checkout_target()
+            .unwrap_or(crate::sidebar::RowTarget::Workspace);
+        let (fallback_cwd, fallback_project) = self.checkout_of(&target);
+        let focused = self.session_by_key(&session_key);
+        let project_id = focused
+            .and_then(|view| view.meta.as_ref().and_then(|m| m.project_id.clone()))
+            .or(fallback_project);
+        let cwd = focused
             .map(|view| view.info.cwd.clone())
             .filter(|cwd| !cwd.is_empty())
-            .or_else(|| {
-                self.editor
-                    .checkout
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-            })
-            .or_else(|| std::env::var("HOME").ok())
-            .unwrap_or_else(|| "/".to_string());
-        let project_id = self
-            .session_by_key(&session_key)
-            .and_then(|view| view.meta.as_ref().and_then(|m| m.project_id.clone()))
-            .or_else(|| self.editor.project_id.clone());
+            .unwrap_or(fallback_cwd);
         self.launch_session_placed(
             SessionLaunch {
                 argv: vec![backend::default_shell()],

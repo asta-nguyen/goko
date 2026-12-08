@@ -425,6 +425,7 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
                 select_checkout(s, project.to_owned(), PathBuf::from(path));
             } else if s.active_project_in_view().is_some() {
                 // The project filter hides unassigned panes in this workspace.
+                s.terminal_project = None;
                 s.editor.project_id = None;
                 s.editor.folder_project = false;
                 clear_checkout(s);
@@ -532,6 +533,7 @@ pub fn set_section(s: &mut State, section: Section) {
 /// kicks the active section's reads. The caller must have validated through
 /// `projects::git_checkout` semantics — the worker revalidates anyway.
 pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
+    s.terminal_project = None;
     let key = checkout_key(&project_id, &checkout);
     // The sidebar highlights the committed workspace identity — record it
     // here (post-guard) so a Cancel never moved it. `data::checkout_key`
@@ -641,6 +643,7 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
 /// to the old project (its `checkout_key` prefix check is exact — keys are
 /// `project_id\u{1f}canonical-path`).
 pub fn select_project(s: &mut State, project_id: String) {
+    s.terminal_project = None;
     if s.editor.project_id.as_deref() == Some(project_id.as_str()) {
         return;
     }

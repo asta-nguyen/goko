@@ -205,13 +205,10 @@ impl State {
     pub fn new_shell_tab(&mut self) {
         // A real shell session: the daemon owns the session, the app records
         // why it exists.
-        let project_id = self.active_project_in_view().map(str::to_string);
-        let cwd = project_id
-            .as_ref()
-            .and(self.editor.checkout.as_ref())
-            .map(|path| path.display().to_string())
-            .or_else(|| std::env::var("HOME").ok())
-            .unwrap_or_else(|| "/".to_string());
+        let target = self
+            .active_checkout_target()
+            .unwrap_or(crate::sidebar::RowTarget::Workspace);
+        let (cwd, project_id) = self.checkout_of(&target);
         let title = if project_id.is_none() {
             generate_session_name()
         } else {
@@ -847,6 +844,11 @@ impl State {
             Job::project(Req::InsertSessionMeta(meta)),
         );
         self.upsert_session(info);
+        // A launch that finishes after the user moved on keeps its tab for its
+        // own project instead of taking over Terminal.
+        if matches!(placement, Placement::Tab) && self.active_project_in_view().is_none() {
+            self.select_terminal_project_for_session(&key);
+        }
         let placed = self.place_session(&key, &title, placement);
         if let Some(old) = old {
             if placed {
@@ -1051,17 +1053,33 @@ impl State {
         self.session_project(view).is_none() && self.loose_workspace(view) == self.workspace_id()
     }
 
-    /// The active project when it is in the selected workspace. Selecting
-    /// another workspace leaves the editor's project alone, but the sidebar
-    /// and tab bar then show that workspace instead of filtering it down to a
-    /// project it does not contain.
+    /// The project Terminal and the sidebar show in this workspace: the one a
+    /// session opened, else the editor's — without moving the editor's checkout.
     pub fn active_project_in_view(&self) -> Option<&str> {
-        let id = self.editor.project_id.as_deref()?;
-        self.editor
-            .projects
-            .iter()
-            .any(|p| p.project.id == id && p.project.workspace_id == self.workspace_id())
-            .then_some(id)
+        [
+            self.terminal_project.as_deref(),
+            self.editor.project_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|id| {
+            self.editor
+                .projects
+                .iter()
+                .any(|p| p.project.id == *id && p.project.workspace_id == self.workspace_id())
+        })
+    }
+
+    /// A session row or a new session in a project makes that project Terminal's,
+    /// while the editor keeps its own checkout.
+    pub fn select_terminal_project_for_session(&mut self, key: &str) {
+        if let Some(project) = self
+            .session_by_key(key)
+            .and_then(|view| self.session_project(view))
+            && project.project.workspace_id == self.workspace_id()
+        {
+            self.terminal_project = Some(project.project.id.clone());
+        }
     }
 
     /// Match a session's `cwd` against registered projects or their worktrees.
@@ -1549,11 +1567,31 @@ impl State {
         });
     }
 
-    /// The editor's active checkout as a launch target, when one is selected.
+    /// The active project's checkout as a launch target.
     pub fn active_checkout_target(&self) -> Option<crate::sidebar::RowTarget> {
-        let project_id = self.editor.project_id.clone()?;
-        let path = self.editor.checkout.as_ref()?.display().to_string();
-        Some(crate::sidebar::RowTarget::Worktree { project_id, path })
+        use crate::sidebar::RowTarget;
+        let id = self.active_project_in_view()?;
+        let project_id = id.to_owned();
+        if self.editor.project_id.as_deref() == Some(id)
+            && let Some(path) = &self.editor.checkout
+        {
+            return Some(RowTarget::Worktree {
+                project_id,
+                path: path.display().to_string(),
+            });
+        }
+        if let Some((project, path)) = self
+            .active_workspace
+            .as_deref()
+            .and_then(data::checkout_context)
+            && project == id
+        {
+            return Some(RowTarget::Worktree {
+                project_id,
+                path: path.to_owned(),
+            });
+        }
+        Some(RowTarget::Project { project_id })
     }
 
     /// The checkout a row's session runs in, and the project it belongs to.

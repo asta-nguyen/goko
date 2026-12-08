@@ -82,6 +82,9 @@ pub struct State {
     expanded: HashMap<String, bool>,
     selected_session: Option<String>,
     active_workspace: Option<String>,
+    /// The project Terminal shows after a session opened it; the editor keeps
+    /// its own project and checkout.
+    terminal_project: Option<String>,
     /// Open workspace tabs: each owns a recursive pane tree, so a split
     /// tab's id is never "the tab's session".
     open_tabs: Vec<panes::Tab>,
@@ -333,6 +336,7 @@ impl State {
             // registered project/checkout in the sidebar (or the editor
             // pickers) — no session may seed editor identity.
             active_workspace: None,
+            terminal_project: None,
             open_tabs: Vec::new(),
             active_tab: 0,
             tabs_pending: None,
@@ -655,6 +659,8 @@ impl State {
         self.workspace_remove_confirm = None;
         self.sidebar_confirm = None;
         self.selected_workspace = Some(id.to_string());
+        self.terminal_project = None;
+        self.sync_selection();
     }
 
     /// Ask the worker for a new workspace; the reply selects it.

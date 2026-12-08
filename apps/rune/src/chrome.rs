@@ -887,6 +887,10 @@ fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &In
     let title = tab.title.clone();
     let tab_id = tab.id.clone();
     let tab_id_press = tab.id.clone();
+    let agent = State::focused_pane(tab)
+        .and_then(|pane| s.session_by_key(&pane.session))
+        .and_then(|view| view.agent_id());
+    let (glyph, tint) = theme::agent_glyph(agent, ink);
     // The close X sits in a 20 pt box with 6 pt right padding: the 12 pt glyph then
     // has 10 pt to the pill's edge, matching the title's 10 pt on the left. It owns
     // its hover (`hover_alone`), so the pill doesn't wash under the pointer too.
@@ -943,6 +947,7 @@ fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &In
         .label(title.clone())
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
+        .child(theme::ic(glyph, 14.0, tint))
         .child(
             theme::txt(&title, TAB, if active { ink.text } else { ink.muted })
                 .group_color(ink.text)

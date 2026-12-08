@@ -19,6 +19,8 @@
 
 ## Archived changes
 
+- [Project-scoped terminal tabs and agent icons](changes/archive/terminal-project-tabs/delta.md)
+
 - [Move files and folders in the editor](changes/archive/2026-12-07-36-editor-file-move/delta.md)
 
 - [Resume agent conversations in place](changes/archive/multi-provider-resume/design.md) ([tasks](changes/archive/multi-provider-resume/tasks.md), [delta](changes/archive/multi-provider-resume/delta.md))

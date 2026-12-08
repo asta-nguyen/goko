@@ -2003,8 +2003,8 @@ fn switching_workspaces_keeps_the_editor_checkout_and_running_sessions() {
         &PathBuf::from("/work/a/web"),
     ));
     s.active_workspace = Some(crate::data::checkout_key("p1", "/work/a/web"));
-    let key = seed_session(&mut s, "web", "/work/a/web");
-    s.selected_session = Some(key.clone());
+    let key = seed_session_in(&mut s, "/work/a/web", Some("p1"));
+    s.focus_session_tab(&key);
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
 
@@ -2026,13 +2026,12 @@ fn switching_workspaces_keeps_the_editor_checkout_and_running_sessions() {
         rt.state.active_workspace.as_deref(),
         Some(crate::data::checkout_key("p1", "/work/a/web").as_str())
     );
-    assert_eq!(
-        rt.state.selected_session.as_deref(),
-        Some(key.as_str()),
-        "the running session stays selected"
+    assert!(
+        rt.state.selected_session.is_none(),
+        "the tab is out of scope"
     );
     assert!(
-        rt.state.data.sessions.iter().any(|v| v.info.title == "web"),
+        rt.state.session_placed(&key) && rt.state.session_by_key(&key).is_some_and(|v| !v.ended()),
         "the session keeps running"
     );
 }
@@ -5538,6 +5537,142 @@ fn split_panes_keep_their_last_rows_inside() {
         }
     }
 }
+#[test]
+fn terminal_tab_shows_the_focused_panes_agent_icon() {
+    fn set_agent(s: &mut State, key: &str, agent: &str) {
+        let meta = s.session_metas.get_mut(key).expect("meta");
+        meta.agent = agent.into();
+        let meta = meta.clone();
+        s.data
+            .sessions
+            .iter_mut()
+            .find(|view| view.info.id == key)
+            .expect("session")
+            .meta = Some(meta);
+    }
+    let mut s = sidebar_scene();
+    let claude = seed_session_in(&mut s, "/work/a/web", Some("p1"));
+    let shell = seed_session_in(&mut s, "/work/a/web", Some("p1"));
+    set_agent(&mut s, &shell, "shell");
+    s.place_session(&claude, "Claude", panes::Placement::Tab);
+    let tab = s.open_tabs[0].id.clone();
+    s.place_session(
+        &shell,
+        "Claude",
+        panes::Placement::Split {
+            tab: tab.clone(),
+            pane: panes::pane_id(&claude),
+            direction: panes::Direction::SideBySide,
+        },
+    );
+    let (claude_pane, shell_pane) = (panes::pane_id(&claude), panes::pane_id(&shell));
+    s.editor.project_id = Some("p1".into());
+    s.focus_pane(&tab, &claude_pane);
+    let mut rt = key_runtime(s);
+    let icon_tint = |rt: &Runtime<State>| {
+        let els = els(rt);
+        let tab = els
+            .iter()
+            .position(|el| el.key.as_deref() == Some(&format!("tab:{tab}")))
+            .expect("tab mounted");
+        els.iter()
+            .enumerate()
+            .find(|(index, el)| {
+                let mut node = Some(*index);
+                while let Some(at) = node {
+                    if at == tab {
+                        return el.role == "icon";
+                    }
+                    node = els[at].parent;
+                }
+                false
+            })
+            .map(|(_, el)| el.text_color)
+            .expect("tab icon")
+    };
+    assert_eq!(icon_tint(&rt), Some(rt.state.ink.claude));
+    rt.update(|s, _| s.focus_pane(&tab, &shell_pane));
+    // The tint is a colour track: it springs to the new agent's colour.
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    let tint = icon_tint(&rt).expect("tab icon");
+    let muted = rt.state.ink.muted;
+    assert!(
+        (tint.r - muted.r).abs() < 0.01
+            && (tint.g - muted.g).abs() < 0.01
+            && (tint.b - muted.b).abs() < 0.01,
+        "the shell pane's tint settles on muted: {tint:?}"
+    );
+}
+
+#[test]
+fn a_sidebar_session_switches_terminal_to_its_project_without_moving_the_editor() {
+    let mut s = sidebar_scene();
+    let b = seed_session_in(&mut s, "/work/b/api", Some("p2"));
+    s.place_session(&b, "B tab", panes::Placement::Tab);
+    let mut rt = key_runtime(s);
+    click_key(&mut rt, &format!("sidebar-session:{b}"));
+    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(rt.state.active_project_in_view(), Some("p2"));
+    assert!(
+        rt.state.editor.project_id.is_none(),
+        "the editor gains no project"
+    );
+    assert_eq!(rt.state.selected_session.as_ref(), Some(&b));
+    click_key(&mut rt, "sidebar-project:p1");
+    assert_eq!(rt.state.active_project_in_view(), Some("p1"));
+}
+
+#[test]
+fn workspace_only_view_keeps_project_tabs_hidden_until_a_project_is_activated() {
+    let mut s = two_workspace_scene();
+    let a_first = seed_session_in(&mut s, "/work/a/web", Some("p1"));
+    let a_last = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
+    let b = seed_session_in(&mut s, "/work/b/api", Some("p2"));
+    let loose = seed_session_in(&mut s, "/tmp", None);
+    for (key, title) in [
+        (&a_first, "A first"),
+        (&a_last, "A last"),
+        (&b, "B tab"),
+        (&loose, "Standalone"),
+    ] {
+        s.place_session(key, title, panes::Placement::Tab);
+    }
+    editor::navigation::select_checkout(&mut s, "p1".into(), PathBuf::from("/work/a/web"));
+    s.focus_session_tab(&a_last);
+    let mut rt = key_runtime(s);
+
+    let tab_labels = |rt: &Runtime<State>| {
+        els(rt)
+            .into_iter()
+            .filter(|el| !el.exiting && el.key.as_deref().is_some_and(|k| k.starts_with("tab:")))
+            .filter_map(|el| el.label)
+            .collect::<Vec<_>>()
+    };
+    let default = app_core::store::DEFAULT_WORKSPACE_ID;
+    rt.update(|s, _| s.select_workspace(default));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(tab_labels(&rt), ["Standalone"]);
+    assert_eq!(rt.state.selected_session.as_ref(), Some(&loose));
+    rt.update(|s, _| s.select_workspace("w1"));
+    assert_eq!(rt.state.selected_session.as_ref(), Some(&a_last));
+
+    rt.update(|s, _| {
+        s.select_workspace(default);
+        s.editor.doc = Some(dirty_doc());
+    });
+    rt.frame(1.0 / 60.0);
+    click_key(&mut rt, &format!("sidebar-session:{b}"));
+    assert_eq!(tab_labels(&rt), ["B tab"]);
+    assert_eq!(rt.state.active_project_in_view(), Some("p2"));
+    assert_eq!(rt.state.editor.project_id.as_deref(), Some("p1"));
+    assert!(rt.state.editor.doc.as_ref().unwrap().dirty());
+    assert_eq!(rt.state.selected_session.as_ref(), Some(&b));
+    assert_eq!(rt.state.open_tabs.len(), 4);
+    assert!(rt.state.pending.is_empty());
+}
+
 #[test]
 fn project_terminals_filter_rows_tabs_and_shortcuts_and_restore_split_focus() {
     let mut s = sidebar_scene();
