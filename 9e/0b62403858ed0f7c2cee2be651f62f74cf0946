@@ -1,0 +1,45 @@
+apps/rune/src/sidebar.rs
+  s_f1e31b00bccc39::t_9765ad21d76253 1058-1059
+docs/agent-devkit/changes/archive/terminal-project-tabs/delta.md
+  s_f1e31b00bccc39::t_deb9289e6da310 1-108
+apps/rune/src/chrome.rs
+  s_f2c32b1d884ade::t_e0b7c4ee80d656 890-893,950
+apps/rune/src/editor/navigation.rs
+  s_f2c32b1d884ade::t_6fbc69dd41df58 428,536,646
+apps/rune/src/main.rs
+  s_f2c32b1d884ade::t_9f4fe76e2a96bc 85-87,339,662-663
+apps/rune/src/panes.rs
+  s_f2c32b1d884ade::t_474e18787d2112 569-571,585,985-990,1105,1141,1150-1151,1211-1219,1222
+apps/rune/src/sessions.rs
+  s_f2c32b1d884ade::t_bf8a9af6f0ee10 208-211,847-851,1056-1057,1059-1082,1570,1572-1594
+apps/rune/src/view_tests.rs
+  s_f2c32b1d884ade::t_2bc0de491366fb 2006-2007,2029-2031,2034,5540-5675
+docs/agent-devkit/INDEX.md
+  s_f2c32b1d884ade::t_335ddd13688d88 22-23
+docs/llm/domains/rune-chrome.md
+  s_f2c32b1d884ade::t_051257d348bc86 465,473-478,497,1271-1282,1455-1457
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9e0b62403858ed0f7c2cee2be651f62f74cf0946",
+  "prompts": {},
+  "sessions": {
+    "s_f1e31b00bccc39": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "separated-faucet",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_f2c32b1d884ade": {
+      "agent_id": {
+        "tool": "devin",
+        "id": "s_f2c32b1d884ade",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
