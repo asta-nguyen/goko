@@ -774,6 +774,9 @@ pub fn tab_bar(s: &State, ink: &Ink) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
         .fill(ink.panel)
         .px(8.0)
+        // Leading, not trailing: at the right it sat directly above the controls
+        // bar's Stop/Close pane, so a click meant for Editor could close the pane.
+        .child(view_switch(s, ink))
         .child(tabs)
         .child(
             theme::btn_sm("New tab", Some((&theme::PLUS, 14.0)), false, ink)
@@ -795,7 +798,6 @@ pub fn tab_bar(s: &State, ink: &Ink) -> El {
             s.view != View::Preview && s.can_split(),
             ink,
         ))
-        .child(view_switch(s, ink))
 }
 
 /// The chevron beside New tab: the sidebar's New session menu for the active

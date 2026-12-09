@@ -180,6 +180,29 @@ fn editor_view_hides_terminal_session_controls() {
     );
 }
 
+#[test]
+fn the_view_switch_sits_away_from_the_close_pane_button() {
+    // The switch leads the tab bar: trailing, the Editor segment sat directly
+    // above Close pane and a click meant for Editor could close the pane.
+    let rt = key_runtime(two_tab_scene());
+    let e = els(&rt);
+    let editor = e
+        .iter()
+        .find(|el| el.key.as_deref() == Some("view:Editor"))
+        .expect("the Editor segment is mounted");
+    let close = e
+        .iter()
+        .find(|el| el.label.as_deref() == Some("Close pane"))
+        .expect("Close pane is mounted");
+    assert!(
+        editor.rect[0] + editor.rect[2] <= close.rect[0]
+            || close.rect[0] + close.rect[2] <= editor.rect[0],
+        "Editor {:?} overlaps Close pane {:?}",
+        editor.rect,
+        close.rect
+    );
+}
+
 /// A pane holding `key`'s session with the terminal `terminal` feeds:
 /// the attachment every visible pane owns.
 fn attach(s: &mut State, key: &str, terminal: term::Terminal) {
