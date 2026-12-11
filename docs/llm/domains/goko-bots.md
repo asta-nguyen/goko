@@ -630,7 +630,13 @@ The system SHALL let a team lead whose thread is enabled and bound start workers
 
 - GIVEN an ad-hoc worker that is done, failed, stopped or abandoned and has no turn running
 - WHEN its dispatch settles, or the daemon starts
-- THEN Goko removes the hidden bot's home folder under the bots folder, keeps the hidden bot record and its chat so the worker card and transcript still open, and leaves member bot homes alone
+- THEN Goko removes the hidden bot's home folder under the bots folder, keeps the hidden bot record and its chat so the worker card and transcript still open, and leaves member bot homes alone; the removal waits for any follow-up being started, so it never deletes a folder a new turn is using
+
+#### Scenario: A cleaned-up ad-hoc worker gets a follow-up
+
+- GIVEN a settled ad-hoc worker whose home folder was removed
+- WHEN the lead sends it a follow-up
+- THEN Goko seeds a fresh home folder before the turn starts, and the worker continues in its old chat
 
 #### Scenario: The lead steers a running worker
 

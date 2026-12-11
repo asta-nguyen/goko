@@ -790,7 +790,7 @@ impl BotService {
         let (dispatch, settled) =
             team_dispatch::report_done(&self.store, thread_id, dispatch_id, outcome, summary)?;
         self.emit_thread(thread_id);
-        team_workers::sweep_ad_hoc_homes(self, Some(thread_id));
+        team_workers::sweep_ad_hoc_homes_soon(self, thread_id);
         if settled && dispatch.status == TeamDispatchStatus::Succeeded {
             self.team_chat
                 .credit_completed(thread_id, &dispatch.worker_id);
@@ -813,7 +813,7 @@ impl BotService {
             final_text,
         )?;
         self.emit_thread(thread_id);
-        team_workers::sweep_ad_hoc_homes(self, Some(thread_id));
+        team_workers::sweep_ad_hoc_homes_soon(self, thread_id);
         self.wake_lead_after(thread_id, &dispatch, before);
         Ok(dispatch)
     }
@@ -878,7 +878,7 @@ impl BotService {
 
     /// Settles a dispatch the daemon ended itself; never wakes the lead.
     pub(crate) fn team_dispatch_ended(
-        &self,
+        self: &Arc<Self>,
         thread_id: &str,
         dispatch_id: &str,
         ended: crate::team_dispatch::Ended,
@@ -887,7 +887,7 @@ impl BotService {
         let dispatch =
             team_dispatch::team_dispatch_ended(&self.store, thread_id, dispatch_id, ended, note)?;
         self.emit_thread(thread_id);
-        team_workers::sweep_ad_hoc_homes(self, Some(thread_id));
+        team_workers::sweep_ad_hoc_homes_soon(self, thread_id);
         Ok(dispatch)
     }
 
@@ -908,7 +908,7 @@ impl BotService {
     ) -> Result<TeamWorker, BotError> {
         let worker = crate::team_workers::team_worker_abandon(self, thread_id, worker_ref)?;
         self.emit_thread(thread_id);
-        team_workers::sweep_ad_hoc_homes(self, Some(thread_id));
+        team_workers::sweep_ad_hoc_homes_soon(self, thread_id);
         Ok(worker)
     }
 

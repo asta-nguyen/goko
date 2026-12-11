@@ -537,11 +537,22 @@ pub(crate) fn recover(store: &BotStore) -> Result<(), BotError> {
     Ok(())
 }
 
+/// Sweeps `thread_id` on another thread once the hand-off lock is free, so a
+/// caller that already holds it (a follow-up whose launch fails) cannot block.
+pub(crate) fn sweep_ad_hoc_homes_soon(service: &Arc<BotService>, thread_id: &str) {
+    let service = Arc::clone(service);
+    let thread_id = thread_id.to_owned();
+    std::thread::spawn(move || sweep_ad_hoc_homes(&service, Some(&thread_id)));
+}
+
 /// Removes the home folder of every ad-hoc worker bot whose worker is done,
 /// failed, stopped or abandoned and has no turn running, in `thread_id` or in
 /// every thread. The hidden bot record and its chat stay, so the worker card
-/// and transcript still open; only the folder that a new turn would need goes.
+/// and transcript still open; a follow-up seeds a fresh folder before its turn.
+/// It holds the hand-off lock, so a follow-up never starts between its check
+/// and the removal; never call it while holding that lock.
 pub(crate) fn sweep_ad_hoc_homes(service: &BotService, thread_id: Option<&str>) {
+    let _guard = handoff_lock();
     let rows: Vec<(String, Option<String>)> = {
         let Ok(conn) = service.store.lock() else {
             return;
@@ -2159,6 +2170,9 @@ pub(crate) fn team_worker_follow_up(
         return Ok(WorkerFollowUp::Started(receipt));
     }
     let worker = worker_by_ref(&service.store, thread_id, worker_ref)?;
+    if !live(worker.status) {
+        restore_ad_hoc_home(service, &worker)?;
+    }
     if live(worker.status) {
         let chain = crate::team_chat::TeamChat::spend_action(service, thread_id, Some(&worker.id))?;
         match queue_message(&service.store, thread_id, &worker.id, message, request_id) {
@@ -2186,6 +2200,23 @@ pub(crate) fn team_worker_follow_up(
         .ok_or_else(|| BotError::internal("the follow-up worker vanished"))?;
     let dispatch = find_dispatch(&conn, thread_id, &receipt.dispatch.id)?;
     Ok(WorkerFollowUp::Started(WorkerReceipt { worker, dispatch }))
+}
+
+/// A settled ad-hoc worker may have lost its home folder to the sweep; a
+/// follow-up turn needs one, so a fresh home is seeded where the bot expects it.
+fn restore_ad_hoc_home(service: &BotService, worker: &TeamWorker) -> Result<(), BotError> {
+    if !worker.ad_hoc {
+        return Ok(());
+    }
+    let Some(bot) = service.store.bot(&worker.bot_id)? else {
+        return Ok(());
+    };
+    let path = PathBuf::from(&bot.home_path);
+    if path.parent() != Some(service.bots_root.as_path()) || path.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    BotsHome::create_exclusive(&path, &bot.name, PURPOSE)?;
+    Ok(())
 }
 
 /// An existing worker chat keeps its transcript when a follow-up begins.
@@ -3379,7 +3410,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(worker_field(store, &receipt.worker.id, "status"), "done");
-        assert!(!Path::new(&hidden.home_path).exists());
+        wait_for_gone(Path::new(&hidden.home_path)).await;
         assert!(
             Path::new(&member_home).is_dir(),
             "member homes are not touched"
@@ -3394,6 +3425,75 @@ mod tests {
         assert!(messages
             .iter()
             .any(|message| message.body["text"] == "wrote the docs"));
+    }
+
+    async fn wait_for_gone(path: &Path) {
+        for _ in 0..200 {
+            if !path.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{} was not removed", path.display());
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_to_a_swept_ad_hoc_worker_gets_a_fresh_home_and_runs() {
+        let l = live("worker-adhoc-follow-up");
+        let dir = l.home.path().to_path_buf();
+        let (pm, dev) = (bot(&l.service, "Lead"), bot(&l.service, "Dev"));
+        put_preset(&l.service, true, &pm, &dev);
+        let task =
+            team_tasks::create(&l.service.store, "thread", "Docs", "Write docs", &[]).unwrap();
+        let s = start(
+            WorkerWho::Agent {
+                id: "devin".into(),
+                model: None,
+                effort: None,
+            },
+            WorkerWhat::Task(task.id.clone()),
+        );
+        let planned = plan(&l.service, &s, Some(&options(&[], &[]))).unwrap();
+        let receipt = create(&l.service, &s, planned).unwrap();
+        let store = &l.service.store;
+        let hidden = store.bot(&receipt.worker.bot_id).unwrap().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../app-core/tests/fixtures/fake_acp_agent.py");
+        let command = format!(
+            "FAKE_ACP_CASE=gate FAKE_ACP_LOG={} FAKE_ACP_PIDFILE={} FAKE_ACP_GATE={} python3 {}",
+            dir.join("Adhoc.log").display(),
+            dir.join("Adhoc.pid").display(),
+            dir.join("Adhoc.gate").display(),
+            fixture.display()
+        );
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE bots SET agent_id='codex', agent_command=?2 WHERE id=?1",
+                params![hidden.id, command],
+            )
+            .unwrap();
+        l.service
+            .team_dispatch_done(
+                "thread",
+                &receipt.dispatch.id,
+                DispatchOutcome::Succeeded,
+                "shipped",
+            )
+            .unwrap();
+        let home = Path::new(&hidden.home_path);
+        wait_for_gone(home).await;
+
+        let follow_up = l
+            .service
+            .team_worker_follow_up("thread", &receipt.worker.label, "One more fix", "f1")
+            .unwrap();
+        assert!(matches!(follow_up, WorkerFollowUp::Started(_)));
+        assert!(home.join("SOUL.md").is_file(), "the follow-up seeds a home");
+        wait_for_prompts(&dir, "Adhoc", 1).await;
+        assert!(home.is_dir(), "a running follow-up keeps its home");
+        std::fs::write(dir.join("Adhoc.gate"), b"").unwrap();
     }
 
     #[test]
