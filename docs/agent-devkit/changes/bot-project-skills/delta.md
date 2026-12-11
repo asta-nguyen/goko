@@ -1,6 +1,6 @@
 # Delta
 
-Merged into docs/llm/: 2026-11-26
+Merged into docs/llm/: 2026-11-30
 
 ## MODIFIED Requirements
 

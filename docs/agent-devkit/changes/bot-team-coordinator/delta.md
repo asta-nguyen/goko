@@ -1,5 +1,7 @@
 # Delta
 
+Merged into docs/llm/: 2026-11-29
+
 ## MODIFIED Requirements
 
 ### BOT-team-chat
@@ -45,7 +47,7 @@ Replacement:
 ````md
 ### BOT-team-chat
 
-The system SHALL let the owner create teams with any number of member bots, a lead, Dev and QA roles, team instructions and two settings, Lead can run workers and Lead can answer worker permission prompts, both off by default, chat with a team in threads where an unaddressed post wakes only the lead and `@Name` or `@all` wakes the named members within a bounded number of member turns, and bind a thread to one registered project, base branch and owner-approved test commands, with the lead able to run workers only when the first setting is on and the thread is bound.
+The system SHALL let the owner create teams with any number of member bots, a lead, Dev and QA roles, team instructions and two settings, Lead can run workers and Lead can answer worker permission prompts, both off by default, and Worker defaults (agent, model, effort and permission mode, prefilled with Full access), chat with a team in threads where an unaddressed post wakes only the lead and `@Name` or `@all` wakes the named members within a bounded number of member turns, and bind a thread to one registered project, base branch and owner-approved test commands, with the lead able to run workers only when the first setting is on and the thread is bound.
 
 #### Scenario: The owner asks the team something
 
@@ -182,7 +184,7 @@ Requirement:
 ````md
 ### BOT-team-workers
 
-The system SHALL let a team lead whose thread is enabled and bound start team member bots as workers in separate worktrees and branches of the bound project, report each worker's own outcome with Goko-observed commit state in the thread, wake the lead, steer a worker with follow-up messages including a queued message for a running worker, mark a worker stopped only when its stop is observed, run only the owner-approved test commands against a worker's exact clean commit, ask the owner for every worker permission prompt unless the owner lets the lead answer, and record owner acceptance only for an unchanged clean commit, without pushing, merging or replaying uncertain work.
+The system SHALL let a team lead whose thread is enabled and bound start workers, either team member bots or ad-hoc workers of an agent with a launch spec that need no bot created first, in separate worktrees and branches of the bound project, report each worker's own outcome with Goko-observed commit state in the thread, wake the lead, steer a worker with follow-up messages including a queued message for a running worker, mark a worker stopped only when its stop is observed, run only the owner-approved test commands against a worker's exact clean commit, ask the owner for every worker permission prompt unless the owner lets the lead answer, and record owner acceptance only for an unchanged clean commit, without pushing, merging or replaying uncertain work.
 
 #### Scenario: The lead starts a worker
 
@@ -192,9 +194,15 @@ The system SHALL let a team lead whose thread is enabled and bound start team me
 
 #### Scenario: A worker cannot be started
 
-- GIVEN the member is the lead, busy, paused, set to Auto or Full access, the task is not ready, or four workers are already active
+- GIVEN the member is the lead, busy or paused, the agent has no launch spec or does not offer the model, both or neither of member and agent are named, the task is not ready, or four workers are already active
 - WHEN the lead tries to start it
 - THEN Goko refuses with a reason and creates no worktree
+
+#### Scenario: The lead starts an ad-hoc worker
+
+- GIVEN an enabled team, a bound thread, a ready task and Worker defaults that name an agent with a launch spec
+- WHEN the lead runs `gokoc team worker start --agent devin --task T1` and does not name a permission mode
+- THEN Goko starts the worker with the default model, effort and permission mode without creating a bot the owner sees, a Full access worker asks no permission, and the lead cannot raise or lower the mode
 
 #### Scenario: The lead steers a running worker
 
