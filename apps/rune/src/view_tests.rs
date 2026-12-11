@@ -10913,6 +10913,18 @@ fn bots_starter_team_is_reviewed_then_created_with_full_access() {
         !bot_has(&rt, "Purpose"),
         "purpose and guidance start folded"
     );
+    let folded = els(&rt)
+        .into_iter()
+        .filter(|element| element.text.as_deref() == Some("Instructions (default)"))
+        .count();
+    assert_eq!(
+        folded, 3,
+        "each member's instructions start folded, on the default"
+    );
+    click_label(&mut rt, "Instructions (default)");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Hide instructions"));
+    assert!(!button_enabled(&rt, "Reset to default"));
 
     rt.state.bots.options.insert(
         "opencode".into(),
@@ -10930,6 +10942,9 @@ fn bots_starter_team_is_reviewed_then_created_with_full_access() {
     assert!(bot_has(&rt, "Purpose"));
     assert!(bot_has(&rt, &team.roles.pm.purpose));
     bots::team_presets::choose_import_model(&mut rt.state, 1, "accurate");
+    bots::team_presets::set_import_instructions(&mut rt.state, 1, "Only touch tests.");
+    rt.invalidate();
+    settle(&mut rt);
     click_label(&mut rt, "Create team");
     match rt.state.bots.sent.last() {
         Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
@@ -10940,6 +10955,9 @@ fn bots_starter_team_is_reviewed_then_created_with_full_access() {
                     assert_eq!(team.roles.pm.name, "Lead");
                     assert_eq!(team.roles.pm.model, None, "agent default stays unset");
                     assert_eq!(team.roles.dev.model.as_deref(), Some("accurate"));
+                    assert_eq!(team.roles.pm.instructions, "", "the default is sent empty");
+                    assert_eq!(team.roles.dev.instructions, "Only touch tests.");
+                    assert_eq!(team.roles.qa.instructions, "");
                 }
                 other => panic!("expected a starter confirm, got {other:?}"),
             }

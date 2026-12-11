@@ -11,7 +11,9 @@ use protocol::team::*;
 use rune::edit::TextEdit;
 use rune::file_dialog::FileDialogOptions;
 use rune::{El, Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, TextArea, TextInput,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
@@ -128,6 +130,10 @@ struct ImportForm {
     effort_pickers: [ComboboxState; 3],
     /// Which members show their purpose and guidance.
     details: [bool; 3],
+    /// Each member's own instructions in team chat, prefilled with the default
+    /// for its slot, and which members show them.
+    instructions: [TextEdit; 3],
+    instructions_open: [bool; 3],
     submission: Option<(String, PortableTeam)>,
     /// The built-in starter team: its bots get Full access like a new bot.
     starter: bool,
@@ -315,6 +321,14 @@ fn initialize_import(preview: ImportPreview, starter: bool) -> ImportForm {
     let names = ROLES.map(|(role, _)| TextEdit::new(&team.roles.get(role).name));
     let models = ROLES.map(|(role, _)| team.roles.get(role).model.clone());
     let efforts = ROLES.map(|(role, _)| team.roles.get(role).effort.clone());
+    let instructions = ROLES.map(|(role, _)| {
+        let text = team.roles.get(role).instructions.trim();
+        TextEdit::new(if text.is_empty() {
+            default_member_instructions(role == TeamRole::Pm)
+        } else {
+            text
+        })
+    });
     ImportForm {
         name: TextEdit::new(&team.name),
         team,
@@ -326,6 +340,8 @@ fn initialize_import(preview: ImportPreview, starter: bool) -> ImportForm {
         model_pickers: Default::default(),
         effort_pickers: Default::default(),
         details: [false; 3],
+        instructions,
+        instructions_open: [false; 3],
         submission: None,
         starter,
     }
@@ -344,6 +360,12 @@ fn confirm_import(s: &mut State) {
         role.name = form.names[index].text.trim().into();
         role.model = form.models[index].clone();
         role.effort = form.efforts[index].clone();
+        let text = form.instructions[index].text.trim();
+        role.instructions = if text == default_member_instructions(index == 0) {
+            String::new()
+        } else {
+            text.to_owned()
+        };
     }
     let key = form
         .submission
@@ -598,10 +620,17 @@ fn import_view(s: &State, ink: &Ink, import: &ImportForm, layer: &mut Vec<El>) -
         content = content.child(member_card(s, ink, import, role, index, layer));
     }
     let busy = s.bots.teams.presets.busy;
+    let too_long = import
+        .instructions
+        .iter()
+        .any(|edit| edit.text.trim().len() > MEMBER_INSTRUCTIONS_CAP);
     let mut create = Button::new("Create team")
         .variant(ButtonVariant::Submit)
-        .disabled(busy)
+        .disabled(busy || too_long)
         .on_press(confirm_import);
+    if too_long {
+        create = create.help("A member's instructions are over 4096 bytes");
+    }
     let mut cancel = Button::new("Cancel")
         .variant(ButtonVariant::Outline)
         .disabled(busy)
@@ -817,6 +846,7 @@ fn member_card(
             .wrap(),
         ),
     };
+    body = body.child(instructions_disclosure(s, ink, import, role, index));
     let open = import.details[index];
     let toggle = Button::new(if open {
         "Hide purpose and guidance"
@@ -857,10 +887,95 @@ fn member_card(
         .key(format!("import-member-{index}"))
 }
 
+/// A member's own team chat instructions, collapsed until opened, with a way
+/// back to the slot's default.
+fn instructions_disclosure(
+    s: &State,
+    ink: &Ink,
+    import: &ImportForm,
+    role: TeamRole,
+    index: usize,
+) -> El {
+    let kit = &s.editor.kit;
+    let edit = &import.instructions[index];
+    let default = default_member_instructions(role == TeamRole::Pm);
+    let unchanged = edit.text.trim() == default;
+    let open = import.instructions_open[index];
+    let label = match (open, unchanged) {
+        (true, _) => "Hide instructions",
+        (false, true) => "Instructions (default)",
+        (false, false) => "Instructions (edited)",
+    };
+    let toggle = Button::new(label)
+        .variant(ButtonVariant::Ghost)
+        .on_press(move |s: &mut State| {
+            if let Some(form) = s.bots.teams.presets.import.as_mut() {
+                form.instructions_open[index] = !form.instructions_open[index];
+            }
+        })
+        .build(kit);
+    let body = col().w_full().gap(6.0).child(row().child(toggle));
+    if !open {
+        return body;
+    }
+    let count = edit.text.trim().len();
+    let over = count > MEMBER_INSTRUCTIONS_CAP;
+    body.child(
+        TextArea::new(edit)
+            .placeholder("How this member replies in team chat")
+            .width(None)
+            .auto_grow(3, 12)
+            .invalid(over)
+            .on_edit(move |s: &mut State| {
+                &mut s.bots.teams.presets.import.as_mut().unwrap().instructions[index]
+            })
+            .build(kit),
+    )
+    .child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                theme::txt(
+                    "Only this member sees these in team chat. You can change them later in the team settings.",
+                    T11,
+                    ink.muted,
+                )
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+            )
+            .child(theme::txt(
+                &format!("{count}/{MEMBER_INSTRUCTIONS_CAP}"),
+                T11,
+                if over { ink.danger } else { ink.muted },
+            ))
+            .child(
+                Button::new("Reset to default")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(unchanged)
+                    .on_press(move |s: &mut State| {
+                        if let Some(form) = s.bots.teams.presets.import.as_mut() {
+                            form.instructions[index] = TextEdit::new(default);
+                        }
+                    })
+                    .build(kit),
+            ),
+    )
+}
+
 /// Test hook: pick a member's model as its picker would.
 #[cfg(test)]
 pub(crate) fn use_starter_for_test(s: &mut State) {
     use_starter(s);
+}
+
+#[cfg(test)]
+pub(crate) fn set_import_instructions(s: &mut State, index: usize, text: &str) {
+    if let Some(form) = s.bots.teams.presets.import.as_mut() {
+        form.instructions[index] = TextEdit::new(text);
+    }
 }
 
 #[cfg(test)]

@@ -510,7 +510,7 @@ The system SHALL let the owner create teams with any number of member bots, a le
 
 - GIVEN the owner opens the team settings, where each member's Instructions box starts with the app's default for that member (the lead's default for the lead)
 - WHEN the owner edits one member's instructions and saves
-- THEN only that member's prompt carries the edited text in place of the default, the member list, thread framing, [owner] rule and lead worker facts stay fixed, text equal to the default is saved empty so it keeps following the default, Reset to default brings the default back, and the text is capped at 4 KiB and left out of an exported team file
+- THEN only that member's prompt carries the edited text in place of the default, the member list, thread framing, [owner] rule and lead worker facts stay fixed, text equal to the default is saved empty so it keeps following the default, Reset to default brings the default back, the text is capped at 4 KiB, and a team file carries any edited text per role, so an import or the starter team review (where it starts folded on the default) keeps it while older files without it import with the defaults
 
 #### Scenario: A request needs code changes
 

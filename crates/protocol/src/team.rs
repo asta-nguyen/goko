@@ -320,6 +320,10 @@ pub struct PortableRole {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub guidance: String,
+    /// The member's own instructions in team chat. Empty, or missing from an
+    /// older file, means the app's default for the slot.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
 }
 
 impl TeamRole {
@@ -346,6 +350,7 @@ pub fn starter_team(agent: &str) -> PortableTeam {
         model: None,
         effort: None,
         guidance: guidance.into(),
+        instructions: String::new(),
     };
     PortableTeam {
         format: "goko-team".into(),
