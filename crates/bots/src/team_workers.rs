@@ -537,12 +537,33 @@ pub(crate) fn recover(store: &BotStore) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Sweeps `thread_id` on another thread once the hand-off lock is free, so a
-/// caller that already holds it (a follow-up whose launch fails) cannot block.
+/// Sweeps `thread_id` on a background sweeper once the hand-off lock is free,
+/// so a caller that already holds it (a follow-up whose launch fails) cannot
+/// block. Requests are coalesced: one sweeper per service drains every thread
+/// that asked, so a burst of settled dispatches starts at most one thread.
 pub(crate) fn sweep_ad_hoc_homes_soon(service: &Arc<BotService>, thread_id: &str) {
+    {
+        let mut sweeps = service.sweeps.lock().unwrap_or_else(|e| e.into_inner());
+        sweeps.1.insert(thread_id.to_owned());
+        if sweeps.0 {
+            return;
+        }
+        sweeps.0 = true;
+    }
     let service = Arc::clone(service);
-    let thread_id = thread_id.to_owned();
-    std::thread::spawn(move || sweep_ad_hoc_homes(&service, Some(&thread_id)));
+    std::thread::spawn(move || loop {
+        let threads = {
+            let mut sweeps = service.sweeps.lock().unwrap_or_else(|e| e.into_inner());
+            if sweeps.1.is_empty() {
+                sweeps.0 = false;
+                return;
+            }
+            std::mem::take(&mut sweeps.1)
+        };
+        for thread_id in threads {
+            sweep_ad_hoc_homes(&service, Some(&thread_id));
+        }
+    });
 }
 
 /// Removes the home folder of every ad-hoc worker bot whose worker is done,
@@ -3474,6 +3495,28 @@ mod tests {
         )
         .unwrap();
         assert!(!again, "a repeated report is not settled twice");
+    }
+
+    #[test]
+    fn a_burst_of_sweep_requests_runs_one_sweeper() {
+        let l = live("worker-sweep-burst");
+        let guard = handoff_lock();
+        for _ in 0..100 {
+            sweep_ad_hoc_homes_soon(&l.service, "thread");
+        }
+        {
+            let sweeps = l.service.sweeps.lock().unwrap();
+            assert!(sweeps.0, "one sweeper is running");
+            assert!(sweeps.1.len() <= 1, "the requests are coalesced");
+        }
+        drop(guard);
+        for _ in 0..200 {
+            if !l.service.sweeps.lock().unwrap().0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the sweeper did not finish");
     }
 
     async fn wait_for_gone(path: &Path) {

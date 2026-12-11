@@ -56,6 +56,8 @@ pub struct BotService {
     pub(crate) active_poll_ms: std::sync::atomic::AtomicU64,
     /// How long a running worker may show no activity before the lead hears.
     pub(crate) silent_limit_ms: std::sync::atomic::AtomicU64,
+    /// Threads waiting for an ad-hoc home sweep, and whether a sweeper runs.
+    pub(crate) sweeps: std::sync::Mutex<(bool, std::collections::BTreeSet<String>)>,
 }
 
 impl BotService {
@@ -107,6 +109,7 @@ impl BotService {
             active_limit_ms: std::sync::atomic::AtomicU64::new(30 * 60 * 1000),
             active_poll_ms: std::sync::atomic::AtomicU64::new(1_000),
             silent_limit_ms: std::sync::atomic::AtomicU64::new(10 * 60 * 1000),
+            sweeps: std::sync::Mutex::new((false, std::collections::BTreeSet::new())),
         };
         service.chats.mark_interrupted()?;
         ProjectRuns::recover(&service.store)?;

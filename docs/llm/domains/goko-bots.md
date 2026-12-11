@@ -634,7 +634,7 @@ The system SHALL let a team lead whose thread is enabled and bound start workers
 
 #### Scenario: A cleaned-up ad-hoc worker gets a follow-up
 
-- GIVEN a settled ad-hoc worker whose home folder was removed
+- GIVEN a done, failed or stopped ad-hoc worker whose home folder was removed
 - WHEN the lead sends it a follow-up
 - THEN Goko seeds a fresh home folder before the turn starts, and the worker continues in its old chat
 
