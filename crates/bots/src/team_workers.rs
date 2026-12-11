@@ -1103,6 +1103,8 @@ fn spawn_active_limit(
     let limit = Duration::from_millis(service.active_limit_ms.load(Ordering::Relaxed));
     let poll = Duration::from_millis(service.active_poll_ms.load(Ordering::Relaxed));
     tokio::spawn(async move {
+        // Time spent paused is not silence: the baseline moves past each pause.
+        let mut resumed_at = 0;
         loop {
             tokio::time::sleep(poll).await;
             let state = {
@@ -1119,14 +1121,18 @@ fn spawn_active_limit(
             let Some(dispatch) =
                 dispatch.filter(|dispatch| dispatch.status == TeamDispatchStatus::Running)
             else {
+                forget_silence(&dispatch_id);
                 return;
             };
             if !is_active(worker.status) {
+                forget_silence(&dispatch_id);
                 return;
             }
             if worker_paused(&service, &worker, &dispatch) {
+                resumed_at = crate::store::now_ms();
                 continue;
             }
+            notice_silence(&service, &worker, &dispatch, resumed_at);
             // The limit is the worker's, not one turn's: follow-ups keep spending it,
             // and the consumed time survives a daemon restart.
             let active = {
@@ -1171,6 +1177,78 @@ fn spawn_active_limit(
             return;
         }
     });
+}
+
+/// Dispatches the lead already heard about, with the activity time it heard
+/// about; new activity lets a later silence be reported again.
+static SILENCE_NOTED: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
+
+/// A heartbeat: a running worker's chat records every message it streams. When
+/// nothing new lands for the silent limit, post a note and wake the lead once,
+/// so a stuck agent does not hold the task until the active limit ends it.
+fn notice_silence(
+    service: &Arc<BotService>,
+    worker: &TeamWorker,
+    dispatch: &TeamDispatch,
+    resumed_at: i64,
+) {
+    let limit = service.silent_limit_ms.load(Ordering::Relaxed) as i64;
+    let Some(chat_id) = worker.chat_id.as_deref() else {
+        return;
+    };
+    let last = service
+        .store
+        .last_message_at(chat_id)
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+        .max(dispatch.created_at)
+        .max(resumed_at);
+    if crate::store::now_ms() - last < limit {
+        return;
+    }
+    {
+        let mut noted = SILENCE_NOTED
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if noted
+            .iter()
+            .any(|(id, at)| *id == dispatch.id && *at == last)
+        {
+            return;
+        }
+        noted.retain(|(id, _)| *id != dispatch.id);
+        noted.push((dispatch.id.clone(), last));
+    }
+    let text = format!(
+        "{} has shown no activity for {}. Its turn is still running: message it, or stop it if it is stuck.",
+        worker.label,
+        quiet_for(limit)
+    );
+    let _ = team_dispatch::post_worker_note(&service.store, &worker.thread_id, &worker.id, &text);
+    if let Some(event) = crate::team_chat::TeamChat::thread_event(&service.store, &worker.thread_id)
+    {
+        service.emit(event);
+    }
+    if !service.shutting_down.load(Ordering::Acquire) {
+        crate::team_chat::wake_lead(service, &worker.thread_id, &worker.id);
+    }
+}
+
+fn forget_silence(dispatch_id: &str) {
+    SILENCE_NOTED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|(id, _)| id != dispatch_id);
+}
+
+fn quiet_for(ms: i64) -> String {
+    let minutes = ms / 60_000;
+    match minutes {
+        0 => "under a minute".to_owned(),
+        1 => "1 minute".to_owned(),
+        n => format!("{n} minutes"),
+    }
 }
 
 fn worker_paused(service: &BotService, worker: &TeamWorker, dispatch: &TeamDispatch) -> bool {
@@ -5424,6 +5502,63 @@ mod tests {
             "{:?}",
             dispatch.summary
         );
+    }
+
+    fn silence_notes(store: &BotStore) -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM bot_team_posts WHERE thread_id='thread' AND text LIKE '%has shown no activity%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    async fn wait_for_silence_notes(store: &BotStore, count: i64) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while silence_notes(store) < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("silence note");
+    }
+
+    #[tokio::test]
+    async fn a_silent_worker_is_reported_once_until_it_shows_activity_again() {
+        let l = live("silent-worker");
+        let service = l.service.clone();
+        let dir = l.home.path().to_path_buf();
+        let (pm, dev) = (
+            fake_bot(&service, &dir, "Lead", "gate"),
+            bot(&service, "Dev"),
+        );
+        put_preset(&service, true, &pm, &dev);
+        let (wid, did) = worker_for(&service, &dev).await;
+        service.active_limit_ms.store(60_000, Ordering::Relaxed);
+        service.active_poll_ms.store(10, Ordering::Relaxed);
+        service.silent_limit_ms.store(60, Ordering::Relaxed);
+        spawn_active_limit(&service, "thread", &wid, &did);
+        wait_for_silence_notes(&service.store, 1).await;
+        wait_for_env(&dir, "Lead", 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(silence_notes(&service.store), 1, "one note per silence");
+        assert_eq!(worker_field(&service.store, &wid, "status"), "running");
+
+        let chat_id = worker_field(&service.store, &wid, "chat_id");
+        service
+            .store
+            .append_message(
+                &chat_id,
+                MessageRole::Assistant,
+                MessageKind::Text,
+                &serde_json::json!({ "text": "still working" }),
+            )
+            .unwrap();
+        wait_for_silence_notes(&service.store, 2).await;
+        assert_eq!(worker_field(&service.store, &wid, "status"), "running");
     }
 
     #[tokio::test]

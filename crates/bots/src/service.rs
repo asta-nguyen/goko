@@ -54,6 +54,8 @@ pub struct BotService {
     pub(crate) active_limit_ms: std::sync::atomic::AtomicU64,
     /// How often the active-time monitor looks at the worker's state.
     pub(crate) active_poll_ms: std::sync::atomic::AtomicU64,
+    /// How long a running worker may show no activity before the lead hears.
+    pub(crate) silent_limit_ms: std::sync::atomic::AtomicU64,
 }
 
 impl BotService {
@@ -104,6 +106,7 @@ impl BotService {
             stop_confirm_ms: std::sync::atomic::AtomicU64::new(30_000),
             active_limit_ms: std::sync::atomic::AtomicU64::new(30 * 60 * 1000),
             active_poll_ms: std::sync::atomic::AtomicU64::new(1_000),
+            silent_limit_ms: std::sync::atomic::AtomicU64::new(10 * 60 * 1000),
         };
         service.chats.mark_interrupted()?;
         ProjectRuns::recover(&service.store)?;

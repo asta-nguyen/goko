@@ -570,6 +570,12 @@ The system SHALL let the lead of an enabled and bound thread keep tasks with dep
 - WHEN Goko settles the dispatch
 - THEN the worker first gets one reminder turn in the same chat and worktree, and only if that turn also ends without a report or a pending question does the dispatch fail as ended without reporting, the task return to ready, and the task fail after three failed dispatches
 
+#### Scenario: A worker goes silent
+
+- GIVEN a worker turn is running and its chat records no new message for 10 minutes, not counting time waiting on a gate, a question, or a permission
+- WHEN Goko checks the worker
+- THEN it posts one note in the thread and wakes the lead, the turn keeps running, and a later note comes only after new activity and another silence
+
 #### Scenario: A worker asks the lead
 
 - GIVEN a worker sends a question and ends its turn
