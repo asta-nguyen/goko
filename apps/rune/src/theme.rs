@@ -225,6 +225,14 @@ stroke_icon!(
     "<path d=\"m6 6 12 12\"/>"
 );
 stroke_icon!(CHECK, "check", "<path d=\"M20 6 9 17l-5-5\"/>");
+// The header's agent usage button (lucide "gauge"), apart from the Bots view's
+// bot glyph so the two don't read as one place.
+stroke_icon!(
+    GAUGE,
+    "gauge",
+    "<path d=\"m12 14 4-4\"/>",
+    "<path d=\"M3.34 19a10 10 0 1 1 17.32 0\"/>"
+);
 stroke_icon!(
     USERS,
     "users",

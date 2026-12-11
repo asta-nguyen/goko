@@ -609,7 +609,11 @@ fn agents_button(open: bool, ink: &Ink) -> El {
         .help("Agent usage and quotas\nEach meter is the share of that window already used")
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
-        .child(theme::ic(&theme::BOT, 16.0, glyph).group_color(if open { glyph } else { ink.text }))
+        .child(theme::ic(&theme::GAUGE, 16.0, glyph).group_color(if open {
+            glyph
+        } else {
+            ink.text
+        }))
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
             if s.usage_menu.is_some() {
                 s.usage_menu = None;
@@ -778,7 +782,13 @@ pub fn tab_bar(s: &State, ink: &Ink) -> El {
         .child(
             theme::btn_sm("New tab", Some((&theme::PLUS, 14.0)), false, ink)
                 .help("New tab (⌘T)")
-                .on_press(|s: &mut State| s.new_shell_tab()),
+                .on_press(|s: &mut State| {
+                    s.new_shell_tab();
+                    // From Bots the new tab would open out of sight.
+                    if s.view == View::Bots {
+                        s.view = View::Terminal;
+                    }
+                }),
         )
         .child(new_tab_menu(ink))
         .child(split_button(

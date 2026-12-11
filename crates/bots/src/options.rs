@@ -159,9 +159,15 @@ async fn read_options(
     let config = match result {
         Ok(config) => config,
         Err(error) => {
+            let missing = error.message.ends_with("not on your PATH");
             options.error = Some(error.message);
             options.hint = error.hint.or_else(|| {
-                Some("Check the agent command and sign-in in a terminal, then try again.".into())
+                Some(if missing {
+                    "Install it, or set its command in Settings → ACP agents, then try again."
+                        .into()
+                } else {
+                    "Check the agent command and sign-in in a terminal, then try again.".into()
+                })
             });
             return options;
         }

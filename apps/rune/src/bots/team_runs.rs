@@ -684,27 +684,38 @@ fn team_header(
     let members = super::list::team_members(preset);
     let name = |role: TeamRole, snapshot: &TeamRoleSnapshot| {
         if snapshot.bot_id.is_empty() || row_info.missing.contains(&role) {
-            return "—".to_owned();
+            return None;
         }
         if !snapshot.name.is_empty() {
-            return snapshot.name.clone();
+            return Some(snapshot.name.clone());
         }
-        members
-            .iter()
-            .find(|member| member.bot_id == snapshot.bot_id)
-            .map_or_else(|| snapshot.bot_id.clone(), |member| member.name.clone())
+        Some(
+            members
+                .iter()
+                .find(|member| member.bot_id == snapshot.bot_id)
+                .map_or_else(|| snapshot.bot_id.clone(), |member| member.name.clone()),
+        )
     };
-    let line = format!(
-        "Lead {} · Dev {} · QA {} · {}",
-        name(TeamRole::Pm, &preset.roles.pm),
-        name(TeamRole::Dev, &preset.roles.dev),
-        name(TeamRole::Qa, &preset.roles.qa),
-        super::list::member_count(members.len())
-    );
-    let missing = preset.roles.dev.bot_id.is_empty()
-        || preset.roles.qa.bot_id.is_empty()
-        || row_info.missing.contains(&TeamRole::Dev)
-        || row_info.missing.contains(&TeamRole::Qa);
+    // "Lead: Ana · QA: Bo · 3 members": a role with nobody in it is left out
+    // (the chip below says what is missing) rather than shown as a dash.
+    let mut parts: Vec<String> = [
+        ("Lead", TeamRole::Pm, &preset.roles.pm),
+        ("Dev", TeamRole::Dev, &preset.roles.dev),
+        ("QA", TeamRole::Qa, &preset.roles.qa),
+    ]
+    .into_iter()
+    .filter_map(|(label, role, snapshot)| {
+        name(role, snapshot).map(|name| format!("{label}: {name}"))
+    })
+    .collect();
+    parts.push(super::list::member_count(members.len()));
+    let line = parts.join(" · ");
+    // A lead that starts its own workers doesn't need Dev and QA.
+    let missing = !preset.lead_runs_workers
+        && (preset.roles.dev.bot_id.is_empty()
+            || preset.roles.qa.bot_id.is_empty()
+            || row_info.missing.contains(&TeamRole::Dev)
+            || row_info.missing.contains(&TeamRole::Qa));
     let edit = preset.clone();
     let mut header = col()
         .key("team-header")
@@ -751,9 +762,9 @@ fn team_header(
     if missing {
         header = header.child(
             row().child(
-                super::chip("Code tasks need Dev and QA", ink.warning)
+                super::chip("Add Dev and QA to run code tasks", ink.warning)
                     .role("button")
-                    .label("Code tasks need Dev and QA")
+                    .label("Add Dev and QA to run code tasks")
                     .hover(ink.text.alpha(0.06))
                     .press(ink.text.alpha(0.10))
                     .on_press(|s: &mut State| team_form::open_selected(s)),
@@ -966,7 +977,7 @@ pub(super) fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El
             ))
             .child(answer.build(&s.editor.kit));
     }
-    let mut actions = row().gap(8.0).wrap();
+    let mut actions = row().gap(8.0).flex_wrap();
     if run.can_continue && !teams.pending {
         let id = run.id.clone();
         actions = actions.child(button(s, "Continue", move |s| {
@@ -1022,7 +1033,7 @@ pub(super) fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El
             theme::txt(&format!("Candidate {}", candidate.sha), T11, ink.muted).wrap_anywhere(),
         );
     }
-    let mut timeline = row().wrap().gap(6.0);
+    let mut timeline = row().flex_wrap().gap(6.0);
     for (i, attempt) in detail.attempts.iter().enumerate() {
         let id = attempt.id.clone();
         let (stage, role) = match attempt.stage {

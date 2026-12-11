@@ -76,7 +76,7 @@ fn item_list(s: &State, ink: &Ink) -> El {
             .child(theme::txt("No items yet.", T14M, ink.text))
             .child(
                 theme::txt(
-                    "The bot adds items with gokoc; you can add one with New item.",
+                    "The bot adds items here as it works. You can add one with New item.",
                     T12,
                     ink.muted,
                 )

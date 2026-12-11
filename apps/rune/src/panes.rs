@@ -1940,6 +1940,14 @@ pub fn terminal_workspace(s: &State, ink: &Ink) -> El {
 /// The Terminal view with no open tab: the line, then start buttons for
 /// the target. A selected workspace with no project offers Add Project.
 fn start_view(s: &State, ink: &Ink) -> El {
+    let target = start_target(s);
+    // Say what works from here: with no project there are no start buttons
+    // below, only Add Project and New tab's shell.
+    let line = if target.is_some() {
+        "No terminal sessions. Start one below, from the sidebar, or with New tab."
+    } else {
+        "No terminal sessions. Add a project to start an agent in it, or open a shell with New tab."
+    };
     let mut empty = col()
         .grow(1.0)
         .min_w(0.0)
@@ -1951,17 +1959,13 @@ fn start_view(s: &State, ink: &Ink) -> El {
         .gap(12.0)
         .px(16.0)
         .child(
-            theme::txt(
-                "No terminal sessions — start one from the sidebar or New tab",
-                theme::T12,
-                ink.muted,
-            )
-            .wrap()
-            .shrink()
-            .align(rune::Align::Center)
-            .max_w(340.0),
+            theme::txt(line, theme::T12, ink.muted)
+                .wrap()
+                .shrink()
+                .align(rune::Align::Center)
+                .max_w(420.0),
         );
-    let Some(target) = start_target(s) else {
+    let Some(target) = target else {
         // The sidebar's own button, keyed apart so the two never share one.
         return empty.child(sidebar::add_project(ink).key("terminal-add-project"));
     };

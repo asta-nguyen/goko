@@ -939,10 +939,14 @@ fn fresh_dir() -> Result<PathBuf, AcpError> {
 }
 
 fn spawn_error(program: &str, error: std::io::Error) -> AcpError {
-    AcpError::new(
-        Code::DaemonStartFailed,
-        format!("cannot start {program}: {error}"),
-    )
+    // "No such file or directory (os error 2)" reads like a crash; a missing
+    // program is the common case and has a plain fix.
+    let message = if error.kind() == std::io::ErrorKind::NotFound {
+        format!("{program} is not installed or not on your PATH")
+    } else {
+        format!("cannot start {program}: {error}")
+    };
+    AcpError::new(Code::DaemonStartFailed, message)
 }
 
 /// Kill the agent's whole process group, not just the child: the child leads

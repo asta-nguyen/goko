@@ -6522,18 +6522,18 @@ fn bots_selecting_a_team_opens_its_header_and_missing_dev_warns() {
     rt.frame(0.0);
     click_label(&mut rt, "Alpha");
     rt.frame(0.1);
-    assert!(bot_has(&rt, "Lead Scout · Dev Dev · QA QA · 3 members"));
-    assert!(!bot_has(&rt, "Code tasks need Dev and QA"));
+    assert!(bot_has(&rt, "Lead: Scout · Dev: Dev · QA: QA · 3 members"));
+    assert!(!bot_has(&rt, "Add Dev and QA to run code tasks"));
 
     click_label(&mut rt, "Beta");
     rt.frame(0.1);
     assert!(
-        bot_has(&rt, "Lead Scout · Dev — · QA QA · 2 members"),
+        bot_has(&rt, "Lead: Scout · QA: QA · 2 members"),
         "{:?}",
         texts_on(&rt)
     );
-    assert!(bot_has(&rt, "Code tasks need Dev and QA"));
-    click_label(&mut rt, "Code tasks need Dev and QA");
+    assert!(bot_has(&rt, "Add Dev and QA to run code tasks"));
+    click_label(&mut rt, "Add Dev and QA to run code tasks");
     rt.frame(0.1);
     assert!(bot_has(&rt, "Beta settings"));
 }
@@ -6663,7 +6663,8 @@ fn bots_team_settings_prefills_fields_and_deletes_with_the_revision() {
     );
     preset.revision = 7;
     feed_team_list(&mut s, vec![(preset, Vec::new())]);
-    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    // Room for the tab bar the Bots view now keeps, so the delete prompt stays on screen.
+    let mut rt = Runtime::new(s, view, (1400.0, 1441.0), Env::new(true, 2.0));
     rt.frame(0.0);
     click_label(&mut rt, "Alpha");
     settle(&mut rt);
@@ -7418,7 +7419,8 @@ fn bots_team_chat_shows_tasks_gates_and_worker_facts_without_rendering_report_li
     );
     post.worker_id = Some("hidden-worker".into());
     detail.posts.push(post);
-    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    // 41 pt taller than before: the Bots view now keeps the tab bar.
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 761.0));
     rt.state.editor.acp.agents.push(app_core::acp::AcpAgent {
         id: "devin".into(),
         label: "Devin".into(),
