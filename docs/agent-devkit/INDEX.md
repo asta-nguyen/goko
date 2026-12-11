@@ -2,6 +2,8 @@
 
 ## Changes
 
+- [History refresh and branch pills](changes/history-refresh-branch-pills/delta.md)
+
 - [Needs you: jump to a waiting terminal](changes/needs-you/delta.md)
 
 - [Current branch in Terminal](changes/terminal-current-branch/delta.md)
@@ -32,6 +34,19 @@
 
 - [Bot team chat](changes/archive/bot-team-chat/design.md) ([tasks](changes/archive/bot-team-chat/tasks.md), [delta](changes/archive/bot-team-chat/delta.md))
 - [Bot-to-bot requests: status, question, and handoff](changes/archive/2026-11-24-bot-to-bot/design.md) ([tasks](changes/archive/2026-11-24-bot-to-bot/tasks.md), [delta](changes/archive/2026-11-24-bot-to-bot/delta.md), [decisions](changes/archive/2026-11-24-bot-to-bot/decisions.md))
+
+- [File-scoped commit detail](changes/archive/history-file-scope-detail/delta.md)
+
+- [History file scope and polish](changes/archive/history-file-history-polish/delta.md)
+
+- [Project-scoped terminal tabs and agent icons](changes/archive/terminal-project-tabs/delta.md)
+
+- [Move files and folders in the editor](changes/archive/2026-12-07-36-editor-file-move/delta.md)
+
+- [Resume agent conversations in place](changes/archive/multi-provider-resume/design.md) ([tasks](changes/archive/multi-provider-resume/tasks.md), [delta](changes/archive/multi-provider-resume/delta.md))
+
+- [Resume Claude after Stop](changes/archive/claude-resume/delta.md)
+
 - [Terminal file preview: click a path or file link to open a read-only tab](changes/archive/terminal-file-preview/delta.md)
 
 - [Editor session memory and terminal-to-editor checkout](changes/archive/editor-session-memory/design.md) ([tasks](changes/archive/editor-session-memory/tasks.md), [delta](changes/archive/editor-session-memory/delta.md))

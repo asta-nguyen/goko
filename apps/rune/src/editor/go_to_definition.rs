@@ -250,7 +250,7 @@ fn js_to_ts(ext: &str) -> &'static [&'static str] {
     }
 }
 
-fn dirname(path: &str) -> &str {
+pub fn dirname(path: &str) -> &str {
     match path.rfind('/') {
         Some(i) => &path[..i],
         None => "",
@@ -258,7 +258,7 @@ fn dirname(path: &str) -> &str {
 }
 
 /// `base` + `relative`, normalised; `None` when `..` climbs out of the checkout.
-fn join(base: &str, relative: &str) -> Option<String> {
+pub fn join(base: &str, relative: &str) -> Option<String> {
     let mut parts: Vec<&str> = if base.is_empty() {
         Vec::new()
     } else {

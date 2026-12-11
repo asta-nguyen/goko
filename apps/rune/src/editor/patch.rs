@@ -10,6 +10,9 @@
 //! `patch.raw` into it via `diff::parse` + `set_files` when the matching
 //! reply lands. This module only reads it.
 
+use std::borrow::Cow;
+
+use app_core::git_view::StatusEntry;
 use rune::{El, Tx, col, el, row};
 use rune_kit::diff::{DiffMode, DiffState, DiffView};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar};
@@ -373,9 +376,10 @@ fn body(s: &State, pane: Pane, ink: &Ink, k: &Kit) -> El {
     let Some(patch) = patch_for(s, pane) else {
         return centered(ink, pane.empty_hint());
     };
+    let files = pane_files(s, pane, patch);
     let files_in_diff = diff_state(s, pane).files().len();
-    if show_file_names(files_in_diff, patch.files.len()) {
-        return file_names(patch, ink, k);
+    if show_file_names(files_in_diff, files.len()) {
+        return file_names(&files, ink, k);
     }
     if files_in_diff == 0 {
         return centered(ink, "No diff to show");
@@ -392,8 +396,18 @@ fn centered(ink: &Ink, label: &str) -> El {
         .child(theme::txt(label, T12, ink.muted))
 }
 
+/// The changed files a pane lists: History's file scope narrows to the scoped
+/// path unless the detail shows the whole commit.
+fn pane_files<'a>(s: &State, pane: Pane, patch: &'a Patch) -> Cow<'a, [StatusEntry]> {
+    if pane == Pane::History {
+        crate::editor::history::scoped_entries(s, &patch.files)
+    } else {
+        Cow::Borrowed(&patch.files)
+    }
+}
+
 /// Changed-file names for diffs the parser can't render (binary, merges).
-fn file_names(patch: &Patch, ink: &Ink, k: &Kit) -> El {
+fn file_names(files: &[StatusEntry], ink: &Ink, k: &Kit) -> El {
     let mut list = col()
         .grow(1.0)
         .min_h(0.0)
@@ -404,13 +418,13 @@ fn file_names(patch: &Patch, ink: &Ink, k: &Kit) -> El {
     list = list.child(theme::txt(
         &format!(
             "{} changed file{}",
-            patch.files.len(),
-            if patch.files.len() == 1 { "" } else { "s" }
+            files.len(),
+            if files.len() == 1 { "" } else { "s" }
         ),
         T11M_LH,
         ink.muted,
     ));
-    for f in patch.files.iter().take(500) {
+    for f in files.iter().take(500) {
         let name = match &f.orig_path {
             Some(orig) => format!("{orig} → {}", f.path),
             None => f.path.clone(),

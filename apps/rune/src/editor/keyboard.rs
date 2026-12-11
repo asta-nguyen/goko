@@ -529,17 +529,9 @@ fn nav_items(s: &State) -> Vec<NavItem> {
     }
 }
 
-/// Desktop rule, mirrored from `history::uncommitted_visible`: the row
-/// shows when entries exist AND a HEAD commit is loaded.
+/// Desktop rule, mirrored from `history::uncommitted_visible`.
 fn uncommitted_row_visible(s: &State) -> bool {
-    if !history::changes_fresh(s) {
-        return false;
-    }
-    let Some(data) = s.editor.changes.data.as_ref() else {
-        return false;
-    };
-    let n = data.conflicts.len() + data.staged.len() + data.unstaged.len() + data.untracked.len();
-    n > 0 && s.editor.history.commits.iter().any(|c| c.head)
+    history::uncommitted_visible(s)
 }
 
 /// j/k: move the cursor one row (clamped), reseeding from real focus when a
