@@ -2190,9 +2190,18 @@ fn system_line(ink: &Ink, text: &str) -> El {
     )
 }
 
+/// Where agents compact their context on their own, in tokens. Claude Code on
+/// a 1M-token model compacts at about 367K by default, far below the window it
+/// reports, so a share of the window alone would warn only after it compacted.
+pub(super) const AUTO_COMPACT_TOKENS: u64 = 367_000;
+
+/// The share of the compaction point (the smaller of the reported window and
+/// [`AUTO_COMPACT_TOKENS`]) from which a context label turns to warning.
+pub(super) const CONTEXT_WARN_SHARE: f64 = 0.8;
+
 /// How full an agent's context is, as a short label: the live size its agent
-/// reports when `live`, else the size kept with the post or worker. From 80%
-/// it is shown in the warning color.
+/// reports when `live`, else the size kept with the post or worker. Near the
+/// point where the agent compacts on its own it is shown in the warning color.
 pub(super) fn context_label(
     s: &State,
     ink: &Ink,
@@ -2210,9 +2219,10 @@ pub(super) fn context_label(
         return None;
     }
     let pct = (used.min(size) as f64 * 100.0 / size as f64).round();
-    let full = pct >= 80.0;
+    let compacts_at = size.min(AUTO_COMPACT_TOKENS);
+    let full = used as f64 >= compacts_at as f64 * CONTEXT_WARN_SHARE;
     let text = if full {
-        format!("{pct:.0}% context, almost full")
+        format!("{pct:.0}% context, compacting soon")
     } else {
         format!("{pct:.0}% context")
     };
@@ -2225,9 +2235,10 @@ pub(super) fn context_label(
     };
     Some(
         theme::txt(&text, T11, if full { ink.warning } else { ink.muted }).help(format!(
-            "{} of {} tokens",
+            "{} of {} tokens; the agent compacts on its own near {}",
             tokens(used),
-            tokens(size)
+            tokens(size),
+            tokens(compacts_at)
         )),
     )
 }

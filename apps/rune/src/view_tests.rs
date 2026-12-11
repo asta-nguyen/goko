@@ -7494,10 +7494,14 @@ fn a_member_post_shows_how_full_its_context_was() {
         ("Scout", "b1", 40_000),
         ("Dev", "b2", 170_000),
         ("QA", "b3", 160_000),
+        ("Big", "b4", 300_000),
+        ("Roomy", "b5", 250_000),
     ]
     .into_iter()
     .enumerate()
     {
+        // The last two run on a 1M-token window.
+        let size = if used >= 250_000 { 1_000_000 } else { 200_000 };
         let mut post = team_post(
             &format!("p{seq}"),
             "th1",
@@ -7508,10 +7512,7 @@ fn a_member_post_shows_how_full_its_context_was() {
             "Done.",
             protocol::team::TeamPostStatus::Done,
         );
-        post.context = Some(protocol::team::ContextUsage {
-            used,
-            size: 200_000,
-        });
+        post.context = Some(protocol::team::ContextUsage { used, size });
         detail.posts.push(post);
     }
     let rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
@@ -7523,20 +7524,27 @@ fn a_member_post_shows_how_full_its_context_was() {
     };
     assert_eq!(label("20% context").text_color, Some(rt.state.ink.muted));
     assert_eq!(
-        label("85% context, almost full").text_color,
+        label("85% context, compacting soon").text_color,
         Some(rt.state.ink.warning)
     );
-    // The warning starts at 80%.
+    // On a 200K window the warning starts at 80%.
     assert_eq!(
-        label("80% context, almost full").text_color,
+        label("80% context, compacting soon").text_color,
         Some(rt.state.ink.warning)
     );
+    // On a 1M window the agent compacts near 367K, so 30% already warns
+    // and 25% does not.
+    assert_eq!(
+        label("30% context, compacting soon").text_color,
+        Some(rt.state.ink.warning)
+    );
+    assert_eq!(label("25% context").text_color, Some(rt.state.ink.muted));
     // Each label sits in its member's header line.
     let post = els(&rt)
         .into_iter()
         .find(|element| element.key.as_deref() == Some("post:p1"))
         .expect("Dev's post is shown");
-    let context = label("85% context, almost full");
+    let context = label("85% context, compacting soon");
     let middle = context.rect[1] + context.rect[3] / 2.0;
     assert!(
         middle > post.rect[1] && middle < post.rect[1] + 30.0,
@@ -8800,7 +8808,7 @@ fn bots_team_chat_side_panel_lists_tasks_and_workers_and_folds_away() {
     assert!(bot_has(&rt, "T1 · Done"));
     let full = elements
         .iter()
-        .find(|e| e.text.as_deref() == Some("85% context, almost full"))
+        .find(|e| e.text.as_deref() == Some("85% context, compacting soon"))
         .expect("the worker's context is shown");
     assert_eq!(full.text_color, Some(rt.state.ink.warning));
     // The task strip above the messages moved into the panel.

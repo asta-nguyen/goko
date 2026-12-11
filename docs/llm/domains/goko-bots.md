@@ -523,7 +523,7 @@ The system SHALL let the owner create teams with any number of member bots, a le
 
 - GIVEN a member or worker agent reports how much of its context it uses
 - WHEN the owner reads the thread or a worker card, even after the agent closed or the daemon restarted
-- THEN each member reply shows the percentage its context had when that reply finished and each worker card shows its latest one, both in the warning color with "almost full" from 80%, with no cost; and when a kept member's reported context drops because the agent compacted, its next turn gets the full prompt instead of only the new posts
+- THEN each member reply shows the percentage its context had when that reply finished and each worker card shows its latest one, both in the warning color with "compacting soon" from 80% of the point where the agent compacts on its own (the smaller of its window and about 367K tokens, Claude Code's default on 1M-token models), with no cost; and when a kept member's reported context drops because the agent compacted, its next turn gets the full prompt instead of only the new posts
 
 #### Scenario: A member has its own instructions
 
