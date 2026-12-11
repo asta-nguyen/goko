@@ -193,7 +193,11 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 fn repo(home: &TempDir) -> (String, std::path::PathBuf) {
-    let root = home.path().join("project");
+    repo_named(home, "project")
+}
+
+fn repo_named(home: &TempDir, name: &str) -> (String, std::path::PathBuf) {
+    let root = home.path().join(name);
     fs::create_dir(&root).unwrap();
     fs::write(root.join("checkout.txt"), "72\n").unwrap();
     git(&root, &["init", "-b", "main"]);
@@ -2047,7 +2051,7 @@ async fn an_unknown_or_unavailable_project_is_refused_before_a_thread_exists() {
 }
 
 #[tokio::test]
-async fn a_code_target_or_run_cannot_change_a_project_thread() {
+async fn a_target_moves_a_thread_without_workers_but_a_run_cannot_change_it() {
     let home = TempDir::new("team-chat-target-project");
     let paths = Paths::at(home.path()).unwrap();
     let _daemon = Daemon::start(&home);
@@ -2055,7 +2059,8 @@ async fn a_code_target_or_run_cannot_change_a_project_thread() {
     let team = team_with_roles(&mut owner, &home, "Checkout").await;
     let team_id = team["id"].as_str().unwrap();
     let (a, _root_a) = repo(&home);
-    let (b, _root_b) = folder_project(&home, "project-b");
+    let (b, _root_b) = repo_named(&home, "project-b");
+    let (folder, _root_c) = folder_project(&home, "project-c");
     let first = post_project(
         &mut owner,
         team_id,
@@ -2072,20 +2077,36 @@ async fn a_code_target_or_run_cannot_change_a_project_thread() {
     })
     .await;
 
+    // A folder with no branches is no target, and the thread keeps its project.
     let target = owner
         .request(json!({
             "type":"bot.team_thread.set_target", "team_id":team_id, "thread_id":thread_id,
-            "project_id":b, "base_ref":"refs/heads/main", "checks":[], "trust":true
+            "project_id":folder, "base_ref":"refs/heads/main", "checks":[], "trust":false
         }))
         .await;
     assert_eq!(target["error"]["code"], "invalid_argument", "{target}");
     let detail = open(&mut owner, &thread_id).await;
     assert!(detail["target"].is_null(), "{detail}");
+    assert_eq!(detail["thread"]["project_id"], json!(a), "{detail}");
+
+    // No worker ran yet, so the owner's project and branch win: the thread
+    // moves, with no checks and no trust confirmation needed.
+    let target = result(
+        &mut owner,
+        json!({
+            "type":"bot.team_thread.set_target", "team_id":team_id, "thread_id":thread_id,
+            "project_id":b, "base_ref":"refs/heads/main", "checks":[], "trust":false
+        }),
+    )
+    .await;
+    assert_eq!(target["thread"]["project_id"], json!(b), "{target}");
+    assert_eq!(target["target"]["project_id"], json!(b), "{target}");
+    assert_eq!(target["target"]["checks"], json!([]), "{target}");
 
     let start = owner
         .request(start_request(
             &request_id(1),
-            &b,
+            &a,
             &team,
             Some(&thread_id),
             "Change project",

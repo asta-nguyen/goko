@@ -828,8 +828,10 @@ impl TeamChat {
         })
     }
 
-    /// Stores the thread's target once the trust flag, the checks and the
-    /// registered project and branch pass, and remembers it per team and project.
+    /// Stores the thread's target once the registered project and branch pass,
+    /// and remembers it per team and project. Checks are optional; when there
+    /// are any, they need the trust flag. A thread whose workers never ran may
+    /// move to the target's project.
     pub(crate) fn set_target(
         &self,
         service: &BotService,
@@ -838,33 +840,40 @@ impl TeamChat {
         target: &TeamTarget,
         trust: bool,
     ) -> Result<TeamThreadDetail, BotError> {
-        if !trust {
-            return Err(BotError::invalid(
-                "confirm that you trust this project to run these commands",
-            ));
+        if !target.checks.is_empty() {
+            if !trust {
+                return Err(BotError::invalid(
+                    "confirm that you trust this project to run these commands",
+                ));
+            }
+            crate::team_checks::validate_commands(&target.checks)?;
         }
-        crate::team_checks::validate_commands(&target.checks)?;
         let thread = read_thread(&service.store, thread_id)?;
         if thread.team_id != team_id {
             return Err(BotError::not_found("team thread not found"));
         }
-        if let Some(project) = &thread.project_id {
-            if project != &target.project_id {
-                return Err(BotError::invalid(
-                    "this thread is fixed to another project; start a new thread for that project",
-                ));
-            }
+        let moves = thread
+            .project_id
+            .as_ref()
+            .is_some_and(|project| project != &target.project_id);
+        if moves && !team_workers::list_workers(&service.store, thread_id)?.is_empty() {
+            return Err(BotError::invalid(
+                "this thread already ran workers in another project; start a new thread for that project",
+            ));
         }
         crate::project_runs::ProjectRuns::resolve_base(
             &service.home,
             &target.project_id,
             &target.base_ref,
         )?;
+        if thread.project_id.is_none() || moves {
+            crate::project_skills::validate_thread_project(&service.home, &target.project_id)?;
+        }
         let stored =
             serde_json::to_string(target).map_err(|error| BotError::internal(error.to_string()))?;
         service.store.lock()?.execute(
-            "UPDATE bot_team_threads SET target=?1 WHERE id=?2",
-            params![stored, thread_id],
+            "UPDATE bot_team_threads SET target=?1, project_id=?3 WHERE id=?2",
+            params![stored, thread_id, target.project_id],
         )?;
         Self::remember_start_settings(
             &service.store,
@@ -1796,6 +1805,16 @@ fn prompt_header(team: &TeamPreset, member: &TeamMember, members: &[TeamMember])
 
 /// Facts the lead always gets, whatever its own instructions say. The app has
 /// no Start button: code work runs only through the lead's workers.
+/// With no checks, a worker is done when its task's own done criteria and the
+/// project's skills say so; the lead judges the report and the diff.
+fn verify_line(checks: usize) -> &'static str {
+    if checks == 0 {
+        "gokoc team worker verify W1 is unavailable: the target has no checks. Judge a worker by its task's done criteria, its report and its diff (worker show W1)"
+    } else {
+        "gokoc team worker verify W1 (runs the target's checks on its exact commit)"
+    }
+}
+
 fn lead_code_facts(runs_workers: bool) -> &'static str {
     if runs_workers {
         "There is no Start button; never ask the owner to press one.\n"
@@ -1820,7 +1839,7 @@ fn lead_workers_section(
     if !team.lead_runs_workers {
         return String::new();
     }
-    let unavailable = "<lead-workers>\nWorkers are unavailable here: this thread has no project target. Ask the owner to press Set target in this thread's top bar and pick the project, base branch and checks; do not start workers.\n</lead-workers>\n\n";
+    let unavailable = "<lead-workers>\nWorkers are unavailable here: this thread has no project target. Ask the owner to press Set target in this thread's top bar and pick the project and branch; do not start workers.\n</lead-workers>\n\n";
     let Some(target) = read_thread(store, thread_id)
         .ok()
         .and_then(|thread| thread.target)
@@ -1842,11 +1861,12 @@ fn lead_workers_section(
          - gokoc team worker list | worker show W1 | worker read W1 (last 8 KiB of assistant output)\n\
          - gokoc team worker follow-up W1 --message TEXT | worker send --to W1|@all|@agent --message TEXT\n\
          - gokoc team worker stop W1 | worker abandon W1 (interrupted workers only)\n\
-         - gokoc team worker verify W1 (runs the target's checks on its exact commit)\n\
+         - {}\n\
          - gokoc team worker approve W1 --prompt P [--reason TEXT] | worker deny W1 --prompt P --reason TEXT\n\
          - gokoc team worker reply QID --body TEXT\n\
          Target: project {} at base {}, {} checks.\n",
         team_workers::GOKO_CLI_NOTE,
+        verify_line(target.checks.len()),
         target.project_id,
         target.base_ref,
         target.checks.len()
@@ -2227,6 +2247,12 @@ mod tests {
     }
 
     #[test]
+    fn verify_is_offered_only_when_the_target_has_checks() {
+        assert!(verify_line(1).contains("runs the target's checks"));
+        assert!(verify_line(0).contains("is unavailable"));
+    }
+
+    #[test]
     fn suggested_checks_prefer_cargo_then_an_npm_test_script() {
         let temp = app_core::test_support::TempDir::new("team-suggested-checks");
         assert!(suggested_checks(temp.path()).is_empty());
@@ -2396,6 +2422,8 @@ mod tests {
             let text = section(&l, &lead, &dev);
             assert!(text.contains("Workers are unavailable"));
             assert!(text.contains("press Set target"));
+            assert!(text.contains("pick the project and branch"));
+            assert!(!text.contains("checks"));
             assert!(!text.contains("gokoc team"));
         }
 
@@ -2425,6 +2453,9 @@ mod tests {
             assert!(text.contains("gokoc is not on PATH"));
             assert!(text.contains("\"$GOKO_CLI\" team"));
             assert!(text.contains("Target: project proj at base main, 0 checks."));
+            assert!(text.contains("worker verify W1 is unavailable: the target has no checks"));
+            assert!(text.contains("Judge a worker by its task's done criteria"));
+            assert!(!text.contains("runs the target's checks"));
             assert!(text.contains("- T1 "));
             assert!(text.contains("- W1 on T1 is done"));
             assert!(text.contains("  > Built it\n  > second line\n"));

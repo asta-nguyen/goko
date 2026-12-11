@@ -1,5 +1,5 @@
-//! The Target sheet: the project, branch and test commands a thread runs
-//! workers against, and the command-line parsing that turns checks into one line.
+//! The Target sheet: the project and branch a thread runs workers against,
+//! optional checks, and the command-line parsing that turns checks into one line.
 
 use super::state::{self, PendingKind};
 use super::team_runs;
@@ -11,7 +11,6 @@ use rune::{El, ScrollSpec, Tx, col, el, row};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, Combobox, ComboboxOption, ComboboxState, TextArea,
 };
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::State;
@@ -26,28 +25,18 @@ const CHECK_LINES: usize = 5;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Pending {
-    Settings { project_id: Option<String> },
     Target,
-}
-
-#[derive(Deserialize)]
-struct StartSettings {
-    project_id: Option<String>,
-    base_ref: Option<String>,
-    #[serde(default)]
-    checks: Vec<TeamCheck>,
-    #[serde(default)]
-    suggested: bool,
 }
 
 pub(crate) struct StartSheet {
     pub(crate) project: Option<String>,
+    /// The folder (project root or linked worktree) whose checked-out branch
+    /// is the default base; `None` means the project root.
+    pub(crate) folder: Option<String>,
     pub(crate) base: Option<String>,
     pub(crate) command: TextEdit,
+    pub(crate) checks_open: bool,
     pub(crate) trust: bool,
-    pub(crate) suggested: bool,
-    saved_command: Option<String>,
-    settings_pending: Option<Option<String>>,
     pub(crate) projects_picker: ComboboxState,
     pub(crate) branches_picker: ComboboxState,
     pub(crate) refs: Option<Vec<ComboboxOption>>,
@@ -59,18 +48,21 @@ impl StartSheet {
     fn new() -> Self {
         Self {
             project: None,
+            folder: None,
             base: None,
             command: TextEdit::new(""),
+            checks_open: false,
             trust: false,
-            suggested: false,
-            saved_command: None,
-            settings_pending: None,
             projects_picker: ComboboxState::default(),
             branches_picker: ComboboxState::default(),
             refs: None,
             pending: false,
             error: None,
         }
+    }
+
+    fn has_checks(&self) -> bool {
+        !self.command.text.trim().is_empty()
     }
 
     fn invalid_reason(&self, thread: bool) -> Option<String> {
@@ -86,8 +78,8 @@ impl StartSheet {
         if let Err(error) = parse_command_line(&self.command.text) {
             return Some(error);
         }
-        if !self.trust {
-            return Some("Confirm that you trust this project".into());
+        if self.has_checks() && !self.trust {
+            return Some("Confirm that you trust this project to run the checks".into());
         }
         if !thread {
             return Some("Send a message first to start a thread".into());
@@ -96,9 +88,50 @@ impl StartSheet {
     }
 }
 
-/// Open the Target sheet, prefilled from the thread's target or the remembered settings.
+/// The thread's project once a worker ran there; it can no longer move.
+fn locked_project(s: &State) -> Option<String> {
+    let detail = s.bots.teams.thread.detail.as_ref()?;
+    detail
+        .thread
+        .project_id
+        .clone()
+        .filter(|_| !detail.workers.is_empty())
+}
+
+/// The project and folder a new target most likely means: a path in the
+/// owner's latest message that names one, else the editor's project, else
+/// the thread's own project.
+fn target_guess(s: &State) -> Option<super::team_thread_project::TargetGuess> {
+    use super::team_thread_project::{TargetGuess, editor_guess, text_guess};
+    let detail = s.bots.teams.thread.detail.as_ref();
+    let in_folder = |project: String| {
+        let folder = editor_guess(s)
+            .filter(|guess| guess.project == project)
+            .and_then(|guess| guess.folder);
+        TargetGuess { project, folder }
+    };
+    if let Some(project) = locked_project(s) {
+        return Some(in_folder(project));
+    }
+    let from_posts = detail.and_then(|detail| {
+        detail
+            .posts
+            .iter()
+            .rev()
+            .filter(|post| post.kind == protocol::team::TeamPostKind::Owner)
+            .find_map(|post| text_guess(s, &post.text))
+    });
+    from_posts.or_else(|| editor_guess(s)).or_else(|| {
+        detail
+            .and_then(|detail| detail.thread.project_id.clone())
+            .map(in_folder)
+    })
+}
+
+/// Open the Target sheet with the thread's target, or with the project and the
+/// branch checked out in the folder the owner most likely means.
 pub(super) fn open_target(s: &mut State) {
-    let sheet = StartSheet::new();
+    let mut sheet = StartSheet::new();
     let current = s
         .bots
         .teams
@@ -106,35 +139,25 @@ pub(super) fn open_target(s: &mut State) {
         .detail
         .as_ref()
         .and_then(|detail| detail.target.clone());
-    let thread_project = s
-        .bots
-        .teams
-        .thread
-        .detail
-        .as_ref()
-        .and_then(|detail| detail.thread.project_id.clone());
+    let project = match current {
+        Some(target) => {
+            sheet.project = Some(target.project_id.clone());
+            sheet.base = Some(target.base_ref.clone());
+            sheet.command = TextEdit::new(command_line(&target.checks));
+            sheet.checks_open = !target.checks.is_empty();
+            sheet.trust = !target.checks.is_empty();
+            Some(target.project_id)
+        }
+        None => target_guess(s).map(|guess| {
+            sheet.folder = guess.folder;
+            sheet.project = Some(guess.project.clone());
+            guess.project
+        }),
+    };
     s.bots.teams.thread.start = Some(sheet);
     s.editor.refresh_projects();
-    match current {
-        Some(target) => {
-            if let Some(sheet) = s.bots.teams.thread.start.as_mut() {
-                sheet.project = Some(target.project_id.clone());
-                sheet.base = Some(target.base_ref.clone());
-                sheet.command = TextEdit::new(command_line(&target.checks));
-            }
-            request_branches(s, &target.project_id);
-        }
-        None => {
-            if let Some(project) = thread_project {
-                if let Some(sheet) = s.bots.teams.thread.start.as_mut() {
-                    sheet.project = Some(project.clone());
-                }
-                request_branches(s, &project);
-                request_settings(s, Some(project));
-            } else {
-                request_settings(s, None);
-            }
-        }
+    if let Some(project) = project {
+        request_branches(s, &project);
     }
 }
 
@@ -142,44 +165,22 @@ pub(super) fn close(s: &mut State) {
     s.bots.teams.thread.start = None;
 }
 
-fn request_settings(s: &mut State, project_id: Option<String>) {
-    let Some(team_id) = s.bots.teams.thread.team_id.clone() else {
-        return;
-    };
-    let Some(sheet) = s.bots.teams.thread.start.as_mut() else {
-        return;
-    };
-    if sheet.settings_pending == Some(project_id.clone()) {
-        return;
-    }
-    sheet.settings_pending = Some(project_id.clone());
-    state::call(
-        s,
-        PendingKind::Teams(team_runs::Pending::Start(Pending::Settings {
-            project_id: project_id.clone(),
-        })),
-        move |id| Request::BotTeamThreadStartSettings {
-            id,
-            team_id: team_id.clone(),
-            project_id: project_id.clone(),
-        },
-    );
-}
-
 fn pick_project(s: &mut State, project: &str) {
+    let folder = super::team_thread_project::editor_guess(s)
+        .filter(|guess| guess.project == project)
+        .and_then(|guess| guess.folder);
     if let Some(sheet) = s.bots.teams.thread.start.as_mut() {
         sheet.project = Some(project.to_owned());
+        sheet.folder = folder;
         sheet.base = None;
         sheet.refs = None;
         sheet.branches_picker = ComboboxState::default();
-        sheet.saved_command = None;
-        sheet.suggested = false;
         sheet.command = TextEdit::new("");
+        sheet.checks_open = false;
         sheet.trust = false;
         sheet.error = None;
     }
     request_branches(s, project);
-    request_settings(s, Some(project.to_owned()));
 }
 
 fn pick_branch(s: &mut State, reference: &str) {
@@ -217,12 +218,21 @@ pub(super) fn on_branches(s: &mut State, project: &str, result: &Result<ReplyDat
     if !matches_sheet {
         return;
     }
+    // The branch checked out in the folder the owner means, else at the root.
     let root = s
-        .editor
-        .projects
-        .iter()
-        .find(|view| view.project.id == project)
-        .map(|view| view.project.root.clone());
+        .bots
+        .teams
+        .thread
+        .start
+        .as_ref()
+        .and_then(|sheet| sheet.folder.clone())
+        .or_else(|| {
+            s.editor
+                .projects
+                .iter()
+                .find(|view| view.project.id == project)
+                .map(|view| view.project.root.clone())
+        });
     let outcome = match result {
         Ok(ReplyData::WorktreeBranches(branches)) => {
             let current = branches
@@ -309,6 +319,7 @@ pub(crate) fn save_target(s: &mut State) {
     let Ok(checks) = parse_command_line(&sheet.command.text) else {
         return;
     };
+    let trust = !checks.is_empty() && sheet.trust;
     sheet.pending = true;
     sheet.error = None;
     state::call(
@@ -321,7 +332,7 @@ pub(crate) fn save_target(s: &mut State) {
             project_id: project_id.clone(),
             base_ref: base_ref.clone(),
             checks: checks.clone(),
-            trust: true,
+            trust,
         },
     );
 }
@@ -352,45 +363,6 @@ pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, Bridge
                 }
             }
         }
-        Pending::Settings { project_id } => {
-            let Some(sheet) = s.bots.teams.thread.start.as_mut() else {
-                return;
-            };
-            if sheet.settings_pending != Some(project_id.clone()) {
-                return;
-            }
-            sheet.settings_pending = None;
-            let settings: StartSettings =
-                match response.map_err(|error| error.message).and_then(|value| {
-                    serde_json::from_value(value).map_err(|_| {
-                        "The daemon returned an unexpected Start settings response.".to_owned()
-                    })
-                }) {
-                    Ok(settings) => settings,
-                    Err(error) => {
-                        sheet.error = Some(error);
-                        return;
-                    }
-                };
-            if let Some(requested) = &project_id
-                && settings.project_id.as_deref() != Some(requested.as_str())
-            {
-                return;
-            }
-            let command = command_line(&settings.checks);
-            sheet.error = None;
-            sheet.project = settings.project_id.clone().or(project_id.clone());
-            sheet.base = settings.base_ref.clone();
-            sheet.command = TextEdit::new(&command);
-            sheet.suggested = settings.suggested;
-            sheet.saved_command = (!settings.suggested)
-                .then(|| command.clone())
-                .filter(|text| !text.is_empty());
-            sheet.trust = false;
-            if let Some(project) = sheet.project.clone() {
-                request_branches(s, &project);
-            }
-        }
     }
 }
 
@@ -418,16 +390,13 @@ fn quote_word(word: &str) -> String {
 }
 
 /// Split a command line into checks: one per non-empty line, each a program
-/// and its arguments with simple double-quote support.
+/// and its arguments with simple double-quote support. No lines, no checks.
 pub(crate) fn parse_command_line(text: &str) -> Result<Vec<TeamCheck>, String> {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    if lines.is_empty() {
-        return Err("Enter a test command".into());
-    }
     if lines.len() > CHECK_LINES {
         return Err("Use at most 5 checks".into());
     }
@@ -480,18 +449,38 @@ fn parse_line(line: &str) -> Result<TeamCheck, String> {
     })
 }
 
-fn suggestion_source(s: &State, project: &str) -> &'static str {
+/// A warning when the folder the base branch comes from has uncommitted
+/// changes: workers start from the last commit, so those are left out.
+fn uncommitted_note(s: &State, sheet: &StartSheet) -> Option<String> {
+    let project = sheet.project.as_deref()?;
     let root = s
         .editor
         .projects
         .iter()
-        .find(|view| view.project.id == project)
-        .map_or("", |view| view.project.root.as_str());
-    if std::path::Path::new(root).join("Cargo.toml").is_file() {
-        "Cargo.toml"
-    } else {
-        "package.json"
+        .find(|view| view.project.id == project)?
+        .project
+        .root
+        .clone();
+    let folder = sheet.folder.clone().unwrap_or(root);
+    let worktree = s
+        .editor
+        .sidebar_worktrees
+        .get(project)?
+        .list
+        .as_ref()?
+        .worktrees
+        .iter()
+        .find(|worktree| same_path(&worktree.path, &folder))?;
+    let branch = worktree.branch.as_deref()?;
+    if worktree.dirty != Some(true)
+        || sheet.base.as_deref() != Some(&format!("refs/heads/{branch}"))
+    {
+        return None;
     }
+    Some(format!(
+        "{} has uncommitted changes. Workers start from the last commit of {branch}, so those changes are not included.",
+        worktree.name
+    ))
 }
 
 /// The sheet panel. The caller mounts it as a modal layer and appends the
@@ -512,13 +501,7 @@ pub(super) fn view(s: &State, ink: &Ink, sheet: &StartSheet, layer: &mut Vec<El>
         })
         .collect();
     let refs = sheet.refs.as_deref().unwrap_or_default();
-    let bound = s
-        .bots
-        .teams
-        .thread
-        .detail
-        .as_ref()
-        .and_then(|detail| detail.thread.project_id.clone());
+    let bound = locked_project(s);
     let mut body = col().w_full().gap(14.0);
     if let Some(bound) = &bound {
         let name = s
@@ -529,14 +512,14 @@ pub(super) fn view(s: &State, ink: &Ink, sheet: &StartSheet, layer: &mut Vec<El>
             .map_or(bound.as_str(), |view| view.project.name.as_str());
         body = body.child(field(
             "Project",
-            "This thread is fixed to this project.",
+            "Workers already ran in this project, so this thread stays in it.",
             theme::txt(name, T12M, ink.text),
             ink,
         ));
     } else {
         body = body.child(field(
             "Project",
-            "Goko creates a separate checkout for this task.",
+            "Picked from the path in your message or the editor. Change it if it is wrong.",
             Combobox::new(
                 "team-start-project",
                 &sheet.projects_picker,
@@ -568,10 +551,13 @@ pub(super) fn view(s: &State, ink: &Ink, sheet: &StartSheet, layer: &mut Vec<El>
     }
     body = body.child(field(
         "Branch",
-        "The task starts from this branch.",
+        "Workers start from this branch's last commit, each in a new worktree.",
         branch.build(kit, layer),
         ink,
     ));
+    if let Some(note) = uncommitted_note(s, sheet) {
+        body = body.child(theme::txt(&note, T12, ink.warning).w_full().wrap());
+    }
     if sheet.project.is_some() && sheet.refs.is_none() {
         body = body.child(theme::txt("Loading branches…", T11, ink.muted));
     } else if sheet.refs.as_ref().is_some_and(Vec::is_empty) {
@@ -581,39 +567,45 @@ pub(super) fn view(s: &State, ink: &Ink, sheet: &StartSheet, layer: &mut Vec<El>
             ink.muted,
         ));
     }
-    body = body.child(field(
-        "Test command",
-        "One check per line, at most five.",
-        TextArea::new(&sheet.command)
-            .placeholder("cargo test")
-            .width(None)
-            .auto_grow(1, CHECK_LINES)
-            .on_edit(|s: &mut State| {
-                let sheet = s.bots.teams.thread.start.as_mut().unwrap();
-                sheet.trust = false;
-                &mut sheet.command
-            })
-            .build(kit),
-        ink,
-    ));
-    if sheet.suggested
-        && let Some(project) = sheet.project.as_deref()
-    {
-        body = body.child(theme::txt(
-            &format!("Suggested from {}", suggestion_source(s, project)),
-            T11,
-            ink.muted,
+    if sheet.checks_open {
+        body = body.child(field(
+            "Checks (optional)",
+            "Commands that verify a worker's commit, one per line, at most five. Without them the lead judges each worker by its task and report.",
+            TextArea::new(&sheet.command)
+                .placeholder("cargo test")
+                .width(None)
+                .auto_grow(1, CHECK_LINES)
+                .on_edit(|s: &mut State| {
+                    let sheet = s.bots.teams.thread.start.as_mut().unwrap();
+                    sheet.trust = false;
+                    &mut sheet.command
+                })
+                .build(kit),
+            ink,
         ));
+        if sheet.has_checks() {
+            body = body.child(
+                Checkbox::new(sheet.trust)
+                    .label("I trust this project to run these checks on this computer")
+                    .on_toggle(|s: &mut State| {
+                        let sheet = s.bots.teams.thread.start.as_mut().unwrap();
+                        sheet.trust = !sheet.trust;
+                    })
+                    .build(kit),
+            );
+        }
+    } else {
+        body = body.child(
+            Button::new("Add checks (optional)")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| {
+                    if let Some(sheet) = s.bots.teams.thread.start.as_mut() {
+                        sheet.checks_open = true;
+                    }
+                })
+                .build(kit),
+        );
     }
-    body = body.child(
-        Checkbox::new(sheet.trust)
-            .label("I trust this project to run these commands on this computer")
-            .on_toggle(|s: &mut State| {
-                let sheet = s.bots.teams.thread.start.as_mut().unwrap();
-                sheet.trust = !sheet.trust;
-            })
-            .build(kit),
-    );
     if let Some(error) = &sheet.error {
         body = body.child(theme::txt(error, T12, ink.danger).w_full().wrap());
     }
@@ -644,9 +636,9 @@ pub(super) fn view(s: &State, ink: &Ink, sheet: &StartSheet, layer: &mut Vec<El>
         .gap(12.0)
         .child(theme::txt("Set target", T14M, ink.text))
         .child(theme::txt(
-            "Tests run on this computer in a separate checkout. Only use projects you trust.",
+            "Workers change code on this computer in new worktrees. Your own folders stay as they are.",
             T12,
-            ink.warning,
+            ink.muted,
         ))
         .child(body.max_h(470.0).scroll(ScrollSpec {
             stick_bottom: false,

@@ -123,6 +123,8 @@ pub(crate) struct TeamChatState {
     pub(crate) new_thread: bool,
     /// The project a draft will pin, or General.
     pub(crate) choice: super::team_thread_project::Choice,
+    /// The draft follows the editor's project until the owner picks one.
+    pub(crate) choice_auto: bool,
     pub(crate) draft_skills_disabled: bool,
     pub(crate) project_controls: super::team_thread_project::ProjectControls,
     pub(crate) draft: TextEdit,
@@ -167,6 +169,7 @@ impl Default for TeamChatState {
             dirty: false,
             new_thread: false,
             choice: super::team_thread_project::Choice::Unchosen,
+            choice_auto: false,
             draft_skills_disabled: false,
             project_controls: Default::default(),
             draft: TextEdit::new(""),
@@ -351,6 +354,7 @@ pub(crate) fn new_thread(s: &mut State) {
     chat.dirty = false;
     chat.new_thread = true;
     chat.choice = choice;
+    chat.choice_auto = true;
     chat.draft_skills_disabled = false;
     chat.project_controls = Default::default();
     chat.restore_draft();
@@ -370,6 +374,7 @@ pub(crate) fn new_thread_for(s: &mut State, project: Option<&str>) {
         let chat = &mut s.bots.teams.thread;
         chat.stash_draft();
         chat.choice = super::team_thread_project::Choice::Project(project.to_owned());
+        chat.choice_auto = false;
         chat.restore_draft();
         chat.draft.focused = true;
     }
@@ -585,6 +590,14 @@ pub(crate) fn send(s: &mut State) {
     if let Some((run_id, revision, question_id, _)) = pending_question(s) {
         answer(s, &run_id, revision, &question_id, &text);
         return;
+    }
+    if s.bots.teams.thread.selected_thread.is_none() && !s.bots.teams.thread.posting {
+        // The project a new thread pins is fixed now: a path in the message,
+        // else the editor's project when the owner never picked one.
+        let choice = super::team_thread_project::send_choice(s, &text);
+        let chat = &mut s.bots.teams.thread;
+        chat.choice = choice;
+        chat.choice_auto = false;
     }
     if let Some(reason) = super::team_thread_project::can_send(s) {
         s.bots.teams.thread.error = Some(reason.into());

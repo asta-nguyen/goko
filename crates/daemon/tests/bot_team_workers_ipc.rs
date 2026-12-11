@@ -112,7 +112,11 @@ fn git(root: &Path, args: &[&str]) -> String {
 
 /// A registered project checkout with one commit on `main`.
 fn repo(home: &TempDir) -> (String, PathBuf) {
-    let root = home.path().join("project");
+    repo_named(home, "project")
+}
+
+fn repo_named(home: &TempDir, name: &str) -> (String, PathBuf) {
+    let root = home.path().join(name);
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("checkout.txt"), "72\n").unwrap();
     git(&root, &["init", "-b", "main"]);
@@ -547,6 +551,7 @@ async fn worker_start_validates_its_arguments_before_any_launch() {
 async fn the_owner_stops_clears_and_opens_a_worker_while_the_lead_cannot() {
     let home = TempDir::new("workers-owner-stop");
     let (project, root) = repo(&home);
+    let (other, _other_root) = repo_named(&home, "project-b");
     let home_path = home.path().to_path_buf();
     let server = TestServer::start_with_bots_in(home);
     let mut owner = server.authenticated().await;
@@ -577,6 +582,22 @@ async fn the_owner_stops_clears_and_opens_a_worker_while_the_lead_cannot() {
     assert_eq!(
         worker_status(&mut owner, &thread_id, &worker_id).await,
         "running"
+    );
+
+    // Once a worker ran, the thread stays in its project.
+    let moved = owner
+        .request(json!({
+            "type":"bot.team_thread.set_target", "team_id":team_id, "thread_id":thread_id,
+            "project_id":other, "base_ref":"refs/heads/main", "checks":[], "trust":false
+        }))
+        .await;
+    assert_eq!(moved["error"]["code"], "invalid_argument", "{moved}");
+    assert!(
+        moved["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already ran workers"),
+        "{moved}"
     );
 
     // The owner opens the card: transcript and diff are available, and the base

@@ -8390,42 +8390,133 @@ fn bots_team_settings_lead_switch_prefills_worker_defaults_and_saves_them() {
 }
 
 #[test]
-fn bots_team_thread_target_chip_warning_and_target_sheet_trust_gate() {
+fn bots_team_thread_target_chip_warning_and_target_sheet_needs_only_project_and_branch() {
     let dir = app_core::test_support::TempDir::new("team-target-sheet");
-    std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let root = dir.path().join("web");
+    let fix = dir.path().join("web-fix");
+    let other = dir.path().join("api");
+    for folder in [&root, &fix, &other] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let (root, fix, other) = (
+        root.to_str().unwrap().to_owned(),
+        fix.to_str().unwrap().to_owned(),
+        other.to_str().unwrap().to_owned(),
+    );
     let mut preset = alpha_team();
     preset.lead_runs_workers = true;
     let thread = team_thread("th1", "t1", "Fix the checkout", 100);
-    let mut rt = team_chat_scene(preset, team_detail(thread, Vec::new(), Vec::new(), None));
-    rt.state.editor.projects = vec![project("p1", "web", dir.path().to_str().unwrap())];
+    let posts = vec![team_post(
+        "o1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Owner,
+        None,
+        "You",
+        &format!("The bug is in {fix}/src/cart.rs, please fix it."),
+        protocol::team::TeamPostStatus::Done,
+    )];
+    let mut rt = team_chat_scene(preset, team_detail(thread, posts, Vec::new(), None));
+    rt.state.editor.projects = vec![project("p1", "web", &root), project("p2", "api", &other)];
+    // The editor shows another project; the path in the message wins.
+    rt.state.editor.project_id = Some("p2".into());
+    let mut linked = wt("web-fix", &fix, false);
+    linked.branch = Some("fix-cart".into());
+    linked.dirty = Some(true);
+    rt.state.editor.sidebar_worktrees.insert(
+        "p1".into(),
+        crate::editor::state::SidebarWorktrees {
+            list: Some(WorktreeList {
+                repo: true,
+                worktrees: vec![wt("web", &root, true), linked],
+            }),
+            loading: false,
+            error: None,
+        },
+    );
     rt.invalidate();
     settle(&mut rt);
     assert!(bot_has(&rt, "Set a project to let the lead run workers"));
 
     click_label(&mut rt, "Set target");
     settle(&mut rt);
-    assert!(bot_has(
-        &rt,
-        "I trust this project to run these commands on this computer"
-    ));
-    bots::state::feed_start(
+    {
+        let sheet = rt.state.bots.teams.thread.start.as_ref().unwrap();
+        assert_eq!(sheet.project.as_deref(), Some("p1"));
+        assert_eq!(sheet.folder.as_deref(), Some(fix.as_str()));
+    }
+    // The base is the branch checked out in that worktree, not at the root.
+    bots::team_runs::on_branches(
         &mut rt.state,
-        bots::team_chat_start::Pending::Settings { project_id: None },
-        serde_json::json!({
-            "project_id": "p1",
-            "base_ref": "refs/heads/main",
-            "checks": [{"program": "cargo", "args": ["test"]}],
-            "suggested": false,
-        }),
+        "p1",
+        &Ok(crate::editor::backend::ReplyData::WorktreeBranches(
+            app_core::worktrees::WorktreeBranches {
+                branches: vec![
+                    app_core::worktrees::BranchInfo {
+                        name: "main".into(),
+                        checked_out_at: Some(root.clone()),
+                    },
+                    app_core::worktrees::BranchInfo {
+                        name: "fix-cart".into(),
+                        checked_out_at: Some(fix.clone()),
+                    },
+                ],
+                bases: vec![
+                    app_core::worktrees::BaseRef {
+                        name: "main".into(),
+                        kind: "local".into(),
+                    },
+                    app_core::worktrees::BaseRef {
+                        name: "fix-cart".into(),
+                        kind: "local".into(),
+                    },
+                ],
+            },
+        )),
     );
     rt.invalidate();
     settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .bots
+            .teams
+            .thread
+            .start
+            .as_ref()
+            .unwrap()
+            .base
+            .as_deref(),
+        Some("refs/heads/fix-cart")
+    );
+    assert!(bot_has(
+        &rt,
+        "web-fix has uncommitted changes. Workers start from the last commit of fix-cart, so those changes are not included."
+    ));
+    assert!(!bot_has(
+        &rt,
+        "I trust this project to run these checks on this computer"
+    ));
     assert!(
-        !button_enabled(&rt, "Save"),
-        "a target needs the trust confirmation"
+        button_enabled(&rt, "Save"),
+        "no checks and no trust are needed"
     );
 
-    rt.state.bots.teams.thread.start.as_mut().unwrap().trust = true;
+    // Optional checks still need the trust confirmation.
+    click_label(&mut rt, "Add checks (optional)");
+    settle(&mut rt);
+    rt.state.bots.teams.thread.start.as_mut().unwrap().command =
+        rune::edit::TextEdit::new("cargo test");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(
+        &rt,
+        "I trust this project to run these checks on this computer"
+    ));
+    assert!(
+        !button_enabled(&rt, "Save"),
+        "checks need the trust confirmation"
+    );
+    rt.state.bots.teams.thread.start.as_mut().unwrap().command = rune::edit::TextEdit::new("");
     rt.invalidate();
     settle(&mut rt);
     assert!(button_enabled(&rt, "Save"));
@@ -8441,15 +8532,9 @@ fn bots_team_thread_target_chip_warning_and_target_sheet_trust_gate() {
         }) => {
             assert_eq!(thread_id, "th1");
             assert_eq!(project_id, "p1");
-            assert_eq!(base_ref, "refs/heads/main");
-            assert_eq!(
-                checks,
-                &vec![protocol::team::TeamCheck {
-                    program: "cargo".into(),
-                    args: vec!["test".into()],
-                }]
-            );
-            assert!(*trust);
+            assert_eq!(base_ref, "refs/heads/fix-cart");
+            assert!(checks.is_empty());
+            assert!(!*trust);
         }
         other => panic!("expected bot.thread.set_target, got {other:?}"),
     }
@@ -9668,6 +9753,64 @@ fn bots_team_thread_project_controls_are_gated_on_0_8_0() {
 }
 
 #[test]
+fn bots_team_thread_draft_follows_the_editor_and_a_path_in_the_message() {
+    let thread = team_thread("th1", "t1", "Plan the work", 100);
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![
+        project("p1", "Checkout", "/work/checkout"),
+        project("p2", "Payments", "/work/payments"),
+    ];
+    rt.state.editor.project_id = Some("p1".into());
+    // Terminal shows another project; the editor's wins.
+    rt.state.terminal_project = Some("p2".into());
+    bots::team_chat::new_thread(&mut rt.state);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Project: Checkout"), "{:?}", texts_on(&rt));
+    rt.state.editor.project_id = Some("p2".into());
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Project: Payments"), "{:?}", texts_on(&rt));
+
+    // A path in the message picks its project when the owner never chose one.
+    rt.state.bots.teams.thread.draft =
+        rune::edit::TextEdit::new("Look at `/work/checkout/src/cart.rs:12` please");
+    bots::team_chat::send(&mut rt.state);
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadPost { project_id, .. }) => {
+            assert_eq!(project_id.as_deref(), Some("p1"));
+        }
+        other => panic!("expected bot.team_thread.post, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_thread_a_picked_draft_project_stays_put() {
+    let thread = team_thread("th1", "t1", "Plan the work", 100);
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![
+        project("p1", "Checkout", "/work/checkout"),
+        project("p2", "Payments", "/work/payments"),
+    ];
+    rt.state.editor.project_id = Some("p1".into());
+    bots::team_chat::new_thread_for(&mut rt.state, Some("p2"));
+    rt.state.editor.project_id = Some("p1".into());
+    rt.state.bots.teams.thread.draft =
+        rune::edit::TextEdit::new("Look at /work/checkout/src/cart.rs");
+    bots::team_chat::send(&mut rt.state);
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadPost { project_id, .. }) => {
+            assert_eq!(project_id.as_deref(), Some("p2"));
+        }
+        other => panic!("expected bot.team_thread.post, got {other:?}"),
+    }
+}
+
+#[test]
 fn bots_team_thread_drafts_stay_with_their_own_project() {
     let thread = team_thread("th1", "t1", "Plan the work", 100);
     let detail = team_detail(thread, Vec::new(), Vec::new(), None);
@@ -9713,7 +9856,10 @@ fn bots_team_code_setup_uses_the_thread_project_and_resets_trust() {
         .expect("the target sheet is open");
     assert_eq!(sheet.project.as_deref(), Some("p1"));
     assert!(!sheet.trust);
-    assert!(bot_has(&rt, "This thread is fixed to this project."));
+    assert!(!bot_has(
+        &rt,
+        "Workers already ran in this project, so this thread stays in it."
+    ));
     rt.state.bots.teams.thread.start.as_mut().unwrap().trust = true;
     bots::team_chat_start::pick_branch_for_test(&mut rt.state, "refs/heads/main");
     assert!(!rt.state.bots.teams.thread.start.as_ref().unwrap().trust);

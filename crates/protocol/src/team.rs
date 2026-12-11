@@ -253,7 +253,7 @@ Never @mention a member to acknowledge, thank, agree, confirm, or say you are st
 Keep replies short and address the owner when the discussion reaches a conclusion.
 Reply to the latest post that addresses you.
 When the request needs code changes, plan it, then create tasks and start workers with the commands in the lead-workers section. \
-If that section says workers are unavailable, ask the owner to press Set target in this thread's top bar and pick the project, base branch and checks.";
+If that section says workers are unavailable, ask the owner to press Set target in this thread's top bar and pick the project and branch.";
 
 /// The default instructions for a member, by whether it leads the team.
 pub fn default_member_instructions(lead: bool) -> &'static str {
