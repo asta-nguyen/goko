@@ -14,7 +14,7 @@ use rune::{El, ScrollSpec, Tx, col, el, row};
 use crate::editor::backend::{self, Job, Req};
 use crate::editor::indent::{self, UnitChoice};
 use crate::sidebar;
-use crate::theme::{self, Ink, T11M, T12, T12M, T14M};
+use crate::theme::{self, Ink, T11, T11M, T12, T12M, T14M};
 use crate::{State, theme::Theme};
 
 /// The section rail's entries — SettingsPage.tsx's `SECTIONS`, in the same
@@ -562,6 +562,23 @@ pub fn field(label: &str, description: &str, control: El, ink: &Ink) -> El {
 }
 
 /// A small ghost button for the settings actions (`btn_sm` outline).
+/// The one filled button on a card with unsaved edits.
+fn save_button(ink: &Ink) -> El {
+    row()
+        .h(28.0)
+        .px(12.0)
+        .items_center()
+        .radius(8.0)
+        .fill(ink.primary)
+        .hover(ink.primary.alpha(0.85))
+        .press_scale(0.97)
+        .role("button")
+        .label("Save")
+        .focusable(true)
+        .focus_ring(2.0, 1.0, ink.accent)
+        .child(theme::txt("Save", theme::T128, ink.white))
+}
+
 fn ghost(label: &str, ink: &Ink) -> El {
     theme::btn_sm(label, None, true, ink)
 }
@@ -575,6 +592,20 @@ fn text_input(
     rune_kit::TextInput::new(state)
         .placeholder(placeholder)
         .width(Some(320.0))
+        .on_edit(edit)
+        .build(&s.editor.kit)
+}
+
+/// A text field that fills its card, for long values like commands.
+fn wide_text_input(
+    edit: impl Fn(&mut State) -> &mut rune::edit::TextEdit + Clone + 'static,
+    state: &rune::edit::TextEdit,
+    placeholder: &'static str,
+    s: &State,
+) -> El {
+    rune_kit::TextInput::new(state)
+        .placeholder(placeholder)
+        .width(None)
         .on_edit(edit)
         .build(&s.editor.kit)
 }
@@ -1335,23 +1366,100 @@ fn acp_section(s: &State, ink: &Ink) -> El {
     body
 }
 
+/// How an ACP agent's row reads: whether it can run here, and whether it is
+/// connected. "Disconnected" alone read as broken, though an agent only
+/// connects when something uses it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AcpTone {
+    Muted,
+    Good,
+    Warn,
+    Bad,
+}
+
+fn acp_status_label(
+    agent: &AcpAgent,
+    status: Option<&app_core::acp::AcpStatus>,
+) -> (String, AcpTone) {
+    use app_core::acp::AgentState;
+    if !agent.available {
+        return ("Not installed".into(), AcpTone::Warn);
+    }
+    match status.map(|status| (status.state, status.message.as_deref())) {
+        Some((AgentState::Connected, _)) => ("Connected".into(), AcpTone::Good),
+        Some((AgentState::Connecting, _)) => ("Connecting…".into(), AcpTone::Muted),
+        Some((AgentState::Error, Some(message))) if !message.trim().is_empty() => {
+            (format!("Error: {}", message.trim()), AcpTone::Bad)
+        }
+        Some((AgentState::Error, _)) => ("Error".into(), AcpTone::Bad),
+        Some((AgentState::Disconnected, _)) | None => ("Ready".into(), AcpTone::Muted),
+    }
+}
+
+/// Whether the draft differs from what was last stored.
+fn acp_draft_dirty(draft: &AcpDraft) -> bool {
+    let (command, prompt, enabled) = &draft.synced;
+    draft.command.text != *command || draft.prompt.text != *prompt || draft.enabled != *enabled
+}
+
 fn acp_card(s: &State, ink: &Ink, agent: &AcpAgent) -> El {
     let draft = acp_draft_for(s, &agent.id);
-    let status = s
-        .editor
-        .acp
-        .statuses
-        .get(&agent.id)
-        .map(|status| format!("{:?}", status.state))
-        .unwrap_or_else(|| {
-            if agent.available {
-                "available".to_string()
-            } else {
-                "unavailable".to_string()
-            }
-        });
+    let (status, tone) = acp_status_label(agent, s.editor.acp.statuses.get(&agent.id));
+    let tone_color = match tone {
+        AcpTone::Muted => ink.muted,
+        AcpTone::Good => ink.success,
+        AcpTone::Warn => ink.warning,
+        AcpTone::Bad => ink.danger,
+    };
+    let dirty = acp_draft_dirty(draft);
     let id = agent.id.clone();
-    col()
+    let mut actions = row().w_full().gap(8.0).items_center();
+    if dirty {
+        actions = actions
+            .child(save_button(ink).on_press({
+                move |s: &mut State| {
+                    let mut overrides = Vec::new();
+                    for agent in &s.editor.acp.agents {
+                        let draft = s.settings.acp_drafts.get(&agent.id);
+                        overrides.push(app_core::acp::AcpOverride {
+                            id: agent.id.clone(),
+                            enabled: draft.map(|d| d.enabled).unwrap_or(agent.enabled),
+                            command: draft
+                                .map(|d| d.command.text.clone())
+                                .unwrap_or_else(|| agent.command.clone()),
+                            prompt: draft
+                                .map(|d| d.prompt.text.clone())
+                                .unwrap_or_else(|| agent.prompt.clone()),
+                        });
+                    }
+                    // A bot on this agent follows its new effective command.
+                    crate::bots::state::follow_agent_changes(s, &overrides);
+                    s.editor.acp.set_agents(overrides);
+                }
+            }))
+            .child(theme::txt("Unsaved changes", T11M.lh(16.0), ink.muted));
+    } else if agent.available && agent.enabled {
+        actions = actions.child(ghost("Test connection", ink).on_press({
+            let id = id.clone();
+            move |s: &mut State| s.editor.acp.connect(&id)
+        }));
+    }
+    if dirty || !agent.is_default {
+        actions = actions.child(
+            ghost("Reset to default", ink)
+                .help("Restore this agent's preset command, prompt and toggle")
+                .on_press({
+                    let id = id.clone();
+                    move |s: &mut State| {
+                        // Discard the edits and remove the stored override:
+                        // dropping only the local draft lets the next store
+                        // sync recreate the customized row.
+                        s.reset_acp_agent(&id);
+                    }
+                }),
+        );
+    }
+    let mut card = col()
         .w_full()
         .gap(8.0)
         .padding(12.0)
@@ -1368,7 +1476,16 @@ fn acp_card(s: &State, ink: &Ink, agent: &AcpAgent) -> El {
                         .gap(8.0)
                         .items_center()
                         .child(theme::txt(&agent.label, T12M, ink.text))
-                        .child(theme::txt(&status, T11M.lh(16.0), ink.muted)),
+                        .child(
+                            row()
+                                .gap(5.0)
+                                .items_center()
+                                .child(el().w(6.0).h(6.0).radius(3.0).fill(tone_color))
+                                .child(
+                                    theme::txt(&status, T11M.lh(16.0), tone_color)
+                                        .help_when_truncated(status.clone()),
+                                ),
+                        ),
                 )
                 .child(
                     rune_kit::Checkbox::new(draft.enabled)
@@ -1382,9 +1499,16 @@ fn acp_card(s: &State, ink: &Ink, agent: &AcpAgent) -> El {
                         })
                         .build(&s.editor.kit),
                 ),
-        )
-        .child(theme::txt("Command", T11M.lh(16.0), ink.muted))
-        .child(text_input(
+        );
+    if !agent.available {
+        card = card.child(theme::txt(
+            "Its command was not found on PATH. Install the agent, or point Command at it.",
+            T11.lh(16.0),
+            ink.muted,
+        ));
+    }
+    card.child(theme::txt("Command", T11M.lh(16.0), ink.muted))
+        .child(wide_text_input(
             {
                 let id = id.clone();
                 move |s: &mut State| -> &mut rune::edit::TextEdit {
@@ -1392,11 +1516,11 @@ fn acp_card(s: &State, ink: &Ink, agent: &AcpAgent) -> El {
                 }
             },
             &draft.command,
-            "Agent command",
+            "Command that starts the agent in ACP mode",
             s,
         ))
-        .child(theme::txt("Prompt", T11M.lh(16.0), ink.muted))
-        .child(text_input(
+        .child(theme::txt("Extra instructions", T11M.lh(16.0), ink.muted))
+        .child(wide_text_input(
             {
                 let id = id.clone();
                 move |s: &mut State| -> &mut rune::edit::TextEdit {
@@ -1404,44 +1528,10 @@ fn acp_card(s: &State, ink: &Ink, agent: &AcpAgent) -> El {
                 }
             },
             &draft.prompt,
-            "Instructions",
+            "Optional instructions sent with every request",
             s,
         ))
-        .child(
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(ghost("Save", ink).on_press({
-                    move |s: &mut State| {
-                        let mut overrides = Vec::new();
-                        for agent in &s.editor.acp.agents {
-                            let draft = s.settings.acp_drafts.get(&agent.id);
-                            overrides.push(app_core::acp::AcpOverride {
-                                id: agent.id.clone(),
-                                enabled: draft.map(|d| d.enabled).unwrap_or(agent.enabled),
-                                command: draft
-                                    .map(|d| d.command.text.clone())
-                                    .unwrap_or_else(|| agent.command.clone()),
-                                prompt: draft
-                                    .map(|d| d.prompt.text.clone())
-                                    .unwrap_or_else(|| agent.prompt.clone()),
-                            });
-                        }
-                        // A bot on this agent follows its new effective command.
-                        crate::bots::state::follow_agent_changes(s, &overrides);
-                        s.editor.acp.set_agents(overrides);
-                    }
-                }))
-                .child(ghost("Reset", ink).on_press({
-                    let id = id.clone();
-                    move |s: &mut State| {
-                        // Discard the edits and remove the stored override:
-                        // dropping only the local draft lets the next store
-                        // sync recreate the customized row.
-                        s.reset_acp_agent(&id);
-                    }
-                })),
-        )
+        .child(actions)
 }
 
 fn acp_draft_of_agent(agent: &AcpAgent) -> AcpDraft {
@@ -1468,6 +1558,48 @@ mod tests {
             available: true,
             is_default: false,
         }
+    }
+
+    #[test]
+    fn acp_rows_say_whether_an_agent_can_run_and_what_changed() {
+        use app_core::acp::{AcpStatus, AgentState};
+        let mut missing = agent("devin", true, "devin acp", "");
+        missing.available = false;
+        assert_eq!(acp_status_label(&missing, None).0, "Not installed");
+
+        let ready = agent("claude", true, "claude-code-acp", "");
+        let status = |state, message: Option<&str>| AcpStatus {
+            state,
+            message: message.map(str::to_string),
+        };
+        // Not connected yet is the normal resting state, not a fault.
+        assert_eq!(
+            acp_status_label(&ready, Some(&status(AgentState::Disconnected, None))),
+            ("Ready".to_string(), AcpTone::Muted)
+        );
+        assert_eq!(acp_status_label(&ready, None).0, "Ready");
+        assert_eq!(
+            acp_status_label(&ready, Some(&status(AgentState::Connected, None))).1,
+            AcpTone::Good
+        );
+        assert_eq!(
+            acp_status_label(
+                &ready,
+                Some(&status(AgentState::Error, Some("spawn failed")))
+            ),
+            ("Error: spawn failed".to_string(), AcpTone::Bad)
+        );
+
+        let mut draft = acp_draft_of_agent(&ready);
+        assert!(
+            !acp_draft_dirty(&draft),
+            "a fresh draft has nothing to save"
+        );
+        draft.prompt = rune::edit::TextEdit::new("be brief");
+        assert!(acp_draft_dirty(&draft));
+        draft.prompt = rune::edit::TextEdit::new("");
+        draft.enabled = false;
+        assert!(acp_draft_dirty(&draft));
     }
 
     #[test]
