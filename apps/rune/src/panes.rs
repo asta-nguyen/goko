@@ -1227,13 +1227,20 @@ impl State {
             .map(|view| view.info.cwd.clone())
             .filter(|cwd| !cwd.is_empty())
             .unwrap_or(fallback_cwd);
+        // Named like New tab's shell: a loose one gets a generated name, so
+        // two split panes never both read "bash".
+        let title = if project_id.is_none() {
+            sessions::generate_session_name()
+        } else {
+            String::new()
+        };
         self.launch_session_placed(
             SessionLaunch {
                 argv: vec![backend::default_shell()],
                 cwd,
                 project_id,
                 agent: "shell".to_string(),
-                title: String::new(),
+                title,
             },
             Placement::Split {
                 tab: tab_id,
@@ -2376,13 +2383,19 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
             line.on_link(|s: &mut State, id: &str, tx: &mut Tx| s.open_terminal_link(id, tx))
         })
         .collect();
+    // In a split the focused pane is the one Stop, Close pane and the keys
+    // act on, so it gets a full accent border and every pane names itself.
+    let split = matches!(tab.layout, Layout::Split(_));
     let border = if s.drop_pane.as_deref() == Some(key.as_str()) {
         ink.accent
+    } else if focused && split {
+        ink.accent.alpha(0.85)
     } else if focused {
         ink.accent.alpha(0.4)
     } else {
         ink.accent.alpha(0.0)
     };
+    let name_tag = split.then(|| pane_name_tag(&title, focused, ink));
     let mut cell = el()
         .key(format!("pane:{}", pane.id))
         .label(title)
@@ -2590,6 +2603,9 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
             cell = cell.child(preedit_el(&s.preedit, ink).absolute(x, y));
         }
     }
+    if let Some(tag) = name_tag {
+        cell = cell.child(tag);
+    }
     if pane.closing_at.is_some() {
         cell = cell.child(closing_badge(s, ink, pane, &key));
     } else if let Some(att) = s.attachments.get(&key)
@@ -2598,6 +2614,36 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
         cell = cell.child(find_bar(&att.find, ink, &key));
     }
     cell
+}
+
+/// A split pane's name in its top-right corner, so each pane can be told
+/// apart (the controls bar names only the focused one): accent on the focused
+/// pane, muted on the others.
+fn pane_name_tag(title: &str, focused: bool, ink: &Ink) -> El {
+    row()
+        .pin(None, Some(6.0), Some(8.0), None)
+        .h(20.0)
+        .px(6.0)
+        .items_center()
+        .radius(4.0)
+        .fill(ink.panel.alpha(0.9))
+        .border(
+            1.0,
+            if focused {
+                ink.accent.alpha(0.6)
+            } else {
+                ink.border
+            },
+        )
+        .child(
+            theme::txt(
+                title,
+                theme::T11M,
+                if focused { ink.accent } else { ink.muted },
+            )
+            .max_w(220.0)
+            .truncate_middle(),
+        )
 }
 
 /// The `TextEdit` of `key`'s find query. The field's events can outlive the
@@ -2832,6 +2878,22 @@ mod tests {
             created_at: 0,
             workspace_id: None,
         });
+    }
+
+    #[test]
+    fn a_loose_split_pane_gets_a_generated_name_like_a_new_tab() {
+        let mut s = state();
+        s.data.connected = true;
+        let _ = tabbed_session(&mut s, "zen-sparrow");
+        s.split_active(Direction::SideBySide);
+        let Some(Pending::Create { launch, .. }) = s.pending.first() else {
+            panic!("the split asked for a session");
+        };
+        assert!(
+            sessions::is_generated_name(&launch.title),
+            "not a bare shell name: {:?}",
+            launch.title
+        );
     }
 
     #[test]
