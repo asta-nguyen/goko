@@ -8019,6 +8019,10 @@ fn bots_team_chat_task_list_is_bounded_with_many_tasks() {
         });
     }
     let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    // With the side panel closed the task list sits above the messages.
+    bots::team_chat::toggle_panel(&mut rt.state);
+    rt.invalidate();
+    settle(&mut rt);
     let elements = els(&rt);
     let list = elements
         .iter()
@@ -8691,6 +8695,78 @@ fn bots_team_chat_activity_line_shows_who_replies_works_and_waits() {
     assert!(bot_has(&rt, "Scout is replying"), "{:?}", texts_on(&rt));
     assert!(bot_has(&rt, "Dev on T1: Fix the cart (waiting for you)"));
     assert!(bot_has(&rt, "Waiting: QA"));
+}
+
+#[test]
+fn bots_team_chat_side_panel_lists_tasks_and_workers_and_folds_away() {
+    let thread = team_thread("th1", "t1", "Ship it", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.tasks.push(protocol::team::TeamTask {
+        id: "T1".into(),
+        thread_id: "th1".into(),
+        title: "Fix the cart".into(),
+        spec: "Do it".into(),
+        status: protocol::team::TeamTaskStatus::Dispatched,
+        block_reason: None,
+        depends_on: Vec::new(),
+        created_at: 1,
+        updated_at: 2,
+    });
+    let mut worker = worker_entry("w1", "W1", protocol::team::TeamWorkerStatus::Done, false);
+    worker.context = Some(protocol::team::ContextUsage {
+        used: 85_000,
+        size: 100_000,
+    });
+    detail.workers.push(worker);
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1280.0, 760.0));
+    settle(&mut rt);
+    let elements = els(&rt);
+    let panel = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("team-side-panel"))
+        .expect("the side panel is open by default");
+    let messages = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("team-messages"))
+        .expect("the message pane");
+    assert!(
+        messages.rect[0] + messages.rect[2] <= panel.rect[0] + 0.5,
+        "the panel sits beside the messages: {messages:?} {panel:?}"
+    );
+    assert!(panel.rect[0] + panel.rect[2] <= 1280.5, "{panel:?}");
+    assert!(
+        elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("team-panel-task:T1"))
+    );
+    assert!(bot_has(&rt, "Dev"), "{:?}", texts_on(&rt));
+    assert!(bot_has(&rt, "Dispatched"));
+    assert!(bot_has(&rt, "T1 · Done"));
+    let full = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some("85% context, almost full"))
+        .expect("the worker's context is shown");
+    assert_eq!(full.text_color, Some(rt.state.ink.warning));
+    // The task strip above the messages moved into the panel.
+    assert!(
+        !elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("team-tasks"))
+    );
+
+    click_key(&mut rt, "team-panel-toggle");
+    settle(&mut rt);
+    assert!(!rt.state.bots.teams.thread.panel_open);
+    assert!(
+        !els(&rt)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("team-side-panel"))
+    );
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("team-tasks"))
+    );
 }
 
 #[test]

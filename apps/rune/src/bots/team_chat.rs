@@ -110,6 +110,9 @@ struct Worker {
     loaded: bool,
 }
 
+/// The setting that remembers whether the task and worker panel is open.
+pub const PANEL_KEY: &str = "goko.bots.team_panel";
+
 pub(crate) struct TeamChatState {
     pub(crate) team_id: Option<String>,
     pub(crate) threads: Vec<TeamThread>,
@@ -153,6 +156,8 @@ pub(crate) struct TeamChatState {
     permission_pending: HashSet<String>,
     pub(crate) worker_diff: Option<WorkerDiff>,
     pub(crate) clearing: usize,
+    /// The task and worker side panel is open; remembered across restarts.
+    pub(crate) panel_open: bool,
 }
 
 impl Default for TeamChatState {
@@ -193,6 +198,7 @@ impl Default for TeamChatState {
             permission_pending: HashSet::new(),
             worker_diff: None,
             clearing: 0,
+            panel_open: true,
         }
     }
 }
@@ -1820,7 +1826,7 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
     let messages = col()
         .key("team-messages")
         .grow(1.0)
-        .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .px(20.0)
         .py(16.0)
@@ -1835,13 +1841,28 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
             .child(thread)
     };
     column = column.child(target_bar(s, ink, preset, detail, layer));
-    if let Some(tasks) = workers::tasks(ink, detail) {
+    let panel = workers::panel(s, ink, preset, detail).filter(|_| chat.panel_open);
+    if panel.is_none()
+        && let Some(tasks) = workers::tasks(ink, detail)
+    {
         column = column.child(tasks);
     }
     if let Some(context) = workers::context(s, ink, preset, detail) {
         column = column.child(context);
     }
-    column = column.child(messages);
+    column = match panel {
+        Some(panel) => column.child(
+            row()
+                .key("team-chat-main")
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .child(messages)
+                .child(panel.mr(12.0).my(8.0).radius(8.0)),
+        ),
+        None => column.child(messages.w_full()),
+    };
     if let Some(error) = &chat.error {
         column = column.child(error_row(s, ink, error));
     }
@@ -1856,14 +1877,54 @@ fn target_bar(
     detail: &TeamThreadDetail,
     layer: &mut Vec<El>,
 ) -> El {
-    row()
+    let mut bar = row()
         .w_full()
         .min_w(0.0)
+        .gap(8.0)
+        .items_center()
         .px(20.0)
         .pt(8.0)
-        .child(super::team_thread_project::target_chip(
-            s, ink, preset, detail, layer,
-        ))
+        .child(
+            super::team_thread_project::target_chip(s, ink, preset, detail, layer)
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if !detail.tasks.is_empty() || !detail.workers.is_empty() {
+        let open = s.bots.teams.thread.panel_open;
+        let label = if open {
+            "Hide tasks and workers"
+        } else {
+            "Show tasks and workers"
+        };
+        bar = bar.child(
+            Button::new("Tasks")
+                .variant(if open {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .control_size(rune_kit::ControlSize::Small)
+                .expanded(open)
+                .help(label)
+                .on_press(toggle_panel)
+                .build(&s.editor.kit)
+                .key("team-panel-toggle"),
+        );
+    }
+    bar
+}
+
+/// Open or close the task and worker panel, and remember the choice.
+pub(crate) fn toggle_panel(s: &mut State) {
+    let open = !s.bots.teams.thread.panel_open;
+    s.bots.teams.thread.panel_open = open;
+    let _ = crate::editor::backend::enqueue(
+        &mut s.editor.backend,
+        crate::editor::backend::Job::project(crate::editor::backend::Req::SetSetting {
+            key: PANEL_KEY.to_string(),
+            value: if open { "open" } else { "closed" }.to_string(),
+        }),
+    );
 }
 
 /// The composer sits at the bottom, centred on the chat column.

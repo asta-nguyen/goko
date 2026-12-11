@@ -75,6 +75,159 @@ pub(super) fn tasks(ink: &Ink, detail: &TeamThreadDetail) -> Option<El> {
     )
 }
 
+fn task_status(status: TeamTaskStatus, ink: &Ink) -> (&'static str, rune::Color) {
+    match status {
+        TeamTaskStatus::Pending => ("Pending", ink.muted),
+        TeamTaskStatus::Ready => ("Ready", ink.muted),
+        TeamTaskStatus::Dispatched => ("Dispatched", ink.accent),
+        TeamTaskStatus::Completed => ("Completed", ink.success),
+        TeamTaskStatus::Failed => ("Failed", ink.warning),
+        TeamTaskStatus::Blocked => ("Blocked", ink.warning),
+    }
+}
+
+/// The owner's read-only side panel: each task with who has it and where it
+/// stands, then each worker with its state and how full its context is.
+pub(super) fn panel(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    detail: &TeamThreadDetail,
+) -> Option<El> {
+    if detail.tasks.is_empty() && detail.workers.is_empty() {
+        return None;
+    }
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
+    if !detail.tasks.is_empty() {
+        body = body.child(theme::txt("Tasks", T11M, ink.muted));
+        for task in &detail.tasks {
+            let (label, color) = task_status(task.status, ink);
+            let assignee = detail
+                .workers
+                .iter()
+                .rev()
+                .find(|worker| worker.task_id == task.id)
+                .map_or("Unassigned", |worker| worker_name(s, worker, preset));
+            let mut card = col()
+                .key(format!("team-panel-task:{}", task.id))
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .padding(8.0)
+                .radius(6.0)
+                .fill(ink.text.alpha(0.04))
+                .child(
+                    theme::txt(&format!("{} - {}", task.id, task.title), T11M, ink.text)
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .help(&task.title),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            theme::txt(assignee, T11, ink.muted)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(theme::txt(label, T11, color)),
+                );
+            if let Some(reason) = &task.block_reason {
+                card = card.child(
+                    theme::txt(reason, T11, ink.warning)
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate()
+                        .help(reason),
+                );
+            }
+            body = body.child(card);
+        }
+    }
+    let workers: Vec<_> = detail
+        .workers
+        .iter()
+        .filter(|worker| !worker.cleared)
+        .collect();
+    if !workers.is_empty() {
+        body = body.child(theme::txt("Workers", T11M, ink.muted).pt(6.0));
+        for worker in workers {
+            let name = worker_name(s, worker, preset);
+            let color = match worker.status {
+                TeamWorkerStatus::WaitingForYou => ink.warning,
+                TeamWorkerStatus::Running => ink.accent,
+                _ => ink.muted,
+            };
+            body = body.child(
+                col()
+                    .key(format!("team-panel-worker:{}", worker.label))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .padding(8.0)
+                    .radius(6.0)
+                    .fill(ink.text.alpha(0.04))
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .items_center()
+                            .child(mark(ink, worker, name, 16.0))
+                            .child(
+                                theme::txt(&format!("{} - {name}", worker.label), T11M, ink.text)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .items_center()
+                            .child(
+                                theme::txt(
+                                    &format!("{} · {}", worker.task_id, status(worker.status)),
+                                    T11,
+                                    color,
+                                )
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                            )
+                            .children(super::context_label(
+                                s,
+                                ink,
+                                worker.chat_id.as_deref(),
+                                active(worker.status),
+                                worker.context,
+                            )),
+                    ),
+            );
+        }
+    }
+    Some(
+        col()
+            .key("team-side-panel")
+            .w(260.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .border(1.0, ink.border)
+            .fill(ink.panel)
+            .child(body.padding(12.0).scroll(ScrollSpec {
+                stick_bottom: false,
+            })),
+    )
+}
+
 pub(super) fn gate(s: &State, ink: &Ink, gate: &TeamGate) -> El {
     let mut card = col()
         .key(format!("team-gate:{}", gate.id))
