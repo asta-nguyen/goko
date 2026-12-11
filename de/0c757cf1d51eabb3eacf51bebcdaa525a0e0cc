@@ -1,0 +1,86 @@
+docs/agent-devkit/changes/bot-project-skills/tasks.md
+  s_41204f01a8cd60::t_7e6f0af01265b1 98
+  s_41204f01a8cd60::t_b5b3fc4b6cd500 99
+  s_41204f01a8cd60::t_c9087024792ca5 63
+  s_41204f01a8cd60::t_c9cb5937167c1f 72
+  s_41204f01a8cd60::t_f71c6bac8e3996 54
+  s_41204f01a8cd60::t_d8ffe8ce7eeb60 71
+  s_41204f01a8cd60::t_16caebaadbcade 45
+  s_41204f01a8cd60::t_1bbf3c89a3eb2c 89-90
+  s_41204f01a8cd60::t_c2ab7d36bb91e5 81
+docs/agent-devkit/changes/bot-project-skills/delta.md
+  s_41204f01a8cd60::t_985f7f0ad79409 3
+docs/agent-devkit/changes/bot-team-coordinator/handoff.md
+  s_6072ccd4db420f::t_8cbc582e2713d0 1-99
+docs/agent-devkit/changes/bot-team-coordinator/tasks.md
+  s_6072ccd4db420f::t_333b458704ce87 9-10,35,52,63,81,91,121
+  s_6072ccd4db420f::t_d95e13146fdc6b 36-37,54-55,64,82,123
+  s_6072ccd4db420f::t_63ce40d374a1f3 38-39
+  s_126290b14d2845::t_1b8f36c37c84d3 56
+  s_3d5eefe4e0cbbe::t_74f810d49b7e5c 22-28
+  s_126290b14d2845::t_8f6c194151c64f 57,107
+  s_126290b14d2845::t_685a5d48677189 92
+  s_3d5eefe4e0cbbe::t_cf1915178b8ca6 110,113
+  s_126290b14d2845::t_8c0b5cd68d7288 109
+  s_6072ccd4db420f::t_a89e9a87f01012 124
+  s_6072ccd4db420f::t_58011d343af8cb 47-48
+  s_126290b14d2845::t_201e3b4d741ba8 108
+  s_6072ccd4db420f::t_a7f30741cf6915 125
+  s_126290b14d2845::t_dd2beec332d73f 65-66,111
+  s_126290b14d2845::t_fee61c8d72b63c 112
+  s_126290b14d2845::t_90b60bc1bf4627 74-75,83-84
+  s_6072ccd4db420f::t_c9670f74ee4e23 126
+  s_6072ccd4db420f::t_bb08a2292f5753 122
+  s_3d5eefe4e0cbbe::t_4a0034fc084491 114-115
+  s_126290b14d2845::t_8bc64c20039566 93
+  s_3d5eefe4e0cbbe::t_afaffa1815790b 116
+docs/agent-devkit/changes/bot-team-coordinator/design.md
+  s_126290b14d2845::t_1e9cca84790645 99-100
+  s_6072ccd4db420f::t_d95e13146fdc6b 23,25,111
+  s_6072ccd4db420f::t_645213776d24d0 7-8,22,24,28-29,41-42,80-81,89-91,101,106-110,112-117,177-179,232-234,255-257,270-272,302-309,317-319
+docs/agent-devkit/changes/bot-team-coordinator/delta.md
+  s_126290b14d2845::t_c5c22bcac7d78d 3-4
+  s_126290b14d2845::t_1e9cca84790645 187,197,203
+  s_6072ccd4db420f::t_7a38157ac55218 50,201-202,204-205
+  s_126290b14d2845::t_3113706ef65fa4 206
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "de0c757cf1d51eabb3eacf51bebcdaa525a0e0cc",
+  "prompts": {},
+  "sessions": {
+    "s_126290b14d2845": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "fifth-node",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_3d5eefe4e0cbbe": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "fresh-fluorine",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_41204f01a8cd60": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "equable-violin",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    },
+    "s_6072ccd4db420f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ba4c6980-92ea-4ef6-a35f-f6c3e3616621",
+        "model": "claude-sonnet-5-5"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
