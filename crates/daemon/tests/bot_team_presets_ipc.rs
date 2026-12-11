@@ -564,6 +564,8 @@ async fn the_starter_team_imports_over_the_wire_with_agent_defaults() {
     )
     .await;
     assert!(saved.get("result").is_some(), "{saved}");
+    assert_eq!(saved["result"]["lead_runs_workers"], true, "{saved}");
+    assert_eq!(saved["result"]["lead_answers_prompts"], false, "{saved}");
     let roles: Vec<_> = saved["result"]["members"]
         .as_array()
         .unwrap()

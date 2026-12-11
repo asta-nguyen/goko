@@ -45,7 +45,9 @@ team chat never lists them with no role. **Use starter team** on the New team
 page opens the same review for a built-in team: Lead (also the PM), Dev and QA,
 each with a purpose and role guidance, on the agent a new bot would get and with
 that agent's usual default mode (Full access where offered), where a team file
-gets read-only for PM and QA. Every bot, member and role stays editable.
+gets read-only for PM and QA. The starter team also turns **Lead can run
+workers** on; an imported team file leaves it off. Every bot, member, role and
+switch stays editable.
 
 With `gokod` 0.7.0 or newer, a bot's Settings can link up to 20 registered
 local projects as skill sources for Home Chat. Discovery reads
@@ -508,7 +510,7 @@ The system SHALL let the owner save multiple named PM, Dev and QA presets that c
 
 - GIVEN the owner has no team yet
 - WHEN they choose Use starter team, review the names and agents, and confirm
-- THEN Goko creates a preset and three new bots named Lead, Dev and QA with their purposes, guidance and member roles, each with its agent's default mode, and the owner can rename, reconfigure or remove any of them afterwards
+- THEN Goko creates a preset and three new bots named Lead, Dev and QA with their purposes, guidance and member roles, each with its agent's default mode and Lead can run workers on, and the owner can rename, reconfigure or remove any of them afterwards
 
 #### Scenario: Import cannot finish safely
 

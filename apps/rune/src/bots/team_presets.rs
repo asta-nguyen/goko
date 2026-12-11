@@ -501,7 +501,7 @@ fn import_view(s: &State, ink: &Ink, import: &ImportForm, layer: &mut Vec<El>) -
     let (title, note) = if import.starter {
         (
             "Review starter team",
-            "This creates three new bots: a lead who also acts as PM, a developer and QA, each with Full access like a new bot. Change any name or agent here; after creating, edit each bot's mode and purpose on its page, and members and roles in the team settings. Setup is not checked; no agent will start.",
+            "This creates three new bots: a lead who also acts as PM, a developer and QA, each with Full access like a new bot. The lead can run workers from the start. Change any name or agent here; after creating, edit each bot's mode and purpose on its page, and members and roles in the team settings. Setup is not checked; no agent will start.",
         )
     } else {
         (

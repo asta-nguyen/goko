@@ -594,7 +594,9 @@ fn import(
             members: members_with_default_roles(&roles),
             roles,
             instructions: String::new(),
-            lead_runs_workers: false,
+            // The starter team is ready for work: its lead can start Dev and QA
+            // as workers. A team file keeps the switch off.
+            lead_runs_workers: starter,
             lead_answers_prompts: false,
             worker_agent_id: String::new(),
             worker_model: None,
@@ -746,6 +748,8 @@ mod tests {
         assert_eq!(confirm(&service, request, &first).id, preset.id);
         assert_eq!(service.store.bots().unwrap().len(), 3);
         assert_eq!(preset.name, "Starter team");
+        assert!(preset.lead_runs_workers);
+        assert!(!preset.lead_answers_prompts);
         let names: Vec<_> = preset.members.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["Lead", "Dev", "QA"]);
         for (slot, role) in preset.roles.iter() {
@@ -761,7 +765,12 @@ mod tests {
             assert_eq!(bot.permission_mode, PermissionMode::FullAccess);
             assert!(!service.purpose(&bot.info()).is_empty());
         }
-        // Default member roles still export as a plain team file.
+        // Default member roles are not custom roles a team file would drop.
+        assert!(!preset
+            .members
+            .iter()
+            .any(|member| custom_member_role(&preset, member)));
+        // The file cannot carry the lead switch, so export says so.
         let export = TeamPresets::act(
             &service,
             TeamPresetAction::Export {
@@ -770,7 +779,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(export["omitted_team_fields"], false);
+        assert_eq!(export["omitted_team_fields"], true);
 
         // The owner can drop QA, rename a role and save; the QA bot stays.
         let qa = preset.roles.qa.bot_id.clone();
