@@ -1687,6 +1687,9 @@ async fn execute_turn(
     let mut turn = session.prompt(&prompt)?;
     let mut awaiting_worker = project_worker;
     let mut awaiting_team = team_worker;
+    // A team reply over the cap keeps its first part and a note; the rest of
+    // the stream is dropped and the turn ends as usual.
+    let mut reply_cut = false;
     let stop_reason = loop {
         tokio::select! {
             item = turn.next() => {
@@ -1706,10 +1709,12 @@ async fn execute_turn(
                     match acp_driver::translate(&update) {
                         Update::Config => turn.track_config_update(&update),
                         Update::Usage(usage) => publish_usage(job, usage),
+                        Update::Text(_) if reply_cut => {}
                         Update::Text(chunk) => {
-                            if team_worker.is_some() && text.len().saturating_add(chunk.len()) > TEXT_CAP {
-                                return Err(BotError::invalid("the team response exceeded 64 KiB").into());
-                            }
+                            let chunk = match team_worker {
+                                Some(_) => cap_team_reply(&text, chunk, &mut reply_cut),
+                                None => chunk,
+                            };
                             text.push_str(&chunk);
                             job.emit(Event::BotChatDelta {
                                 chat_id: job.chat_id.clone(),
@@ -1751,6 +1756,23 @@ async fn execute_turn(
         );
     }
     Ok(())
+}
+
+/// Marks a team reply cut at [`TEXT_CAP`].
+pub(crate) const TEAM_REPLY_CUT: &str = "\n\n(reply cut at 64 KiB)";
+
+/// The part of `chunk` that keeps a team reply within [`TEXT_CAP`]. Room for
+/// [`TEAM_REPLY_CUT`] is always kept, so the chunk that would pass it is cut at
+/// a character boundary and ends with the note; `cut` is set so later chunks
+/// are dropped.
+fn cap_team_reply(text: &str, chunk: String, cut: &mut bool) -> String {
+    let room = TEXT_CAP.saturating_sub(TEAM_REPLY_CUT.len());
+    if text.len().saturating_add(chunk.len()) <= room {
+        return chunk;
+    }
+    *cut = true;
+    let kept = crate::home::truncate(&chunk, room.saturating_sub(text.len()));
+    format!("{kept}{TEAM_REPLY_CUT}")
 }
 
 fn publish_usage(job: &TurnJob, usage: BotUsage) {
@@ -2243,7 +2265,10 @@ fn now_ms() -> i64 {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{AnswerTurn, ChatManager, RequestTurn, TurnOrigin, MESSAGE_CAP, TEXT_CAP};
+    use super::{
+        cap_team_reply, AnswerTurn, ChatManager, RequestTurn, TurnOrigin, MESSAGE_CAP,
+        TEAM_REPLY_CUT, TEXT_CAP,
+    };
     use crate::capability::CapabilityRegistry;
     use crate::error::BotError;
     use crate::home::BotsHome;
@@ -2833,6 +2858,25 @@ mod tests {
             protocol::message::ErrorCode::NotFound
         );
         h.manager.shutdown().await;
+    }
+
+    #[test]
+    fn a_team_reply_over_the_cap_keeps_its_start_and_a_note() {
+        let mut cut = false;
+        let head = "a".repeat(TEXT_CAP - 100);
+        assert_eq!(cap_team_reply("", head.clone(), &mut cut), head);
+        assert!(!cut);
+        // A multi-byte character straddling the cut is dropped whole.
+        let chunk = format!(
+            "{}é{}",
+            "b".repeat(100 - TEAM_REPLY_CUT.len() - 1),
+            "c".repeat(500)
+        );
+        let kept = cap_team_reply(&head, chunk, &mut cut);
+        assert!(cut);
+        assert!(kept.ends_with(TEAM_REPLY_CUT), "{kept}");
+        assert!(!kept.contains('é'));
+        assert!(head.len() + kept.len() <= TEXT_CAP);
     }
 
     #[test]

@@ -476,6 +476,12 @@ The system SHALL let the owner create teams with any number of member bots, a le
 - WHEN twelve member turns have run for one owner post
 - THEN no further member turn starts and the thread asks the owner to reply to continue
 
+#### Scenario: A member reply runs past 64 KiB
+
+- GIVEN a member whose reply keeps streaming past 64 KiB
+- WHEN the turn ends
+- THEN the post keeps the first part of the reply ending with "(reply cut at 64 KiB)", is marked done, and mentions in the kept part still wake their members
+
 #### Scenario: The lead cannot run workers yet
 
 - GIVEN a team whose Lead can run workers setting is off, or a thread with no bound project

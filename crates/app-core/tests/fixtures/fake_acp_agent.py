@@ -371,6 +371,9 @@ def prompt(request_id, params):
         mention = os.environ.get("FAKE_ACP_MENTION")
         if mention:
             response += " @" + mention
+        pad = os.environ.get("FAKE_ACP_PAD")
+        if pad:
+            response += "\n" + "x" * int(pad)
         task = os.environ.get("FAKE_ACP_TASK")
         if task:
             response += '\n\n```goko-task\n{"brief": "' + task + '"}\n```'

@@ -431,6 +431,52 @@ async fn a_named_mention_wakes_that_member_and_all_wakes_everyone() {
 }
 
 #[tokio::test]
+async fn a_reply_over_64_kib_is_cut_and_still_wakes_its_mention() {
+    let home = TempDir::new("team-chat-long-reply");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let lead = bot(
+        &mut owner,
+        &home,
+        "Lead",
+        "FAKE_ACP_MENTION=Dev FAKE_ACP_PAD=70000",
+    )
+    .await;
+    let dev = bot(&mut owner, &home, "Dev", "").await;
+    let team = save_team(
+        &mut owner,
+        "Checkout",
+        &[(&lead, "lead"), (&dev, "dev")],
+        &lead,
+        Some(&dev),
+        None,
+    )
+    .await;
+    let reply = post(
+        &mut owner,
+        team["id"].as_str().unwrap(),
+        None,
+        &message_id(1),
+        "Please plan the work",
+    )
+    .await;
+    let thread_id = reply["result"]["thread"]["id"].as_str().unwrap();
+    let detail = wait_posts(&mut owner, thread_id, 30, |detail| {
+        of_kind(detail, "member").len() == 2 && settled(detail)
+    })
+    .await;
+    let members = of_kind(&detail, "member");
+    assert_eq!(members[0]["name"], "Lead");
+    assert_eq!(members[0]["status"], "done", "{}", members[0]["text"]);
+    let text = members[0]["text"].as_str().unwrap();
+    assert!(text.len() <= 64 * 1024, "{}", text.len());
+    assert!(text.ends_with("(reply cut at 64 KiB)"));
+    assert_eq!(members[1]["name"], "Dev");
+    assert_eq!(members[1]["status"], "done");
+}
+
+#[tokio::test]
 async fn a_mention_chain_stops_after_twelve_replies() {
     let home = TempDir::new("team-chat-budget");
     let paths = Paths::at(home.path()).unwrap();
