@@ -388,7 +388,7 @@ pub(super) fn view(s: &State, ink: &Ink) -> El {
             });
         let mut actions = row()
             .gap(6.0)
-            .wrap()
+            .flex_wrap()
             .child(
                 Button::new("All runs")
                     .variant(ButtonVariant::Ghost)
@@ -507,7 +507,7 @@ pub(super) fn view(s: &State, ink: &Ink) -> El {
                 row()
                     .gap(10.0)
                     .items_center()
-                    .wrap()
+                    .flex_wrap()
                     .child(theme::txt("Project runs", T14M, ink.text))
                     .child(
                         Button::new("Run on project")

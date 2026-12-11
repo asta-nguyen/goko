@@ -355,11 +355,11 @@ The system SHALL edit the open document in a rune-kit native text surface with a
 Evidence: `apps/rune/src/editor/code.rs`, `apps/rune/src/editor/find.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/draft.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/indent.rs`
 
 ### RNE-concept-search
-The system SHALL, when the Files toolbar's search box is in Context mode, rank text chunks of the checkout's tracked and non-ignored untracked files by how well they match the query's words, matching identifier words across `snake_case` and `camelCase`, and open a selected result at its matching line through the unsaved-draft guard, while Text mode remains a literal search.
+The system SHALL, when the Files search box is in Context mode, rank text chunks of the checkout's tracked and non-ignored untracked files by how well they match the query's words, matching identifier words across `snake_case` and `camelCase`, and open a selected result at its matching line through the unsaved-draft guard, while Text mode remains a literal search.
 #### Scenario: The search box is always available
 - GIVEN the Files section is open
 - WHEN the user has pressed no shortcut
-- THEN the search box and its `Text | Context` switch are visible under the file filter with Text selected, and typing two characters searches
+- THEN the search box and its `Text | Context` switch are visible above the Files split with Text selected, and typing two characters searches
 #### Scenario: Words match identifiers
 - GIVEN Context mode is active and one chunk defines `reconnect_backoff_ms` while another only mentions "backoff" in a comment
 - WHEN the user searches `reconnect backoff`
@@ -400,7 +400,7 @@ Evidence: `crates/app-core/src/code_index.rs`, `apps/rune/src/editor/search.rs`,
 
 ### RNE-content-search
 
-The system SHALL keep a filename filter on the file tree and a search box, both always visible in the Files toolbar, and, in the search box's Text mode, search the checkout's file contents literally only after the trimmed query reaches two characters and 250 ms pass without typing, opening a selected result at its matching line through the unsaved-draft guard.
+The system SHALL keep a filename filter in the Files aside and a separate search box above the split, both always visible in Files, and, in the search box's Text mode, search the checkout's file contents literally only after the trimmed query reaches two characters and 250 ms pass without typing, opening a selected result at its matching line through the unsaved-draft guard.
 
 #### Scenario: Debounced content search
 
@@ -672,6 +672,37 @@ The system SHALL open complete UTF-8 text files up to the shared 1 MiB cap for e
 
 Evidence: `apps/rune/src/editor/draft.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/code.rs`, `crates/app-core/src/git_view.rs`
 
+### RNE-file-move
+
+The system SHALL let the user move a file or folder without renaming it by choosing `Move…` in the row menu or Files actions menu and picking a destination folder, or by dragging it onto a highlighted folder or the pinned checkout root in Files in the same checkout, without staging changes or replacing an existing destination.
+
+#### Scenario: Move to a folder
+
+- GIVEN a file or folder in Files and an available destination folder inside the same checkout
+- WHEN the user selects the destination in the picker or drops the entry onto its highlighted row
+- THEN Files reloads and selects the new path, and Changes reloads for a Git checkout without changing the index
+
+#### Scenario: Move a folder up or out to the root
+
+- GIVEN a folder is nested in the checkout, even as its parent's only child folder
+- WHEN the user drags its own row onto an ancestor other than the current parent, or onto the pinned checkout root
+- THEN the folder moves to that location at the same level as the destination's existing children
+- AND the old parent remains visible in the current Files tree even if it is now empty
+
+#### Scenario: A protected or invalid move
+
+- GIVEN the entry contains an unsaved draft or a registered project root, the destination is occupied or outside the checkout, or the user targets the folder itself or one of its descendants
+- WHEN the user attempts to move the entry
+- THEN no path is changed and no draft is discarded
+
+#### Scenario: The move is cancelled
+
+- GIVEN the folder picker or an internal drag is active
+- WHEN the user cancels, drops outside a valid folder, or switches checkout before the operation is submitted
+- THEN no move is sent to the worker
+
+Evidence: `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/backend/apply.rs`, `crates/app-core/src/git_view.rs`
+
 ### RNE-folder-project
 
 The system SHALL treat a registered project whose root is not a non-bare Git worktree root as a folder project: its Files section is the default section and lists the folder's filesystem recursively — regular files and symlinks, excluding `.git` at every level and the scan's VCS, hidden and heavy build directories, never traversing a symlinked directory, with `/`-separated relative paths and a bounded list that reports truncation — while file open, edit, save, create, rename, trash, media preview, Quick Open and Servers work through the folder root as the checkout; Changes, History and Stashes show an honest "not a Git repository" state without issuing Git reads, and the branch badge, worktree controls, blame, change gutter, content search and concept search are unavailable with an honest message instead of a Git error.
@@ -722,13 +753,35 @@ Evidence: `apps/rune/src/editor/go_to_definition.rs`, `apps/rune/src/editor/lsp.
 
 ### RNE-history
 
-The system SHALL show History as a branch-filtered, paged commit table with a lane graph, a synthetic uncommitted-changes row, a filter that dims non-matching rows while keeping the whole graph, match navigation, Jump to HEAD, a commit detail pane with parents and patch, and a resizable layout persisted through the shared settings store. Each row's ref pills sit ahead of the subject, a merge commit's subject and author read muted, and a local branch and a remote-tracking ref of the same name on one commit share one pill (`main | origin`).
+The system SHALL show History as a branch-filtered, paged commit table with a lane graph, a synthetic uncommitted-changes row, a filter that dims non-matching rows while keeping the whole graph, match navigation, Jump to HEAD, a commit detail pane with parents and patch, and a resizable layout persisted through the shared settings store. Entering the section, pressing Refresh or Retry, and entering the focused Editor or regaining window focus while History shows all re-read page one under the current branch filter and the branch list, keeping the cached rows and selection visible until the reply lands; a failed reload keeps those rows behind a stale notice, and an initially empty repository offers the same Refresh. A successful push refreshes History while it shows and otherwise invalidates the cached snapshot so the next entry reloads it. Each row's ref pills sit ahead of the subject and run to 240 points before middle ellipsis, a merge commit's subject and author read muted, and a local branch and a remote-tracking ref of the same name on one commit share one pill (`main | origin`). Hovering a pill shows its full branch name with a click-to-copy hint, and pressing or activating it copies the full display name — the short local name, or `origin/name` for a standalone remote — with the shared Copied to clipboard notice; tags and the HEAD decoration are not copyable.
+
+History also offers file-scoped history from a file's Files-tree row menu and from the editor footer for the open file: it narrows to that checkout-relative path under one tip — the selected branch, or HEAD while the branch filter is All branches — shows a `File: <path> · <tip>` chip whose clear action restores repository history, lists that file's rename-following commits in 100-commit pages, and draws one dot per row instead of lanes because the result set omits commits from other paths. The toolbar and scope chip stay mounted for every Git checkout, including loading, error and zero-result states; a file with no committed history reads "No history for this file" while an empty repository reads "No commits yet", and both keep Clear and Retry reachable. A scoped uncommitted row appears when that path has staged, unstaged, untracked or conflicted changes even before HEAD loads, and its detail lists only that path's entries. Selecting a commit limits the detail's changed files and patch to the scoped file, and an All files action in the chip swaps to the whole commit detail, scrolling its patch to that file when present. File history is unavailable for folder projects and submodule gitlinks.
+
+A reply applies only to the active checkout, branch and file scope, and an appended page drops ids already listed, so a stale scope or a moved tip cannot splice or duplicate rows. Clearing or changing a scope resets the selection, scroll, the All files toggle, menus and pending jumps; a same-scope refresh keeps the cached rows. Opening a commit from the inline blame annotation clears the file scope and selects All branches before paging to it. Each row's author cell and the detail author line show a 20-point initials avatar with a colour derived from the author name while the Author column is at least 150 points wide; the Date cell's tooltip carries the absolute local time while the cell keeps the relative time; tag pills carry a tag marker and the branch picker marks the current branch; a first load shows skeleton rows in the results body and never over cached rows during a refresh.
 
 #### Scenario: Pills and merge rows
 
 - GIVEN a commit carries `main`, `origin/main` and a tag, and another is a merge commit
 - WHEN History lists them
 - THEN the commit shows one `main | origin` pill and the tag pill before its subject, a remote with no local twin keeps its own pill, and the merge commit's subject and author draw muted
+
+#### Scenario: Copy a branch pill
+
+- GIVEN a commit carries a fused `main | origin` pill and another a standalone `origin/dev` pill
+- WHEN the user hovers a pill and then presses or activates it
+- THEN the tooltip shows the full branch name with the copy hint, the fused pill copies `main`, the remote pill copies `origin/dev` without the internal `remotes/` prefix, the shared Copied to clipboard notice shows, and a tag pill offers no copy action
+
+#### Scenario: Refresh page one
+
+- GIVEN History already shows a cached graph and branch filter
+- WHEN the section is entered, Refresh or Retry is pressed, or the focused Editor regains focus
+- THEN page one and the branch list are re-read under the current filter, the cached rows stay on screen until the reply lands, a failed read keeps them behind a stale notice, and the selected commit stays selected
+
+#### Scenario: Push refreshes History
+
+- GIVEN a push completes successfully
+- WHEN History is showing
+- THEN its first page and branch list are re-read at once; when another section shows, the cached snapshot is invalidated and the next History entry reloads it
 
 #### Scenario: Filter and jump
 
@@ -740,7 +793,7 @@ The system SHALL show History as a branch-filtered, paged commit table with a la
 
 - GIVEN the checkout has local and remote branches
 - WHEN the user picks a branch or presses load-more
-- THEN only that ref's commits list in 100-commit pages and the selection resets on branch change
+- THEN only that ref's commits list in 100-commit pages, the selection resets on branch change, and a page read is refused while page one reloads so the list never splices two snapshots
 
 #### Scenario: Uncommitted row and detail
 
@@ -754,7 +807,49 @@ The system SHALL show History as a branch-filtered, paged commit table with a la
 - WHEN History loads them
 - THEN every parent lists after its children (`git log --topo-order` in the shared backend) so the graph lanes connect
 
-Evidence: `apps/rune/src/editor/history.rs`, `apps/rune/src/editor/history_graph.rs`, `apps/rune/src/editor/history_layout.rs`, `apps/rune/src/editor/commit_detail.rs`, `apps/rune/src/editor/patch.rs`, `crates/app-core/src/git_view.rs`
+#### Scenario: File scope from a file
+
+- GIVEN a Git checkout whose file has committed history
+- WHEN the user picks Show History on its Files row or presses History in the editor footer
+- THEN History shows `File: <path> · <tip>` under the selected branch (HEAD while All branches), lists only that file's rename-following commits in 100-commit pages, draws one dot per row, and the clear action restores repository history
+
+#### Scenario: Scoped empty state
+
+- GIVEN a file scope matches no commits
+- WHEN the read lands
+- THEN the toolbar and `File` chip stay mounted, the body reads "No history for this file", and Clear restores the repository graph; an empty repository still reads "No commits yet"
+
+#### Scenario: Scoped uncommitted row
+
+- GIVEN a file scope whose path has staged, unstaged, untracked or conflicted changes
+- WHEN History opens in that scope
+- THEN a standalone uncommitted row shows even without a loaded HEAD, its detail lists only that path, and another path's changes do not show
+
+#### Scenario: Scoped commit detail
+
+- GIVEN History is scoped to a file and a commit is selected
+- WHEN the commit detail lands
+- THEN the changed files and patch show only that file's entry, and the chip's All files action shows the whole commit and scrolls its patch to that file when present
+
+#### Scenario: Stale scope and page overlap
+
+- GIVEN a file-scope read is in flight
+- WHEN the user clears the scope or another page arrives after the tip moved
+- THEN the old reply does not replace the new list and an appended page drops ids already shown
+
+#### Scenario: Blame jump leaves a file scope
+
+- GIVEN History is scoped to a file
+- WHEN the user presses a blame annotation
+- THEN the scope clears to All branches before paging, so the blamed commit is reachable
+
+#### Scenario: History polish
+
+- GIVEN History lists commits at a normal window width
+- WHEN rows and the detail render
+- THEN the Author cell shows a 20-point initials avatar while the column is at least 150 points wide, the Date tooltip carries the absolute local time, tag pills carry a tag marker, the branch picker marks the current branch, and a first load shows skeleton rows only in the results body
+
+Evidence: `apps/rune/src/editor/history.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/backend/apply.rs`, `apps/rune/src/editor/autorefresh.rs`, `apps/rune/src/editor/history_graph.rs`, `apps/rune/src/editor/history_layout.rs`, `apps/rune/src/editor/commit_detail.rs`, `apps/rune/src/editor/patch.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/code.rs`, `apps/rune/src/editor/keyboard.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/blame.rs`, `crates/app-core/src/git_view.rs`
 
 ### RNE-inline-blame
 
@@ -989,6 +1084,24 @@ The system SHALL open a `⌘P`/`Ctrl+P` modal palette that fuzzy-ranks the cache
 - THEN stale matches are invalidated rather than opening a wrong-checkout path, and an empty cache triggers the normal Files refresh
 
 Evidence: `apps/rune/src/editor/quick_open.rs`, `apps/rune/src/editor/keyboard.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/state.rs`
+
+### RNE-reveal-changed-file
+
+The system SHALL offer `Open in Files` on non-conflict Changes rows whose path exists in the working tree, selecting that exact path in the Files tree without opening a document or discarding an unsaved draft.
+
+#### Scenario: Find a changed path in Files
+
+- GIVEN a normal changed-file row names a file still present in the current checkout
+- WHEN the user chooses `Open in Files`
+- THEN Files shows the tree, expands the path's parents, and selects the file without opening a tab or changing existing draft text
+
+#### Scenario: Conflict actions remain separate
+
+- GIVEN a changed-file row is conflicted or only names a removed file
+- WHEN the user opens its context menu
+- THEN `Open in Files` is not offered, and the existing `Open File` and applicable conflict actions remain
+
+Evidence: `apps/rune/src/editor/changes.rs`, `apps/rune/src/editor/files.rs`, `apps/rune/src/editor/backend/apply.rs`
 
 ### RNE-section-views
 

@@ -207,6 +207,29 @@ fn editor_view_hides_terminal_session_controls() {
     );
 }
 
+#[test]
+fn the_view_switch_sits_away_from_the_close_pane_button() {
+    // The switch leads the tab bar: trailing, the Editor segment sat directly
+    // above Close pane and a click meant for Editor could close the pane.
+    let rt = key_runtime(two_tab_scene());
+    let e = els(&rt);
+    let editor = e
+        .iter()
+        .find(|el| el.key.as_deref() == Some("view:Editor"))
+        .expect("the Editor segment is mounted");
+    let close = e
+        .iter()
+        .find(|el| el.label.as_deref() == Some("Close pane"))
+        .expect("Close pane is mounted");
+    assert!(
+        editor.rect[0] + editor.rect[2] <= close.rect[0]
+            || close.rect[0] + close.rect[2] <= editor.rect[0],
+        "Editor {:?} overlaps Close pane {:?}",
+        editor.rect,
+        close.rect
+    );
+}
+
 /// A pane holding `key`'s session with the terminal `terminal` feeds:
 /// the attachment every visible pane owns.
 fn attach(s: &mut State, key: &str, terminal: term::Terminal) {
@@ -2030,8 +2053,8 @@ fn switching_workspaces_keeps_the_editor_checkout_and_running_sessions() {
         &PathBuf::from("/work/a/web"),
     ));
     s.active_workspace = Some(crate::data::checkout_key("p1", "/work/a/web"));
-    let key = seed_session(&mut s, "web", "/work/a/web");
-    s.selected_session = Some(key.clone());
+    let key = seed_session_in(&mut s, "/work/a/web", Some("p1"));
+    s.focus_session_tab(&key);
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
 
@@ -2053,13 +2076,12 @@ fn switching_workspaces_keeps_the_editor_checkout_and_running_sessions() {
         rt.state.active_workspace.as_deref(),
         Some(crate::data::checkout_key("p1", "/work/a/web").as_str())
     );
-    assert_eq!(
-        rt.state.selected_session.as_deref(),
-        Some(key.as_str()),
-        "the running session stays selected"
+    assert!(
+        rt.state.selected_session.is_none(),
+        "the tab is out of scope"
     );
     assert!(
-        rt.state.data.sessions.iter().any(|v| v.info.title == "web"),
+        rt.state.session_placed(&key) && rt.state.session_by_key(&key).is_some_and(|v| !v.ended()),
         "the session keeps running"
     );
 }
@@ -3307,6 +3329,68 @@ fn new_tab_still_starts_one_shell() {
 
 // -- Task 6: app shortcuts ----------------------------------------------
 
+/// Off macOS Rune sets `cmd` with every Ctrl, so the app's chords are
+/// Ctrl+Shift there; Ctrl alone stays the shell's, and macOS keeps ⌘.
+#[test]
+fn app_chords_are_ctrl_shift_off_macos_and_cmd_on_it() {
+    let chord = |c: char, mods: Mods| KeyEvent {
+        key: Key::Command(c),
+        mods,
+    };
+    let ctrl = Mods {
+        cmd: true,
+        ctrl: true,
+        ..Mods::default()
+    };
+    let ctrl_shift = Mods {
+        shift: true,
+        ..ctrl
+    };
+    let cmd = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    // Linux and Windows.
+    assert_eq!(
+        app_chord(&chord('t', ctrl_shift), Some('t'), false),
+        Some('t')
+    );
+    assert_eq!(
+        app_chord(&chord('<', ctrl_shift), Some(','), false),
+        Some(',')
+    );
+    assert_eq!(
+        app_chord(&chord('!', ctrl_shift), Some('1'), false),
+        Some('1')
+    );
+    assert_eq!(
+        app_chord(&chord('t', ctrl), Some('t'), false),
+        None,
+        "Ctrl+T is the shell's"
+    );
+    // macOS: ⌘ alone; ⌃⇧ is not an app chord there.
+    assert_eq!(app_chord(&chord('t', cmd), Some('t'), true), Some('t'));
+    assert_eq!(app_chord(&chord('t', ctrl_shift), Some('t'), true), None);
+    let cmd_shift = Mods { shift: true, ..cmd };
+    assert_eq!(
+        app_chord(&chord('t', cmd_shift), Some('t'), true),
+        None,
+        "⇧⌘T is not ⌘T"
+    );
+}
+
+/// The tooltips name the chord the platform takes.
+#[test]
+fn chord_labels_follow_the_platform() {
+    let label = crate::theme::app_chord_label("T");
+    if cfg!(target_os = "macos") {
+        assert_eq!(label, "⌘T");
+    } else {
+        assert_eq!(label, "Ctrl+Shift+T");
+        assert_eq!(crate::theme::primary_chord_label("C", false), "Ctrl+C");
+    }
+}
+
 fn cmd_key(c: char) -> KeyEvent {
     KeyEvent {
         key: Key::Command(c),
@@ -3396,7 +3480,19 @@ fn cmd_comma_opens_then_closes_settings() {
     press_cmd(&mut rt, ',');
     assert_eq!(rt.state.view, View::Settings);
     press_cmd(&mut rt, ',');
-    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(rt.state.view, View::Editor, "back where it was opened");
+}
+
+#[test]
+fn closing_settings_goes_back_to_the_view_it_was_opened_from() {
+    for start in [View::Bots, View::Editor, View::Terminal] {
+        let mut rt = key_runtime(editor_scene());
+        rt.update(move |s, _| s.view = start);
+        press_cmd(&mut rt, ',');
+        assert_eq!(rt.state.view, View::Settings, "from {start:?}");
+        press_cmd(&mut rt, ',');
+        assert_eq!(rt.state.view, start, "back to {start:?}");
+    }
 }
 
 #[test]
@@ -4475,6 +4571,50 @@ fn theme_parse_and_resolve_follow_the_desktop() {
     assert_eq!(Theme::System.resolve(true), Theme::Dark);
     assert_eq!(Theme::System.resolve(false), Theme::Light);
     assert_eq!(Theme::Dracula.resolve(false), Theme::Dracula);
+    assert_eq!(Theme::parse("github-dark"), Theme::GitHubDark);
+    assert_eq!(Theme::parse("github-light"), Theme::GitHubLight);
+    assert!(Theme::GitHubDark.dark());
+    assert!(
+        !Theme::GitHubLight.dark(),
+        "GitHub Light uses the light kit"
+    );
+}
+
+/// Every theme's secondary text stays readable on its background (WCAG AA,
+/// 4.5:1), and the named themes carry their own kit, code hues and terminal
+/// colours rather than Dark+'s.
+#[test]
+fn every_theme_reads_and_the_named_ones_carry_their_own_colours() {
+    use crate::theme::{Ink, Theme};
+    fn contrast(a: rune::Color, b: rune::Color) -> f32 {
+        let (a, b) = (a.luminance(), b.luminance());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+    let dark_plus = Theme::Dark.kit();
+    for theme in Theme::OPTIONS {
+        let ink = Ink::for_theme(theme);
+        assert!(
+            contrast(ink.muted, ink.bg) >= 4.5,
+            "{}: muted text is {:.2}:1",
+            theme.label(),
+            contrast(ink.muted, ink.bg)
+        );
+        if matches!(theme, Theme::System | Theme::Dark | Theme::Light) {
+            assert!(theme.syntax_hues().is_none());
+            continue;
+        }
+        assert!(theme.syntax_hues().is_some(), "{}", theme.label());
+        assert_ne!(theme.ansi16(), Theme::Dark.ansi16(), "{}", theme.label());
+        assert_ne!(
+            theme.kit().c.bg_base,
+            dark_plus.c.bg_base,
+            "{}: the kit follows the theme",
+            theme.label()
+        );
+    }
+    // Light's terminal white and yellow are dark enough to read on paper.
+    let light = Theme::Light.ansi16();
+    assert_ne!(light[7], Theme::Dark.ansi16()[7]);
 }
 
 /// The Agents dropdown mounts only while it is open, and needs neither an
@@ -5566,6 +5706,142 @@ fn split_panes_keep_their_last_rows_inside() {
     }
 }
 #[test]
+fn terminal_tab_shows_the_focused_panes_agent_icon() {
+    fn set_agent(s: &mut State, key: &str, agent: &str) {
+        let meta = s.session_metas.get_mut(key).expect("meta");
+        meta.agent = agent.into();
+        let meta = meta.clone();
+        s.data
+            .sessions
+            .iter_mut()
+            .find(|view| view.info.id == key)
+            .expect("session")
+            .meta = Some(meta);
+    }
+    let mut s = sidebar_scene();
+    let claude = seed_session_in(&mut s, "/work/a/web", Some("p1"));
+    let shell = seed_session_in(&mut s, "/work/a/web", Some("p1"));
+    set_agent(&mut s, &shell, "shell");
+    s.place_session(&claude, "Claude", panes::Placement::Tab);
+    let tab = s.open_tabs[0].id.clone();
+    s.place_session(
+        &shell,
+        "Claude",
+        panes::Placement::Split {
+            tab: tab.clone(),
+            pane: panes::pane_id(&claude),
+            direction: panes::Direction::SideBySide,
+        },
+    );
+    let (claude_pane, shell_pane) = (panes::pane_id(&claude), panes::pane_id(&shell));
+    s.editor.project_id = Some("p1".into());
+    s.focus_pane(&tab, &claude_pane);
+    let mut rt = key_runtime(s);
+    let icon_tint = |rt: &Runtime<State>| {
+        let els = els(rt);
+        let tab = els
+            .iter()
+            .position(|el| el.key.as_deref() == Some(&format!("tab:{tab}")))
+            .expect("tab mounted");
+        els.iter()
+            .enumerate()
+            .find(|(index, el)| {
+                let mut node = Some(*index);
+                while let Some(at) = node {
+                    if at == tab {
+                        return el.role == "icon";
+                    }
+                    node = els[at].parent;
+                }
+                false
+            })
+            .map(|(_, el)| el.text_color)
+            .expect("tab icon")
+    };
+    assert_eq!(icon_tint(&rt), Some(rt.state.ink.claude));
+    rt.update(|s, _| s.focus_pane(&tab, &shell_pane));
+    // The tint is a colour track: it springs to the new agent's colour.
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    let tint = icon_tint(&rt).expect("tab icon");
+    let muted = rt.state.ink.muted;
+    assert!(
+        (tint.r - muted.r).abs() < 0.01
+            && (tint.g - muted.g).abs() < 0.01
+            && (tint.b - muted.b).abs() < 0.01,
+        "the shell pane's tint settles on muted: {tint:?}"
+    );
+}
+
+#[test]
+fn a_sidebar_session_switches_terminal_to_its_project_without_moving_the_editor() {
+    let mut s = sidebar_scene();
+    let b = seed_session_in(&mut s, "/work/b/api", Some("p2"));
+    s.place_session(&b, "B tab", panes::Placement::Tab);
+    let mut rt = key_runtime(s);
+    click_key(&mut rt, &format!("sidebar-session:{b}"));
+    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(rt.state.active_project_in_view(), Some("p2"));
+    assert!(
+        rt.state.editor.project_id.is_none(),
+        "the editor gains no project"
+    );
+    assert_eq!(rt.state.selected_session.as_ref(), Some(&b));
+    click_key(&mut rt, "sidebar-project:p1");
+    assert_eq!(rt.state.active_project_in_view(), Some("p1"));
+}
+
+#[test]
+fn workspace_only_view_keeps_project_tabs_hidden_until_a_project_is_activated() {
+    let mut s = two_workspace_scene();
+    let a_first = seed_session_in(&mut s, "/work/a/web", Some("p1"));
+    let a_last = seed_session_in(&mut s, "/work/a/feat-a", Some("p1"));
+    let b = seed_session_in(&mut s, "/work/b/api", Some("p2"));
+    let loose = seed_session_in(&mut s, "/tmp", None);
+    for (key, title) in [
+        (&a_first, "A first"),
+        (&a_last, "A last"),
+        (&b, "B tab"),
+        (&loose, "Standalone"),
+    ] {
+        s.place_session(key, title, panes::Placement::Tab);
+    }
+    editor::navigation::select_checkout(&mut s, "p1".into(), PathBuf::from("/work/a/web"));
+    s.focus_session_tab(&a_last);
+    let mut rt = key_runtime(s);
+
+    let tab_labels = |rt: &Runtime<State>| {
+        els(rt)
+            .into_iter()
+            .filter(|el| !el.exiting && el.key.as_deref().is_some_and(|k| k.starts_with("tab:")))
+            .filter_map(|el| el.label)
+            .collect::<Vec<_>>()
+    };
+    let default = app_core::store::DEFAULT_WORKSPACE_ID;
+    rt.update(|s, _| s.select_workspace(default));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(tab_labels(&rt), ["Standalone"]);
+    assert_eq!(rt.state.selected_session.as_ref(), Some(&loose));
+    rt.update(|s, _| s.select_workspace("w1"));
+    assert_eq!(rt.state.selected_session.as_ref(), Some(&a_last));
+
+    rt.update(|s, _| {
+        s.select_workspace(default);
+        s.editor.doc = Some(dirty_doc());
+    });
+    rt.frame(1.0 / 60.0);
+    click_key(&mut rt, &format!("sidebar-session:{b}"));
+    assert_eq!(tab_labels(&rt), ["B tab"]);
+    assert_eq!(rt.state.active_project_in_view(), Some("p2"));
+    assert_eq!(rt.state.editor.project_id.as_deref(), Some("p1"));
+    assert!(rt.state.editor.doc.as_ref().unwrap().dirty());
+    assert_eq!(rt.state.selected_session.as_ref(), Some(&b));
+    assert_eq!(rt.state.open_tabs.len(), 4);
+    assert!(rt.state.pending.is_empty());
+}
+
+#[test]
 fn project_terminals_filter_rows_tabs_and_shortcuts_and_restore_split_focus() {
     let mut s = sidebar_scene();
     let a = seed_session_in(&mut s, "/work/a/web", Some("p1"));
@@ -5722,6 +5998,7 @@ fn project_terminals_editor_picker_and_background_placement_keep_project_focus()
         placement: panes::Placement::Tab,
         workspace_id: None,
         handoff: None,
+        show: false,
     });
     reply_tx.send(Ok(info)).unwrap();
     assert!(s.drain_pending());
@@ -6522,20 +6799,42 @@ fn bots_selecting_a_team_opens_its_header_and_missing_dev_warns() {
     rt.frame(0.0);
     click_label(&mut rt, "Alpha");
     rt.frame(0.1);
-    assert!(bot_has(&rt, "Lead Scout · Dev Dev · QA QA · 3 members"));
-    assert!(!bot_has(&rt, "Code tasks need Dev and QA"));
+    assert!(bot_has(&rt, "Lead: Scout · Dev: Dev · QA: QA · 3 members"));
+    assert!(!bot_has(&rt, "Add Dev and QA to run code tasks"));
 
     click_label(&mut rt, "Beta");
     rt.frame(0.1);
     assert!(
-        bot_has(&rt, "Lead Scout · Dev — · QA QA · 2 members"),
+        bot_has(&rt, "Lead: Scout · QA: QA · 2 members"),
         "{:?}",
         texts_on(&rt)
     );
-    assert!(bot_has(&rt, "Code tasks need Dev and QA"));
-    click_label(&mut rt, "Code tasks need Dev and QA");
+    assert!(bot_has(&rt, "Add Dev and QA to run code tasks"));
+    click_label(&mut rt, "Add Dev and QA to run code tasks");
     rt.frame(0.1);
     assert!(bot_has(&rt, "Beta settings"));
+}
+
+#[test]
+fn bots_team_header_says_when_the_lead_is_missing() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    let mut preset = team_preset(
+        "t1",
+        "Alpha",
+        &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+    );
+    preset.roles.pm = empty_role();
+    feed_team_list(&mut s, vec![(preset, Vec::new())]);
+    let mut rt = Runtime::new(s, view, (1260.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    rt.frame(0.1);
+    assert!(
+        bot_has(&rt, "No lead · Dev: Dev · QA: QA · 3 members"),
+        "{:?}",
+        texts_on(&rt)
+    );
 }
 
 #[test]
@@ -6663,7 +6962,8 @@ fn bots_team_settings_prefills_fields_and_deletes_with_the_revision() {
     );
     preset.revision = 7;
     feed_team_list(&mut s, vec![(preset, Vec::new())]);
-    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    // Room for the tab bar the Bots view now keeps, so the delete prompt stays on screen.
+    let mut rt = Runtime::new(s, view, (1400.0, 1441.0), Env::new(true, 2.0));
     rt.frame(0.0);
     click_label(&mut rt, "Alpha");
     settle(&mut rt);
@@ -7418,7 +7718,8 @@ fn bots_team_chat_shows_tasks_gates_and_worker_facts_without_rendering_report_li
     );
     post.worker_id = Some("hidden-worker".into());
     detail.posts.push(post);
-    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    // 41 pt taller than before: the Bots view now keeps the tab bar.
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 761.0));
     rt.state.editor.acp.agents.push(app_core::acp::AcpAgent {
         id: "devin".into(),
         label: "Devin".into(),
@@ -10451,4 +10752,146 @@ fn a_png_previews_as_an_image_without_a_text_read() {
     assert_eq!(image.wait().unwrap(), [1, 1], "the preview decodes");
     assert_eq!(s.view, View::Preview);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bots_starter_team_is_reviewed_then_created_with_full_access() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(&mut s, Vec::new());
+    let mut rt = Runtime::new(s, view, (1400.0, 2600.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "New team");
+    settle(&mut rt);
+    click_label(&mut rt, "Use starter team");
+    let team = match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::PreviewImport { text, starter } => {
+                    assert!(starter, "the starter team asks for agent defaults");
+                    serde_json::from_str::<protocol::team::PortableTeam>(text).unwrap()
+                }
+                other => panic!("expected a starter preview, got {other:?}"),
+            }
+        }
+        other => panic!("expected a team preset action, got {other:?}"),
+    };
+    assert_eq!(
+        team,
+        protocol::team::starter_team("opencode"),
+        "every starter bot uses the installed agent a new bot would get"
+    );
+    bots::state::feed_teams(
+        &mut rt.state,
+        bots::team_runs::Pending::Preset(bots::team_presets::Pending::Starter),
+        serde_json::json!({
+            "team": team,
+            "modes": {"pm":"full-access","dev":"full-access","qa":"full-access"}
+        }),
+    );
+    assert!(
+        matches!(
+            rt.state.bots.sent.last(),
+            Some(protocol::message::Request::BotAgentOptions { agent, .. }) if agent.id == "opencode"
+        ),
+        "the review loads the agent's models and efforts"
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Review starter team"));
+    assert!(bot_has(&rt, "Loading models…"));
+    for title in ["Lead and PM", "Developer", "QA"] {
+        assert!(bot_has(&rt, title), "{title}");
+    }
+    let badges = els(&rt)
+        .into_iter()
+        .filter(|element| element.text.as_deref() == Some("Full access"))
+        .count();
+    assert_eq!(badges, 3, "each member shows its mode");
+    assert!(
+        !bot_has(&rt, "Purpose"),
+        "purpose and guidance start folded"
+    );
+
+    rt.state.bots.options.insert(
+        "opencode".into(),
+        bots::state::AgentOptionsState::Ready(bot_agent_options("opencode")),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Agent default (Fast Model)"),
+        "the model picker names the agent's default"
+    );
+    assert!(bot_has(&rt, "Agent default (High Effort)"));
+    click_label(&mut rt, "Show purpose and guidance");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Purpose"));
+    assert!(bot_has(&rt, &team.roles.pm.purpose));
+    bots::team_presets::choose_import_model(&mut rt.state, 1, "accurate");
+    click_label(&mut rt, "Create team");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::ConfirmImport { team, starter, .. } => {
+                    assert!(starter);
+                    assert_eq!(team.name, "Starter team");
+                    assert_eq!(team.roles.pm.name, "Lead");
+                    assert_eq!(team.roles.pm.model, None, "agent default stays unset");
+                    assert_eq!(team.roles.dev.model.as_deref(), Some("accurate"));
+                }
+                other => panic!("expected a starter confirm, got {other:?}"),
+            }
+        }
+        other => panic!("expected a team preset action, got {other:?}"),
+    }
+    let mut created = team_preset(
+        "starter",
+        "Starter team",
+        &[("lead", "Lead"), ("dev", "Dev"), ("qa", "QA")],
+    );
+    created.lead_runs_workers = true;
+    bots::state::feed_teams(
+        &mut rt.state,
+        bots::team_runs::Pending::Preset(bots::team_presets::Pending::Imported),
+        serde_json::to_value(&created).unwrap(),
+    );
+    assert_eq!(
+        rt.state.bots.teams.selected_team.as_deref(),
+        Some("starter"),
+        "the new team opens"
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!bot_has(&rt, "Review starter team"));
+    assert!(bot_has(&rt, "Team created."));
+}
+
+#[test]
+fn bots_starter_team_waits_for_an_enabled_agent() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(&mut s, Vec::new());
+    for agent in &mut s.editor.acp.agents {
+        agent.enabled = false;
+    }
+    let mut rt = Runtime::new(s, view, (1400.0, 1200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "New team");
+    settle(&mut rt);
+    let sent = rt.state.bots.sent.len();
+    click_label(&mut rt, "Use starter team");
+    assert_eq!(
+        rt.state.bots.sent.len(),
+        sent,
+        "no starter team is made on an agent the owner turned off"
+    );
+    bots::team_presets::use_starter_for_test(&mut rt.state);
+    assert_eq!(rt.state.bots.sent.len(), sent);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(
+        &rt,
+        "Enable an agent in Settings → ACP agents first."
+    ));
 }

@@ -13,6 +13,7 @@ pub mod git_write;
 pub mod handoff;
 pub mod home;
 pub mod lsp;
+pub mod opencode;
 pub mod platform;
 pub mod project_scan;
 pub mod projects;

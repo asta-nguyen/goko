@@ -509,14 +509,18 @@ pub(super) fn call(
 
 /// New bot: the form with the first enabled ACP agent chosen.
 pub fn open_new(s: &mut State) {
-    let agent = s
-        .editor
-        .acp
-        .agents
-        .iter()
-        .find(|agent| agent.enabled)
-        .map(|agent| agent.id.clone());
+    let agent = default_agent(&s.editor.acp.agents);
     open_create(s, agent);
+}
+
+/// The agent a new bot starts on: the first enabled agent that is installed,
+/// so the form doesn't open on an error, else the first enabled one.
+pub(crate) fn default_agent(agents: &[app_core::acp::AcpAgent]) -> Option<String> {
+    let enabled = || agents.iter().filter(|agent| agent.enabled);
+    enabled()
+        .find(|agent| agent.available)
+        .or_else(|| enabled().next())
+        .map(|agent| agent.id.clone())
 }
 
 pub fn open_create(s: &mut State, agent: Option<String>) {

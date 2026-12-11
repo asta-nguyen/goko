@@ -122,6 +122,25 @@ pub enum Req {
         /// starts.
         token: u64,
     },
+    /// Check the exact saved conversation a stopped pane showed, then build
+    /// the launch words that reopen it in the same profile and checkout.
+    AgentResume {
+        /// The stopped pane the reply belongs to.
+        session: String,
+        agent: String,
+        argv: Vec<String>,
+        cwd: String,
+        /// The conversation sampled from the pane's process before Stop;
+        /// Claude keeps its recorded-ID path and passes `None`.
+        identity: Option<app_core::session_debug::Identity>,
+    },
+    /// Sample a running pane's process-owned conversation identity before
+    /// Stop asks the daemon to end it.
+    SessionIdentity {
+        session: protocol::session::SessionInfo,
+        checkout: String,
+        token: u64,
+    },
     /// A handoff review for one pane: its freshly sampled conversation
     /// identity (or an exited pane's launch ID), the exact saved history
     /// from its own profile, and a short Git picture of its checkout.
@@ -265,6 +284,8 @@ pub enum Req {
     History {
         skip: u64,
         branch: Option<String>,
+        /// Checkout-relative file scope; `Some` follows renames from one tip.
+        path: Option<String>,
     },
     Branches,
     FileList,
@@ -390,6 +411,11 @@ pub enum Req {
         path: String,
         new_name: String,
     },
+    /// Move an entry without changing its name. The worker validates the folder.
+    MovePath {
+        path: String,
+        directory: PathBuf,
+    },
     /// Stage a conflicted file after the worker rechecks its text against
     /// `expected`; `allow_markers` is set only by the confirmation dialog,
     /// never by the plain Mark Resolved flow.
@@ -448,6 +474,8 @@ pub enum ReplyData {
     Agents(Vec<AgentInfo>),
     /// The resolved launch argv of one agent.
     AgentArgv(Vec<String>),
+    /// A pane's sampled conversation identity, or why it has none.
+    AgentIdentity(Result<app_core::session_debug::Identity, String>),
     /// The handoff review (draft, history status, fork source) and the
     /// Claude accounts whose history a fork of that source can resume.
     HandoffPrepared {
@@ -522,7 +550,7 @@ pub enum ReplyData {
     IgnoredChildren(Vec<String>),
     /// The checkout-relative path of a file or folder just created.
     Created(String),
-    /// The new checkout-relative path after a rename.
+    /// The new checkout-relative path after a rename or move.
     Renamed(String),
     /// The config lookup's answer: `paths` aliases parsed worker-side from
     /// the nearest `tsconfig`/`jsconfig` candidate that defined any
@@ -698,6 +726,7 @@ fn is_mutating(req: &Req) -> bool {
             | Req::SaveFile { .. }
             | Req::OverwriteFile { .. }
             | Req::RenamePath { .. }
+            | Req::MovePath { .. }
             | Req::TrashPath { .. }
             | Req::CreateEntry { .. }
             | Req::StageResolved { .. }
@@ -1068,6 +1097,40 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
             &default_shell(),
         ))),
         Req::AgentArgv { agent, .. } => agent_argv(storage, agent),
+        Req::AgentResume {
+            agent,
+            argv,
+            cwd,
+            identity,
+            ..
+        } => {
+            let checkout = Path::new(cwd);
+            if checkout.is_dir() {
+                app_core::handoff::resume_argv(
+                    agent,
+                    argv,
+                    identity.as_ref(),
+                    checkout,
+                    &app_core::handoff::Folders::from_env(),
+                    &agent_home(),
+                )
+                .map(ReplyData::AgentArgv)
+            } else {
+                Err("the original checkout is no longer available".into())
+            }
+        }
+        Req::SessionIdentity {
+            session, checkout, ..
+        } => {
+            let (rows, _) = process_table();
+            let identity = app_core::session_debug::capture_for_stop(
+                session,
+                &rows,
+                &app_core::handoff::Folders::from_env(),
+                Path::new(checkout),
+            );
+            Ok(ReplyData::AgentIdentity(identity))
+        }
         Req::PrepareHandoff {
             session,
             agent,
@@ -1544,8 +1607,7 @@ pub fn default_shell() -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// Where Claude's usage and activity hooks write. Tests use a temp
-/// directory so no real `GOKO_HOME` is touched.
+/// Where Claude hooks and the OpenCode route channel write.
 fn agent_home() -> PathBuf {
     #[cfg(not(test))]
     {
@@ -1600,6 +1662,8 @@ fn account_argv(
         let original =
             config_dir.and_then(|dir| agents::original_statusline(&dir.join("settings.json")));
         (agent_home(), original)
+    } else if agent == "opencode" {
+        (agent_home(), None)
     } else {
         (PathBuf::new(), None)
     };
@@ -1765,9 +1829,11 @@ fn run_checkout(
                 .map(ReplyData::File)
                 .map_err(|e| e.to_string())
         }
-        Req::History { skip, branch } => git_view::history(checkout, *skip, branch.as_deref())
-            .map(ReplyData::History)
-            .map_err(|e| e.to_string()),
+        Req::History { skip, branch, path } => {
+            git_view::history(checkout, *skip, branch.as_deref(), path.as_deref())
+                .map(ReplyData::History)
+                .map_err(|e| e.to_string())
+        }
         Req::Branches => git_view::branches(checkout)
             .map(ReplyData::Branches)
             .map_err(|e| e.to_string()),
@@ -1835,9 +1901,23 @@ fn run_checkout(
             .map_err(|e| e.to_string())
             .and_then(|entry| crate::editor::trash::move_to_trash(&entry))
             .map(|_| ReplyData::Ok),
-        Req::RenamePath { path, new_name } => git_view::rename_path(checkout, path, new_name)
-            .map(ReplyData::Renamed)
-            .map_err(|e| e.to_string()),
+        Req::RenamePath { path, .. } | Req::MovePath { path, .. } => {
+            storage_req(storage, |store| {
+                let change = match req {
+                    Req::RenamePath { new_name, .. } => git_view::PathChange::Rename(new_name),
+                    Req::MovePath { directory, .. } => git_view::PathChange::MoveTo(directory),
+                    _ => unreachable!(),
+                };
+                let projects = store.list_projects()?;
+                git_view::relocate_entry(
+                    checkout,
+                    path,
+                    change,
+                    projects.iter().map(|project| Path::new(&project.root)),
+                )
+                .map(ReplyData::Renamed)
+            })
+        }
         Req::StageResolved {
             path,
             expected,
@@ -1881,6 +1961,8 @@ fn run_checkout(
         | Req::DeleteSessionMeta(_)
         | Req::Agents
         | Req::AgentArgv { .. }
+        | Req::AgentResume { .. }
+        | Req::SessionIdentity { .. }
         | Req::PrepareHandoff { .. }
         | Req::HandoffArgv { .. }
         | Req::Usage { .. }
@@ -2022,6 +2104,7 @@ impl EditorState {
         let open = expanded_ids(&self.files.model);
         let cursor = self.files.model.cursor().map(str::to_string);
         let mut model = rune_kit::FileTree::new()
+            .compact_folders(false)
             .dirs_first(true)
             .build(tracked.chain(ignored).chain(empty));
         // Folders first — including an ignored or empty folder, which is a
@@ -2035,22 +2118,8 @@ impl EditorState {
                 .cmp(&folder(a))
                 .then_with(|| rune_kit::natural_cmp(&a.name, &b.name))
         });
-        // The kit merges a folder whose only child is a folder into one row
-        // (`public` + `assets` → `public/assets`), so a row's id can change
-        // between rebuilds: a folder stays open when its own path, or a
-        // folder it merged, was open.
-        let open_paths: std::collections::HashSet<&str> = open
-            .iter()
-            .flat_map(|id| {
-                id.match_indices('/')
-                    .map(|(i, _)| &id[..i])
-                    .chain([id.as_str()])
-            })
-            .collect();
-        for id in folder_ids(&model) {
-            if open_paths.contains(id.as_str()) {
-                model.set_expanded(&id, true);
-            }
+        for id in open {
+            model.set_expanded(&id, true);
         }
         if let Some(id) = cursor.filter(|id| model.contains(id)) {
             model.select(&id);
@@ -2417,32 +2486,7 @@ impl EditorState {
                     }
                 }
             }
-            Section::History => {
-                if self.history.checkout.as_deref() != Some(key.as_str())
-                    || self.history.commits.is_empty()
-                {
-                    self.history.loading = true;
-                    self.history.error = None;
-                    if !self.enqueue_read(
-                        checkout.clone(),
-                        key.clone(),
-                        Req::History {
-                            skip: 0,
-                            branch: self.history.branch.clone(),
-                        },
-                    ) {
-                        self.history.loading = false;
-                        queue_full_refresh(
-                            &mut self.history.error,
-                            &mut self.notice,
-                            !self.history.commits.is_empty(),
-                        );
-                    }
-                    // Branches carry no loading flag and their Err replies
-                    // are already ignored — a refusal needs no unwind.
-                    self.enqueue_read(checkout, key, Req::Branches);
-                }
-            }
+            Section::History => self.refresh_history(),
             Section::Stashes => {
                 if self.stashes.checkout.as_deref() != Some(key.as_str()) {
                     self.stashes.loading = true;
@@ -2461,6 +2505,40 @@ impl EditorState {
             // the worker lane.
             Section::Servers => {}
         }
+    }
+
+    /// Reload History's first page for the current checkout and branch
+    /// filter, keeping the cached rows visible while the read flies. Every
+    /// entry, Refresh/Retry and push re-reads through here, so a commit made
+    /// outside Goko (or a rebase) can no longer leave the graph stale. A
+    /// pending "load more" is dropped: its skip offset describes the list
+    /// this reload replaces.
+    pub fn refresh_history(&mut self) {
+        let (Some(checkout), Some(key)) = (self.checkout.clone(), self.checkout_key.clone()) else {
+            return;
+        };
+        self.history.loading = true;
+        self.history.error = None;
+        self.history.loading_more = false;
+        if !self.enqueue_read(
+            checkout.clone(),
+            key.clone(),
+            Req::History {
+                skip: 0,
+                branch: self.history.branch.clone(),
+                path: self.history.path.clone(),
+            },
+        ) {
+            self.history.loading = false;
+            queue_full_refresh(
+                &mut self.history.error,
+                &mut self.notice,
+                !self.history.commits.is_empty(),
+            );
+        }
+        // Branches carry no loading flag and their Err replies are already
+        // ignored — a refusal needs no unwind.
+        self.enqueue_read(checkout, key, Req::Branches);
     }
 
     /// Consume `history.layout_dirty`: persist the current layout JSON once.
@@ -2610,8 +2688,6 @@ impl EditorState {
     }
 }
 
-/// Request-kind key for generation tracking; writes and project calls map
-/// to kinds that never carry a generation.
 /// The ignored entries with every opened directory replaced by its entries
 /// (an opened directory with nothing in it stays a leaf).
 fn expand_ignored(
@@ -2653,6 +2729,7 @@ fn expanded_ids(model: &rune_kit::TreeModel<rune_kit::FileNode<FileMark>>) -> Ve
     ids
 }
 
+/// Request-kind key for generation tracking.
 fn kind_key(req: &Req) -> &'static str {
     match req {
         Req::Changes => "changes",

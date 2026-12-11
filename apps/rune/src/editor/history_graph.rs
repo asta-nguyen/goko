@@ -212,6 +212,28 @@ pub fn layout_graph(commits: &[GitViewCommit]) -> GraphLayout {
     }
 }
 
+/// One dot per row, no lanes or edges. File-scoped and search result sets
+/// omit commits from other paths, so the lane allocator would retain parents
+/// that never arrive and widen the column past its cap.
+pub fn flat_graph(commits: &[GitViewCommit]) -> GraphLayout {
+    GraphLayout {
+        rows: commits
+            .iter()
+            .map(|commit| GraphRow {
+                lane: 0,
+                color: 0,
+                head: commit.head,
+                merge: commit.parents.len() > 1,
+                incoming: false,
+                through: Vec::new(),
+                edges: Vec::new(),
+            })
+            .collect(),
+        lanes: 1,
+        head_index: commits.iter().position(|commit| commit.head),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +260,21 @@ mod tests {
     #[test]
     fn palette_has_eight_entries() {
         assert_eq!(GRAPH_PALETTE.len(), 8);
+    }
+
+    #[test]
+    fn flat_graph_keeps_one_lane_and_no_edges() {
+        let layout = flat_graph(&commits(&[
+            ("a", &["b", "c"], true),
+            ("b", &["c"], false),
+            ("c", &[], false),
+        ]));
+        assert_eq!(layout.lanes, 1);
+        assert_eq!(layout.head_index, Some(0));
+        assert!(layout.rows.iter().all(|row| row.lane == 0));
+        assert!(layout.rows.iter().all(|row| row.edges.is_empty()));
+        assert!(layout.rows.iter().all(|row| row.through.is_empty()));
+        assert!(layout.rows[0].merge);
     }
 
     #[test]

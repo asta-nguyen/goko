@@ -111,6 +111,13 @@ pub fn poll(
     let mut sent = false;
     if entered {
         sent = ed.enqueue_read(checkout.clone(), key.clone(), Req::FileList);
+        // History can change while the app is in the background (a terminal
+        // commits, another checkout pushes): re-read page one on the same
+        // entry/focus edge. No extra timer — the edge fires once per gain.
+        if ed.section == Section::History {
+            ed.refresh_history();
+            sent = true;
+        }
         ed.autorefresh.next_at = 0.0;
         ed.autorefresh.check_next_at = 0.0;
     }
@@ -340,6 +347,37 @@ mod tests {
             assert!(poll(ed, true, true, 5.1, tx));
         });
         assert!(matches!(jobs.try_recv().unwrap().req, Req::ChangesPoll));
+    }
+
+    /// With History on screen, the same entry/focus edge reloads its first
+    /// page and the branch list once per gain — no extra timer.
+    #[test]
+    fn view_entry_and_focus_gain_reload_history_when_it_is_active() {
+        let (mut ed, jobs) = editor();
+        ed.section = Section::History;
+        ed.history.branch = Some("refs/heads/dev".into());
+        let mut rt = Runtime::new(ed, |_, _| rune::row(), (400.0, 100.0), Env::new(true, 2.0));
+
+        rt.update(|ed, tx| assert!(poll(ed, true, true, 0.0, tx)));
+        assert!(matches!(jobs.try_recv().unwrap().req, Req::FileList));
+        let page = jobs.try_recv().unwrap();
+        assert!(
+            matches!(page.req, Req::History { skip: 0, ref branch, .. } if branch.as_deref() == Some("refs/heads/dev"))
+        );
+        assert!(matches!(jobs.try_recv().unwrap().req, Req::Branches));
+        rt.update(|ed, tx| assert!(!poll(ed, true, true, 0.1, tx)));
+        assert!(jobs.try_recv().is_err(), "staying active adds nothing");
+
+        // Focus away and back: the edge reloads once more.
+        rt.update(|ed, tx| assert!(!poll(ed, true, false, 0.2, tx)));
+        rt.update(|ed, tx| assert!(poll(ed, true, true, 0.3, tx)));
+        assert!(matches!(jobs.try_recv().unwrap().req, Req::FileList));
+        assert!(matches!(
+            jobs.try_recv().unwrap().req,
+            Req::History { skip: 0, .. }
+        ));
+        assert!(matches!(jobs.try_recv().unwrap().req, Req::Branches));
+        assert!(jobs.try_recv().is_err());
     }
 
     #[test]

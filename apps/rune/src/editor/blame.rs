@@ -88,6 +88,11 @@ pub fn commit_of(blame: &Blame, number: u64) -> Option<&str> {
 /// really the active section (a draft guard may have held the switch back), or
 /// it would fire on some later visit.
 pub fn open_commit(s: &mut State, commit: &str, tx: &mut Tx) {
+    // A file scope or branch filter may exclude the blamed commit; clear both
+    // before the section switch so paging can reach it.
+    if s.editor.history.path.is_some() || s.editor.history.branch.is_some() {
+        crate::editor::history::reset_scope_for_jump(s);
+    }
     navigate(s, PendingNav::SetSection(Section::History), tx);
     if s.editor.section == Section::History {
         s.editor.history.jump_to = Some(commit.to_string());

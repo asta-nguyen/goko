@@ -277,6 +277,55 @@ pub struct PortableRole {
     pub guidance: String,
 }
 
+impl TeamRole {
+    /// The member role an imported or starter team gives this slot, which the
+    /// team chat prompt shows. The owner can change it in the team settings.
+    pub fn default_member_role(self) -> &'static str {
+        match self {
+            TeamRole::Pm => "Lead and PM: plans the work, splits it into tasks and assigns them",
+            TeamRole::Dev => "Developer: makes the code changes and checks them",
+            TeamRole::Qa => "QA: reviews changes and test results and reports problems",
+        }
+    }
+}
+
+/// The built-in starter team: a lead who also acts as PM, a developer and QA.
+/// It goes through the same review and import as a team file, so every name,
+/// agent, model and effort can be changed before any bot is created, and every
+/// bot and member can be edited or removed afterwards.
+pub fn starter_team(agent: &str) -> PortableTeam {
+    let role = |name: &str, purpose: &str, guidance: &str| PortableRole {
+        name: name.into(),
+        purpose: purpose.into(),
+        agent_id: agent.into(),
+        model: None,
+        effort: None,
+        guidance: guidance.into(),
+    };
+    PortableTeam {
+        format: "goko-team".into(),
+        version: 1,
+        name: "Starter team".into(),
+        roles: TeamRoles {
+            pm: role(
+                "Lead",
+                "Leads the team and acts as its PM: turns the owner's request into small, checkable tasks, assigns them to Dev and QA, and reports the outcome.",
+                "Make the goal and how to check it clear before planning. Split the work into small tasks, each with a way to check it. Do not edit code yourself. Summarize what was done and what is still open for the owner.",
+            ),
+            dev: role(
+                "Dev",
+                "Makes the code changes the lead assigns and checks them before handing them on.",
+                "Keep each change small and limited to its task. Run the project's build and tests before saying a task is done. Tell the lead what changed and anything left open.",
+            ),
+            qa: role(
+                "QA",
+                "Reviews changes and their test results, and reports problems before work is called done.",
+                "Check each change against its task and look for missed cases. Run or read the checks yourself instead of trusting a summary. Report what passed, what failed and how to reproduce it. Do not fix code yourself.",
+            ),
+        },
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TeamThread {
     pub id: String,
@@ -637,9 +686,15 @@ pub enum TeamPresetAction {
     },
     PreviewImport {
         text: String,
+        /// The built-in starter team: each bot gets its agent's usual default
+        /// mode (Full access where offered) instead of a team file's safe mode.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        starter: bool,
     },
     ConfirmImport {
         request_id: String,
         team: Box<PortableTeam>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        starter: bool,
     },
 }

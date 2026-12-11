@@ -103,14 +103,14 @@ fn form_layout(s: &State, ink: &Ink, form: &BotForm, editing: Option<&str>) -> E
             .child(field(
                 "Name",
                 "Shown in the bot list and in requests between bots.",
-                text_field(s, &form.name, "Scout", Field::Name),
+                text_field(s, &form.name, "e.g. Scout", Field::Name),
                 ink,
             ))
             .child(field(
                 "Purpose",
-                "What this bot is for. It is saved in the bot's SOUL.md.",
+                "What this bot is for. Saved in the bot's SOUL.md.",
                 rune_kit::TextArea::new(&form.purpose)
-                    .placeholder("What this bot is for")
+                    .placeholder("e.g. Reviews pull requests and keeps the changelog")
                     .width(None)
                     .auto_grow(2, 6)
                     .on_edit(|s: &mut State| form_text(s, Field::Purpose))
@@ -242,7 +242,7 @@ fn agent_body(
     let choices = if agents.is_empty() {
         theme::txt("No ACP agent is enabled in Settings.", T12, ink.muted)
     } else {
-        let mut choices = row().w_full().gap(6.0).wrap();
+        let mut choices = row().w_full().gap(6.0).flex_wrap();
         for (id, label, available) in agents {
             let active = form.agent_id.as_deref() == Some(id.as_str());
             let (glyph, _) = theme::agent_glyph(Some(&id), ink);
@@ -285,12 +285,16 @@ fn agent_body(
             if let Some(hint) = &options.hint {
                 failed = failed.child(theme::txt(hint, T12, ink.muted));
             }
+            // In a row so the button keeps its own width instead of
+            // stretching across the card.
             body = body.child(
                 failed.child(
-                    Button::new("Retry")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut State| state::request_agent_options(s, true))
-                        .build(&s.editor.kit),
+                    row().child(
+                        Button::new("Retry")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut State| state::request_agent_options(s, true))
+                            .build(&s.editor.kit),
+                    ),
                 ),
             );
         }
@@ -522,7 +526,7 @@ pub(super) fn permission_row(
     ink: &Ink,
     pick: fn(&mut State, PermissionMode),
 ) -> El {
-    let mut choices = row().w_full().gap(6.0).wrap();
+    let mut choices = row().w_full().gap(6.0).flex_wrap();
     for &mode in modes {
         let (label, _) = mode_text(mode);
         let active = current == Some(mode);

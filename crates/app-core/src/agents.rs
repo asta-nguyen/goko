@@ -122,6 +122,12 @@ pub fn label(agent: &str) -> Option<&'static str> {
         .map(|adapter| adapter.label)
 }
 
+/// Whether a pane of `agent` can reopen its own conversation in place. Shell
+/// and custom commands have no conversation to reopen.
+pub fn resumable(agent: &str) -> bool {
+    matches!(agent, "claude" | "codex" | "devin" | "opencode" | "agy")
+}
+
 /// Launch argv for `agent` resolved to the implicit Default account — the
 /// pre-accounts behavior. Equivalent to [`argv_for_account`] with
 /// [`LaunchAccount::default`]; kept so existing callers need no account
@@ -185,6 +191,29 @@ pub fn argv_for_account(
             ) {
                 return Ok(devin_profile_argv(&path, dir));
             }
+            #[cfg(not(windows))]
+            let profile = if agent == "claude" {
+                None
+            } else {
+                let folders = crate::handoff::Folders::from_env();
+                match agent {
+                    "codex" => account
+                        .dir
+                        .as_ref()
+                        .or(folders.codex.as_ref())
+                        .map(|dir| format!("CODEX_HOME={}", dir.display())),
+                    "agy" => folders.agy.map(|dir| format!("AGY_DIR={}", dir.display())),
+                    "devin" | "opencode" => folders
+                        .data
+                        .map(|dir| format!("XDG_DATA_HOME={}", dir.display())),
+                    _ => None,
+                }
+            };
+            #[cfg(windows)]
+            let profile = None;
+            if agent == "opencode" {
+                return Ok(opencode_launch(&path, goko_home, profile));
+            }
             // A named Claude or Codex account sets its folder variable through
             // `env`; the dir stays a single argv element even with spaces.
             // Windows has no `/usr/bin/env`: a named account there shares the
@@ -197,14 +226,25 @@ pub fn argv_for_account(
             #[cfg(not(windows))]
             let env_word = match (agent, account.dir.as_ref()) {
                 ("claude", Some(dir)) => Some(format!("CLAUDE_CONFIG_DIR={}", dir.display())),
-                ("codex", Some(dir)) => Some(format!("CODEX_HOME={}", dir.display())),
                 _ => None,
             };
             if agent != "claude" {
-                return Ok(match env_word {
-                    Some(word) => vec!["/usr/bin/env".to_owned(), word, path.display().to_string()],
-                    None => vec![path.display().to_string()],
-                });
+                let mut argv = match profile {
+                    Some(word) => vec!["/usr/bin/env".to_owned(), word],
+                    None => Vec::new(),
+                };
+                argv.push(path.display().to_string());
+                // A pane-local Codex backend owns its own rollout and writer
+                // lock, so Stop can name the conversation it is showing.
+                if agent == "codex" && supports_flag(&path, "--no-daemon") {
+                    argv.push("--no-daemon".to_owned());
+                } else if agent == "devin"
+                    && crate::accounts::DEVIN_ACCOUNTS_SUPPORTED
+                    && supports_flag(&path, "--process-model")
+                {
+                    argv.extend(["--process-model".to_owned(), "in-process".to_owned()]);
+                }
+                return Ok(argv);
             }
 
             let session_id = Uuid::new_v4().to_string();
@@ -306,6 +346,61 @@ pub fn original_statusline(settings_path: &Path) -> Option<String> {
         .pointer("/statusLine/command")
         .and_then(Value::as_str)
         .map(str::to_owned)
+}
+
+/// OpenCode launches through Goko's own TUI channel, which reports the route
+/// the pane is showing; without one (a user `OPENCODE_TUI_CONFIG`, Windows)
+/// it launches plainly and cannot resume in place.
+#[cfg(not(windows))]
+fn opencode_launch(binary: &Path, goko_home: &Path, profile: Option<String>) -> Vec<String> {
+    let mut argv: Vec<String> = profile.into_iter().collect();
+    if let Some(channel) = crate::opencode::channel(goko_home) {
+        argv.extend(channel.env_words());
+    }
+    if !argv.is_empty() {
+        argv.insert(0, "/usr/bin/env".to_owned());
+    }
+    argv.push(binary.display().to_string());
+    argv
+}
+
+#[cfg(windows)]
+fn opencode_launch(binary: &Path, _goko_home: &Path, _profile: Option<String>) -> Vec<String> {
+    vec![binary.display().to_string()]
+}
+
+/// Whether `binary --help` lists `flag`, so Goko only passes a word the
+/// installed CLI understands. Bounded: a probe that hangs means no.
+fn supports_flag(binary: &Path, flag: &str) -> bool {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    let Ok(mut child) = std::process::Command::new(binary)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        return false;
+    };
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        let _ = tx.send(text);
+    });
+    let text = rx
+        .recv_timeout(std::time::Duration::from_millis(750))
+        .unwrap_or_default();
+    let _ = child.kill();
+    let _ = child.wait();
+    // A killed wrapper's child can hold the pipe open: never wait on it.
+    drop(reader);
+    text.contains(flag)
 }
 
 // Compiled everywhere: its callers sit behind DEVIN_ACCOUNTS_SUPPORTED, a runtime
@@ -468,14 +563,83 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_codex_pane_runs_locally_only_when_the_cli_supports_it() {
+        let dir = TempDir::new("agents-codex-local");
+        let bin = dir.path().join("codex");
+        fs::write(&bin, "#!/bin/sh\necho 'Usage: codex [OPTIONS]'\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = path_var(&[dir.path()]);
+        let argv = argv_for("codex", Some(&path), "/bin/zsh", dir.path(), None).unwrap();
+        assert_eq!(
+            argv.last(),
+            Some(&fs::canonicalize(&bin).unwrap().display().to_string())
+        );
+        if let Some(dir) = crate::accounts::default_dir("codex") {
+            assert_eq!(
+                crate::handoff::launch_env(&argv)
+                    .get("CODEX_HOME")
+                    .map(Path::new),
+                Some(dir.as_path())
+            );
+        }
+
+        fs::write(
+            &bin,
+            "#!/bin/sh\necho 'Usage: codex [OPTIONS]'\necho '  --no-daemon  Run without the shared server'\n",
+        )
+        .unwrap();
+        let argv = argv_for("codex", Some(&path), "/bin/zsh", dir.path(), None).unwrap();
+        assert!(argv.ends_with(&[
+            fs::canonicalize(&bin).unwrap().display().to_string(),
+            "--no-daemon".to_owned()
+        ]));
+        // A named account keeps its `env` words ahead of the binary.
+        let account = crate::accounts::LaunchAccount {
+            id: "work".into(),
+            dir: Some(dir.path().to_path_buf()),
+        };
+        let argv =
+            argv_for_account("codex", Some(&path), "/bin/zsh", dir.path(), None, &account).unwrap();
+        assert_eq!(argv[0], "/usr/bin/env");
+        assert!(argv[1].starts_with("CODEX_HOME="));
+        assert_eq!(argv.last().unwrap(), "--no-daemon");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_help_probe_does_not_add_an_unknown_flag() {
+        let dir = TempDir::new("agents-codex-hang");
+        let bin = dir.path().join("codex");
+        fs::write(&bin, "#!/bin/sh\nsleep 5\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = path_var(&[dir.path()]);
+        let started = std::time::Instant::now();
+        let argv = argv_for("codex", Some(&path), "/bin/zsh", dir.path(), None).unwrap();
+        assert_eq!(
+            argv.last(),
+            Some(&fs::canonicalize(&bin).unwrap().display().to_string())
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn argv_for_resolves_a_present_binary_and_rejects_a_missing_or_unknown_one() {
         let dir = TempDir::new("agents-argv");
         fake_bin(&dir, "opencode", 0o755);
         let path = path_var(&[dir.path()]);
 
-        let argv = argv_for("opencode", Some(&path), "/bin/zsh", dir.path(), None).unwrap();
-        assert_eq!(argv.len(), 1);
-        assert!(argv[0].ends_with("/opencode"));
+        // Goko's own state directory is not the one holding the binary: a
+        // channel is a folder beside `opencode/`, never the executable.
+        let home = TempDir::new("agents-argv-home");
+        let argv = argv_for("opencode", Some(&path), "/bin/zsh", home.path(), None).unwrap();
+        assert!(argv.last().unwrap().ends_with("/opencode"));
+        // A pane Goko launches carries its own route channel, unless the
+        // user's own TUI config is set in the environment.
+        if std::env::var_os(crate::opencode::TUI_CONFIG_VAR).is_none() {
+            assert_eq!(argv[0], "/usr/bin/env");
+            assert!(crate::opencode::channel_of(&argv).is_some());
+        }
 
         let missing = argv_for("codex", Some(&path), "/bin/zsh", dir.path(), None).unwrap_err();
         assert_eq!(missing.code, Code::Daemon(ErrorCode::InvalidArgument));
@@ -492,9 +656,10 @@ mod tests {
         let codex_dir = TempDir::new("agents-codex");
         let codex_bin = fake_bin(&codex_dir, "codex", 0o755);
         let codex_path = path_var(&[codex_dir.path()]);
+        let argv = argv_for("codex", Some(&codex_path), "/bin/zsh", dir.path(), None).unwrap();
         assert_eq!(
-            argv_for("codex", Some(&codex_path), "/bin/zsh", dir.path(), None).unwrap(),
-            vec![fs::canonicalize(codex_bin).unwrap().display().to_string()]
+            argv.last(),
+            Some(&fs::canonicalize(codex_bin).unwrap().display().to_string())
         );
     }
 
@@ -787,7 +952,6 @@ mod tests {
             let launched =
                 argv_for_account(agent, Some(&path), "/bin/zsh", dir.path(), None, &named).unwrap();
             assert_eq!(launched, default, "{agent}");
-            assert_eq!(launched.len(), 1, "{agent}");
         }
         assert_eq!(
             argv_for_account("shell", Some(&path), "/bin/fish", dir.path(), None, &named).unwrap(),

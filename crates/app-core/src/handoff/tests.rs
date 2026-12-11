@@ -71,6 +71,54 @@ fn claude_file(profile: &Path) -> PathBuf {
 }
 
 #[test]
+fn claude_resume_keeps_the_profile_and_resumes_the_fork_itself() {
+    let f = fixture("resume-claude");
+    let bin = f._root.path().join(if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    });
+    fs::write(&bin, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let argv = vec![
+        "/usr/bin/env".into(),
+        format!("CLAUDE_CONFIG_DIR={}", f.profile.display()),
+        bin.display().to_string(),
+        "--session-id".into(),
+        ID.into(),
+        "--settings".into(),
+        "{}".into(),
+        "--resume".into(),
+        "00000000-0000-0000-0000-0000000000bb".into(),
+        "--fork-session".into(),
+    ];
+    let folders = Folders {
+        claude: Some(f.other.clone()),
+        ..Folders::default()
+    };
+    write_jsonl(&claude_file(&f.other), &claude_records(&f.checkout));
+    // The saved ID under Default is not a fallback for the named account.
+    let missing = claude_resume_argv(&argv, &f.checkout, &folders).unwrap_err();
+    assert!(missing.contains("not in this account's local history"));
+    write_jsonl(&claude_file(&f.profile), &claude_records(&f.checkout));
+
+    let resumed = claude_resume_argv(&argv, &f.checkout, &folders).unwrap();
+    assert_eq!(&resumed[..3], &argv[..3]);
+    assert_eq!(&resumed[3..], ["--resume", ID, "--settings", "{}"]);
+    assert_eq!(
+        claude_resume_argv(&resumed, &f.checkout, &folders).unwrap(),
+        resumed
+    );
+    assert!(claude_resume_argv(&argv, &f.other, &folders)
+        .unwrap_err()
+        .contains("different folder"));
+}
+
+#[test]
 fn claude_keeps_the_live_chain_without_tools_meta_sidechains_or_rewinds() {
     let f = fixture("handoff-claude");
     write_jsonl(&claude_file(&f.profile), &claude_records(&f.checkout));
@@ -844,4 +892,282 @@ fn a_fork_needs_the_same_projects_folder_and_resumes_by_id() {
     assert!(validate_fork(&source, None, &Folders::default()).is_err());
     fs::remove_file(&file).unwrap();
     assert!(validate_fork(&source, Some(&shared), &Folders::default()).is_err());
+}
+
+// ---- Resume ----
+
+/// A fake agent binary: executable, so resume can recheck the original one.
+fn fake_bin(root: &Path, name: &str) -> PathBuf {
+    let bin = root.join(if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    });
+    fs::write(&bin, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    bin
+}
+
+fn sampled(agent: &str, id: &str) -> Identity {
+    Identity {
+        agent: agent.into(),
+        id: id.into(),
+        source: "test".into(),
+    }
+}
+
+#[test]
+fn codex_resume_needs_the_captured_id_in_its_own_profile_and_checkout() {
+    let f = fixture("resume-codex");
+    let bin = fake_bin(f._root.path(), "codex");
+    let argv: Vec<String> = vec![
+        "/usr/bin/env".into(),
+        format!("CODEX_HOME={}", f.profile.display()),
+        bin.display().to_string(),
+        "--no-daemon".into(),
+    ];
+    let folders = Folders::default();
+    let captured = sampled("codex", ID);
+    let home = f._root.path().join("home");
+    let missing = resume_argv(
+        "codex",
+        &argv,
+        Some(&captured),
+        &f.checkout,
+        &folders,
+        &home,
+    )
+    .unwrap_err();
+    assert!(
+        missing.contains("not in this account's local history"),
+        "{missing}"
+    );
+    write_jsonl(&codex_file(&f.profile), &codex_records(&f.checkout));
+
+    let resumed = resume_argv(
+        "codex",
+        &argv,
+        Some(&captured),
+        &f.checkout,
+        &folders,
+        &home,
+    )
+    .unwrap();
+    assert_eq!(&resumed[..4], &argv[..]);
+    assert_eq!(&resumed[4..], ["resume", ID]);
+    // Resuming the resumed pane rebuilds the same words, never a second resume.
+    assert_eq!(
+        resume_argv(
+            "codex",
+            &resumed,
+            Some(&captured),
+            &f.checkout,
+            &folders,
+            &home
+        )
+        .unwrap(),
+        resumed
+    );
+    assert!(
+        resume_argv("codex", &argv, Some(&captured), &f.other, &folders, &home)
+            .unwrap_err()
+            .contains("different folder")
+    );
+    // No sample, another agent's sample, or a bad ID never guesses.
+    for wrong in [
+        None,
+        Some(sampled("devin", ID)),
+        Some(sampled("codex", "--continue")),
+    ] {
+        assert!(resume_argv("codex", &argv, wrong.as_ref(), &f.checkout, &folders, &home).is_err());
+    }
+    // The account's own folder is the only one searched.
+    let elsewhere = vec![
+        "/usr/bin/env".into(),
+        format!("CODEX_HOME={}", f.other.display()),
+        bin.display().to_string(),
+    ];
+    assert!(resume_argv(
+        "codex",
+        &elsewhere,
+        Some(&captured),
+        &f.checkout,
+        &folders,
+        &home
+    )
+    .unwrap_err()
+    .contains("not in this account's local history"));
+}
+
+#[test]
+fn devin_and_antigravity_resume_with_their_own_saved_conversation() {
+    let f = fixture("resume-devin");
+    let bin = fake_bin(f._root.path(), "devin");
+    devin_db(&f.profile, &f.checkout);
+    let argv: Vec<String> = vec![
+        "/usr/bin/env".into(),
+        "-u".into(),
+        "WINDSURF_API_KEY".into(),
+        format!("XDG_DATA_HOME={}", f.profile.display()),
+        bin.display().to_string(),
+        "--process-model".into(),
+        "in-process".into(),
+    ];
+    let folders = Folders::default();
+    let home = f._root.path().join("home");
+    let resumed = resume_argv(
+        "devin",
+        &argv,
+        Some(&sampled("devin", "private-peanut")),
+        &f.checkout,
+        &folders,
+        &home,
+    )
+    .unwrap();
+    assert_eq!(&resumed[..argv.len()], &argv[..]);
+    assert_eq!(&resumed[argv.len()..], ["--resume", "private-peanut"]);
+    assert_eq!(
+        resume_argv(
+            "devin",
+            &resumed,
+            Some(&sampled("devin", "private-peanut")),
+            &f.checkout,
+            &folders,
+            &home,
+        )
+        .unwrap(),
+        resumed
+    );
+    assert!(resume_argv(
+        "devin",
+        &argv,
+        Some(&sampled("devin", "unknown")),
+        &f.checkout,
+        &folders,
+        &home,
+    )
+    .is_err());
+
+    let g = fixture("resume-agy");
+    let agy_bin = fake_bin(g._root.path(), "agy");
+    let argv = vec![agy_bin.display().to_string()];
+    let folders = Folders {
+        agy: Some(g.profile.clone()),
+        ..Folders::default()
+    };
+    // The presence lock named a conversation, but its database is gone.
+    assert!(resume_argv(
+        "agy",
+        &argv,
+        Some(&sampled("agy", ID)),
+        &g.checkout,
+        &folders,
+        &home
+    )
+    .is_err());
+    fs::create_dir_all(g.profile.join("conversations")).unwrap();
+    let db = Connection::open(g.profile.join("conversations").join(format!("{ID}.db"))).unwrap();
+    db.execute("CREATE TABLE trajectory_meta(cascade_id TEXT)", [])
+        .unwrap();
+    assert!(resume_argv(
+        "agy",
+        &argv,
+        Some(&sampled("agy", ID)),
+        &g.checkout,
+        &folders,
+        &home
+    )
+    .is_err());
+    db.execute("INSERT INTO trajectory_meta VALUES (?1)", [ID])
+        .unwrap();
+    let resumed = resume_argv(
+        "agy",
+        &argv,
+        Some(&sampled("agy", ID)),
+        &g.checkout,
+        &folders,
+        &home,
+    )
+    .unwrap();
+    assert_eq!(
+        resumed,
+        [argv[0].clone(), "--conversation".into(), ID.into()]
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn opencode_resumes_through_a_fresh_goko_channel_with_the_same_bin() {
+    let f = fixture("resume-opencode");
+    opencode_db(&f.profile, &f.checkout);
+    let bin = fake_bin(f._root.path(), "opencode");
+    let home = f._root.path().join("home");
+    let folders = Folders {
+        data: Some(f.profile.clone()),
+        ..Folders::default()
+    };
+    let old = crate::opencode::channel(&home).unwrap();
+    let mut argv = vec!["/usr/bin/env".to_owned()];
+    argv.extend(old.env_words());
+    let profile_env = format!("XDG_DATA_HOME={}", f.profile.display());
+    argv.push(profile_env.clone());
+    argv.push(bin.display().to_string());
+    let captured = sampled("opencode", "ses_1");
+    let resumed = resume_argv(
+        "opencode",
+        &argv,
+        Some(&captured),
+        &f.checkout,
+        &folders,
+        &home,
+    )
+    .unwrap();
+    assert_eq!(resumed[0], "/usr/bin/env");
+    assert!(resumed.contains(&profile_env));
+    assert_eq!(&resumed[resumed.len() - 2..], ["--session", "ses_1"]);
+    assert_eq!(resumed.last().unwrap(), "ses_1");
+    let (tui, _) = crate::opencode::channel_of(&resumed).unwrap();
+    assert_ne!(tui, old.tui);
+    assert!(tui.is_file());
+    // Another checkout, a missing executable or no channel never launches.
+    assert!(resume_argv(
+        "opencode",
+        &argv,
+        Some(&captured),
+        &f.other,
+        &folders,
+        &home
+    )
+    .unwrap_err()
+    .contains("different folder"));
+    let gone = vec!["/usr/bin/env".to_owned(), "/no/such/opencode".to_owned()];
+    assert!(resume_argv(
+        "opencode",
+        &gone,
+        Some(&captured),
+        &f.checkout,
+        &folders,
+        &home
+    )
+    .is_err());
+}
+
+#[test]
+fn an_agent_without_a_resume_path_is_refused() {
+    let f = fixture("resume-shell");
+    let home = f._root.path().join("home");
+    assert!(resume_argv(
+        "shell",
+        &["/bin/zsh".into()],
+        None,
+        &f.checkout,
+        &Folders::default(),
+        &home
+    )
+    .unwrap_err()
+    .contains("cannot resume"));
 }

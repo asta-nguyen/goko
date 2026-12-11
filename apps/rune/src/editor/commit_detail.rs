@@ -146,11 +146,17 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
     } else {
         format!("{} <{}>", commit.author, author_email)
     };
-    body = body.child(txt(
-        &format!("{author_line} · {}", format_time(commit.time)),
-        T12,
-        ink.muted,
-    ));
+    body = body.child(
+        row()
+            .items_center()
+            .gap(6.0)
+            .child(history::author_avatar(&commit.author, ink))
+            .child(txt(
+                &format!("{author_line} · {}", format_time(commit.time)),
+                T12,
+                ink.muted,
+            )),
+    );
 
     if let Some(d) = patch_detail
         && (d.committer != commit.author || d.committer_email != d.author_email)
@@ -259,7 +265,8 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
     // renders the diff itself below. Mounted even when empty so the list's
     // View menu still has somewhere to open.
     if let Some(p) = detail {
-        body = body.child(changed_files(s, &p.files, ink, ChangedFileHost::History));
+        let files = crate::editor::history::scoped_entries(s, &p.files);
+        body = body.child(changed_files(s, &files, ink, ChangedFileHost::History));
     }
 
     // Scrollable header region: the viewport carries the cap itself
@@ -547,10 +554,27 @@ pub(crate) fn uncommitted_view(s: &State, ink: &Ink) -> El {
     if history::changes_fresh(s)
         && let Some(data) = s.editor.changes.data.as_ref()
     {
-        entries.extend(data.conflicts.iter());
-        entries.extend(data.staged.iter());
-        entries.extend(data.unstaged.iter());
-        entries.extend(data.untracked.iter());
+        let path = s.editor.history.path.as_deref();
+        entries.extend(
+            data.conflicts
+                .iter()
+                .filter(|entry| history::entry_matches_path(entry, path)),
+        );
+        entries.extend(
+            data.staged
+                .iter()
+                .filter(|entry| history::entry_matches_path(entry, path)),
+        );
+        entries.extend(
+            data.unstaged
+                .iter()
+                .filter(|entry| history::entry_matches_path(entry, path)),
+        );
+        entries.extend(
+            data.untracked
+                .iter()
+                .filter(|entry| history::entry_matches_path(entry, path)),
+        );
     }
     let mut root = col().grow(1.0).min_h(0.0);
     root = root.child(

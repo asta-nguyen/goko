@@ -31,14 +31,23 @@ and QA roles, team instructions, two worker settings and Worker defaults. The
 owner chats with a team in threads: a post that mentions no one goes to the lead,
 `@Name` or `@all` wakes the named members, and one owner post opens a work window
 of 12 turns shared by member turns, lead wakes, worker starts, follow-ups, replies
-and verifications. The owner binds a thread to one registered project, base
+and verifications; each task a worker completes gives the window back 4 turns, up
+to 12, so a long job is bounded by its progress. The owner binds a thread to one registered project, base
 branch and one to five approved test commands. With **Lead can run workers** on,
 the lead starts member or ad-hoc workers in separate worktrees, reads their
 reports and questions, steers them and asks Goko to run the approved checks on a
 worker's exact commit; the owner answers worker permission prompts unless the
 team also allows the lead, and accepts an unchanged clean commit. Goko never
 pushes, merges or deletes a worktree, and checks execute on the host. Team file
-import starts no worker and exports only the PM, Dev and QA roles.
+import starts no worker and exports only the PM, Dev and QA roles. Imported
+members get their slot's default role ("Lead and PM", "Developer", "QA") so the
+team chat never lists them with no role. **Use starter team** on the New team
+page opens the same review for a built-in team: Lead (also the PM), Dev and QA,
+each with a purpose and role guidance, on the agent a new bot would get and with
+that agent's usual default mode (Full access where offered), where a team file
+gets read-only for PM and QA. The starter team also turns **Lead can run
+workers** on; an imported team file leaves it off. Every bot, member, role and
+switch stays editable.
 
 With `gokod` 0.7.0 or newer, a bot's Settings can link up to 20 registered
 local projects as skill sources for Home Chat. Discovery reads
@@ -497,6 +506,12 @@ The system SHALL let the owner save multiple named PM, Dev and QA presets that c
 - WHEN the receiver reviews the roles and confirms creation
 - THEN Goko creates a new preset, three new bots with local defaults and empty Home chats, and no agent process or worktree
 
+#### Scenario: The owner starts from the starter team
+
+- GIVEN the owner has no team yet
+- WHEN they choose Use starter team, review the names and agents, and confirm
+- THEN Goko creates a preset and three new bots using the reviewed names and agents, with their purposes, guidance and member roles, each with its agent's default mode and Lead can run workers on, and the owner can rename, reconfigure or remove any of them afterwards
+
 #### Scenario: Import cannot finish safely
 
 - GIVEN a file has an unsupported format or forbidden field, or a reviewed name became occupied before confirmation
@@ -565,9 +580,15 @@ The system SHALL let the lead of an enabled and bound thread keep tasks with dep
 
 #### Scenario: A worker ends without a report
 
-- GIVEN a worker turn ends with no done report and no pending question
+- GIVEN a worker turn ends normally with no done report and no pending question
 - WHEN Goko settles the dispatch
-- THEN the dispatch fails as ended without reporting, the task returns to ready, and after three failed dispatches the task fails
+- THEN the worker first gets one reminder turn in the same chat and worktree, and only if that turn also ends without a report or a pending question does the dispatch fail as ended without reporting, the task return to ready, and the task fail after three failed dispatches
+
+#### Scenario: A worker goes silent
+
+- GIVEN a worker turn is running and its chat records no new message for 10 minutes, not counting time waiting on a gate, a question, or a permission
+- WHEN Goko checks the worker
+- THEN it posts one note in the thread and wakes the lead, the turn keeps running, and a later note comes only after new activity and another silence
 
 #### Scenario: A worker asks the lead
 
@@ -604,6 +625,18 @@ The system SHALL let a team lead whose thread is enabled and bound start workers
 - GIVEN an enabled team, a bound thread, a ready task and Worker defaults that name an agent with a launch spec
 - WHEN the lead runs `gokoc team worker start --agent devin --task T1` and does not name a permission mode
 - THEN Goko starts the worker with the default model, effort and permission mode without creating a bot the owner sees, a Full access worker asks no permission, and the lead cannot raise or lower the mode
+
+#### Scenario: A finished ad-hoc worker is cleaned up
+
+- GIVEN an ad-hoc worker that is done, failed, stopped or abandoned and has no turn running
+- WHEN its dispatch settles, or the daemon starts
+- THEN Goko removes the hidden bot's home folder under the bots folder, keeps the hidden bot record and its chat so the worker card and transcript still open, and leaves member bot homes alone; the removal waits for any follow-up being started, so it never deletes a folder a new turn is using
+
+#### Scenario: A cleaned-up ad-hoc worker gets a follow-up
+
+- GIVEN a done, failed or stopped ad-hoc worker whose home folder was removed
+- WHEN the lead sends it a follow-up
+- THEN Goko seeds a fresh home folder before the turn starts, and the worker continues in its old chat
 
 #### Scenario: The lead steers a running worker
 
