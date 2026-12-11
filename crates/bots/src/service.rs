@@ -791,6 +791,14 @@ impl BotService {
             summary,
         )?;
         self.emit_thread(thread_id);
+        let first_report = matches!(
+            before,
+            Some(TeamDispatchStatus::Running | TeamDispatchStatus::WaitingForLead)
+        );
+        if first_report && dispatch.status == TeamDispatchStatus::Succeeded {
+            self.team_chat
+                .credit_completed(thread_id, &dispatch.worker_id);
+        }
         self.wake_lead_after(thread_id, &dispatch, before);
         Ok(dispatch)
     }

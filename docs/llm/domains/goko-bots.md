@@ -31,7 +31,8 @@ and QA roles, team instructions, two worker settings and Worker defaults. The
 owner chats with a team in threads: a post that mentions no one goes to the lead,
 `@Name` or `@all` wakes the named members, and one owner post opens a work window
 of 12 turns shared by member turns, lead wakes, worker starts, follow-ups, replies
-and verifications. The owner binds a thread to one registered project, base
+and verifications; each task a worker completes gives the window back 4 turns, up
+to 12, so a long job is bounded by its progress. The owner binds a thread to one registered project, base
 branch and one to five approved test commands. With **Lead can run workers** on,
 the lead starts member or ad-hoc workers in separate worktrees, reads their
 reports and questions, steers them and asks Goko to run the approved checks on a
@@ -565,9 +566,9 @@ The system SHALL let the lead of an enabled and bound thread keep tasks with dep
 
 #### Scenario: A worker ends without a report
 
-- GIVEN a worker turn ends with no done report and no pending question
+- GIVEN a worker turn ends normally with no done report and no pending question
 - WHEN Goko settles the dispatch
-- THEN the dispatch fails as ended without reporting, the task returns to ready, and after three failed dispatches the task fails
+- THEN the worker first gets one reminder turn in the same chat and worktree, and only if that turn also ends without a report does the dispatch fail as ended without reporting, the task return to ready, and the task fail after three failed dispatches
 
 #### Scenario: A worker asks the lead
 

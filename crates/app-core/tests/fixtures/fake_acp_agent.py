@@ -567,6 +567,86 @@ def prompt(request_id, params):
         update(session_id, "asked" if first else "reported")
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return
+    if CASE == "team_lead_chain":
+        # A lead that plans FAKE_LEAD_TASKS chained tasks on its first turn and,
+        # on every turn, starts a worker (member FAKE_LEAD_WORKER, default Dev)
+        # for each ready task, then ends the turn as its prompt tells it to.
+        import subprocess
+        cli = os.environ.get("GOKO_CLI")
+        if cli and not os.path.exists(cli):
+            candidate = os.path.join(os.path.dirname(os.path.dirname(cli)), "gokoc")
+            if os.path.exists(candidate):
+                cli = candidate
+
+        def gokoc(*args):
+            result = subprocess.run([cli, "team", *args], capture_output=True,
+                                    text=True, timeout=30)
+            log({"event": "gokoc", "args": list(args), "code": result.returncode,
+                 "stdout": result.stdout, "stderr": result.stderr})
+            return result
+
+        listed = gokoc("task", "list")
+        if listed.returncode != 0:
+            update(session_id, "workers are unavailable")
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+            return
+        tasks = json.loads(listed.stdout)
+        if not tasks:
+            count = int(os.environ.get("FAKE_LEAD_TASKS", "3"))
+            for n in range(1, count + 1):
+                args = ["task", "create", "--title", "Step %d" % n,
+                        "--spec", "Write step %d" % n]
+                if n > 1:
+                    args += ["--depends-on", "T%d" % (n - 1)]
+                gokoc(*args)
+            tasks = json.loads(gokoc("task", "list").stdout)
+        member = os.environ.get("FAKE_LEAD_WORKER", "Dev")
+        started = []
+        for task in tasks:
+            if task.get("status") == "ready":
+                if gokoc("worker", "start", "--member", member,
+                         "--task", task["id"]).returncode == 0:
+                    started.append(task["id"])
+        if tasks and all(task.get("status") == "completed" for task in tasks):
+            response = "ALL DONE"
+        else:
+            response = "started %s" % ",".join(started)
+        update(session_id, response)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
+    if CASE == "team_worker_forgets_once":
+        # Commits on its first turn but ends it without reporting, as real
+        # agents often do; reports `done` only when reminded.
+        import subprocess
+        if "ended without a report" not in text:
+            with open("worker.txt", "w", encoding="utf-8") as handle:
+                handle.write("forgot\n")
+            subprocess.run(["git", "add", "--", "worker.txt"], check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                 "commit", "-m", "worker change"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            update(session_id, "All finished, the change is committed.")
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+            return
+        cli = os.environ.get("GOKO_CLI")
+        if cli and not os.path.exists(cli):
+            candidate = os.path.join(os.path.dirname(os.path.dirname(cli)), "gokoc")
+            if os.path.exists(candidate):
+                cli = candidate
+        result = subprocess.run(
+            [cli, "team", "done", "--outcome", "succeeded", "--summary", "Reported when reminded"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        log({"event": "gokoc", "code": result.returncode,
+             "stdout": result.stdout, "stderr": result.stderr})
+        update(session_id, "reported")
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+        return
     if CASE == "team_worker_silent":
         update(session_id, "finished without reporting")
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})

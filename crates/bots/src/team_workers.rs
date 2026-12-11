@@ -17,7 +17,7 @@ use crate::team_presets::TeamPresets;
 use crate::team_runs::TeamRuns;
 use crate::team_tasks::{self, Move};
 use app_core::worktrees;
-use protocol::bot::{BotAgent, BotAgentOptions, BotChatHistory, PermissionMode};
+use protocol::bot::{BotAgent, BotAgentOptions, BotChatHistory, PermissionMode, TurnStatus};
 use protocol::team::{
     TeamCheckOutcome, TeamCheckResult, TeamDispatch, TeamDispatchStatus, TeamTarget,
     TeamTaskStatus, TeamWorker, TeamWorkerOpen, TeamWorkerStatus, TeamWorkerVerifyReceipt,
@@ -2151,10 +2151,16 @@ fn watch_turn(
         dispatch_id.to_owned(),
     );
     tokio::spawn(async move {
-        let text = match receiver.await {
-            Ok(result) if result.text.is_empty() => result.error.unwrap_or_default(),
-            Ok(result) => result.text,
-            Err(_) => String::new(),
+        let (finished, text) = match receiver.await {
+            Ok(result) => (
+                result.status == TurnStatus::Done,
+                if result.text.is_empty() {
+                    result.error.unwrap_or_default()
+                } else {
+                    result.text
+                },
+            ),
+            Err(_) => (false, String::new()),
         };
         let _guard = handoff_lock();
         match start_queued_turn(&service, &thread_id, &worker_id, &dispatch_id) {
@@ -2177,6 +2183,10 @@ fn watch_turn(
                         if let Some(worker) = worker {
                             let _ = launch_follow_up_turn(&service, &thread_id, &worker, &next);
                         }
+                    } else if finished
+                        && remind_unreported(&service, &thread_id, &worker_id, &dispatch_id)
+                    {
+                        return;
                     }
                     let _ =
                         service.team_dispatch_ended_without_report(&thread_id, &dispatch_id, &text);
@@ -2184,6 +2194,64 @@ fn watch_turn(
             }
         }
     });
+}
+
+/// Dispatches already reminded to report; a second silent end settles them.
+static REMINDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Agents often finish the work and end the turn without running `done`. A
+/// dispatch still running after a normal turn end gets one reminder turn in
+/// the same chat and worktree before it counts as ended without reporting.
+/// The caller holds `HANDOFF`.
+fn remind_unreported(
+    service: &Arc<BotService>,
+    thread_id: &str,
+    worker_id: &str,
+    dispatch_id: &str,
+) -> bool {
+    let current = service.store.lock().ok().and_then(|conn| {
+        let worker = find_worker(&conn, thread_id, worker_id).ok().flatten()?;
+        let dispatch = find_dispatch(&conn, thread_id, dispatch_id).ok()?;
+        Some((worker, dispatch))
+    });
+    let Some((worker, dispatch)) = current else {
+        return false;
+    };
+    if worker.status != TeamWorkerStatus::Running || dispatch.status != TeamDispatchStatus::Running
+    {
+        return false;
+    }
+    {
+        let mut reminded = REMINDED.lock().unwrap_or_else(|error| error.into_inner());
+        if reminded.iter().any(|id| id == dispatch_id) {
+            return false;
+        }
+        reminded.push(dispatch_id.to_owned());
+    }
+    match continue_worker_turn(
+        service,
+        &worker,
+        &dispatch,
+        reminder_prompt(&worker.task_id),
+    ) {
+        Ok(receiver) => {
+            watch_turn(service, thread_id, worker_id, dispatch_id, receiver);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn reminder_prompt(task_id: &str) -> String {
+    format!(
+        "Your turn ended without a report, so Goko does not know how task {task_id} went.\n\n\
+         {GOKO_CLI_NOTE}\n\n\
+         If the task is finished, commit your changes and run \
+         `gokoc team done --outcome succeeded --summary <text>`. If you cannot finish it, run \
+         `gokoc team done --outcome failed --summary <why>`. If you need the lead's answer, run \
+         `gokoc team ask --question <text> [--options a,b]` and stop. If a gokoc command fails, \
+         say so with its exact error in your reply. Do not start new work.\n"
+    )
 }
 
 fn worker_turn_running(service: &BotService, thread_id: &str, worker_id: &str) -> bool {
@@ -4298,7 +4366,11 @@ mod tests {
         assert_eq!(settled_status(store, &did).await, "ended");
         wait_for_prompts(&dir, "Dev", 2).await;
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 2, "the answer should start one more turn");
+        assert_eq!(prompts.len(), 3, "the answer should start one more turn");
+        assert!(
+            prompts[2].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("<question>\nwhich db?\n</question>"));
         assert!(prompts[1].contains("<answer>\npg\n</answer>"));
         assert_eq!(count(store, "bot_team_worker_inbox"), 0);
@@ -4551,7 +4623,11 @@ mod tests {
         assert_eq!(settled_status(store, &did).await, "ended");
         wait_for_prompts(&dir, "Dev", 2).await;
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 2, "the queued answer should start once");
+        assert_eq!(prompts.len(), 3, "the queued answer should start once");
+        assert!(
+            prompts[2].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("<answer>\npg\n</answer>"));
         assert_eq!(count(store, "bot_team_worker_inbox"), 0);
         assert_eq!(take_pending_message(store, "thread", &wid).unwrap(), None);
@@ -4588,7 +4664,11 @@ mod tests {
         wait_for_prompts(&dir, "Dev", 2).await;
         assert_eq!(settled_status(&service.store, &dispatch_id).await, "ended");
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts.len(), 3);
+        assert!(
+            prompts[2].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("<message>\nRemember the tests\n</message>"));
         assert_eq!(count(&service.store, "bot_team_worker_messages"), 0);
     }
@@ -4654,7 +4734,11 @@ mod tests {
             chat
         );
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts.len(), 3);
+        assert!(
+            prompts[2].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("First task"));
         assert!(prompts[1].contains("Previous report"));
         assert!(prompts[1].contains("Add a regression test"));
@@ -4707,7 +4791,11 @@ mod tests {
         assert_eq!(settled_status(&service.store, &next.id).await, "ended");
         assert_eq!(count(&service.store, "bot_team_worker_messages"), 0);
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts.len(), 3);
+        assert!(
+            prompts[2].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("Initial work"));
         assert!(prompts[1].contains("First report"));
         assert!(prompts[1].contains("Please add tests"));
@@ -4751,7 +4839,11 @@ mod tests {
         wait_for_prompts(&dir, "Dev", 3).await;
         assert_eq!(settled_status(&service.store, &dispatch_id).await, "ended");
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts.len(), 4);
+        assert!(
+            prompts[3].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("<answer>\nUse v2\n</answer>"));
         assert!(prompts[2].contains("<message>\nKeep the error case\n</message>"));
         assert_eq!(count(&service.store, "bot_team_worker_messages"), 0);
@@ -5044,6 +5136,59 @@ mod tests {
         crate::team_chat::wake_lead(&service, "thread", &wid);
         assert_eq!(service.team_chat.queued_wakes("thread"), 0);
         assert_eq!(budget_notices(&service.store), 1);
+    }
+
+    #[tokio::test]
+    async fn a_completed_task_refills_its_window_up_to_twelve() {
+        let l = live("wake-credit");
+        let service = l.service.clone();
+        let (pm, dev) = (bot(&service, "Lead"), bot(&service, "Dev"));
+        put_preset(&service, true, &pm, &dev);
+        // Workers start inside the lead turn of an owner post's window.
+        service.team_chat.open_window("thread", 12);
+        let (wid, did) = worker_for(&service, &dev).await;
+        service.team_chat.set_chain_budget("thread", &wid, 1);
+        service
+            .team_dispatch_done("thread", &did, DispatchOutcome::Succeeded, "one")
+            .unwrap();
+        assert_eq!(service.team_chat.chain_budget("thread", &wid), Some(5));
+        // A repeated report is ignored and refills nothing.
+        service
+            .team_dispatch_done("thread", &did, DispatchOutcome::Succeeded, "again")
+            .unwrap();
+        assert_eq!(service.team_chat.chain_budget("thread", &wid), Some(5));
+        service.team_chat.set_chain_budget("thread", &wid, 10);
+        service.team_chat.drain_wakes("thread");
+        let receipt = team_worker_start(
+            &service,
+            member_start(&dev, WorkerWhat::Spec("two".into()), "r2"),
+        )
+        .await
+        .unwrap();
+        let (second, did) = (receipt.worker.id, receipt.dispatch.id);
+        service.team_chat.set_chain_budget("thread", &second, 10);
+        service
+            .team_dispatch_done("thread", &did, DispatchOutcome::Succeeded, "two")
+            .unwrap();
+        assert_eq!(service.team_chat.chain_budget("thread", &second), Some(12));
+        service.team_chat.drain_wakes("thread");
+    }
+
+    #[tokio::test]
+    async fn a_failed_report_does_not_refill_the_window() {
+        let l = live("wake-no-credit");
+        let service = l.service.clone();
+        let (pm, dev) = (bot(&service, "Lead"), bot(&service, "Dev"));
+        put_preset(&service, true, &pm, &dev);
+        // Workers start inside the lead turn of an owner post's window.
+        service.team_chat.open_window("thread", 12);
+        let (wid, did) = worker_for(&service, &dev).await;
+        service.team_chat.set_chain_budget("thread", &wid, 1);
+        service
+            .team_dispatch_done("thread", &did, DispatchOutcome::Failed, "broke")
+            .unwrap();
+        assert_eq!(service.team_chat.chain_budget("thread", &wid), Some(1));
+        service.team_chat.drain_wakes("thread");
     }
 
     #[tokio::test]
