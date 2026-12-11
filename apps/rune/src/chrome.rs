@@ -786,11 +786,11 @@ pub fn tab_bar(s: &State, ink: &Ink) -> El {
             theme::btn_sm("New tab", Some((&theme::PLUS, 14.0)), false, ink)
                 .help("New tab (⌘T)")
                 .on_press(|s: &mut State| {
-                    // From Bots the new tab would open out of sight. If the
-                    // request never went out there is no tab to show, so stay.
-                    if s.new_shell_tab() && s.view == View::Bots {
-                        s.view = View::Terminal;
-                    }
+                    // From Bots the new tab would open out of sight, so show
+                    // the terminal once the session exists; a failed launch
+                    // leaves the user in Bots.
+                    let show = s.view == View::Bots;
+                    s.new_shell_tab_with(show);
                 }),
         )
         .child(new_tab_menu(ink))

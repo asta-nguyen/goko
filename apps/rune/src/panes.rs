@@ -2970,6 +2970,7 @@ mod tests {
             },
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info.clone())).unwrap();
         assert!(s.drain_pending());
@@ -3005,6 +3006,7 @@ mod tests {
             },
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -3032,6 +3034,7 @@ mod tests {
             placement: Placement::Tab,
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -3178,6 +3181,7 @@ mod tests {
             },
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -3330,6 +3334,7 @@ mod tests {
             },
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -3630,6 +3635,7 @@ mod tests {
             },
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();

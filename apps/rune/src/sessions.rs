@@ -177,6 +177,9 @@ pub enum Pending {
         /// The handoff dialog request this create answers: its approved
         /// copy is released only when this create succeeds.
         handoff: Option<u64>,
+        /// Switch to the terminal once the session exists: a launch picked
+        /// from another view. A failed create leaves the user where they were.
+        show: bool,
     },
     /// `session.stop`: the daemon's answer updates the row. The key lets a
     /// closing pane see the stop's failure instead of a global notice.
@@ -204,6 +207,12 @@ impl State {
     /// where the sidebar and tab bar are looking, so it is never hidden.
     /// Returns whether the request went out.
     pub fn new_shell_tab(&mut self) -> bool {
+        self.new_shell_tab_with(false)
+    }
+
+    /// `new_shell_tab`, switching to the terminal once the session exists
+    /// when `show` is set.
+    pub fn new_shell_tab_with(&mut self, show: bool) -> bool {
         // A real shell session: the daemon owns the session, the app records
         // why it exists.
         let target = self
@@ -215,7 +224,7 @@ impl State {
         } else {
             String::new()
         };
-        self.launch_session_placed(
+        self.launch_session_with(
             SessionLaunch {
                 argv: vec![backend::default_shell()],
                 cwd,
@@ -224,6 +233,8 @@ impl State {
                 title,
             },
             Placement::Tab,
+            None,
+            show,
         )
     }
 
@@ -231,13 +242,18 @@ impl State {
     /// a fresh tab or a pane splitting an existing one. Returns whether the
     /// request went out.
     pub fn launch_session_placed(&mut self, launch: SessionLaunch, placement: Placement) -> bool {
-        self.launch_session_with(launch, placement, None)
+        self.launch_session_with(launch, placement, None, false)
+    }
+
+    /// A new tab that the terminal switches to once the session exists.
+    pub fn launch_session_shown(&mut self, launch: SessionLaunch) -> bool {
+        self.launch_session_with(launch, Placement::Tab, None, true)
     }
 
     /// A handoff's destination session in a new tab. The dialog that asked
     /// (`token`) hears whether the create succeeded.
     pub fn launch_handoff(&mut self, launch: SessionLaunch, token: u64) -> bool {
-        self.launch_session_with(launch, Placement::Tab, Some(token))
+        self.launch_session_with(launch, Placement::Tab, Some(token), false)
     }
 
     fn launch_session_with(
@@ -245,6 +261,7 @@ impl State {
         launch: SessionLaunch,
         placement: Placement,
         handoff: Option<u64>,
+        show: bool,
     ) -> bool {
         let asked = launch.clone();
         let reply = self
@@ -265,6 +282,7 @@ impl State {
                     placement,
                     workspace_id,
                     handoff,
+                    show,
                 });
                 true
             }
@@ -682,9 +700,13 @@ impl State {
                     placement,
                     workspace_id,
                     handoff,
+                    show,
                 } => match reply.try_recv() {
                     Ok(Ok(info)) => {
                         self.session_created(info, &launch, placement, workspace_id);
+                        if show {
+                            self.view = crate::View::Terminal;
+                        }
                         if let Some(token) = handoff {
                             crate::handoff::created(self, token);
                         }
@@ -708,6 +730,7 @@ impl State {
                         placement,
                         workspace_id,
                         handoff,
+                        show,
                     }),
                     Err(TryRecvError::Disconnected) => {
                         let message = "the Goko daemon is not reachable".to_owned();
@@ -1424,6 +1447,17 @@ impl State {
     /// at the same time (two rows, or the same agent twice), and each
     /// reply must start the session it belongs to.
     pub fn request_session_argv(&mut self, target: crate::sidebar::RowTarget, agent: String) {
+        self.request_session_argv_with(target, agent, false);
+    }
+
+    /// `request_session_argv`, switching to the terminal once the session
+    /// exists when `show` is set.
+    pub fn request_session_argv_with(
+        &mut self,
+        target: crate::sidebar::RowTarget,
+        agent: String,
+        show: bool,
+    ) {
         self.argv_token = self.argv_token.wrapping_add(1);
         let token = self.argv_token;
         let reply = crate::editor::backend::enqueue(
@@ -1441,6 +1475,7 @@ impl State {
             token,
             target,
             agent,
+            show,
         });
     }
 
@@ -1458,7 +1493,18 @@ impl State {
     /// The launch a resolved agent-argv reply starts: the pending
     /// request's own row plus the argv the worker resolved for it.
     pub fn resolved_launch(&mut self, token: u64, argv: Vec<String>) -> Option<SessionLaunch> {
+        self.resolved_launch_shown(token, argv)
+            .map(|(launch, _)| launch)
+    }
+
+    /// `resolved_launch` with whether the request asked to show the terminal.
+    pub fn resolved_launch_shown(
+        &mut self,
+        token: u64,
+        argv: Vec<String>,
+    ) -> Option<(SessionLaunch, bool)> {
         let pending = self.take_pending_argv(token)?;
+        let show = pending.show;
         let (cwd, project_id) = self.checkout_of(&pending.target);
         // The daemon would otherwise title a preset launched through env "env".
         let title = if argv.first().is_some_and(|word| word == "/usr/bin/env") {
@@ -1466,13 +1512,16 @@ impl State {
         } else {
             String::new()
         };
-        Some(SessionLaunch {
-            argv,
-            cwd,
-            project_id,
-            agent: pending.agent,
-            title,
-        })
+        Some((
+            SessionLaunch {
+                argv,
+                cwd,
+                project_id,
+                agent: pending.agent,
+                title,
+            },
+            show,
+        ))
     }
 
     /// Remove a linked worktree through the worker lane.
@@ -1557,6 +1606,17 @@ impl State {
     /// command is split like a shell would — quoted words stay one word —
     /// and an empty or unparseable one is refused.
     pub fn launch_custom_session(&mut self, target: crate::sidebar::RowTarget, command: &str) {
+        self.launch_custom_session_with(target, command, false);
+    }
+
+    /// `launch_custom_session`, switching to the terminal once the session
+    /// exists when `show` is set.
+    pub fn launch_custom_session_with(
+        &mut self,
+        target: crate::sidebar::RowTarget,
+        command: &str,
+        show: bool,
+    ) {
         let argv = match parse_custom_command(command) {
             Ok(argv) => argv,
             Err(reason) => {
@@ -1565,13 +1625,18 @@ impl State {
             }
         };
         let (cwd, project_id) = self.checkout_of(&target);
-        self.launch_session(SessionLaunch {
-            argv,
-            cwd,
-            project_id,
-            agent: "custom".to_string(),
-            title: String::new(),
-        });
+        self.launch_session_with(
+            SessionLaunch {
+                argv,
+                cwd,
+                project_id,
+                agent: "custom".to_string(),
+                title: String::new(),
+            },
+            Placement::Tab,
+            None,
+            show,
+        );
     }
 
     /// The active project's checkout as a launch target.
@@ -1682,6 +1747,8 @@ pub struct PendingArgv {
     pub target: crate::sidebar::RowTarget,
     /// The agent the user picked.
     pub agent: String,
+    /// Switch to the terminal once the session exists.
+    pub show: bool,
 }
 
 #[cfg(test)]
@@ -1993,6 +2060,7 @@ mod tests {
                 },
                 workspace_id: None,
                 handoff: None,
+                show: false,
             });
             assert!(s.resume_pending(&old));
             tx.send(Ok(info)).unwrap();

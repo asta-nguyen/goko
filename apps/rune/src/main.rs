@@ -938,8 +938,14 @@ impl State {
                 // neither may take the other's answer.
                 match &reply.result {
                     Ok(backend::ReplyData::AgentArgv(argv)) => {
-                        if let Some(launch) = self.resolved_launch(*token, argv.clone()) {
-                            self.launch_session(launch);
+                        if let Some((launch, show)) =
+                            self.resolved_launch_shown(*token, argv.clone())
+                        {
+                            if show {
+                                self.launch_session_shown(launch);
+                            } else {
+                                self.launch_session(launch);
+                            }
                         }
                     }
                     Err(error) => {
