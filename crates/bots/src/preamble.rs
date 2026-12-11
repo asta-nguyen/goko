@@ -115,19 +115,18 @@ Only the owner can start a coding run from Project runs. Do not start coding wor
     truncate(&text, PREAMBLE_CAP).to_owned()
 }
 
+/// Marks the recent conversation when older messages were left out to fit.
+const OLDER_CUT: &str = "(older messages left out)";
+
 /// Compose the hidden context block: the soul, the first 8 KiB of memory, the
 /// tool rules, and the last text messages. The whole block is capped at 16 KiB.
+/// When the messages do not all fit, the oldest go first, so the newest
+/// message and the closing tag always stay.
 pub fn compose_context(soul: &str, memory: &str, messages: &[String]) -> String {
+    const TAIL: &str = "\n</bot-context>";
     let soul = soul.trim();
     let memory = truncate(memory.trim(), MEMORY_READ_CAP);
-    let mut recent = String::new();
-    for message in messages {
-        if !recent.is_empty() {
-            recent.push_str("\n\n");
-        }
-        recent.push_str(message.trim());
-    }
-    let text = format!(
+    let head = format!(
         "<bot-context>
 ## Who you are
 
@@ -143,10 +142,44 @@ pub fn compose_context(soul: &str, memory: &str, messages: &[String]) -> String 
 
 ## Recent conversation
 
-{recent}
-</bot-context>",
+"
     );
-    truncate(&text, PREAMBLE_CAP).to_owned()
+    let head = truncate(&head, PREAMBLE_CAP - TAIL.len());
+    let recent = recent_within(messages, PREAMBLE_CAP - TAIL.len() - head.len());
+    format!("{head}{recent}{TAIL}")
+}
+
+/// The newest messages, oldest first, joined by blank lines, in at most
+/// `budget` bytes. A message that does not fit drops it and every older one;
+/// when even the newest does not fit, its start is kept.
+fn recent_within(messages: &[String], budget: usize) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0;
+    let mut cut = false;
+    for message in messages.iter().rev() {
+        let message = message.trim();
+        let separator = if kept.is_empty() { 0 } else { 2 };
+        let marker = OLDER_CUT.len() + 2;
+        if used + separator + message.len() + marker > budget {
+            cut = true;
+            break;
+        }
+        used += separator + message.len();
+        kept.push(message);
+    }
+    if kept.is_empty() {
+        return match messages.last() {
+            Some(newest) => truncate(newest.trim(), budget).to_owned(),
+            None => String::new(),
+        };
+    }
+    kept.reverse();
+    let joined = kept.join("\n\n");
+    if cut {
+        format!("{OLDER_CUT}\n\n{joined}")
+    } else {
+        joined
+    }
 }
 
 #[cfg(test)]
@@ -213,5 +246,47 @@ mod tests {
         let messages: Vec<String> = (0..10).map(|_| "x".repeat(4 * 1024)).collect();
         let text = compose_context("soul", "memory", &messages);
         assert!(text.len() <= crate::home::PREAMBLE_CAP);
+        assert!(text.ends_with("</bot-context>"));
+    }
+
+    #[test]
+    fn a_long_conversation_keeps_the_newest_messages_and_drops_the_oldest() {
+        let memory = "m".repeat(crate::home::MEMORY_READ_CAP);
+        let messages: Vec<String> = (0..10)
+            .map(|n| format!("message {n} {}", "x".repeat(1500)))
+            .collect();
+        let text = compose_context("soul", &memory, &messages);
+        assert!(text.len() <= crate::home::PREAMBLE_CAP);
+        assert!(text.ends_with("</bot-context>"));
+        assert!(text.contains("message 9 "));
+        assert!(text.contains("message 8 "));
+        assert!(!text.contains("message 0 "));
+        assert!(text.contains(super::OLDER_CUT));
+        let kept: Vec<usize> = (0..10)
+            .filter(|n| text.contains(&format!("message {n} ")))
+            .collect();
+        assert_eq!(kept, (kept[0]..10).collect::<Vec<_>>());
+        assert!(text.find("message 8 ") < text.find("message 9 "));
+    }
+
+    #[test]
+    fn a_newest_message_larger_than_the_room_keeps_its_start() {
+        let messages = vec![
+            "ancient message".to_owned(),
+            format!("newest {}", "y".repeat(20 * 1024)),
+        ];
+        let text = compose_context("soul", "memory", &messages);
+        assert!(text.len() <= crate::home::PREAMBLE_CAP);
+        assert!(text.ends_with("</bot-context>"));
+        assert!(text.contains("newest y"));
+        assert!(!text.contains("ancient message"));
+    }
+
+    #[test]
+    fn a_short_conversation_is_kept_whole_without_a_cut_marker() {
+        let messages = vec!["one".to_owned(), "two".to_owned()];
+        let text = compose_context("soul", "memory", &messages);
+        assert!(text.ends_with("one\n\ntwo\n</bot-context>"));
+        assert!(!text.contains(super::OLDER_CUT));
     }
 }
