@@ -500,6 +500,12 @@ The system SHALL let the owner create teams with any number of member bots, a le
 - WHEN the lead replies to a request for a code change
 - THEN the lead has no capability, and no worktree, worker or check process is created
 
+#### Scenario: A request needs code changes
+
+- GIVEN the owner asks the lead for a code change
+- WHEN the lead answers
+- THEN its prompt tells it to run the work through its workers, or to ask the owner to turn on Lead can run workers or press Set target, and that there is no Start button
+
 #### Scenario: The owner binds a thread
 
 - GIVEN the setting is on and the owner saves a project, base branch and test command with the trust confirmation

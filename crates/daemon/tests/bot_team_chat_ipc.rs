@@ -1266,52 +1266,31 @@ async fn start_settings_suggest_and_remember_the_project_branch_and_checks() {
 }
 
 #[tokio::test]
-async fn only_the_leads_final_goko_task_block_becomes_a_brief() {
-    let home = TempDir::new("team-task-brief");
+async fn the_lead_is_pointed_to_set_target_and_never_to_a_start_button() {
+    let home = TempDir::new("team-no-start");
     let paths = Paths::at(home.path()).unwrap();
     let _daemon = Daemon::start(&home);
     let mut owner = common::connect(&paths).await;
-    let lead = bot(&mut owner, &home, "Lead", "FAKE_ACP_TASK='Fix checkout'").await;
-    let dev = bot(&mut owner, &home, "Dev", "FAKE_ACP_TASK='Fix checkout'").await;
-    let team = save_team(
+    let (_lead, _dev, team) = lead_and_dev_team(&mut owner, &home).await;
+    let team_id = team["id"].as_str().unwrap();
+    let thread = owner_turn(&mut owner, team_id, None, 1, "Fix the checkout bug").await;
+    owner_turn(
         &mut owner,
-        "Checkout",
-        &[(&lead, "lead"), (&dev, "dev")],
-        &lead,
-        Some(&dev),
-        None,
+        team_id,
+        Some(&thread),
+        2,
+        "@Dev what do you think",
     )
     .await;
-    let team_id = team["id"].as_str().unwrap();
-    let thread_id = thread_for(&mut owner, team_id, "Plan the work", 1).await;
-    let detail = wait_posts(&mut owner, &thread_id, 20, |detail| {
-        of_kind(detail, "member").len() == 1 && settled(detail)
-    })
-    .await;
-    let member = &of_kind(&detail, "member")[0];
-    assert_eq!(member["bot_id"], lead, "{detail}");
-    assert_eq!(member["task_brief"], "Fix checkout", "{detail}");
-
-    let thread_id = thread_for(&mut owner, team_id, "@Dev please look", 2).await;
-    let detail = wait_posts(&mut owner, &thread_id, 20, |detail| {
-        of_kind(detail, "member").len() == 1 && settled(detail)
-    })
-    .await;
-    let member = &of_kind(&detail, "member")[0];
-    assert_eq!(member["bot_id"], dev, "{detail}");
-    assert!(member["task_brief"].is_null(), "{detail}");
-
-    let bad = bot(&mut owner, &home, "Bad", "FAKE_ACP_BAD_TASK=1").await;
-    let bad_team = save_team(&mut owner, "Bad", &[(&bad, "lead")], &bad, None, None).await;
-    let thread_id = thread_for(&mut owner, bad_team["id"].as_str().unwrap(), "Plan", 3).await;
-    let detail = wait_posts(&mut owner, &thread_id, 20, |detail| {
-        of_kind(detail, "member").len() == 1 && settled(detail)
-    })
-    .await;
-    assert!(
-        of_kind(&detail, "member")[0]["task_brief"].is_null(),
-        "{detail}"
-    );
+    let lead = prompt_texts(&home, "Lead").remove(0);
+    assert!(lead.contains("Lead can run workers"), "{lead}");
+    assert!(lead.contains("press Set target"), "{lead}");
+    assert!(lead.contains("There is no Start button"), "{lead}");
+    assert!(!lead.contains("goko-task"), "{lead}");
+    assert!(!lead.contains("presses Start"), "{lead}");
+    let dev = prompt_texts(&home, "Dev").remove(0);
+    assert!(!dev.contains("presses Start"), "{dev}");
+    assert!(dev.contains("workers that the lead starts"), "{dev}");
 }
 
 #[tokio::test]

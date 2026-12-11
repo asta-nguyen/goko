@@ -35,8 +35,6 @@ const HISTORY_POSTS: usize = 40;
 const HISTORY_CAP: usize = 32 * 1024;
 const STOPPED: &str = "Stopped after 12 replies. Reply to continue.";
 const TASK_STARTED_CAP: usize = 120;
-const TASK_BRIEF_CAP: usize = 16 * 1024;
-const TASK_OPENER: &str = "```goko-task";
 
 const THREAD_COLUMNS: &str = "t.id, t.team_id, t.title, t.created_at, t.updated_at,
     COALESCE((SELECT MAX(seq) FROM bot_team_posts p WHERE p.thread_id = t.id), 0), t.target,
@@ -74,7 +72,6 @@ fn post_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPost> {
         status: TeamPostStatus::parse(&row.get::<_, String>(8)?).unwrap_or(TeamPostStatus::Done),
         created_at: row.get(9)?,
         run_id: row.get(10)?,
-        task_brief: None,
         worker_id: row.get(11)?,
     })
 }
@@ -204,7 +201,6 @@ fn insert_post(
         status,
         created_at: now,
         run_id: run_id.map(str::to_owned),
-        task_brief: None,
         worker_id: None,
     })
 }
@@ -793,13 +789,6 @@ impl TeamChat {
         let has_more = rows.len() > POSTS_PER_PAGE;
         let mut posts: Vec<TeamPost> = rows.into_iter().take(POSTS_PER_PAGE).collect();
         posts.reverse();
-        let lead = TeamPresets::load(store, &thread.team_id)
-            .ok()
-            .map(|team| team.roles.pm.bot_id)
-            .filter(|bot_id| !bot_id.is_empty());
-        for post in &mut posts {
-            post.task_brief = task_brief(post, lead.as_deref());
-        }
         let runs = TeamRuns::linked(store, thread_id)?;
         let active_run = runs
             .iter()
@@ -1407,40 +1396,6 @@ fn title_for(text: &str) -> String {
     crate::home::truncate(line, TITLE_CAP).trim_end().to_owned()
 }
 
-// One final `goko-task` block from the team's current lead carries a task
-// brief. Prose, a malformed block, extra keys or a block that is not last
-// leaves the post as plain text.
-fn task_brief(post: &TeamPost, lead: Option<&str>) -> Option<String> {
-    if post.kind != TeamPostKind::Member || post.bot_id.as_deref() != lead {
-        return None;
-    }
-    let text = post.text.trim_end();
-    let lines: Vec<&str> = text.lines().collect();
-    let (last, body) = lines.split_last()?;
-    if last.trim() != "```" {
-        return None;
-    }
-    let mut openers = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.trim() == TASK_OPENER);
-    let (index, _) = openers.next()?;
-    if openers.next().is_some() {
-        return None;
-    }
-    let body = body[index + 1..].join("\n");
-    let value: Value = serde_json::from_str(&body).ok()?;
-    let object = value.as_object()?;
-    if object.len() != 1 {
-        return None;
-    }
-    let brief = object.get("brief")?.as_str()?;
-    if brief.trim().is_empty() || brief.len() > TASK_BRIEF_CAP {
-        return None;
-    }
-    Some(brief.to_owned())
-}
-
 async fn run_thread(service: Arc<BotService>, thread_id: String) {
     loop {
         let (step, generation) = {
@@ -1811,19 +1766,26 @@ fn prompt_header(team: &TeamPreset, member: &TeamMember, members: &[TeamMember])
          Writing @Name wakes that member for another turn. Write @Name only when you need that member to do something or answer a question now.\n\
          Never @mention a member to acknowledge, thank, agree, confirm, or say you are standing by. If no one else needs to act, reply without any @mention.\n\
          Keep replies short and address the owner when the discussion reaches a conclusion.\n\
-         You are not working in any repository here and have nothing to inspect. Code changes start only when the owner presses Start.\n\
+         You are not working in any repository here and have nothing to inspect. Code changes are made by workers that the lead starts.\n\
          Reply to the latest post that addresses you.\n\n",
     );
     if member.bot_id == team.roles.pm.bot_id {
-        prompt.push_str(
-            "When the request needs code changes and what to change is clear, end your reply with exactly one fenced block:\n\
-             ```goko-task\n\
-             {\"brief\": \"<what to change and how to check it>\"}\n\
-             ```\n\
-             The owner decides whether to start it. Do not use this block for questions or plans that need no code change.\n\n",
-        );
+        prompt.push_str(lead_code_guidance(team.lead_runs_workers));
     }
     prompt
+}
+
+/// What the lead tells the owner when a request needs code changes. The app
+/// has no Start button: code work runs only through the lead's workers.
+fn lead_code_guidance(runs_workers: bool) -> &'static str {
+    if runs_workers {
+        "When the request needs code changes, plan it and run it yourself with the commands in the <lead-workers> section: create tasks and start workers. \
+         If that section says workers are unavailable, ask the owner to press Set target in this thread's top bar and pick the project, base branch and checks. \
+         There is no Start button; never ask the owner to press one.\n\n"
+    } else {
+        "When the request needs code changes, you cannot start them in this team: tell the owner to turn on Lead can run workers in the team's settings, then press Set target in this thread's top bar. \
+         There is no Start button; never ask the owner to press one.\n\n"
+    }
 }
 
 const LEAD_SECTION_CAP: usize = 12 * 1024;
@@ -1841,7 +1803,7 @@ fn lead_workers_section(
     if !team.lead_runs_workers {
         return String::new();
     }
-    let unavailable = "<lead-workers>\nWorkers are unavailable here: this thread has no project target. Tell the owner to set one; do not start workers.\n</lead-workers>\n\n";
+    let unavailable = "<lead-workers>\nWorkers are unavailable here: this thread has no project target. Ask the owner to press Set target in this thread's top bar and pick the project, base branch and checks; do not start workers.\n</lead-workers>\n\n";
     let Some(target) = read_thread(store, thread_id)
         .ok()
         .and_then(|thread| thread.target)
@@ -2188,7 +2150,6 @@ mod tests {
             status: TeamPostStatus::Done,
             created_at: 0,
             run_id: None,
-            task_brief: None,
             worker_id: None,
         };
         assert!(format_post(&post).starts_with("[member] Dev: Traced the backend."));
@@ -2246,28 +2207,6 @@ mod tests {
         assert_eq!(mentions.unresolved, ["Nobody"]);
     }
 
-    fn post(kind: TeamPostKind, bot_id: &str, text: &str) -> TeamPost {
-        TeamPost {
-            id: "post".into(),
-            thread_id: "thread".into(),
-            seq: 1,
-            kind,
-            bot_id: Some(bot_id.into()),
-            name: "Lead".into(),
-            text: text.into(),
-            chat_id: None,
-            status: TeamPostStatus::Done,
-            created_at: 0,
-            run_id: None,
-            task_brief: None,
-            worker_id: None,
-        }
-    }
-
-    fn brief(text: &str) -> Option<String> {
-        task_brief(&post(TeamPostKind::Member, "lead", text), Some("lead"))
-    }
-
     #[test]
     fn suggested_checks_prefer_cargo_then_an_npm_test_script() {
         let temp = app_core::test_support::TempDir::new("team-suggested-checks");
@@ -2294,56 +2233,6 @@ mod tests {
             args: vec!["test".into()],
         };
         assert_eq!(suggested_checks(temp.path()), [cargo]);
-    }
-
-    #[test]
-    fn only_a_final_lead_goko_task_block_is_a_brief() {
-        assert_eq!(
-            brief("Fix it.\n\n```goko-task\n{\"brief\": \"Fix checkout\"}\n```"),
-            Some("Fix checkout".into())
-        );
-        assert_eq!(
-            brief("```goko-task\n{\"brief\": \"Fix checkout\"}\n```\n\n"),
-            Some("Fix checkout".into())
-        );
-        for text in [
-            "No block here.",
-            "```goko-task\n{\"brief\": \"Fix checkout\"}\n```\nThen some prose.",
-            "```goko-task\n{brief: oops}\n```",
-            "```goko-task\n{\"brief\": \"one\", \"criteria\": []}\n```",
-            "```goko-task\n{\"brief\": \"\"}\n```",
-            "```goko-task\n{\"brief\": \"one\"}\n```\n```goko-task\n{\"brief\": \"two\"}\n```",
-            "```json\n{\"brief\": \"Fix checkout\"}\n```",
-        ] {
-            assert_eq!(brief(text), None, "{text}");
-        }
-        let long = format!(
-            "```goko-task\n{{\"brief\": \"{}\"}}\n```",
-            "x".repeat(TASK_BRIEF_CAP + 1)
-        );
-        assert_eq!(brief(&long), None);
-        assert_eq!(
-            task_brief(
-                &post(
-                    TeamPostKind::Member,
-                    "dev",
-                    "```goko-task\n{\"brief\": \"x\"}\n```"
-                ),
-                Some("lead")
-            ),
-            None
-        );
-        assert_eq!(
-            task_brief(
-                &post(
-                    TeamPostKind::Owner,
-                    "lead",
-                    "```goko-task\n{\"brief\": \"x\"}\n```"
-                ),
-                Some("lead")
-            ),
-            None
-        );
     }
 
     mod lead_workers {
@@ -2486,7 +2375,7 @@ mod tests {
             put_preset(&l.service, true, &lead, &dev);
             let text = section(&l, &lead, &dev);
             assert!(text.contains("Workers are unavailable"));
-            assert!(text.contains("Tell the owner"));
+            assert!(text.contains("press Set target"));
             assert!(!text.contains("gokoc team"));
         }
 
@@ -2723,6 +2612,10 @@ mod tests {
             );
             assert!(lead_prompt.contains("<lead-workers>"));
             assert!(!dev_prompt.contains("<lead-workers>"));
+            assert!(lead_prompt.contains("create tasks and start workers"));
+            assert!(lead_prompt.contains("There is no Start button"));
+            assert!(!lead_prompt.contains("goko-task"));
+            assert!(!dev_prompt.contains("There is no Start button"));
         }
 
         #[test]
@@ -2747,7 +2640,7 @@ mod tests {
             let skills_at = before.find(skills.index.as_str()).unwrap();
             let thread_at = before.find("<thread>").unwrap();
             let thread_end = before.find("</thread>").unwrap() + "</thread>".len();
-            let lead_at = before.find("<lead-workers>").unwrap();
+            let lead_at = before.rfind("<lead-workers>\n").unwrap();
             assert!(skills_at < thread_at && thread_end <= lead_at, "{before}");
             exec(
                 &l.service,
