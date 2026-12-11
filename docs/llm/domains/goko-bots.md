@@ -612,6 +612,12 @@ The system SHALL let a team lead whose thread is enabled and bound start workers
 - WHEN the lead runs `gokoc team worker start --agent devin --task T1` and does not name a permission mode
 - THEN Goko starts the worker with the default model, effort and permission mode without creating a bot the owner sees, a Full access worker asks no permission, and the lead cannot raise or lower the mode
 
+#### Scenario: A finished ad-hoc worker is cleaned up
+
+- GIVEN an ad-hoc worker that is done, failed, stopped or abandoned and has no turn running
+- WHEN its dispatch settles, or the daemon starts
+- THEN Goko removes the hidden bot's home folder under the bots folder, keeps the hidden bot record and its chat so the worker card and transcript still open, and leaves member bot homes alone
+
 #### Scenario: The lead steers a running worker
 
 - GIVEN a worker whose turn is running

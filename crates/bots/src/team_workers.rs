@@ -537,6 +537,49 @@ pub(crate) fn recover(store: &BotStore) -> Result<(), BotError> {
     Ok(())
 }
 
+/// Removes the home folder of every ad-hoc worker bot whose worker is done,
+/// failed, stopped or abandoned and has no turn running, in `thread_id` or in
+/// every thread. The hidden bot record and its chat stay, so the worker card
+/// and transcript still open; only the folder that a new turn would need goes.
+pub(crate) fn sweep_ad_hoc_homes(service: &BotService, thread_id: Option<&str>) {
+    let rows: Vec<(String, Option<String>)> = {
+        let Ok(conn) = service.store.lock() else {
+            return;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT bot_id, chat_id FROM bot_team_workers
+             WHERE ad_hoc=1 AND status IN ('done','failed','stopped','abandoned')
+               AND (?1 IS NULL OR thread_id=?1)",
+        ) else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map(params![thread_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        else {
+            return;
+        };
+        rows.filter_map(Result::ok).collect()
+    };
+    for (bot_id, chat_id) in rows {
+        if chat_id
+            .as_deref()
+            .is_some_and(|chat_id| service.chats.turn(chat_id).is_some())
+        {
+            continue;
+        }
+        let Ok(Some(bot)) = service.store.bot(&bot_id) else {
+            continue;
+        };
+        let path = PathBuf::from(&bot.home_path);
+        // Only a folder directly under the bots root is ours to remove.
+        if path.parent() != Some(service.bots_root.as_path()) || !path.is_dir() {
+            continue;
+        }
+        if let Ok(home) = BotsHome::at(&path) {
+            let _ = home.remove();
+        }
+    }
+}
+
 /// Stops a worker: its turn is cancelled and its process group killed. The
 /// worker is Stopping and stays claimed until the end is observed. A stop that
 /// is not confirmed within `stop_confirm` leaves it Interrupted, never Failed.
@@ -3289,6 +3332,68 @@ mod tests {
             l.base
         );
         assert_eq!(git(&l.root, &["rev-parse", "HEAD"]).unwrap().trim(), l.base);
+    }
+
+    #[tokio::test]
+    async fn a_finished_ad_hoc_worker_loses_its_home_folder_but_keeps_its_transcript() {
+        let l = live("worker-adhoc-sweep");
+        let (pm, dev) = (bot(&l.service, "Lead"), bot(&l.service, "Dev"));
+        put_preset(&l.service, true, &pm, &dev);
+        let task =
+            team_tasks::create(&l.service.store, "thread", "Docs", "Write docs", &[]).unwrap();
+        let s = start(
+            WorkerWho::Agent {
+                id: "devin".into(),
+                model: None,
+                effort: None,
+            },
+            WorkerWhat::Task(task.id.clone()),
+        );
+        let planned = plan(&l.service, &s, Some(&options(&[], &[]))).unwrap();
+        let receipt = create(&l.service, &s, planned).unwrap();
+        let store = &l.service.store;
+        let hidden = store.bot(&receipt.worker.bot_id).unwrap().unwrap();
+        let member_home = store.bot(&dev).unwrap().unwrap().home_path;
+        fs::create_dir_all(&member_home).unwrap();
+        store
+            .append_message(
+                &hidden.chat_id,
+                MessageRole::Assistant,
+                MessageKind::Text,
+                &serde_json::json!({ "text": "wrote the docs" }),
+            )
+            .unwrap();
+
+        sweep_ad_hoc_homes(&l.service, None);
+        assert!(
+            Path::new(&hidden.home_path).is_dir(),
+            "a running worker keeps its home"
+        );
+
+        l.service
+            .team_dispatch_done(
+                "thread",
+                &receipt.dispatch.id,
+                DispatchOutcome::Succeeded,
+                "shipped",
+            )
+            .unwrap();
+        assert_eq!(worker_field(store, &receipt.worker.id, "status"), "done");
+        assert!(!Path::new(&hidden.home_path).exists());
+        assert!(
+            Path::new(&member_home).is_dir(),
+            "member homes are not touched"
+        );
+        assert!(store.bot(&hidden.id).unwrap().is_some());
+        let opened = l
+            .service
+            .team_worker_open("thread", &receipt.worker.id, None, false)
+            .unwrap();
+        assert_eq!(opened.worker.agent_id, "devin");
+        let (messages, _) = store.messages(&hidden.chat_id, None, 50).unwrap();
+        assert!(messages
+            .iter()
+            .any(|message| message.body["text"] == "wrote the docs"));
     }
 
     #[test]
