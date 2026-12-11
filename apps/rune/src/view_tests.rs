@@ -10635,3 +10635,60 @@ fn a_png_previews_as_an_image_without_a_text_read() {
     assert_eq!(s.view, View::Preview);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn bots_starter_team_is_reviewed_then_created_with_full_access() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(&mut s, Vec::new());
+    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "New team");
+    settle(&mut rt);
+    click_label(&mut rt, "Use starter team");
+    let team = match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::PreviewImport { text, starter } => {
+                    assert!(starter, "the starter team asks for agent defaults");
+                    serde_json::from_str::<protocol::team::PortableTeam>(text).unwrap()
+                }
+                other => panic!("expected a starter preview, got {other:?}"),
+            }
+        }
+        other => panic!("expected a team preset action, got {other:?}"),
+    };
+    assert_eq!(
+        team,
+        protocol::team::starter_team("opencode"),
+        "every starter bot uses the installed agent a new bot would get"
+    );
+    bots::state::feed_teams(
+        &mut rt.state,
+        bots::team_runs::Pending::Preset(bots::team_presets::Pending::Starter),
+        serde_json::json!({
+            "team": team,
+            "modes": {"pm":"full-access","dev":"full-access","qa":"full-access"}
+        }),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Review starter team"));
+    for label in ["PM / full-access", "Dev / full-access", "QA / full-access"] {
+        assert!(bot_has(&rt, label), "{label}");
+    }
+    click_label(&mut rt, "Create team");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::ConfirmImport { team, starter, .. } => {
+                    assert!(starter);
+                    assert_eq!(team.name, "Starter team");
+                    assert_eq!(team.roles.pm.name, "Lead");
+                }
+                other => panic!("expected a starter confirm, got {other:?}"),
+            }
+        }
+        other => panic!("expected a team preset action, got {other:?}"),
+    }
+}

@@ -39,7 +39,13 @@ reports and questions, steers them and asks Goko to run the approved checks on a
 worker's exact commit; the owner answers worker permission prompts unless the
 team also allows the lead, and accepts an unchanged clean commit. Goko never
 pushes, merges or deletes a worktree, and checks execute on the host. Team file
-import starts no worker and exports only the PM, Dev and QA roles.
+import starts no worker and exports only the PM, Dev and QA roles. Imported
+members get their slot's default role ("Lead and PM", "Developer", "QA") so the
+team chat never lists them with no role. **Use starter team** on the New team
+page opens the same review for a built-in team: Lead (also the PM), Dev and QA,
+each with a purpose and role guidance, on the agent a new bot would get and with
+that agent's usual default mode (Full access where offered), where a team file
+gets read-only for PM and QA. Every bot, member and role stays editable.
 
 With `gokod` 0.7.0 or newer, a bot's Settings can link up to 20 registered
 local projects as skill sources for Home Chat. Discovery reads
@@ -497,6 +503,12 @@ The system SHALL let the owner save multiple named PM, Dev and QA presets that c
 - GIVEN a valid team JSON file without device-specific commands, paths, credentials, permissions, or private history
 - WHEN the receiver reviews the roles and confirms creation
 - THEN Goko creates a new preset, three new bots with local defaults and empty Home chats, and no agent process or worktree
+
+#### Scenario: The owner starts from the starter team
+
+- GIVEN the owner has no team yet
+- WHEN they choose Use starter team, review the names and agents, and confirm
+- THEN Goko creates a preset and three new bots named Lead, Dev and QA with their purposes, guidance and member roles, each with its agent's default mode, and the owner can rename, reconfigure or remove any of them afterwards
 
 #### Scenario: Import cannot finish safely
 

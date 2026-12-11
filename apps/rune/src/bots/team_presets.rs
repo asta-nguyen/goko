@@ -34,6 +34,8 @@ pub enum Pending {
     Removed(String),
     Export,
     Preview,
+    /// The built-in starter team's review.
+    Starter,
     Imported,
 }
 
@@ -120,6 +122,8 @@ struct ImportForm {
     efforts: [TextEdit; 3],
     agents: [ComboboxState; 3],
     submission: Option<(String, PortableTeam)>,
+    /// The built-in starter team: its bots get Full access like a new bot.
+    starter: bool,
 }
 
 #[derive(Deserialize)]
@@ -206,7 +210,10 @@ pub(super) fn pick_import(_s: &mut State, tx: &mut Tx) {
                 Ok(text) => act(
                     s,
                     Pending::Preview,
-                    TeamPresetAction::PreviewImport { text },
+                    TeamPresetAction::PreviewImport {
+                        text,
+                        starter: false,
+                    },
                 ),
                 Err(error) => s.bots.teams.error = Some(error.to_string()),
             },
@@ -214,6 +221,27 @@ pub(super) fn pick_import(_s: &mut State, tx: &mut Tx) {
             Err(error) => s.bots.teams.error = Some(error.to_string()),
         },
     );
+}
+
+/// The agent every starter bot starts on: the one a new bot would get.
+pub(super) fn starter_agent(agents: &[app_core::acp::AcpAgent]) -> String {
+    state::default_agent(agents).unwrap_or_else(|| "claude".into())
+}
+
+/// Review the built-in Lead/PM, Dev and QA team before any bot is created.
+pub(super) fn use_starter(s: &mut State) {
+    let team = starter_team(&starter_agent(&s.editor.acp.agents));
+    match serde_json::to_string(&team) {
+        Ok(text) => act(
+            s,
+            Pending::Starter,
+            TeamPresetAction::PreviewImport {
+                text,
+                starter: true,
+            },
+        ),
+        Err(error) => s.bots.teams.error = Some(error.to_string()),
+    }
 }
 
 fn save_export(s: &mut State, tx: &mut Tx) {
@@ -267,7 +295,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn initialize_import(preview: ImportPreview) -> ImportForm {
+fn initialize_import(preview: ImportPreview, starter: bool) -> ImportForm {
     let team = preview.team;
     let names = ROLES.map(|(role, _)| TextEdit::new(&team.roles.get(role).name));
     let models = ROLES
@@ -283,6 +311,7 @@ fn initialize_import(preview: ImportPreview) -> ImportForm {
         efforts,
         agents: Default::default(),
         submission: None,
+        starter,
     }
 }
 
@@ -306,12 +335,14 @@ fn confirm_import(s: &mut State) {
         .filter(|(_, previous)| previous == &team)
         .map_or_else(|| uuid::Uuid::new_v4().to_string(), |(id, _)| id.clone());
     form.submission = Some((key.clone(), team.clone()));
+    let starter = form.starter;
     act(
         s,
         Pending::Imported,
         TeamPresetAction::ConfirmImport {
             request_id: key,
             team: Box::new(team),
+            starter,
         },
     );
 }
@@ -355,8 +386,11 @@ pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, Bridge
             panel.next = page.next;
             panel.loaded = true;
         }),
-        Pending::Preview => serde_json::from_value::<ImportPreview>(value)
-            .map(|preview| panel.import = Some(initialize_import(preview))),
+        Pending::Preview | Pending::Starter => {
+            let starter = matches!(kind, Pending::Starter);
+            serde_json::from_value::<ImportPreview>(value)
+                .map(|preview| panel.import = Some(initialize_import(preview, starter)))
+        }
         Pending::Export => {
             serde_json::from_value::<Export>(value).map(|export| panel.export = Some(export))
         }
@@ -464,10 +498,29 @@ fn export_view(s: &State, ink: &Ink, export: &Export) -> El {
 }
 
 fn import_view(s: &State, ink: &Ink, import: &ImportForm, layer: &mut Vec<El>) -> El {
-    let mut content = col().gap(8.0)
-        .child(theme::txt("Review imported team", T14M, ink.text))
-        .child(theme::txt("This creates three new bots. Review the text and local provider choices. Setup is not checked; no agent will start.", T12, ink.muted).wrap())
-        .child(field(s, "import-team-name", &import.name, "Team name", 1, |s| &mut s.bots.teams.presets.import.as_mut().unwrap().name));
+    let (title, note) = if import.starter {
+        (
+            "Review starter team",
+            "This creates three new bots: a lead who also acts as PM, a developer and QA, each with Full access like a new bot. Change any name or agent here; after creating, edit each bot's mode and purpose on its page, and members and roles in the team settings. Setup is not checked; no agent will start.",
+        )
+    } else {
+        (
+            "Review imported team",
+            "This creates three new bots. Review the text and local provider choices. Setup is not checked; no agent will start.",
+        )
+    };
+    let mut content = col()
+        .gap(8.0)
+        .child(theme::txt(title, T14M, ink.text))
+        .child(theme::txt(note, T12, ink.muted).wrap())
+        .child(field(
+            s,
+            "import-team-name",
+            &import.name,
+            "Team name",
+            1,
+            |s| &mut s.bots.teams.presets.import.as_mut().unwrap().name,
+        ));
     let agents = [
         ComboboxOption::new("devin", "Devin"),
         ComboboxOption::new("claude", "Claude"),
@@ -477,9 +530,13 @@ fn import_view(s: &State, ink: &Ink, import: &ImportForm, layer: &mut Vec<El>) -
     ];
     for (index, (role, label)) in ROLES.into_iter().enumerate() {
         let bot = import.team.roles.get(role);
-        let read_only = matches!(role, TeamRole::Pm | TeamRole::Qa);
+        let read_only = !import.starter && matches!(role, TeamRole::Pm | TeamRole::Qa);
         let choices = if read_only { &agents[..4] } else { &agents[..] };
-        let mode = if read_only {
+        // The starter's modes come from the daemon, so an older daemon that
+        // gives the team file's safe modes is shown truthfully.
+        let mode = if import.starter {
+            import.modes.get(role).as_str()
+        } else if read_only {
             "read-only"
         } else if bot.agent_id == "devin" {
             "accept-edits"

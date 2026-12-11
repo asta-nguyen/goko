@@ -553,14 +553,26 @@ pub(super) fn view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) 
                 .truncate(),
         );
     if form.existing.is_none() {
-        title_row = title_row.child(busy_button(
-            Button::new("Import team file")
-                .variant(ButtonVariant::Outline)
-                .icon(&theme::FILE_UP)
-                .on_press_tx(team_presets::pick_import),
-            s.bots.teams.presets.busy(),
-            kit,
-        ));
+        title_row = title_row.child(
+            row()
+                .gap(8.0)
+                .child(busy_button(
+                    Button::new("Use starter team")
+                        .variant(ButtonVariant::Outline)
+                        .help("A lead who also acts as PM, a developer and QA, ready to edit")
+                        .on_press(team_presets::use_starter),
+                    s.bots.teams.presets.busy(),
+                    kit,
+                ))
+                .child(busy_button(
+                    Button::new("Import team file")
+                        .variant(ButtonVariant::Outline)
+                        .icon(&theme::FILE_UP)
+                        .on_press_tx(team_presets::pick_import),
+                    s.bots.teams.presets.busy(),
+                    kit,
+                )),
+        );
     }
     content = content.child(title_row);
     content = content.child(section(

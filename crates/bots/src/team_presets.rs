@@ -72,6 +72,29 @@ fn members_from_roles(roles: &TeamRoles<TeamRoleSnapshot>) -> Vec<TeamMember> {
         .collect()
 }
 
+/// An imported team's members, each with its slot's default role so the team
+/// chat does not show them as having no role.
+fn members_with_default_roles(roles: &TeamRoles<TeamRoleSnapshot>) -> Vec<TeamMember> {
+    roles
+        .iter()
+        .filter(|(_, member)| !member.bot_id.is_empty())
+        .map(|(slot, member)| TeamMember {
+            bot_id: member.bot_id.clone(),
+            name: member.name.clone(),
+            role: slot.default_member_role().into(),
+        })
+        .collect()
+}
+
+/// A member role the team file cannot carry: neither empty nor the default
+/// for the member's PM, Dev or QA slot.
+fn custom_member_role(preset: &TeamPreset, member: &TeamMember) -> bool {
+    !member.role.is_empty()
+        && !preset.roles.iter().any(|(slot, role)| {
+            role.bot_id == member.bot_id && member.role == slot.default_member_role()
+        })
+}
+
 fn normalized(mut preset: TeamPreset) -> TeamPreset {
     if preset.members.is_empty() {
         preset.members = members_from_roles(&preset.roles);
@@ -93,7 +116,36 @@ fn permission(role: TeamRole, agent: &str) -> Result<PermissionMode, BotError> {
         .ok_or_else(|| BotError::invalid(format!("{agent} cannot be configured for {role:?}")))
 }
 
+/// The modes the bots of a team file get, or, for the built-in starter team,
+/// each agent's usual default (Full access where offered) like a new bot.
+fn modes(team: &PortableTeam, starter: bool) -> Result<TeamRoles<PermissionMode>, BotError> {
+    if !starter {
+        return validate(team);
+    }
+    check(team)?;
+    let default = |slot: TeamRole| {
+        let agent = &team.roles.get(slot).agent_id;
+        crate::launch::spec_for(agent)
+            .map(|spec| spec.default_mode())
+            .ok_or_else(|| BotError::invalid(format!("Unknown built-in agent: {agent}")))
+    };
+    Ok(TeamRoles {
+        pm: default(TeamRole::Pm)?,
+        dev: default(TeamRole::Dev)?,
+        qa: default(TeamRole::Qa)?,
+    })
+}
+
 fn validate(team: &PortableTeam) -> Result<TeamRoles<PermissionMode>, BotError> {
+    check(team)?;
+    Ok(TeamRoles {
+        pm: permission(TeamRole::Pm, &team.roles.pm.agent_id)?,
+        dev: permission(TeamRole::Dev, &team.roles.dev.agent_id)?,
+        qa: permission(TeamRole::Qa, &team.roles.qa.agent_id)?,
+    })
+}
+
+fn check(team: &PortableTeam) -> Result<(), BotError> {
     if team.format != "goko-team" || team.version != 1 {
         return Err(BotError::invalid("unsupported team JSON format or version"));
     }
@@ -108,11 +160,7 @@ fn validate(team: &PortableTeam) -> Result<TeamRoles<PermissionMode>, BotError> 
         validate_option("model", role.model.as_deref())?;
         validate_option("effort", role.effort.as_deref())?;
     }
-    Ok(TeamRoles {
-        pm: permission(TeamRole::Pm, &team.roles.pm.agent_id)?,
-        dev: permission(TeamRole::Dev, &team.roles.dev.agent_id)?,
-        qa: permission(TeamRole::Qa, &team.roles.qa.agent_id)?,
-    })
+    Ok(())
 }
 
 fn fresh_name(name: &str, used: &mut HashSet<String>) -> String {
@@ -376,7 +424,10 @@ impl TeamPresets {
                     || preset.worker_model.is_some()
                     || preset.worker_effort.is_some()
                     || preset.worker_permission.is_some()
-                    || preset.members.iter().any(|member| !member.role.is_empty())
+                    || preset
+                        .members
+                        .iter()
+                        .any(|member| custom_member_role(&preset, member))
                     || preset.members.iter().any(|member| {
                         !preset
                             .roles
@@ -419,12 +470,12 @@ impl TeamPresets {
                     "omitted_team_fields": omitted_team_fields,
                 }))
             }
-            TeamPresetAction::PreviewImport { text } => {
+            TeamPresetAction::PreviewImport { text, starter } => {
                 if text.len() > FILE_CAP {
                     return Err(BotError::invalid("the team file exceeds 64 KiB"));
                 }
                 let mut team: PortableTeam = serde_json::from_str(&text).map_err(json_error)?;
-                let modes = validate(&team)?;
+                let modes = modes(&team, starter)?;
                 let (mut presets, mut bots) = used_names(service)?;
                 team.name = fresh_name(&team.name, &mut presets);
                 for role in [&mut team.roles.pm, &mut team.roles.dev, &mut team.roles.qa] {
@@ -432,18 +483,31 @@ impl TeamPresets {
                 }
                 Ok(json!({ "team": team, "modes": modes }))
             }
-            TeamPresetAction::ConfirmImport { request_id, team } => {
-                import(service, &request_id, *team)
-            }
+            TeamPresetAction::ConfirmImport {
+                request_id,
+                team,
+                starter,
+            } => import(service, &request_id, *team, starter),
         }
     }
 }
 
-fn import(service: &BotService, request: &str, team: PortableTeam) -> Result<Value, BotError> {
+fn import(
+    service: &BotService,
+    request: &str,
+    team: PortableTeam,
+    starter: bool,
+) -> Result<Value, BotError> {
     if !uuid::Uuid::parse_str(request).is_ok_and(|id| id.to_string() == request) {
         return Err(BotError::invalid("expected a canonical import UUID"));
     }
-    let payload = encode(&team)?;
+    // A starter import keys its receipt apart from a team file's, so a retry
+    // cannot switch the modes; a team file keeps the key it always had.
+    let payload = if starter {
+        encode(&json!({ "starter": team }))?
+    } else {
+        encode(&team)?
+    };
     let previous: Option<(String, String)> = service
         .store
         .lock()?
@@ -464,7 +528,7 @@ fn import(service: &BotService, request: &str, team: PortableTeam) -> Result<Val
     if payload.len() > FILE_CAP {
         return Err(BotError::invalid("the team file exceeds 64 KiB"));
     }
-    let modes = validate(&team)?;
+    let modes = modes(&team, starter)?;
     let (presets, mut bots) = used_names(service)?;
     if presets.contains(&normalized_name(&team.name))
         || team
@@ -527,7 +591,7 @@ fn import(service: &BotService, request: &str, team: PortableTeam) -> Result<Val
             id: uuid::Uuid::new_v4().to_string(),
             revision: 1,
             name: team.name,
-            members: members_from_roles(&roles),
+            members: members_with_default_roles(&roles),
             roles,
             instructions: String::new(),
             lead_runs_workers: false,
@@ -606,7 +670,7 @@ mod tests {
             },
         };
         let key = "90642651-17c6-407a-881e-444c6093f169";
-        assert!(import(&service, key, team.clone()).is_err());
+        assert!(import(&service, key, team.clone(), false).is_err());
         assert!(service.store.bots().unwrap().is_empty());
         assert_eq!(service.bots_root.read_dir().unwrap().count(), 0);
         assert_eq!(
@@ -619,7 +683,136 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TRIGGER fail_second_bot")
             .unwrap();
-        assert!(import(&service, key, team).is_ok());
+        assert!(import(&service, key, team, false).is_ok());
         assert_eq!(service.store.bots().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_starter_team_gives_every_agent_its_usual_default_mode() {
+        for agent in ["devin", "claude", "opencode", "gemini", "codex"] {
+            let team = starter_team(agent);
+            let modes = modes(&team, true).unwrap();
+            let default = crate::launch::spec_for(agent).unwrap().default_mode();
+            assert_eq!(default, PermissionMode::FullAccess, "{agent}");
+            for (_, mode) in modes.iter() {
+                assert_eq!(*mode, default, "{agent}");
+            }
+        }
+        // The same roles as a team file still get the safe import modes.
+        let safe = modes(&starter_team("claude"), false).unwrap();
+        assert_eq!(safe.pm, PermissionMode::ReadOnly);
+        assert_eq!(safe.dev, PermissionMode::Ask);
+        assert_eq!(safe.qa, PermissionMode::ReadOnly);
+        assert!(modes(&starter_team("missing-agent"), true).is_err());
+    }
+
+    fn confirm(service: &BotService, request: &str, preview: &Value) -> TeamPreset {
+        let team: PortableTeam = serde_json::from_value(preview["team"].clone()).unwrap();
+        let preset = TeamPresets::act(
+            service,
+            TeamPresetAction::ConfirmImport {
+                request_id: request.into(),
+                team: Box::new(team),
+                starter: true,
+            },
+        )
+        .unwrap();
+        serde_json::from_value(preset).unwrap()
+    }
+
+    fn preview(service: &BotService, agent: &str) -> Value {
+        let text = serde_json::to_string(&starter_team(agent)).unwrap();
+        TeamPresets::act(
+            service,
+            TeamPresetAction::PreviewImport {
+                text,
+                starter: true,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_starter_team_imports_lead_dev_and_qa_with_roles_and_stays_editable() {
+        let dir = TempDir::new("team-starter");
+        let service = BotService::open(dir.path()).unwrap();
+        let first = preview(&service, "claude");
+        assert_eq!(
+            first["modes"],
+            json!({"pm":"full-access","dev":"full-access","qa":"full-access"})
+        );
+        let request = "1b0e6d0e-5d3c-4d43-9a39-0f3b1c8f6a11";
+        let preset = confirm(&service, request, &first);
+        assert_eq!(confirm(&service, request, &first).id, preset.id);
+        assert_eq!(service.store.bots().unwrap().len(), 3);
+        assert_eq!(preset.name, "Starter team");
+        let names: Vec<_> = preset.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Lead", "Dev", "QA"]);
+        for (slot, role) in preset.roles.iter() {
+            let member = preset
+                .members
+                .iter()
+                .find(|member| member.bot_id == role.bot_id)
+                .unwrap();
+            assert_eq!(member.role, slot.default_member_role());
+            assert!(!role.guidance.is_empty());
+            let bot = service.bot(&role.bot_id).unwrap();
+            assert_eq!(bot.agent_id, "claude");
+            assert_eq!(bot.permission_mode, PermissionMode::FullAccess);
+            assert!(!service.purpose(&bot.info()).is_empty());
+        }
+        // Default member roles still export as a plain team file.
+        let export = TeamPresets::act(
+            &service,
+            TeamPresetAction::Export {
+                preset_id: preset.id.clone(),
+                revision: preset.revision,
+            },
+        )
+        .unwrap();
+        assert_eq!(export["omitted_team_fields"], false);
+
+        // The owner can drop QA, rename a role and save; the QA bot stays.
+        let qa = preset.roles.qa.bot_id.clone();
+        let mut members = preset.members.clone();
+        members.retain(|member| member.bot_id != qa);
+        members[1].role = "Backend developer".into();
+        let mut roles = preset.roles.clone();
+        roles.qa = TeamRoleSnapshot {
+            bot_id: String::new(),
+            name: String::new(),
+            guidance: String::new(),
+        };
+        let saved = TeamPresets::act(
+            &service,
+            TeamPresetAction::Save {
+                preset_id: Some(preset.id.clone()),
+                revision: Some(preset.revision),
+                name: preset.name.clone(),
+                roles: Box::new(roles),
+                members,
+                instructions: String::new(),
+                lead_runs_workers: false,
+                lead_answers_prompts: false,
+                worker_agent_id: String::new(),
+                worker_model: None,
+                worker_effort: None,
+                worker_permission: None,
+            },
+        )
+        .unwrap();
+        let saved: TeamPreset = serde_json::from_value(saved).unwrap();
+        assert_eq!(saved.members.len(), 2);
+        assert_eq!(saved.members[1].role, "Backend developer");
+        assert!(service.bot(&qa).is_ok());
+
+        // A second starter team gets fresh names, and Codex may lead it.
+        let second = preview(&service, "codex");
+        assert_eq!(second["team"]["name"], "Starter team (2)");
+        assert_eq!(second["team"]["roles"]["pm"]["name"], "Lead (2)");
+        let second = confirm(&service, "4d2b6c1e-3f0a-4a8e-9a55-2b7c0d9e1f33", &second);
+        let lead = service.bot(&second.roles.pm.bot_id).unwrap();
+        assert_eq!(lead.agent_id, "codex");
+        assert_eq!(lead.permission_mode, PermissionMode::FullAccess);
     }
 }

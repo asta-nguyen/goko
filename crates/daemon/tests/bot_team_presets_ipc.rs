@@ -534,3 +534,45 @@ async fn save_validates_lead_switches_and_worker_defaults_then_round_trips() {
     assert!(!text.contains("deepseek-v4-flash-high"), "{text}");
     assert!(!text.contains("lead_runs_workers"), "{text}");
 }
+
+#[tokio::test]
+async fn the_starter_team_imports_over_the_wire_with_agent_defaults() {
+    let home = TempDir::new("team-starter");
+    let _daemon = Daemon::start(&home);
+    let mut client = common::connect(&Paths::at(home.path()).unwrap()).await;
+    let text = serde_json::to_string(&protocol::team::starter_team("devin")).unwrap();
+    let preview = action(
+        &mut client,
+        json!({"kind":"preview_import","text":text,"starter":true}),
+    )
+    .await;
+    assert_eq!(
+        preview["result"]["modes"],
+        json!({"pm":"full-access","dev":"full-access","qa":"full-access"}),
+        "{preview}"
+    );
+    // Without the flag the same roles are a team file and keep the safe modes.
+    let file = action(&mut client, json!({"kind":"preview_import","text":text})).await;
+    assert_eq!(
+        file["result"]["modes"],
+        json!({"pm":"read-only","dev":"accept-edits","qa":"read-only"})
+    );
+    let saved = action(
+        &mut client,
+        json!({"kind":"confirm_import","request_id":"5b8f0e2a-6c1d-4f3b-8a7e-9d0c1b2a3f44",
+               "team":preview["result"]["team"],"starter":true}),
+    )
+    .await;
+    assert!(saved.get("result").is_some(), "{saved}");
+    let roles: Vec<_> = saved["result"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["role"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(roles.len(), 3);
+    assert!(roles[0].starts_with("Lead and PM"), "{roles:?}");
+    for bot in bots(&mut client).await {
+        assert_eq!(bot["bot"]["permission_mode"], "full-access", "{bot}");
+    }
+}
