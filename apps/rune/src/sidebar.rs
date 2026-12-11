@@ -1060,7 +1060,9 @@ fn start_picked_session(s: &mut State, id: &str) {
     s.view = crate::View::Terminal;
     match id {
         PICK_CUSTOM => s.ask_for_input(SidebarInput::CustomCommand { target }),
-        "shell" if in_view => s.new_shell_tab(),
+        "shell" if in_view => {
+            s.new_shell_tab();
+        }
         agent => s.request_session_argv(target, agent.to_string()),
     }
 }

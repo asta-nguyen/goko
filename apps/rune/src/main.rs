@@ -1361,12 +1361,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .min_h(0.0)
             .child(settings::view(s, ink))
     } else if s.view == View::Bots {
+        // The tab bar stays so the view switch (and the way back to the
+        // terminal tabs) is always on screen.
         col()
             .grow(1.0)
             .min_w(0.0)
             .h_full()
             .min_h(0.0)
-            .child(bots::workspace(s, ink))
+            .child(chrome::tab_bar(s, ink))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .w_full()
+                    .child(bots::workspace(s, ink)),
+            )
     } else {
         let content = match s.view {
             View::Editor => editor::workspace::workspace(s, ink, &s.editor.kit),

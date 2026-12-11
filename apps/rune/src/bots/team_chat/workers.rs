@@ -115,7 +115,7 @@ pub(super) fn gate(s: &State, ink: &Ink, gate: &TeamGate) -> El {
                 .min_w(0.0)
                 .wrap_anywhere(),
             );
-            let mut actions = row().gap(6.0).wrap();
+            let mut actions = row().gap(6.0).flex_wrap();
             for option in &gate.options {
                 let gate_id = gate.id.clone();
                 let resolution = option.clone();
@@ -312,7 +312,7 @@ fn observed_head(detail: &TeamThreadDetail, worker: &TeamWorker) -> Option<Strin
 fn worker_actions(s: &State, ink: &Ink, detail: &TeamThreadDetail, worker: &TeamWorker) -> El {
     let kit = &s.editor.kit;
     let pending = s.bots.teams.thread.worker_actions.contains(&worker.id);
-    let mut actions = row().gap(6.0).wrap();
+    let mut actions = row().gap(6.0).flex_wrap();
     let worker_id = worker.id.clone();
     actions = actions.child(
         Button::new("Review diff")

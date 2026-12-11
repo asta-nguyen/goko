@@ -202,7 +202,8 @@ impl State {
     /// workspace, else a `$HOME` shell belonging to that workspace under a
     /// generated name: New tab, ⌘T and the sidebar's `+`. Either way it lands
     /// where the sidebar and tab bar are looking, so it is never hidden.
-    pub fn new_shell_tab(&mut self) {
+    /// Returns whether the request went out.
+    pub fn new_shell_tab(&mut self) -> bool {
         // A real shell session: the daemon owns the session, the app records
         // why it exists.
         let target = self
@@ -214,13 +215,16 @@ impl State {
         } else {
             String::new()
         };
-        self.launch_session(SessionLaunch {
-            argv: vec![backend::default_shell()],
-            cwd,
-            project_id,
-            agent: "shell".to_string(),
-            title,
-        });
+        self.launch_session_placed(
+            SessionLaunch {
+                argv: vec![backend::default_shell()],
+                cwd,
+                project_id,
+                agent: "shell".to_string(),
+                title,
+            },
+            Placement::Tab,
+        )
     }
 
     /// `launch_session` with a chosen landing spot for the new session —

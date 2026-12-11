@@ -729,7 +729,7 @@ pub(super) fn permission_card(
         .options
         .iter()
         .position(|option| option.kind.starts_with("allow"));
-    let mut actions = row().gap(6.0).wrap();
+    let mut actions = row().gap(6.0).flex_wrap();
     for (index, option) in request.options.iter().enumerate() {
         let variant = if Some(index) == primary {
             ButtonVariant::Submit

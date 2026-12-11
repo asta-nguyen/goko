@@ -1755,7 +1755,7 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
         };
         return column
             .child(body.grow(1.0).min_h(0.0))
-            .child(super::team_thread_project::context(s, ink, layer))
+            .child(project_context_row(s, ink, layer))
             .child(composer_row(s, ink, preset));
     };
     let mut thread = col().w_full().max_w(chat::CHAT_WIDTH).gap(14.0);
@@ -1811,7 +1811,7 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
         column = column.child(context);
     }
     column = column.child(messages);
-    column = column.child(super::team_thread_project::context(s, ink, layer));
+    column = column.child(project_context_row(s, ink, layer));
     if let Some(error) = &chat.error {
         column = column.child(error_row(s, ink, error));
     }
@@ -1873,6 +1873,17 @@ fn target_bar(s: &State, ink: &Ink, preset: &TeamPreset, detail: &TeamThreadDeta
 }
 
 /// The composer sits at the bottom, centred on the chat column.
+/// The thread's project card, inset and as wide as the composer under it so
+/// it doesn't run to the panel's edge.
+fn project_context_row(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
+    col().w_full().px(20.0).items_center().child(
+        super::team_thread_project::context(s, ink, layer)
+            .max_w(chat::CHAT_WIDTH)
+            .w_full()
+            .min_w(0.0),
+    )
+}
+
 fn composer_row(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
     let mut column = col().w_full().px(20.0).pt(8.0).pb(14.0).items_center();
     if let Some(pinned) = pinned_permissions(s, ink) {
@@ -2320,7 +2331,7 @@ fn stage_stepper(ink: &Ink, run: &BotTeamRun, detail: Option<&BotTeamRunDetail>)
 fn run_actions(s: &State, run: &BotTeamRun, continue_or_details: bool) -> El {
     let kit = &s.editor.kit;
     let pending = s.bots.teams.thread.act_pending;
-    let mut actions = row().gap(8.0).wrap();
+    let mut actions = row().gap(8.0).flex_wrap();
     if continue_or_details && run.can_continue {
         let id = run.id.clone();
         let revision = run.revision;
@@ -2377,7 +2388,7 @@ fn review_actions(s: &State, run: &BotTeamRun) -> El {
     let Some(candidate) = &run.candidate else {
         return run_actions(s, run, true);
     };
-    let mut actions = row().gap(8.0).wrap();
+    let mut actions = row().gap(8.0).flex_wrap();
     let id = run.id.clone();
     actions = actions.child(
         Button::new("Review diff")

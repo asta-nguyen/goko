@@ -189,12 +189,12 @@ impl Connection {
         crate::platform::configure_child(&mut command);
         let mut child = command.spawn().map_err(|error| {
             remove_owned_dir(&owned_dir);
-            spawn_error(&spec.program, error)
+            spawn_error(&spec.program, cwd, error)
         })?;
         let job = crate::platform::ChildJob::assign(child.id().unwrap_or(0)).map_err(|error| {
             let _ = child.start_kill();
             remove_owned_dir(&owned_dir);
-            spawn_error(&spec.program, error)
+            spawn_error(&spec.program, cwd, error)
         })?;
         let stdin = child.stdin.take().expect("piped agent stdin");
         let stdout = child.stdout.take().expect("piped agent stdout");
@@ -938,11 +938,21 @@ fn fresh_dir() -> Result<PathBuf, AcpError> {
     Ok(dir)
 }
 
-fn spawn_error(program: &str, error: std::io::Error) -> AcpError {
-    AcpError::new(
-        Code::DaemonStartFailed,
-        format!("cannot start {program}: {error}"),
-    )
+fn spawn_error(program: &str, cwd: &Path, error: std::io::Error) -> AcpError {
+    // "No such file or directory (os error 2)" reads like a crash; a missing
+    // program is the common case and has a plain fix. A missing working
+    // folder fails the same way, so name it instead when that is the cause.
+    let message = if error.kind() == std::io::ErrorKind::NotFound && !cwd.is_dir() {
+        format!(
+            "cannot start {program}: the folder {} no longer exists",
+            cwd.display()
+        )
+    } else if error.kind() == std::io::ErrorKind::NotFound {
+        format!("{program} is not installed or not on your PATH")
+    } else {
+        format!("cannot start {program}: {error}")
+    };
+    AcpError::new(Code::DaemonStartFailed, message)
 }
 
 /// Kill the agent's whole process group, not just the child: the child leads
@@ -1987,6 +1997,23 @@ mod tests {
 
     fn fixture() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_acp_agent.py")
+    }
+
+    #[test]
+    fn a_missing_program_and_a_missing_folder_get_different_messages() {
+        let dir = TempDir::new("acp-spawn-error");
+        let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let error = spawn_error("devin", dir.path(), missing());
+        assert_eq!(error.message, "devin is not installed or not on your PATH");
+        let gone = dir.path().join("gone");
+        let error = spawn_error("devin", &gone, missing());
+        assert_eq!(
+            error.message,
+            format!(
+                "cannot start devin: the folder {} no longer exists",
+                gone.display()
+            )
+        );
     }
 
     fn fake_spec(case: &str, dir: &Path) -> AcpSpec {
