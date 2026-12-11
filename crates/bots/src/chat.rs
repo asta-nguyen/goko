@@ -171,6 +171,9 @@ struct ChatSlot {
     restart: bool,
     shutting_down: bool,
     usage: Option<BotUsage>,
+    /// The agent's context shrank since the skills index was last sent, as it
+    /// does when the agent compacts its history; the index is sent again.
+    compacted: bool,
 }
 
 impl ChatSlot {
@@ -186,6 +189,7 @@ impl ChatSlot {
             restart: false,
             shutting_down: false,
             usage: None,
+            compacted: false,
         }
     }
 }
@@ -1610,6 +1614,12 @@ async fn execute_turn(
         *live = Some(started);
         fresh = is_fresh;
     }
+    let compacted = job
+        .chats
+        .lock()
+        .unwrap()
+        .get_mut(&job.chat_id)
+        .is_some_and(|slot| std::mem::take(&mut slot.compacted));
     let current = live.as_mut().expect("a live session exists");
     let configure = acp_driver::apply_options(current, &job.bot, launch.mode_value, cwd, |text| {
         if team_worker.is_some() {
@@ -1635,6 +1645,17 @@ async fn execute_turn(
     } else {
         configure.await?;
     }
+    // A live session already holds the skills index it was given; it is sent
+    // again only when it changed, the session is new, or the agent compacted.
+    let skills_index = skill_context
+        .as_ref()
+        .map(|skills| skills.index.as_str())
+        .unwrap_or_default();
+    let skills_hash = text_hash(skills_index);
+    let send_skills = fresh || compacted || current.sent_skills != Some(skills_hash);
+    if team_worker.is_none() && project_worker.is_none() {
+        current.sent_skills = Some(skills_hash);
+    }
     let session = &mut current.session;
 
     let body = block
@@ -1657,10 +1678,7 @@ async fn execute_turn(
             .unwrap_or_default();
         format!("{context}\n\n{skills}\n\n{body}")
     } else {
-        let skills = skill_context
-            .as_ref()
-            .map(|skills| skills.index.as_str())
-            .unwrap_or_default();
+        let skills = skills_index;
         if fresh {
             let soul = home.read_soul()?;
             let memory = home.read_memory()?;
@@ -1672,8 +1690,10 @@ async fn execute_turn(
                 &json!({ "text": context }),
             )?;
             format!("{context}\n\n{skills}\n\n{body}")
-        } else {
+        } else if send_skills {
             format!("{skills}\n\n{body}")
+        } else {
+            body.to_owned()
         }
     };
 
@@ -1758,6 +1778,13 @@ async fn execute_turn(
     Ok(())
 }
 
+/// FNV-1a over `text`, to notice a changed skills index without keeping it.
+fn text_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
 /// Marks a team reply cut at [`TEXT_CAP`].
 pub(crate) const TEAM_REPLY_CUT: &str = "\n\n(reply cut at 64 KiB)";
 
@@ -1779,6 +1806,9 @@ fn publish_usage(job: &TurnJob, usage: BotUsage) {
     let mut chats = job.chats.lock().unwrap();
     if let Some(slot) = chats.get_mut(&job.chat_id) {
         if slot.usage.as_ref() != Some(&usage) {
+            if slot.usage.as_ref().is_some_and(|old| usage.used < old.used) {
+                slot.compacted = true;
+            }
             slot.usage = Some(usage.clone());
             job.emit(Event::BotChatUsage {
                 chat_id: job.chat_id.clone(),
@@ -3313,6 +3343,30 @@ mod tests {
         assert!(!prompts[1].contains("<bot-context>"));
         assert!(prompts[1].contains("No available project skills."));
         assert!(prompts[1].ends_with("\n\ntwo"), "{}", prompts[1]);
+        h.manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_live_session_gets_the_skills_index_again_only_after_it_compacts() {
+        let h = Harness::new(
+            "ok FAKE_ACP_USED=900,1000,400,500",
+            PermissionMode::Ask,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        for text in ["one", "two", "three", "four"] {
+            assert_eq!(h.turn(text).await, TurnStatus::Done);
+        }
+        let prompts = prompts(&h.log);
+        assert_eq!(prompts.len(), 4, "{prompts:?}");
+        let index = "No available project skills.";
+        assert!(prompts[0].contains(index));
+        // The same session already holds the index.
+        assert_eq!(prompts[1], "two");
+        assert_eq!(prompts[2], "three");
+        // Its context shrank during the third turn, so the fourth resends it.
+        assert!(prompts[3].contains(index), "{}", prompts[3]);
+        assert!(prompts[3].ends_with("\n\nfour"), "{}", prompts[3]);
         h.manager.shutdown().await;
     }
 

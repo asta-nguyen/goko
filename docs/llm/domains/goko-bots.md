@@ -332,6 +332,12 @@ Evidence: `crates/bots/src/project_runs.rs`, `crates/bots/src/chat.rs`, `crates/
 
 The system SHALL let the owner preview and link registered projects for Home Chat, default Team Chat to the skills of its own fixed project with a per-thread opt-out, and supply code workers with skills only from their assigned checkouts, without granting permissions through skill settings.
 
+#### Scenario: A live Home Chat session already has the skills index
+
+- GIVEN a Home Chat whose agent session stayed open after its last turn
+- WHEN the owner sends another message and the skills index is unchanged
+- THEN the prompt carries only the message; the index is sent again on a new session, when it changes, or after the agent's reported context shrinks, as it does when the agent compacts its history
+
 #### Scenario: A bot has a personal link
 
 - GIVEN a bot whose owner linked a project in its Skills settings
