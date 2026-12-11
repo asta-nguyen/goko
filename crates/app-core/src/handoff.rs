@@ -144,7 +144,7 @@ impl Folders {
 }
 
 /// `NAME=value` words a launch set through `/usr/bin/env`.
-fn launch_env(argv: &[String]) -> HashMap<&str, &str> {
+pub(crate) fn launch_env(argv: &[String]) -> HashMap<&str, &str> {
     let mut vars = HashMap::new();
     if argv
         .first()
@@ -1093,6 +1093,185 @@ pub fn validate_fork(
         source.id.clone(),
         "--fork-session".into(),
     ])
+}
+
+/// Resume the conversation Goko launched, preserving its profile and hooks.
+pub fn claude_resume_argv(
+    argv: &[String],
+    checkout: &Path,
+    folders: &Folders,
+) -> Result<Vec<String>, String> {
+    let missing_id = || "this Claude pane has no recorded conversation ID".to_owned();
+    let at = argv
+        .iter()
+        .position(|arg| matches!(arg.as_str(), "--session-id" | "--resume"))
+        .ok_or_else(missing_id)?;
+    let id = argv
+        .get(at + 1)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .ok_or_else(missing_id)?;
+    let Some(bin) = at.checked_sub(1).and_then(|index| argv.get(index)) else {
+        return Err("this Claude pane has no recorded executable".into());
+    };
+    if !crate::platform::is_executable(Path::new(bin)) {
+        return Err("the original Claude executable is no longer available".into());
+    }
+    let profile = source_profile("claude", argv, folders)
+        .ok_or("the original Claude account has no history folder")?;
+    let transcript = claude(&profile, id, checkout).map_err(|error| error.to_string())?;
+    if transcript.messages.is_empty() {
+        return Err("Claude has not saved any conversation messages for this pane".into());
+    }
+
+    let mut resumed = argv[..at].to_vec();
+    resumed.extend(["--resume".into(), id.clone()]);
+    // Keep Goko's usage/activity settings. In a fork launch the first ID is
+    // the fork's own; the trailing --resume and --fork-session are not reused.
+    match &argv[at + 2..] {
+        [flag, settings, ..] if flag == "--settings" => {
+            resumed.extend([flag.clone(), settings.clone()]);
+        }
+        _ => {}
+    }
+    Ok(resumed)
+}
+
+/// The launch words that reopen `identity`'s conversation in `checkout`, in
+/// the profile and environment `argv` launched with. The saved ID is
+/// revalidated first, so a mismatched, unsupported or missing source is an
+/// error rather than a guess: a new conversation, a picker or another
+/// account's ID is never launched. Claude keeps its recorded-ID path.
+pub fn resume_argv(
+    agent: &str,
+    argv: &[String],
+    identity: Option<&Identity>,
+    checkout: &Path,
+    folders: &Folders,
+    goko_home: &Path,
+) -> Result<Vec<String>, String> {
+    if agent == "claude" {
+        return claude_resume_argv(argv, checkout, folders);
+    }
+    let label = crate::agents::label(agent).unwrap_or(agent);
+    if !matches!(agent, "codex" | "devin" | "opencode" | "agy") {
+        return Err(format!("{label} panes cannot resume in place"));
+    }
+    let captured = identity
+        .filter(|identity| identity.agent == agent && valid_id(&identity.id))
+        .ok_or_else(|| {
+            format!("no {label} conversation was captured for this pane before it stopped")
+        })?;
+    if !program(argv).is_some_and(|bin| crate::platform::is_executable(Path::new(bin))) {
+        return Err(format!(
+            "the original {label} executable is no longer available"
+        ));
+    }
+    let profile = source_profile(agent, argv, folders)
+        .ok_or_else(|| format!("the original {label} account has no history folder"))?;
+    let id = captured.id.as_str();
+    match agent {
+        "codex" | "devin" | "opencode" => {
+            let transcript =
+                read(agent, &profile, id, checkout, false).map_err(|error| error.to_string())?;
+            if transcript.messages.is_empty() {
+                return Err(format!(
+                    "{label} has not saved any messages for this conversation"
+                ));
+            }
+        }
+        // Antigravity transcripts record no folder, so its saved conversation
+        // database is the exact record `agy --conversation` reopens.
+        _ => {
+            let file = plain_path(&profile, &["conversations", &format!("{id}.db")])
+                .map_err(|error| error.to_string())?;
+            let saved: bool = open_db(&file)
+                .and_then(|db| {
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM trajectory_meta WHERE cascade_id = ?1)",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_error)
+                })
+                .map_err(|error| error.to_string())?;
+            if !saved {
+                return Err("the original Antigravity conversation is no longer saved".into());
+            }
+        }
+    }
+    Ok(match agent {
+        "codex" => codex_resume(argv, id),
+        "devin" => tail_resume(argv, &["--resume", "-r"], "--resume", id),
+        "agy" => tail_resume(argv, &["--conversation"], "--conversation", id),
+        "opencode" => opencode_resume(argv, id, goko_home)?,
+        _ => unreachable!("every resumable preset is handled above"),
+    })
+}
+
+/// `argv` without `flags` and the value after each (and
+/// their `--flag=value` form): a resumed pane's own resume words are rebuilt,
+/// never stacked.
+fn strip_words(argv: &[String], flags: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut words = argv.iter();
+    while let Some(word) = words.next() {
+        if flags.contains(&word.as_str()) {
+            words.next();
+            continue;
+        }
+        let named = word.split_once('=').map(|(flag, _)| flag);
+        if named.is_some_and(|flag| flags.contains(&flag)) {
+            continue;
+        }
+        out.push(word.clone());
+    }
+    out
+}
+
+/// The program word of an argv that may start with `/usr/bin/env` and its
+/// `NAME=value` words.
+fn program(argv: &[String]) -> Option<&str> {
+    let mut words = argv.iter();
+    let first = words.next()?;
+    if Path::new(first).file_name()? != "env" {
+        return Some(first);
+    }
+    loop {
+        let word = words.next()?;
+        if word == "-u" {
+            words.next()?;
+        } else if !word.contains('=') {
+            return Some(word);
+        }
+    }
+}
+
+fn codex_resume(argv: &[String], id: &str) -> Vec<String> {
+    let mut resumed = strip_words(argv, &["resume"]);
+    resumed.extend(["resume".to_owned(), id.to_owned()]);
+    resumed
+}
+
+fn tail_resume(argv: &[String], flags: &[&str], flag: &str, id: &str) -> Vec<String> {
+    let mut resumed = strip_words(argv, flags);
+    resumed.extend([flag.to_owned(), id.to_owned()]);
+    resumed
+}
+
+/// OpenCode resumes through a new Goko-owned TUI channel, so the replacement
+/// pane reports its own route exactly as the stopped one did.
+fn opencode_resume(argv: &[String], id: &str, goko_home: &Path) -> Result<Vec<String>, String> {
+    crate::opencode::channel_of(argv).ok_or("this OpenCode pane has no Goko route channel")?;
+    let channel = crate::opencode::channel(goko_home).ok_or(
+        "could not set up OpenCode's route channel; check the Goko data folder or OPENCODE_TUI_CONFIG",
+    )?;
+    let mut resumed = strip_words(argv, &["--session", "-s"]);
+    resumed.retain(|arg| {
+        !arg.starts_with("OPENCODE_TUI_CONFIG=") && !arg.starts_with("GOKO_OPENCODE_ROUTE=")
+    });
+    resumed.splice(1..1, channel.env_words());
+    resumed.extend(["--session".to_owned(), id.to_owned()]);
+    Ok(resumed)
 }
 
 #[cfg(test)]

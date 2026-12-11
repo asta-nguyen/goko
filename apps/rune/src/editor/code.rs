@@ -659,6 +659,7 @@ pub struct Code<S> {
     on_blame: Option<BlameCallback<S>>,
     on_blame_open: Option<BlameOpenCallback<S>>,
     on_send: Option<StateCallback<S>>,
+    on_history: Option<StateCallback<S>>,
     on_secondary: Option<PressCallback<S>>,
     on_vim_command: Option<VimCommandCallback<S>>,
     preempt_key: Option<KeyCallback<S>>,
@@ -677,6 +678,7 @@ impl<S: 'static> Code<S> {
             on_blame: None,
             on_blame_open: None,
             on_send: None,
+            on_history: None,
             on_secondary: None,
             on_vim_command: None,
             preempt_key: None,
@@ -726,6 +728,12 @@ impl<S: 'static> Code<S> {
     /// Called when the Send chip is pressed: send the snapshot to the terminal.
     pub fn on_send(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Code<S> {
         self.on_send = Some(Rc::new(f));
+        self
+    }
+
+    /// Called when the History chip is pressed: show the open file's history.
+    pub fn on_history(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Code<S> {
+        self.on_history = Some(Rc::new(f));
         self
     }
 
@@ -1157,9 +1165,35 @@ impl<S: 'static> Code<S> {
             }
             bar = bar.child(rune::spacer());
         }
-        bar.child(self.send_chip(ink))
-            .child(self.blame_chip(s, ink))
+        bar = bar.child(self.send_chip(ink));
+        if self.on_history.is_some() {
+            bar = bar.child(self.history_chip(ink));
+        }
+        bar.child(self.blame_chip(s, ink))
             .child(self.indent_chip(s, ink))
+    }
+
+    /// The History chip: narrow History to the open file.
+    fn history_chip(&self, ink: &Ink) -> El {
+        let on_history = self.on_history.clone();
+        row()
+            .h(28.0)
+            .px(10.0)
+            .items_center()
+            .radius(8.0)
+            .child(theme::txt("History", T128, ink.text))
+            .hover(ink.text.alpha(0.08))
+            .press(ink.text.alpha(0.12))
+            .press_scale(0.97)
+            .role("button")
+            .label("Show file history")
+            .focusable(true)
+            .focus_ring(2.0, 1.0, ink.accent)
+            .on_press_tx(move |st, tx| {
+                if let Some(cb) = &on_history {
+                    cb(st, tx);
+                }
+            })
     }
 
     /// The Send chip: snapshot the selection (or the whole file) into the

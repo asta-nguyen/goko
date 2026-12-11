@@ -170,12 +170,15 @@ pub struct FilesState {
     pub empty_dirs: std::collections::BTreeSet<String>,
     /// An entry to open the tree on once the next file list lands.
     pub reveal: Option<String>,
+    pub scroll_to: Option<String>,
+    pub drag: Option<FileDrag>,
     /// The entry awaiting a Move-to-Trash confirmation.
     pub delete_prompt: Option<String>,
     /// The path awaiting the "stage with conflict markers" confirmation.
     pub stage_prompt: Option<String>,
     /// The row context menu: the entry it was opened on and where.
     pub menu: Option<FileMenu>,
+    pub actions_open: bool,
     /// The code surface's context menu: where the secondary press landed.
     pub code_menu: Option<(f32, f32)>,
 }
@@ -185,6 +188,12 @@ pub struct FileMenu {
     pub id: String,
     pub x: f32,
     pub y: f32,
+}
+
+pub struct FileDrag {
+    pub checkout_key: String,
+    pub source: String,
+    pub target: Option<String>,
 }
 
 /// Search bookkeeping kept beside the files section: the debounced query and
@@ -344,12 +353,19 @@ pub struct HistoryState {
     pub next_skip: Option<u64>,
     pub checkout: Option<String>,
     pub branch: Option<String>,
+    /// Checkout-relative file scope; `Some` shows that file's history.
+    pub path: Option<String>,
+    /// `true` shows the whole commit detail in a file scope; `false` limits it
+    /// to the scoped file.
+    pub show_all_files: bool,
     /// Branch filter options loaded for the picker.
     pub branches: Vec<GitViewBranch>,
     /// Open/search state of the branch `Combobox`.
     pub branch_picker: rune_kit::ComboboxState,
     pub loading: bool,
     pub loading_more: bool,
+    /// The last page-one read found an unborn HEAD (no commits at all).
+    pub empty_repo: bool,
     pub error: Option<String>,
     /// Selected commit id (detail pane).
     pub selected: Option<String>,
@@ -398,6 +414,8 @@ pub struct HistoryState {
     /// The commit whose message body the detail shows in full (`Show more`);
     /// every other commit's body is clamped.
     pub body_expanded: Option<String>,
+    /// One-shot: scroll the installed commit patch to the file scope.
+    pub scroll_pending: bool,
 }
 
 /// A secondary press on a commit row awaiting its menu choice.
@@ -671,7 +689,10 @@ impl EditorState {
                 stage_prompt: None,
                 empty_dirs: Default::default(),
                 reveal: None,
+                scroll_to: None,
+                drag: None,
                 menu: None,
+                actions_open: false,
                 code_menu: None,
             },
             indexer,
@@ -701,10 +722,13 @@ impl EditorState {
                 next_skip: None,
                 checkout: None,
                 branch: None,
+                path: None,
+                show_all_files: false,
                 branches: Vec::new(),
                 branch_picker: rune_kit::ComboboxState::default(),
                 loading: false,
                 loading_more: false,
+                empty_repo: false,
                 error: None,
                 selected: None,
                 detail: None,
@@ -725,6 +749,7 @@ impl EditorState {
                 file_menu: None,
                 collapsed_dirs: HashSet::new(),
                 body_expanded: None,
+                scroll_pending: false,
             },
             stashes: StashesState {
                 stashes: Vec::new(),

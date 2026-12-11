@@ -11,19 +11,21 @@ use std::path::Path;
 
 use rune::{El, KeyEvent, Tx, col, row};
 use rune_kit::{
-    FileNode, Kit, MenuItem, ScrollBar, Tree, TreeItem, TreeKey, TreeModel, TreeStyle, context_menu,
+    FileNode, Kit, Menu, MenuItem, Placement, ScrollBar, Tree, TreeItem, TreeKey, TreeModel,
+    TreeStyle, context_menu,
 };
 
 use crate::State;
 use crate::editor::backend::Req;
 use crate::editor::code::VimCommand;
 use crate::editor::draft::{self, DocKind};
+use crate::editor::go_to_definition;
 use crate::editor::history_layout::PaneKind;
 use crate::editor::keyboard;
 use crate::editor::navigation::{self, PendingNav};
 use crate::editor::pane_layout;
 use crate::editor::state::search_state::{IndexStatus, SearchMode};
-use crate::editor::state::{FileMark, FileMenu};
+use crate::editor::state::{FileDrag, FileMark, FileMenu, Section};
 use crate::theme::{self, Ink, T11M_LH, T12, T12M, T12TN};
 
 /// Settings-store key for which side the editor's list asides (Files tree,
@@ -31,23 +33,16 @@ use crate::theme::{self, Ink, T11M_LH, T12, T12M, T12TN};
 /// indent and blame editor preferences.
 pub const LIST_ASIDE_SIDE_KEY: &str = "goko.editor.list_side";
 
-/// Files section root: toolbar (file filter + file actions, then the always
-/// visible search row), then [aside: tree or search results | editor] split —
-/// the aside swaps content like the desktop `SplitPane`, the editor flexes to
-/// the remaining width. `list_aside_side` docks the aside left or right.
+const FILES_ACTIONS_KEY: &str = "files-actions";
+const CHECKOUT_ROOT_KEY: &str = "files-checkout-root";
+
+/// Search spans the split; the filter and tree actions belong to the aside.
 pub fn files_view(s: &State, ink: &Ink, k: &Kit) -> El {
     let mut root = col().grow(1.0).min_w(0.0).h_full().min_h(0.0);
     if let Some(dialog) = trash_dialog(s, ink) {
         root = root.child(dialog);
     }
-    root = root.child(toolbar(s, ink, k));
-    if s.editor.files.truncated {
-        root = root.child(theme::txt(
-            "File list limited to 20,000 entries.",
-            theme::T11,
-            ink.muted,
-        ));
-    }
+    root = root.child(search_row(s, ink, k));
     // The aside (tree/search) and the editor detail are one horizontal split;
     // `list_aside_side` flips which side the aside docks on, VS Code-style.
     let on_right = pane_layout::docks_right(s);
@@ -60,6 +55,7 @@ pub fn files_view(s: &State, ink: &Ink, k: &Kit) -> El {
         // the left, left edge when it docks right.
         .border_sides(pane_layout::aside_border(on_right), ink.border)
         .pl(pane_layout::aside_inset(on_right))
+        .child(tree_toolbar(s, ink, k))
         .child(
             // Desktop SplitPane parity: the aside shows EITHER the file tree
             // or the content-search results — never both — so the editor
@@ -71,7 +67,8 @@ pub fn files_view(s: &State, ink: &Ink, k: &Kit) -> El {
                 tree_pane(s, ink, k)
             }
             .w_full()
-            .h_full(),
+            .grow(1.0)
+            .min_h(0.0),
         )
         .child(pane_layout::grip(
             s,
@@ -115,67 +112,146 @@ fn on_filter_change(st: &mut State) {
     st.editor.files.search.open = false;
 }
 
-fn toolbar(s: &State, ink: &Ink, k: &Kit) -> El {
-    let mut bar = row().w_full().h(34.0).px(8.0).gap(6.0).items_center();
-    bar = bar.child(
-        rune_kit::TextInput::new(&s.editor.files.filter)
-            .placeholder("Filter files")
-            .width(Some(220.0))
-            // `on_edit` hands the runtime mutable access to the TextEdit —
-            // without it the field renders but can't be typed into.
-            .on_edit(|st: &mut State| -> &mut rune::edit::TextEdit { &mut st.editor.files.filter })
-            .on_change(|st: &mut State, _tx: &mut Tx| {
-                on_filter_change(st);
-            })
-            // `.width()` is a fixed size, not a cap — `shrink` lets the
-            // field give way (truncating inside) before the toolbar row
-            // pushes Refresh/controls off a narrow window.
-            .build(k)
-            .shrink()
-            .min_w(80.0),
-    );
-    bar = bar.child(rune::spacer());
-    bar = bar
-        .child(toolbar_icon(&theme::FILE_PLUS, "New File", ink, |st| {
+fn tree_toolbar(s: &State, ink: &Ink, k: &Kit) -> El {
+    let heading = if s.editor.files.search.open {
+        "Search results"
+    } else {
+        "Files"
+    };
+    let bar = row()
+        .w_full()
+        .h(30.0)
+        .gap(2.0)
+        .items_center()
+        .child(
+            theme::txt(heading, T12M, ink.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(toolbar_icon(&theme::FILE_PLUS, "New File", ink, |st, _| {
             let dir = selected_dir(st);
             ask_for_new(st, &dir, false);
         }))
-        .child(toolbar_icon(&theme::FOLDER_PLUS, "New Folder", ink, |st| {
-            let dir = selected_dir(st);
-            ask_for_new(st, &dir, true);
-        }))
-        .child(toolbar_icon(&theme::REFRESH, "Refresh", ink, refresh_files))
         .child(toolbar_icon(
-            &theme::COLLAPSE_ALL,
-            "Collapse All",
+            &theme::FOLDER_PLUS,
+            "New Folder",
             ink,
-            |st| {
-                tree_get_mut(st).collapse_all();
+            |st, _| {
+                let dir = selected_dir(st);
+                ask_for_new(st, &dir, true);
             },
-        ));
-    col().w_full().child(bar).child(search_row(s, ink, k))
+        ))
+        .child(
+            toolbar_icon(&theme::MORE, "File actions", ink, |st, _| {
+                st.editor.files.actions_open = !st.editor.files.actions_open;
+            })
+            .key(FILES_ACTIONS_KEY)
+            .expanded(s.editor.files.actions_open),
+        );
+    let mut controls = col()
+        .w_full()
+        .px(8.0)
+        .pt(4.0)
+        .pb(6.0)
+        .gap(5.0)
+        .child(bar)
+        .child(
+            rune_kit::TextInput::new(&s.editor.files.filter)
+                .placeholder("Filter files")
+                .on_edit(|st: &mut State| &mut st.editor.files.filter)
+                .on_change(|st: &mut State, _: &mut Tx| on_filter_change(st))
+                .build(k)
+                .w_full(),
+        );
+    if !s.editor.files.search.open
+        && let Some(checkout) = &s.editor.checkout
+    {
+        let name = checkout
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Checkout");
+        let hot = s.editor.files.drag.as_ref().is_some_and(|drag| {
+            drag.target.as_deref() == Some("")
+                && s.editor.checkout_key.as_deref() == Some(drag.checkout_key.as_str())
+        });
+        let tone = if hot { ink.accent } else { ink.muted };
+        controls = controls.child(
+            row()
+                .key(CHECKOUT_ROOT_KEY)
+                .role("button")
+                .label(format!("Checkout root: {name}"))
+                .help("Go to the top of Files. Drop an entry here to move it to the checkout root.")
+                .focusable(true)
+                .focus_ring(2.0, 1.0, ink.accent)
+                .on_press_tx(|st: &mut State, tx: &mut Tx| {
+                    if let Some(first) = tree_get(st).visible_id(0) {
+                        tx.scroll_into_view_in("files", first);
+                    }
+                })
+                .h(30.0)
+                .w_full()
+                .px(8.0)
+                .gap(7.0)
+                .items_center()
+                .radius(6.0)
+                .fill(if hot {
+                    ink.accent.alpha(0.16)
+                } else {
+                    ink.panel
+                })
+                .border(
+                    1.0,
+                    if hot {
+                        ink.accent.alpha(0.75)
+                    } else {
+                        ink.border
+                    },
+                )
+                .hover_border(tone)
+                .child(theme::ic(&rune_kit::glyphs::FOLDER_OPEN, 15.0, tone))
+                .child(
+                    theme::txt(name, T12M, if hot { tone } else { ink.text })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(theme::txt(
+                    if hot { "Move here" } else { "Root" },
+                    T11M_LH,
+                    tone,
+                )),
+        );
+        if s.editor.files.truncated {
+            controls = controls.child(theme::txt(
+                "File list limited to 20,000 entries.",
+                theme::T11,
+                ink.muted,
+            ));
+        }
+    }
+    controls
 }
 
-/// The always-visible search row under the file filter: the search box, the
-/// `Text | Context` switch, and the index status line. No button reveals it.
+/// The always-visible search box with its search mode and index status.
 fn search_row(s: &State, ink: &Ink, k: &Kit) -> El {
     let search = &s.editor.files.search;
     let placeholder = if search.mode == SearchMode::Concept {
         "Search by context"
     } else {
-        "Search text"
+        "Search in files"
     };
     let mut bar = row()
         .w_full()
-        .h(34.0)
-        .px(8.0)
-        .gap(6.0)
+        .h(38.0)
+        .px(10.0)
+        .gap(8.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], ink.border);
     bar = bar.child(
         rune_kit::TextInput::new(&s.editor.files.search_edit)
             .placeholder(placeholder)
-            .width(Some(240.0))
+            .leading_icon(&rune_kit::glyphs::SEARCH)
             .on_edit(|st: &mut State| -> &mut rune::edit::TextEdit {
                 &mut st.editor.files.search_edit
             })
@@ -185,7 +261,8 @@ fn search_row(s: &State, ink: &Ink, k: &Kit) -> El {
             .build(k)
             .grow(1.0)
             .shrink()
-            .min_w(90.0),
+            .min_w(90.0)
+            .max_w(400.0),
     );
     bar = bar.child(mode_switch(search.mode, k));
     let status = if search.mode == SearchMode::Concept {
@@ -248,7 +325,7 @@ fn toolbar_icon(
     icon: &'static rune::Icon,
     label: &'static str,
     ink: &Ink,
-    on_press: fn(&mut State),
+    on_press: fn(&mut State, &mut Tx),
 ) -> El {
     rune::el()
         .key(format!("files-tool:{label}"))
@@ -265,7 +342,7 @@ fn toolbar_icon(
         .help(label)
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
-        .on_press(on_press)
+        .on_press_tx(on_press)
 }
 
 /// The folder a new entry goes in: the selected folder, the folder of the
@@ -281,14 +358,17 @@ fn selected_dir(s: &State) -> String {
 
 /// `id` itself when it is a folder, else the folder it sits in.
 fn entry_dir(model: &TreeModel<FileNode<FileMark>>, id: &str) -> String {
-    let folder = model.get(id).is_some_and(|n| {
-        n.dir || matches!(n.data, Some(FileMark::IgnoredDir | FileMark::EmptyDir))
-    });
-    match (folder, id.rsplit_once('/')) {
+    match (is_folder(model, id), id.rsplit_once('/')) {
         (true, _) => id.to_string(),
         (false, Some((dir, _))) => dir.to_string(),
         (false, None) => String::new(),
     }
+}
+
+fn is_folder(model: &TreeModel<FileNode<FileMark>>, id: &str) -> bool {
+    model
+        .get(id)
+        .is_some_and(|n| n.dir || matches!(n.data, Some(FileMark::IgnoredDir | FileMark::EmptyDir)))
 }
 
 /// Open the prompt for a new file or folder in `dir`.
@@ -347,11 +427,13 @@ fn files_queue_full(s: &mut State) {
 }
 
 fn tree_pane(s: &State, ink: &Ink, k: &Kit) -> El {
-    if s.editor.files.paths.is_empty() {
+    if s.editor.files.model_checkout != s.editor.checkout_key || tree_get(s).is_empty() {
         let (label, tone) = if s.editor.files.loading {
             ("Loading files…".to_string(), ink.muted)
         } else if let Some(err) = &s.editor.files.error {
             (err.clone(), ink.danger)
+        } else if !s.editor.files.filter.text.is_empty() {
+            ("No matching files".to_string(), ink.muted)
         } else {
             ("No files".to_string(), ink.muted)
         };
@@ -362,10 +444,18 @@ fn tree_pane(s: &State, ink: &Ink, k: &Kit) -> El {
             .child(theme::txt(&label, T12, tone));
     }
     let dim = ink.muted;
+    let accent = ink.accent;
+    let drop_target = s
+        .editor
+        .files
+        .drag
+        .as_ref()
+        .filter(|drag| s.editor.checkout_key.as_deref() == Some(drag.checkout_key.as_str()))
+        .and_then(|drag| drag.target.clone());
     Tree::new(tree_get, tree_get_mut, FileNode::label)
         .row(move |node, row| {
             let item = TreeItem::file(node, row);
-            match node.data {
+            let item = match node.data {
                 Some(FileMark::Tracked) | None => item,
                 // Ignored by Git: dimmed like VS Code; a collapsed ignored
                 // directory keeps its folder icon.
@@ -376,6 +466,13 @@ fn tree_pane(s: &State, ink: &Ink, k: &Kit) -> El {
                     .icon_color(dim),
                 // A folder made here that holds nothing yet.
                 Some(FileMark::EmptyDir) => item.icon(&rune_kit::glyphs::FOLDER),
+            };
+            if drop_target.as_deref() == Some(row.id) {
+                item.icon_color(accent)
+                    .label_color(accent)
+                    .trailing(theme::txt("Move here", T11M_LH, accent).mr(5.0))
+            } else {
+                item
             }
         })
         // Press/double-press still route through these — `.on_key` below
@@ -391,6 +488,7 @@ fn tree_pane(s: &State, ink: &Ink, k: &Kit) -> El {
             // double-click) still opens — same-file requests only reveal.
             tree_activate(st, id, tx);
         })
+        .on_row_drag(file_drag)
         .style(TreeStyle::from_kit(k))
         .build(s, k)
         .on_key(tree_key)
@@ -419,10 +517,128 @@ fn row_id(model: &TreeModel<FileNode<FileMark>>, path: &str) -> Option<String> {
     model.contains(&id).then_some(id)
 }
 
+fn file_drag(s: &mut State, id: &str, drag: &mut rune::Drag, tx: &mut Tx) {
+    let [x, y] = drag.window_point();
+    match drag.phase {
+        rune::Phase::Down => {
+            s.editor.files.drag = s.editor.checkout_key.clone().map(|key| FileDrag {
+                checkout_key: key,
+                source: id.to_owned(),
+                target: None,
+            });
+        }
+        rune::Phase::Move => {
+            tx.element_at_with(
+                x,
+                y,
+                rune::Pick::default().interactive(true),
+                |st: &mut State, picked, _| {
+                    let Some(drag) = st.editor.files.drag.as_ref() else {
+                        return;
+                    };
+                    let target = move_target(st, drag, picked.as_ref());
+                    st.editor.files.drag.as_mut().unwrap().target = target;
+                },
+            );
+        }
+        rune::Phase::Up => {
+            if let Some(active) = s.editor.files.drag.take()
+                && !drag.cancelled()
+                && drag.dx.hypot(drag.dy) >= 4.0
+            {
+                tx.element_at_with(
+                    x,
+                    y,
+                    rune::Pick::default().interactive(true),
+                    move |st: &mut State, picked, _| {
+                        if let Some(target) = move_target(st, &active, picked.as_ref())
+                            && let Some(checkout) = &st.editor.checkout
+                        {
+                            let directory = checkout.join(target);
+                            submit_move(st, &active.checkout_key, &active.source, directory);
+                        }
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn files_row(s: &State, picked: Option<&rune::Picked>) -> Option<String> {
+    let path = picked?.path();
+    path.contains("/files/viewport/rows/").then_some(())?;
+    row_id(tree_get(s), path)
+}
+
+fn move_target(s: &State, drag: &FileDrag, picked: Option<&rune::Picked>) -> Option<String> {
+    if s.view != crate::View::Editor
+        || s.editor.section != Section::Files
+        || s.editor.checkout_key.as_deref() != Some(drag.checkout_key.as_str())
+        || s.editor.files.model_checkout != s.editor.checkout_key
+        || s.editor.files.search.open
+    {
+        return None;
+    }
+    let parent = drag.source.rsplit_once('/').map(|(dir, _)| dir);
+    if picked?.key() == Some(CHECKOUT_ROOT_KEY) {
+        return parent.map(|_| String::new());
+    }
+    files_row(s, picked).filter(|target| {
+        is_folder(tree_get(s), target)
+            && *target != drag.source
+            && !target.starts_with(&format!("{}/", drag.source))
+            && parent != Some(target.as_str())
+            && !target
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".git"))
+    })
+}
+
 /// The row context menu: copy the path, show it in Finder, rename it.
 pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
-    if s.view != crate::View::Editor {
+    if s.view != crate::View::Editor || s.editor.section != Section::Files {
         return None;
+    }
+    if s.editor.files.actions_open {
+        let can_move = s.editor.files.model_checkout == s.editor.checkout_key
+            && tree_get(s).cursor().is_some()
+            && !s.editor.files.search.open;
+        return Some(
+            Menu::new("files-actions-menu")
+                .anchor(FILES_ACTIONS_KEY)
+                .placement(Placement::BottomEnd)
+                .open(true)
+                .on_close(|st: &mut State| st.editor.files.actions_open = false)
+                .item(
+                    MenuItem::new("Move…")
+                        .icon(&rune_kit::glyphs::FOLDER_OPEN)
+                        .disabled(!can_move)
+                        .on_select_tx(|st: &mut State, tx: &mut Tx| {
+                            st.editor.files.actions_open = false;
+                            if let Some(id) = tree_get(st).cursor().map(str::to_owned) {
+                                choose_move_folder(st, &id, tx);
+                            }
+                        }),
+                )
+                .separator()
+                .item(
+                    MenuItem::new("Refresh")
+                        .icon(&theme::REFRESH)
+                        .on_select(|st: &mut State| {
+                            st.editor.files.actions_open = false;
+                            refresh_files(st);
+                        }),
+                )
+                .item(
+                    MenuItem::new("Collapse All")
+                        .icon(&theme::COLLAPSE_ALL)
+                        .on_select(|st: &mut State| {
+                            st.editor.files.actions_open = false;
+                            tree_get_mut(st).collapse_all();
+                        }),
+                )
+                .build(&s.editor.kit, layer),
+        );
     }
     let menu = s.editor.files.menu.as_ref()?;
     let checkout = s.editor.checkout.as_ref()?;
@@ -445,28 +661,39 @@ pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         x: menu.x,
         y: menu.y,
     };
+    let move_id = id.clone();
+    let mut row_menu = context_menu("files-row", rune::el(), Some(at))
+        .item(
+            MenuItem::new("Copy Path").on_select_tx(move |st: &mut State, tx: &mut Tx| {
+                st.editor.files.menu = None;
+                tx.copy(full.clone());
+                st.notice = Some("Copied to clipboard".into());
+            }),
+        )
+        .item(MenuItem::new("Copy Relative Path").on_select_tx(
+            move |st: &mut State, tx: &mut Tx| {
+                st.editor.files.menu = None;
+                tx.copy(relative.clone());
+                st.notice = Some("Copied to clipboard".into());
+            },
+        ))
+        .item(
+            MenuItem::new("Reveal in Finder").on_select(move |st: &mut State| {
+                st.editor.files.menu = None;
+                reveal(&reveal_path);
+            }),
+        );
+    if !s.editor.folder_project && tree_get(s).get(&menu.id).is_some_and(|node| !node.dir) {
+        let history_id = id.clone();
+        row_menu = row_menu.item(MenuItem::new("Show History").on_select_tx(
+            move |st: &mut State, tx: &mut Tx| {
+                st.editor.files.menu = None;
+                crate::editor::history::open_file_history(st, &history_id, tx);
+            },
+        ));
+    }
     Some(
-        context_menu("files-row", rune::el(), Some(at))
-            .item(
-                MenuItem::new("Copy Path").on_select_tx(move |st: &mut State, tx: &mut Tx| {
-                    st.editor.files.menu = None;
-                    tx.copy(full.clone());
-                    st.notice = Some("Copied to clipboard".into());
-                }),
-            )
-            .item(MenuItem::new("Copy Relative Path").on_select_tx(
-                move |st: &mut State, tx: &mut Tx| {
-                    st.editor.files.menu = None;
-                    tx.copy(relative.clone());
-                    st.notice = Some("Copied to clipboard".into());
-                },
-            ))
-            .item(
-                MenuItem::new("Reveal in Finder").on_select(move |st: &mut State| {
-                    st.editor.files.menu = None;
-                    reveal(&reveal_path);
-                }),
-            )
+        row_menu
             .separator()
             .item(MenuItem::new("New File…").on_select(move |st: &mut State| {
                 st.editor.files.menu = None;
@@ -484,18 +711,19 @@ pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
                 ask_for_rename(st, &id);
             }))
             .item(
+                MenuItem::new("Move…").on_select_tx(move |st: &mut State, tx: &mut Tx| {
+                    st.editor.files.menu = None;
+                    choose_move_folder(st, &move_id, tx);
+                }),
+            )
+            .item(
                 MenuItem::new("Move to Trash…")
                     .danger(true)
                     .on_select(move |st: &mut State| {
                         st.editor.files.menu = None;
-                        if blocks_child_root(st, &trash_id) {
-                            st.notice = Some(
-                                "This folder is a registered repository; remove it from the sidebar instead."
-                                    .into(),
-                            );
-                            return;
+                        if allow_path_change(st, &trash_id, "deleting") {
+                            st.editor.files.delete_prompt = Some(trash_id.clone());
                         }
-                        st.editor.files.delete_prompt = Some(trash_id.clone());
                     }),
             )
             .on_close(|st: &mut State| st.editor.files.menu = None)
@@ -535,30 +763,97 @@ pub(crate) fn reveal(path: &std::path::Path) {
     }
 }
 
-/// A folder-tree rename or trash may not move a registered child
-/// repository root (or an ancestor of one); the sidebar owns that row.
-fn blocks_child_root(s: &State, path: &str) -> bool {
+/// A file operation may not move a registered project or an ancestor of one.
+fn blocks_project_root(s: &State, path: &str) -> bool {
     let Some(checkout) = &s.editor.checkout else {
         return false;
     };
     let target = checkout.join(path);
-    s.editor.projects.iter().any(|project| {
-        project.parent_project_id.is_some() && Path::new(&project.project.root).starts_with(&target)
-    })
+    s.editor
+        .projects
+        .iter()
+        .any(|project| Path::new(&project.project.root).starts_with(&target))
 }
 
 /// Open the rename prompt with the entry's current name filled in.
 fn ask_for_rename(s: &mut State, id: &str) {
-    if blocks_child_root(s, id) {
-        s.notice = Some(
-            "This folder is a registered repository; remove it from the sidebar instead.".into(),
-        );
+    if !allow_path_change(s, id, "renaming") {
         return;
     }
     s.ask_for_input(crate::sidebar::SidebarInput::RenameFile { id: id.to_string() });
     let name = id.rsplit('/').next().unwrap_or(id);
     s.sidebar_text = rune::edit::TextEdit::new(name);
     s.sidebar_text.focused = true;
+}
+
+fn choose_move_folder(s: &mut State, id: &str, tx: &mut Tx) {
+    let (Some(checkout), Some(key)) = (s.editor.checkout.clone(), s.editor.checkout_key.clone())
+    else {
+        return;
+    };
+    if !allow_path_change(s, id, "moving") {
+        return;
+    }
+    let id = id.to_owned();
+    tx.open_folder(
+        rune::file_dialog::FileDialogOptions {
+            title: format!("Move {} to a folder", id.rsplit('/').next().unwrap_or(&id)),
+            directory: Some(checkout),
+            ..Default::default()
+        },
+        move |st: &mut State, result: rune::file_dialog::FileDialogResult, _tx: &mut Tx| {
+            match result {
+                Ok(Some(directory)) => submit_move(st, &key, &id, directory),
+                Ok(None) => {}
+                Err(e) => st.notice = Some(e.to_string()),
+            }
+        },
+    );
+}
+
+fn submit_move(s: &mut State, key: &str, id: &str, directory: std::path::PathBuf) {
+    if s.view != crate::View::Editor
+        || s.editor.section != Section::Files
+        || s.editor.checkout_key.as_deref() != Some(key)
+        || s.editor.files.model_checkout.as_deref() != Some(key)
+        || !tree_get(s).contains(id)
+        || !allow_path_change(s, id, "moving")
+    {
+        return;
+    }
+    if let Some(checkout) = s.editor.checkout.clone()
+        && !s.editor.enqueue_write(
+            checkout,
+            key.to_owned(),
+            Req::MovePath {
+                path: id.to_owned(),
+                directory,
+            },
+        )
+    {
+        files_queue_full(s);
+    }
+}
+
+fn allow_path_change(s: &mut State, id: &str, action: &str) -> bool {
+    if blocks_project_root(s, id) {
+        s.notice = Some(
+            "This folder contains a registered project; remove it from the sidebar instead.".into(),
+        );
+        return false;
+    }
+    let under = format!("{id}/");
+    if s.editor
+        .dirty_paths()
+        .iter()
+        .any(|p| p == id || p.starts_with(&under))
+    {
+        s.notice = Some(format!(
+            "save or discard the changes in {id} before {action} it"
+        ));
+        return false;
+    }
+    true
 }
 
 /// The Move-to-Trash confirmation: names the entry, and says it can be put
@@ -666,16 +961,7 @@ fn submit_trash(s: &mut State, id: &str) {
     else {
         return;
     };
-    let under = format!("{id}/");
-    let blocked = s
-        .editor
-        .dirty_paths()
-        .iter()
-        .any(|p| p == id || p.starts_with(&under));
-    if blocked {
-        s.notice = Some(format!(
-            "save or discard the changes in {id} before deleting it"
-        ));
+    if !allow_path_change(s, id, "deleting") {
         return;
     }
     let req = Req::TrashPath {
@@ -699,16 +985,7 @@ pub fn submit_rename(s: &mut State, id: &str, name: &str) {
     else {
         return;
     };
-    let under = format!("{id}/");
-    let blocked = s
-        .editor
-        .dirty_paths()
-        .iter()
-        .any(|p| p == id || p.starts_with(&under));
-    if blocked {
-        s.notice = Some(format!(
-            "save or discard the changes in {id} before renaming it"
-        ));
+    if !allow_path_change(s, id, "renaming") {
         return;
     }
     let req = Req::RenamePath {
@@ -717,6 +994,31 @@ pub fn submit_rename(s: &mut State, id: &str, name: &str) {
     };
     if !s.editor.enqueue_write(checkout, key, req) {
         files_queue_full(s);
+    }
+}
+
+pub(super) fn reveal_path(s: &mut State, path: &str, tx: &mut Tx) {
+    if s.editor.checkout_key.is_none() {
+        return;
+    }
+    s.editor.files.search.open = false;
+    let warm = s.editor.files.model_checkout == s.editor.checkout_key;
+    if !s.editor.files.filter.text.is_empty() {
+        s.editor.files.filter = rune::edit::TextEdit::new("");
+        if warm {
+            s.editor.rebuild_file_model();
+        }
+    }
+    if s.editor.section == Section::Changes {
+        crate::editor::acp::cancel(s);
+    }
+    s.editor.section = Section::Files;
+    s.editor.visited.insert(Section::Files);
+    if warm && s.editor.files.model.reveal(path, tx) {
+        s.editor.files.reveal = None;
+    } else {
+        refresh_files(s);
+        s.editor.files.reveal = s.editor.files.loading.then(|| path.to_owned());
     }
 }
 
@@ -1413,7 +1715,7 @@ fn editor_pane(s: &State, ink: &Ink, k: &Kit) -> El {
 /// Gutter + scroll-synced text input. `TextEdit` owns selection/undo/IME;
 /// the gutter re-derives line numbers from `edit.text` each frame.
 fn editor_surface(s: &State, ink: &Ink, k: &Kit) -> El {
-    crate::editor::code::Code::<State>::new(code_get, code_get_mut)
+    let code = crate::editor::code::Code::<State>::new(code_get, code_get_mut)
         .register(|s: &mut State| &mut s.editor.vim_register)
         // The tab chords get first refusal: `Tab` would indent and `⌘⌥→`
         // would word-move before `AppSpec::on_key` ever saw them.
@@ -1465,8 +1767,17 @@ fn editor_surface(s: &State, ink: &Ink, k: &Kit) -> El {
         })
         .on_secondary(|st: &mut State, p: rune::PointerPress, _tx: &mut Tx| {
             st.editor.files.code_menu = Some((p.x, p.y));
+        });
+    let code = if s.editor.folder_project {
+        code
+    } else {
+        code.on_history(|st: &mut State, tx: &mut Tx| {
+            if let Some(path) = st.editor.doc.as_ref().map(|d| d.path.clone()) {
+                crate::editor::history::open_file_history(st, &path, tx);
+            }
         })
-        .build(s, ink, k)
+    };
+    code.build(s, ink, k)
 }
 
 fn close_code_menu(st: &mut State) {
@@ -1584,6 +1895,47 @@ fn code_get_mut(s: &mut State) -> &mut crate::editor::code::CodeState {
         .unwrap_or(&mut s.editor.scratch_code)
 }
 
+/// A press on a preview link: web links go to the OS, anything else is a file
+/// in the checkout and opens in the editor.
+fn open_markdown_link(s: &mut State, url: &str, tx: &mut Tx) {
+    if is_web_link(url) {
+        crate::panes::open_url(url);
+    } else if let Some(path) = s.editor.doc.as_ref().and_then(|d| local_link(&d.path, url)) {
+        open_doc(s, &path, None, tx);
+    } else if !url.starts_with(['#', '?']) {
+        // `#`/`?` are in-page anchors: they name no file, and there is no
+        // scrolling support yet, so they stay silent.
+        s.notice = Some("That link does not name a file in this checkout".into());
+    }
+}
+
+fn is_web_link(url: &str) -> bool {
+    url.starts_with("//")
+        || url
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|h| h.contains(':'))
+}
+
+/// The checkout path a markdown link names, from the doc at `from`: relative
+/// to its directory, or to the checkout root when it starts with `/`. `None`
+/// for a `#anchor` (no in-page scrolling yet) or a path climbing out of the checkout.
+fn local_link(from: &str, url: &str) -> Option<String> {
+    // `uri_path` decodes `%20` and drops `?query`/`#fragment`.
+    let path = crate::file_preview::uri_path(&format!("file:///{url}"))?;
+    let path = path.to_string_lossy();
+    // Nothing before the `#`/`?`: it names no file, and would join to the directory.
+    if path == "/" {
+        return None;
+    }
+    let base = if url.starts_with('/') {
+        ""
+    } else {
+        go_to_definition::dirname(from)
+    };
+    go_to_definition::join(base, &path)
+}
+
 /// Rendered markdown for `.md` previews (raw source stays in `doc.code.edit`).
 fn markdown_surface(s: &State, k: &Kit) -> El {
     let text = s
@@ -1593,7 +1945,7 @@ fn markdown_surface(s: &State, k: &Kit) -> El {
         .map(|d| d.code.edit.text.clone())
         .unwrap_or_default();
     rune_kit::markdown::Markdown::new(text)
-        .on_link(|_s: &mut State, url: &str| crate::panes::open_url(url))
+        .on_link_tx(open_markdown_link)
         .build(k)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
@@ -1745,6 +2097,46 @@ mod tests {
     use crate::editor::code::{BLAME_NOTE_KEY, CODE_STYLE, FIELD_KEY, VIM_CARET_KEY};
     use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime};
     use std::path::PathBuf;
+
+    /// A file row's menu offers file history; a directory row's does not.
+    #[test]
+    fn a_file_row_menu_offers_show_history() {
+        fn labels(id: &str) -> Vec<String> {
+            let mut s = scene();
+            s.editor.files.menu = Some(crate::editor::state::FileMenu {
+                id: id.into(),
+                x: 10.0,
+                y: 10.0,
+            });
+            let mut rt = Runtime::new(
+                s,
+                |s, cx| {
+                    let content = files_only(s, cx);
+                    let mut layer = Vec::new();
+                    menu_layer(s, &mut layer);
+                    rune_kit::root(content, layer)
+                },
+                (900.0, 700.0),
+                Env::new(true, 2.0),
+            );
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt.elements()
+                .iter()
+                .filter(|e| !e.exiting && e.role == "menuitem")
+                .filter_map(|e| e.label.clone())
+                .collect()
+        }
+
+        assert!(
+            labels("src/a.rs").iter().any(|l| l == "Show History"),
+            "file row offers Show History"
+        );
+        assert!(
+            !labels("src").iter().any(|l| l == "Show History"),
+            "directory row does not offer Show History"
+        );
+    }
 
     /// Files section with a populated tree: root file + two folders, one
     /// checkout selected, no document open.
@@ -1999,7 +2391,7 @@ mod tests {
         // Each TextInput mounts a wrapper + field, both role="textbox" —
         // 2 inputs = 4 elements; the search box is found by its placeholder.
         assert_eq!(textboxes(&rt).len(), 4, "filter + search inputs mounted");
-        let r = textbox_named(&rt, "Search text").rect;
+        let r = textbox_named(&rt, "Search in files").rect;
         click(&mut rt, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
 
         type_text(&mut rt, "fn main");
@@ -2063,7 +2455,7 @@ mod tests {
         );
         assert!(radio(&rt, "Text").item_selected, "Text is the default");
         assert!(!radio(&rt, "Context").item_selected);
-        textbox_named(&rt, "Search text");
+        textbox_named(&rt, "Search in files");
 
         let r = radio(&rt, "Context").rect;
         click(&mut rt, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
@@ -2110,7 +2502,7 @@ mod tests {
         assert!(tree_rows(&rt) > 0, "the tree shows by default");
 
         // Typing in the search box and letting the debounce fire shows the results.
-        let r = textbox_named(&rt, "Search text").rect;
+        let r = textbox_named(&rt, "Search in files").rect;
         click(&mut rt, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         type_text(&mut rt, "main");
         rt.update(|s, tx| {
@@ -3038,6 +3430,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn markdown_links_resolve_against_the_open_doc() {
+        let at = |url| local_link("docs/a.md", url);
+        assert_eq!(at("b.md").as_deref(), Some("docs/b.md"));
+        assert_eq!(at("./sub/b.md#top").as_deref(), Some("docs/sub/b.md"));
+        assert_eq!(at("../README.md").as_deref(), Some("README.md"));
+        assert_eq!(at("/src/x.rs?plain=1").as_deref(), Some("src/x.rs"));
+        assert_eq!(at("my%20file.md").as_deref(), Some("docs/my file.md"));
+        assert_eq!(at("#top"), None);
+        assert_eq!(at("../../x.md"), None);
+    }
+
+    #[test]
+    fn web_links_are_recognised() {
+        for url in ["https://x.dev/a", "mailto:a@b.c", "//cdn.x/y"] {
+            assert!(is_web_link(url), "{url}");
+        }
+        for url in ["b.md", "../a.md", "/a.md", "#top", "docs/a:b.md"] {
+            assert!(!is_web_link(url), "{url}");
+        }
+    }
+
     /// `.MDX` (any case) gets the Preview toggle like `.md`; toggling flips
     /// `markdown_preview` and the button label.
     #[test]
@@ -3753,22 +4167,32 @@ mod tests {
         );
     }
 
-    /// The toolbar's four actions are there; New File asks for a name in the
-    /// selected file's folder, Collapse All closes the tree, and the name
-    /// sends the create.
+    /// Creation is still scoped to the selected folder; overflow actions are
+    /// available from the same pane.
     #[test]
     fn the_toolbar_creates_in_the_selected_folder_and_collapses_all() {
         let (backend, jobs) = crate::editor::backend::channel_backend();
         let mut s = scene();
         s.editor.backend = backend;
-        let mut rt = kb_runtime(s);
+        let mut rt = Runtime::new(
+            s,
+            |s, cx| {
+                let content = files_only(s, cx);
+                let mut layer = Vec::new();
+                menu_layer(s, &mut layer);
+                rune_kit::root(content, layer)
+            },
+            (900.0, 700.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
         let tool = |rt: &Runtime<State>, label: &str| {
             rt.elements()
                 .into_iter()
                 .find(|e| e.role == "button" && e.label.as_deref() == Some(label))
                 .unwrap_or_else(|| panic!("{label} button mounted"))
         };
-        for label in ["New File", "New Folder", "Refresh", "Collapse All"] {
+        for label in ["New File", "New Folder", "File actions"] {
             tool(&rt, label);
         }
         click_tree_row(&mut rt, "src");
@@ -3796,9 +4220,17 @@ mod tests {
         );
 
         assert!(rt.state.editor.files.model.is_expanded("src"));
-        let collapse = tool(&rt, "Collapse All");
+        let actions = tool(&rt, "File actions");
+        click(&mut rt, actions.rect[0] + 12.0, actions.rect[1] + 12.0);
+        settle(&mut rt);
+        let collapse = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.label.as_deref() == Some("Collapse All"))
+            .expect("Collapse All in the actions menu");
         click(&mut rt, collapse.rect[0] + 5.0, collapse.rect[1] + 5.0);
         assert!(!rt.state.editor.files.model.is_expanded("src"));
+        assert!(!rt.state.editor.files.actions_open);
     }
 
     #[test]
@@ -3824,6 +4256,135 @@ mod tests {
         assert_eq!(id("#0/files/viewport/rows/top.txt"), Some("top.txt".into()));
         assert_eq!(id("#0/files/viewport/rows/#!nope%2Fx/label"), None);
         assert_eq!(id("#0/files/toolbar"), None);
+    }
+
+    #[test]
+    fn file_drag_submits_one_move_only_on_a_valid_folder_drop() {
+        let (backend, jobs) = crate::editor::backend::channel_backend();
+        let mut s = scene();
+        s.editor.backend = backend;
+        let checkout = s.editor.checkout.clone().unwrap();
+        let mut rt = kb_runtime(s);
+        let point = |rt: &Runtime<State>, label: &str| {
+            let row = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.role == "treeitem" && e.label.as_deref() == Some(label))
+                .unwrap();
+            (row.rect[0] + 60.0, row.rect[1] + row.rect[3] / 2.0)
+        };
+        let (sx, sy) = point(&rt, "top.txt");
+        let (dx, dy) = point(&rt, "docs");
+        let (fx, fy) = point(&rt, "README.md");
+        for (x, y, target, cancel) in [
+            (fx, fy, None, false),
+            (dx, dy, Some("docs"), true),
+            (dx, dy, Some("docs"), false),
+        ] {
+            rt.pointer_move(sx, sy);
+            rt.pointer_down(sx, sy);
+            rt.frame(0.0);
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.state
+                    .editor
+                    .files
+                    .drag
+                    .as_ref()
+                    .and_then(|drag| drag.target.as_deref()),
+                target,
+            );
+            assert!(jobs.try_recv().is_err(), "hover never sends a move");
+            if cancel {
+                rt.cancel_pointer();
+            } else {
+                rt.pointer_up(x, y);
+            }
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.editor.files.drag.is_none());
+            if target.is_some() && !cancel {
+                assert!(matches!(
+                    jobs.try_recv().unwrap().req,
+                    Req::MovePath { path, directory } if path == "top.txt" && directory == checkout.join("docs")
+                ));
+            }
+            assert!(jobs.try_recv().is_err(), "at most one write on drop");
+        }
+        assert!(
+            rt.state.editor.doc_load.is_none(),
+            "drag does not open a tab"
+        );
+    }
+
+    #[test]
+    fn folders_can_be_nested_or_dragged_out_to_the_pinned_checkout_root() {
+        let (backend, jobs) = crate::editor::backend::channel_backend();
+        let mut s = scene();
+        s.editor.backend = backend;
+        s.editor.files.paths = vec!["a/child/grandchild/note.txt".into(), "b/keep.txt".into()];
+        s.editor.rebuild_file_model();
+        for folder in ["a", "a/child"] {
+            s.editor.files.model.set_expanded(folder, true);
+        }
+        let checkout = s.editor.checkout.clone().unwrap();
+        let mut rt = kb_runtime(s);
+        let point = |rt: &Runtime<State>, key: &str| {
+            let [x, y, w, h] = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing row {key}"))
+                .rect;
+            (x + w / 2.0, y + h / 2.0)
+        };
+        for (source, row, target) in [
+            ("a", CHECKOUT_ROOT_KEY, None),
+            ("a", "a/child", None),
+            ("a", "b", Some("b")),
+            ("a/child/grandchild", "a", Some("a")),
+            ("a/child", CHECKOUT_ROOT_KEY, Some("")),
+        ] {
+            let (sx, sy) = point(&rt, source);
+            let (x, y) = point(&rt, row);
+            rt.pointer_move(sx, sy);
+            rt.pointer_down(sx, sy);
+            rt.frame(0.0);
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.state
+                    .editor
+                    .files
+                    .drag
+                    .as_ref()
+                    .and_then(|d| d.target.as_deref()),
+                target
+            );
+            if target == Some("") {
+                assert!(texts(&rt).iter().any(|t| t == "Move here"));
+            }
+            assert!(jobs.try_recv().is_err(), "hover is not a move");
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            if let Some(target) = target {
+                assert!(matches!(
+                    jobs.try_recv().unwrap().req,
+                    Req::MovePath { path, directory } if path == source && directory == checkout.join(target)
+                ));
+            }
+            assert!(jobs.try_recv().is_err(), "at most one move on drop");
+        }
+    }
+
+    #[test]
+    fn empty_folders_remain_visible_without_any_indexed_files() {
+        let mut s = scene();
+        s.editor.files.paths.clear();
+        s.editor.files.empty_dirs.insert("a".into());
+        s.editor.files.empty_dirs.insert("b".into());
+        s.editor.rebuild_file_model();
+        assert_eq!(tree_rows(&kb_runtime(s)), 2);
     }
 
     /// `j`/`k` must reach global nav instead of the tree's typeahead: the
@@ -3917,11 +4478,11 @@ mod tests {
                 created_at: 0,
             },
             missing: false,
-            parent_project_id: Some("folder".into()),
+            parent_project_id: None,
         }];
-        assert!(blocks_child_root(&s, "child"));
-        assert!(!blocks_child_root(&s, "child/deeper"));
-        assert!(!blocks_child_root(&s, "other"));
+        assert!(blocks_project_root(&s, "child"));
+        assert!(!blocks_project_root(&s, "child/deeper"));
+        assert!(!blocks_project_root(&s, "other"));
     }
 
     /// A dirty draft parked in another tab blocks rename and trash of the
@@ -3983,8 +4544,25 @@ mod tests {
             s.notice
         );
 
+        let key = s.editor.checkout_key.clone().unwrap();
+        let dest = s.editor.checkout.as_ref().unwrap().join("docs");
+        submit_move(&mut s, &key, "src", dest.clone());
+        assert!(
+            jobs.try_recv().is_err(),
+            "a dirty descendant blocks the move"
+        );
         // …while a checkout with only clean tabs still submits.
         s.editor.tabs.parked.get_mut("src/a.rs").unwrap().discard();
+        submit_move(&mut s, "a different checkout", "src", dest.clone());
+        assert!(
+            jobs.try_recv().is_err(),
+            "a stale picker callback cannot move a file"
+        );
+        submit_move(&mut s, &key, "src", dest.clone());
+        assert!(matches!(
+            jobs.try_recv().unwrap().req,
+            Req::MovePath { path, directory } if path == "src" && directory == dest
+        ));
         s.notice = None;
         submit_trash(&mut s, "src");
         assert!(

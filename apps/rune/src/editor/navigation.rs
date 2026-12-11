@@ -57,6 +57,9 @@ pub enum PendingNav {
     /// land on the Changes section. Routed through the draft guard like
     /// every navigation — a Cancel leaves selection and section untouched.
     ShowChanges { layer: String, path: String },
+    /// Narrow History to one checkout-relative file and land on the section.
+    /// Routed through the draft guard; a Cancel leaves the scope untouched.
+    ShowFileHistory { path: String },
     /// Switch the app-level view (Terminal / Editor / Settings).
     SetView(View),
     /// Select a read-only file tab without changing the Editor's documents.
@@ -457,6 +460,7 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
                 select_checkout(s, project.to_owned(), PathBuf::from(path));
             } else if s.active_project_in_view().is_some() {
                 // The project filter hides unassigned panes in this workspace.
+                s.terminal_project = None;
                 s.editor.project_id = None;
                 s.editor.folder_project = false;
                 clear_checkout(s);
@@ -471,6 +475,12 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             // stage/unstage buttons reflect the latest data.
             crate::editor::changes::select_entry(&mut s.editor, &layer, &path);
             set_section(s, Section::Changes);
+        }
+        PendingNav::ShowFileHistory { path } => {
+            // Post-guard: set the scope, then activate History so its
+            // page-one read carries the path.
+            crate::editor::history::set_file_scope(s, path);
+            set_section(s, Section::History);
         }
         PendingNav::SwitchTab { path } => {
             // Post-guard (the draft parked when this was queued): make the
@@ -545,6 +555,8 @@ pub fn set_section(s: &mut State, section: Section) {
     // from wherever the user went.
     if section != Section::Files {
         s.editor.go_to = None;
+        s.editor.files.actions_open = false;
+        s.editor.files.drag = None;
     }
     // The Changes section hosts the ACP commit panel: leaving it abandons
     // any in-flight generate (uses the still-current identity).
@@ -562,6 +574,7 @@ pub fn set_section(s: &mut State, section: Section) {
 /// kicks the active section's reads. The caller must have validated through
 /// `projects::git_checkout` semantics — the worker revalidates anyway.
 pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
+    s.terminal_project = None;
     let key = checkout_key(&project_id, &checkout);
     // The sidebar highlights the committed workspace identity — record it
     // here (post-guard) so a Cancel never moved it. `data::checkout_key`
@@ -612,6 +625,7 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     }
     s.editor.checkout = Some(checkout);
     s.editor.checkout_key = Some(key.clone());
+    crate::editor::history::reset_for_checkout(&mut s.editor.history);
     crate::editor::session::restore_checkout(&mut s.editor);
     s.editor.pending_checkout = None;
     // Per-checkout state resets; the open doc and every parked tab belong
@@ -623,6 +637,12 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     s.editor.save_resume = None;
     s.editor.files.model_checkout = None;
     s.editor.files.paths.clear();
+    s.editor.files.reveal = None;
+    s.editor.files.scroll_to = None;
+    s.editor.files.drag = None;
+    s.editor.files.menu = None;
+    s.editor.files.actions_open = false;
+    s.editor.files.delete_prompt = None;
     s.editor.changes.reset();
     s.editor.branch = Default::default();
     reset_history(s);
@@ -657,6 +677,7 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
 /// to the old project (its `checkout_key` prefix check is exact — keys are
 /// `project_id\u{1f}canonical-path`).
 pub fn select_project(s: &mut State, project_id: String) {
+    s.terminal_project = None;
     if s.editor.project_id.as_deref() == Some(project_id.as_str()) {
         return;
     }
@@ -726,6 +747,12 @@ fn clear_checkout(s: &mut State) {
     s.editor.save_resume = None;
     s.editor.files.model_checkout = None;
     s.editor.files.paths.clear();
+    s.editor.files.reveal = None;
+    s.editor.files.scroll_to = None;
+    s.editor.files.drag = None;
+    s.editor.files.menu = None;
+    s.editor.files.actions_open = false;
+    s.editor.files.delete_prompt = None;
     s.editor.changes.reset();
     s.editor.branch = Default::default();
     reset_history(s);
@@ -1935,11 +1962,16 @@ mod tests {
         let mut s = checkout_state();
         s.editor.commit.committing = true;
         s.editor.commit.pushing = true;
+        s.editor.files.reveal = Some("a.txt".into());
         // p2's checkout key can't prefix-match p1's → clear_checkout runs.
         select_project(&mut s, "p2".into());
         assert!(!s.editor.commit.committing);
         assert!(!s.editor.commit.pushing);
         assert!(s.editor.checkout.is_none());
+        assert!(
+            s.editor.files.reveal.is_none(),
+            "deferred reveal dies with the checkout"
+        );
     }
 
     #[test]
@@ -2032,6 +2064,51 @@ mod tests {
         assert!(s.editor.guard.is_none());
         assert_eq!(s.editor.section, Section::Changes);
         assert_eq!(s.editor.changes.patch_path.as_deref(), Some("b.rs"));
+    }
+
+    // -- PendingNav::ShowFileHistory ------------------------------------------
+
+    #[test]
+    fn show_file_history_cancel_leaves_scope_and_section_untouched() {
+        let mut s = checkout_state();
+        dirty_doc(&mut s);
+        s.editor.section = Section::Files;
+        let mut tx = Tx::default();
+        navigate(
+            &mut s,
+            PendingNav::ShowFileHistory {
+                path: "src/a.rs".into(),
+            },
+            &mut tx,
+        );
+        assert!(matches!(
+            s.editor.guard.as_ref().unwrap().pending,
+            PendingNav::ShowFileHistory { .. }
+        ));
+        assert_eq!(s.editor.section, Section::Files);
+        assert!(s.editor.history.path.is_none());
+        resolve_guard(&mut s, GuardAction::Cancel, &mut tx);
+        assert_eq!(s.editor.section, Section::Files);
+        assert!(s.editor.history.path.is_none());
+    }
+
+    #[test]
+    fn show_file_history_discard_sets_scope_and_activates_history() {
+        let mut s = checkout_state();
+        dirty_doc(&mut s);
+        s.editor.section = Section::Files;
+        let mut tx = Tx::default();
+        navigate(
+            &mut s,
+            PendingNav::ShowFileHistory {
+                path: "src/a.rs".into(),
+            },
+            &mut tx,
+        );
+        resolve_guard(&mut s, GuardAction::Discard, &mut tx);
+        assert_eq!(s.editor.section, Section::History);
+        assert_eq!(s.editor.history.path.as_deref(), Some("src/a.rs"));
+        assert!(s.editor.req_gens.get("history").copied().unwrap_or(0) > 0);
     }
 
     // -- Save read_only freeze ------------------------------------------------
@@ -3184,11 +3261,16 @@ mod tests {
         let mut s = checkout_state();
         open_tab(&mut s, "a.txt", "orig");
         open_tab(&mut s, "b.txt", "two");
+        s.editor.files.reveal = Some("a.txt".into());
         let mut tx = Tx::default();
         navigate(&mut s, switch_checkout(), &mut tx);
         assert!(s.editor.tabs.order.is_empty());
         assert!(s.editor.tabs.parked.is_empty());
         assert!(s.editor.doc.is_none());
+        assert!(
+            s.editor.files.reveal.is_none(),
+            "deferred reveal dies with the checkout"
+        );
     }
 
     // -- Quit and window close with several dirty tabs -------------------------

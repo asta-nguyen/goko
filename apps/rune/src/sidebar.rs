@@ -1055,11 +1055,8 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
 fn start_picked_session(s: &mut State, id: &str) {
     let from_row = s.new_session_from.take().and_then(|from| from.target);
     let in_view = from_row.is_none();
-    let target = from_row.unwrap_or_else(|| {
-        s.active_project_in_view()
-            .and_then(|_| s.active_checkout_target())
-            .unwrap_or(RowTarget::Workspace)
-    });
+    let target =
+        from_row.unwrap_or_else(|| s.active_checkout_target().unwrap_or(RowTarget::Workspace));
     s.view = crate::View::Terminal;
     match id {
         PICK_CUSTOM => s.ask_for_input(SidebarInput::CustomCommand { target }),
