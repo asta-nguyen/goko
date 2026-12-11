@@ -153,33 +153,38 @@ pub fn compose_context(soul: &str, memory: &str, messages: &[String]) -> String 
 /// `budget` bytes. A message that does not fit drops it and every older one;
 /// when even the newest does not fit, its start is kept.
 fn recent_within(messages: &[String], budget: usize) -> String {
+    let trimmed: Vec<&str> = messages.iter().map(|message| message.trim()).collect();
+    let whole: usize = trimmed.iter().map(|message| message.len()).sum::<usize>()
+        + 2 * trimmed.len().saturating_sub(1);
+    if whole <= budget {
+        return trimmed.join("\n\n");
+    }
+    // Something must go, so the marker's room is set aside before choosing.
+    let marker = OLDER_CUT.len() + 2;
+    let room = budget.saturating_sub(marker);
     let mut kept: Vec<&str> = Vec::new();
     let mut used = 0;
-    let mut cut = false;
-    for message in messages.iter().rev() {
-        let message = message.trim();
+    for message in trimmed.iter().rev() {
         let separator = if kept.is_empty() { 0 } else { 2 };
-        let marker = OLDER_CUT.len() + 2;
-        if used + separator + message.len() + marker > budget {
-            cut = true;
+        if used + separator + message.len() > room {
             break;
         }
         used += separator + message.len();
         kept.push(message);
     }
     if kept.is_empty() {
-        return match messages.last() {
-            Some(newest) => truncate(newest.trim(), budget).to_owned(),
-            None => String::new(),
+        let Some(newest) = trimmed.last() else {
+            return String::new();
         };
+        // A lone message has nothing older to point at; otherwise the marker
+        // still says that older messages were dropped.
+        if trimmed.len() == 1 || budget < marker {
+            return truncate(newest, budget).to_owned();
+        }
+        return format!("{OLDER_CUT}\n\n{}", truncate(newest, room));
     }
     kept.reverse();
-    let joined = kept.join("\n\n");
-    if cut {
-        format!("{OLDER_CUT}\n\n{joined}")
-    } else {
-        joined
-    }
+    format!("{OLDER_CUT}\n\n{}", kept.join("\n\n"))
 }
 
 #[cfg(test)]
@@ -280,6 +285,22 @@ mod tests {
         assert!(text.ends_with("</bot-context>"));
         assert!(text.contains("newest y"));
         assert!(!text.contains("ancient message"));
+        assert!(text.contains(super::OLDER_CUT));
+    }
+
+    #[test]
+    fn messages_that_fit_exactly_are_all_kept_without_marker_room() {
+        let messages = vec!["a".repeat(10), "b".repeat(10)];
+        assert_eq!(
+            super::recent_within(&messages, 22),
+            format!("{}\n\n{}", "a".repeat(10), "b".repeat(10))
+        );
+    }
+
+    #[test]
+    fn a_lone_oversized_message_is_cut_without_a_marker() {
+        let messages = vec!["z".repeat(100)];
+        assert_eq!(super::recent_within(&messages, 40), "z".repeat(40));
     }
 
     #[test]
