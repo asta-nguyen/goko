@@ -1,0 +1,24 @@
+apps/rune/src/bots.rs
+  h_611058a46223af 6
+apps/rune/src/bots/chat.rs
+  h_611058a46223af 234-235,398-400,402-406,411-412,492-493
+apps/rune/src/bots/copy.rs
+  h_611058a46223af 1-66
+apps/rune/src/bots/links.rs
+  h_611058a46223af 12-15
+apps/rune/src/bots/team_chat.rs
+  h_611058a46223af 12,2082-2083,2113-2115,2120,2125-2130
+apps/rune/src/view_tests.rs
+  h_611058a46223af 10898-10931
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f2ec449a9cf366d732a7d93f3a7e78fb55a100b0",
+  "prompts": {},
+  "humans": {
+    "h_611058a46223af": {
+      "author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
