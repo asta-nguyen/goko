@@ -2202,7 +2202,11 @@ fn member_post(s: &State, ink: &Ink, members: &[TeamMember], post: &TeamPost) ->
     let bot_id = post.bot_id.as_deref();
     let role = bot_id.map_or("", |id| member_role(members, id));
     let label = role_label(selected_preset(s), bot_id.unwrap_or_default());
-    let mut name = theme::txt(&post.name, T11M, ink.text).min_w(0.0).truncate();
+    // The name keeps room for a few letters; the role chip and context
+    // label give way first on a narrow pane.
+    let mut name = theme::txt(&post.name, T11M, ink.text)
+        .min_w(56.0)
+        .truncate();
     if !role.is_empty() {
         name = name.help(role.to_owned());
     }
@@ -2226,7 +2230,9 @@ fn member_post(s: &State, ink: &Ink, members: &[TeamMember], post: &TeamPost) ->
         post.status == TeamPostStatus::Running,
         post.context,
     ) {
-        author = author.child(theme::txt("·", T11, ink.muted)).child(context);
+        author = author
+            .child(theme::txt("·", T11, ink.muted))
+            .child(context.min_w(0.0).truncate());
     }
     if post.status == TeamPostStatus::Done && !post.text.trim().is_empty() {
         author = super::copy::header_with_copy(author, &post.text, ink);

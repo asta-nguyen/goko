@@ -7490,9 +7490,13 @@ fn a_member_post_shows_its_name_and_a_short_role_chip() {
 fn a_member_post_shows_how_full_its_context_was() {
     let thread = team_thread("th1", "t1", "Plan it", 100);
     let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
-    for (seq, (name, bot, used)) in [("Scout", "b1", 40_000), ("Dev", "b2", 170_000)]
-        .into_iter()
-        .enumerate()
+    for (seq, (name, bot, used)) in [
+        ("Scout", "b1", 40_000),
+        ("Dev", "b2", 170_000),
+        ("QA", "b3", 160_000),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let mut post = team_post(
             &format!("p{seq}"),
@@ -7521,6 +7525,22 @@ fn a_member_post_shows_how_full_its_context_was() {
     assert_eq!(
         label("85% context, almost full").text_color,
         Some(rt.state.ink.warning)
+    );
+    // The warning starts at 80%.
+    assert_eq!(
+        label("80% context, almost full").text_color,
+        Some(rt.state.ink.warning)
+    );
+    // Each label sits in its member's header line.
+    let post = els(&rt)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("post:p1"))
+        .expect("Dev's post is shown");
+    let context = label("85% context, almost full");
+    let middle = context.rect[1] + context.rect[3] / 2.0;
+    assert!(
+        middle > post.rect[1] && middle < post.rect[1] + 30.0,
+        "{post:?} {context:?}"
     );
 }
 
