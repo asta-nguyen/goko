@@ -482,6 +482,12 @@ The system SHALL let the owner create teams with any number of member bots, a le
 - WHEN twelve member turns have run for one owner post
 - THEN no further member turn starts and the thread asks the owner to reply to continue
 
+#### Scenario: A member answers again in the same thread
+
+- GIVEN a member whose last turn in a thread ended well less than 10 minutes ago
+- WHEN a new post wakes it and the team, its instructions, the thread's skills and the member's scope are unchanged
+- THEN the same agent session gets only the posts after its own last reply, and for the lead its current task and worker state; after a failed or stopped turn, an idle close, a daemon restart or any such change, the member starts a new session with the full prompt
+
 #### Scenario: A member reply runs past 64 KiB
 
 - GIVEN a member whose reply keeps streaming past 64 KiB

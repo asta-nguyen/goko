@@ -476,6 +476,120 @@ async fn a_reply_over_64_kib_is_cut_and_still_wakes_its_mention() {
     assert_eq!(members[1]["status"], "done");
 }
 
+fn new_sessions(home: &TempDir, name: &str) -> usize {
+    fs::read_to_string(home.path().join(format!("{name}.log")))
+        .unwrap_or_default()
+        .matches("\"event\": \"session_new\"")
+        .count()
+}
+
+async fn lead_and_dev_team(owner: &mut Client, home: &TempDir) -> (String, String, Value) {
+    let lead = bot(owner, home, "Lead", "").await;
+    let dev = bot(owner, home, "Dev", "").await;
+    let team = save_team(
+        owner,
+        "Checkout",
+        &[(&lead, "lead"), (&dev, "dev")],
+        &lead,
+        Some(&dev),
+        None,
+    )
+    .await;
+    (lead, dev, team)
+}
+
+async fn owner_turn(
+    owner: &mut Client,
+    team_id: &str,
+    thread: Option<&str>,
+    n: u32,
+    text: &str,
+) -> String {
+    let reply = post(owner, team_id, thread, &message_id(n), text).await;
+    let thread_id = reply["result"]["thread"]["id"].as_str().unwrap().to_owned();
+    let replies = n as usize;
+    wait_posts(owner, &thread_id, 20, |detail| {
+        of_kind(detail, "member").len() == replies && settled(detail)
+    })
+    .await;
+    thread_id
+}
+
+#[tokio::test]
+async fn a_members_open_agent_gets_only_the_new_posts_on_its_next_turn() {
+    let home = TempDir::new("team-chat-resume");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let (_lead, _dev, team) = lead_and_dev_team(&mut owner, &home).await;
+    let team_id = team["id"].as_str().unwrap();
+    let thread = owner_turn(&mut owner, team_id, None, 1, "First question").await;
+    owner_turn(&mut owner, team_id, Some(&thread), 2, "Second question").await;
+
+    let prompts = prompt_texts(&home, "Lead");
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[0].contains("You are Lead"));
+    assert!(prompts[0].contains("<thread>\n[owner] You: First question"));
+    // The same agent session gets only what came after its own reply.
+    assert_eq!(new_sessions(&home, "Lead"), 1);
+    let update = &prompts[1];
+    assert!(
+        update.contains("<thread-update>\n[owner] You: Second question\n</thread-update>"),
+        "{update}"
+    );
+    assert!(!update.contains("You are Lead"), "{update}");
+    assert!(!update.contains("First question"), "{update}");
+    assert!(!update.contains("Lead heard"), "{update}");
+    let detail = open(&mut owner, &thread).await;
+    let members = of_kind(&detail, "member");
+    assert_eq!(members[0]["chat_id"], members[1]["chat_id"]);
+    assert!(members[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Second question"));
+}
+
+#[tokio::test]
+async fn a_changed_team_starts_its_members_afresh() {
+    let home = TempDir::new("team-chat-resume-changed");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let (lead, dev, team) = lead_and_dev_team(&mut owner, &home).await;
+    let team_id = team["id"].as_str().unwrap();
+    let thread = owner_turn(&mut owner, team_id, None, 1, "First question").await;
+    result(
+        &mut owner,
+        json!({
+            "type": "bot.team_preset.act",
+            "action": {
+                "kind":"save", "preset_id": team_id, "revision": team["revision"],
+                "name":"Checkout",
+                "roles": {
+                    "pm": role(&lead),
+                    "dev": role(&dev),
+                    "qa": {"bot_id":"", "name":"", "guidance":""},
+                },
+                "members": [member(&lead, "lead"), member(&dev, "dev")],
+                "instructions": "Answer in one line.",
+            }
+        }),
+    )
+    .await;
+    owner_turn(&mut owner, team_id, Some(&thread), 2, "Second question").await;
+
+    let prompts = prompt_texts(&home, "Lead");
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("You are Lead"), "{}", prompts[1]);
+    assert!(prompts[1].contains("Answer in one line."));
+    assert!(prompts[1].contains("[owner] You: First question"));
+    assert!(!prompts[1].contains("<thread-update>"));
+    assert_eq!(new_sessions(&home, "Lead"), 2);
+    let detail = open(&mut owner, &thread).await;
+    let members = of_kind(&detail, "member");
+    assert_ne!(members[0]["chat_id"], members[1]["chat_id"]);
+}
+
 #[tokio::test]
 async fn a_mention_chain_stops_after_twelve_replies() {
     let home = TempDir::new("team-chat-budget");
