@@ -53,6 +53,9 @@ pub enum PendingNav {
     /// land on the Changes section. Routed through the draft guard like
     /// every navigation — a Cancel leaves selection and section untouched.
     ShowChanges { layer: String, path: String },
+    /// Narrow History to one checkout-relative file and land on the section.
+    /// Routed through the draft guard; a Cancel leaves the scope untouched.
+    ShowFileHistory { path: String },
     /// Switch the app-level view (Terminal / Editor / Settings).
     SetView(View),
     /// Select a read-only file tab without changing the Editor's documents.
@@ -441,6 +444,12 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             crate::editor::changes::select_entry(&mut s.editor, &layer, &path);
             set_section(s, Section::Changes);
         }
+        PendingNav::ShowFileHistory { path } => {
+            // Post-guard: set the scope, then activate History so its
+            // page-one read carries the path.
+            crate::editor::history::set_file_scope(s, path);
+            set_section(s, Section::History);
+        }
         PendingNav::SwitchTab { path } => {
             // Post-guard (the draft parked when this was queued): make the
             // tab active and show it.
@@ -584,6 +593,7 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     }
     s.editor.checkout = Some(checkout);
     s.editor.checkout_key = Some(key.clone());
+    crate::editor::history::reset_for_checkout(&mut s.editor.history);
     crate::editor::session::restore_checkout(&mut s.editor);
     s.editor.pending_checkout = None;
     // Per-checkout state resets; the open doc and every parked tab belong
@@ -1973,6 +1983,51 @@ mod tests {
         assert!(s.editor.guard.is_none());
         assert_eq!(s.editor.section, Section::Changes);
         assert_eq!(s.editor.changes.patch_path.as_deref(), Some("b.rs"));
+    }
+
+    // -- PendingNav::ShowFileHistory ------------------------------------------
+
+    #[test]
+    fn show_file_history_cancel_leaves_scope_and_section_untouched() {
+        let mut s = checkout_state();
+        dirty_doc(&mut s);
+        s.editor.section = Section::Files;
+        let mut tx = Tx::default();
+        navigate(
+            &mut s,
+            PendingNav::ShowFileHistory {
+                path: "src/a.rs".into(),
+            },
+            &mut tx,
+        );
+        assert!(matches!(
+            s.editor.guard.as_ref().unwrap().pending,
+            PendingNav::ShowFileHistory { .. }
+        ));
+        assert_eq!(s.editor.section, Section::Files);
+        assert!(s.editor.history.path.is_none());
+        resolve_guard(&mut s, GuardAction::Cancel, &mut tx);
+        assert_eq!(s.editor.section, Section::Files);
+        assert!(s.editor.history.path.is_none());
+    }
+
+    #[test]
+    fn show_file_history_discard_sets_scope_and_activates_history() {
+        let mut s = checkout_state();
+        dirty_doc(&mut s);
+        s.editor.section = Section::Files;
+        let mut tx = Tx::default();
+        navigate(
+            &mut s,
+            PendingNav::ShowFileHistory {
+                path: "src/a.rs".into(),
+            },
+            &mut tx,
+        );
+        resolve_guard(&mut s, GuardAction::Discard, &mut tx);
+        assert_eq!(s.editor.section, Section::History);
+        assert_eq!(s.editor.history.path.as_deref(), Some("src/a.rs"));
+        assert!(s.editor.req_gens.get("history").copied().unwrap_or(0) > 0);
     }
 
     // -- Save read_only freeze ------------------------------------------------

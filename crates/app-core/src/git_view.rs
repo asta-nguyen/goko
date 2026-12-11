@@ -30,6 +30,11 @@ pub(crate) const SEARCH_PREVIEW_CHARS: usize = 300;
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 /// Commits per History page.
 const HISTORY_PAGE: u64 = 100;
+/// Deepest file-history row the prefix paging reads. `--follow` ignores
+/// `--skip`, so a page re-reads the prefix and slices it; past this depth the
+/// list stops instead of walking an ever-growing prefix.
+// shortcut: file history stops at 1000 commits, raise when a real file needs more.
+const FILE_HISTORY_MAX: u64 = 1000;
 /// A History page slower than this makes Goko look for a commit-graph and
 /// write one when the repository has none.
 const SLOW_HISTORY_PAGE: Duration = Duration::from_millis(300);
@@ -122,6 +127,8 @@ pub struct GitViewHistory {
     pub commits: Vec<GitViewCommit>,
     /// Skip offset for the next page; `None` at the end.
     pub next_skip: Option<u64>,
+    /// `true` when HEAD is unborn: the repository has no commit at all.
+    pub empty_repo: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -477,13 +484,29 @@ pub fn diff(
         }
         "commit" => {
             let oid = object_id(commit.ok_or_else(|| invalid("a commit id is required"))?)?;
-            commit_diff(checkout, oid)
+            let path = path.map(validate_history_path).transpose()?;
+            commit_diff(checkout, oid, path)
         }
         _ => Err(invalid("unsupported diff layer")),
     }
 }
 
-fn commit_diff(checkout: &Path, oid: &str) -> Result<GitViewDiff, BridgeError> {
+/// `args` with `--literal-pathspecs` and a trailing `-- <path>` when `path`
+/// scopes the read, so a scoped commit diff never carries another file's patch.
+fn scoped_args<'a>(args: &[&'a str], path: Option<&'a str>) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(args.len() + 3);
+    if path.is_some() {
+        out.push("--literal-pathspecs");
+    }
+    out.extend_from_slice(args);
+    if let Some(path) = path {
+        out.push("--");
+        out.push(path);
+    }
+    out
+}
+
+fn commit_diff(checkout: &Path, oid: &str, path: Option<&str>) -> Result<GitViewDiff, BridgeError> {
     let exists = worktrees::run(
         checkout,
         &[
@@ -506,38 +529,54 @@ fn commit_diff(checkout: &Path, oid: &str) -> Result<GitViewDiff, BridgeError> {
     .status
     .success();
     let (names, numstat, patch, mut truncated) = if has_parent {
-        let names = worktrees::git(checkout, &["diff", "--name-status", "-z", &parent, oid])?;
-        let numstat = worktrees::git(checkout, &["diff", "--numstat", "-z", &parent, oid])?;
-        let (patch, truncated) = worktrees::git_bounded(checkout, &["diff", &parent, oid], CAP)?;
+        let names = worktrees::git(
+            checkout,
+            &scoped_args(&["diff", "--name-status", "-z", &parent, oid], path),
+        )?;
+        let numstat = worktrees::git(
+            checkout,
+            &scoped_args(&["diff", "--numstat", "-z", &parent, oid], path),
+        )?;
+        let (patch, truncated) =
+            worktrees::git_bounded(checkout, &scoped_args(&["diff", &parent, oid], path), CAP)?;
         (names, numstat, patch, truncated)
     } else {
         let names = worktrees::git(
             checkout,
-            &[
-                "diff-tree",
-                "--root",
-                "-r",
-                "-z",
-                "--name-status",
-                "--no-commit-id",
-                oid,
-            ],
+            &scoped_args(
+                &[
+                    "diff-tree",
+                    "--root",
+                    "-r",
+                    "-z",
+                    "--name-status",
+                    "--no-commit-id",
+                    oid,
+                ],
+                path,
+            ),
         )?;
         let numstat = worktrees::git(
             checkout,
-            &[
-                "diff-tree",
-                "--root",
-                "-r",
-                "--numstat",
-                "-z",
-                "--no-commit-id",
-                oid,
-            ],
+            &scoped_args(
+                &[
+                    "diff-tree",
+                    "--root",
+                    "-r",
+                    "--numstat",
+                    "-z",
+                    "--no-commit-id",
+                    oid,
+                ],
+                path,
+            ),
         )?;
         let (patch, truncated) = worktrees::git_bounded(
             checkout,
-            &["diff-tree", "--root", "-r", "-p", "--no-commit-id", oid],
+            &scoped_args(
+                &["diff-tree", "--root", "-r", "-p", "--no-commit-id", oid],
+                path,
+            ),
             CAP,
         )?;
         (names, numstat, patch, truncated)
@@ -589,6 +628,11 @@ fn commit_detail(checkout: &Path, oid: &str) -> Result<GitViewCommitDetail, Brid
 /// `refs/heads/` or `refs/remotes/` ref that resolves to a commit, and walks
 /// only the commits reachable from it.
 ///
+/// `path` scopes the page to one checkout-relative file and follows renames.
+/// It walks one tip — `branch`, or HEAD when `None` — because `--follow`
+/// cannot follow different renames across diverging refs. `--follow` also
+/// ignores `--skip`, so a file page re-reads the prefix and slices it.
+///
 /// `--topo-order` makes Git walk every commit before it prints the first one
 /// unless the repository has a commit-graph, and it walks again for every
 /// page. A fresh clone has none, so a slow page starts writing one in the
@@ -598,37 +642,128 @@ pub fn history(
     checkout: &Path,
     skip: u64,
     branch: Option<&str>,
+    path: Option<&str>,
 ) -> Result<GitViewHistory, BridgeError> {
-    let skip_arg = format!("--skip={skip}");
-    let max_arg = format!("--max-count={}", HISTORY_PAGE + 1);
-    // `--topo-order` keeps every parent after its children before `--skip` and
-    // `--max-count` page the ordered walk; date order can emit a parent first.
-    let mut args = vec![
-        "log",
-        "--format=%H%x00%P%x00%an%x00%at%x00%D%x00%s",
-        "--topo-order",
-        skip_arg.as_str(),
-        max_arg.as_str(),
-    ];
-    match branch {
-        Some(branch) => {
-            verify_branch_ref(checkout, branch)?;
-            args.push("--end-of-options");
-            args.push(branch);
-        }
-        None => args.extend(["--branches", "--tags", "--remotes"]),
+    let path = path.map(validate_history_path).transpose()?;
+    let head_oid = head_oid(checkout)?;
+    if path.is_some() && head_oid.is_empty() {
+        return Ok(GitViewHistory {
+            commits: Vec::new(),
+            next_skip: None,
+            empty_repo: true,
+        });
     }
     let started = Instant::now();
-    let out = worktrees::git(checkout, &args)?;
+    let out = match path {
+        Some(path) => {
+            if skip >= FILE_HISTORY_MAX {
+                return Ok(GitViewHistory {
+                    commits: Vec::new(),
+                    next_skip: None,
+                    empty_repo: false,
+                });
+            }
+            let max_arg = format!("--max-count={}", skip.saturating_add(HISTORY_PAGE + 1));
+            // `--literal-pathspecs` makes the path a literal, not a glob or
+            // magic pathspec. `--follow` is only valid with one path.
+            let mut args = vec![
+                "--literal-pathspecs",
+                "log",
+                "--format=%H%x00%P%x00%an%x00%at%x00%D%x00%s",
+                "--topo-order",
+                "--follow",
+                max_arg.as_str(),
+            ];
+            if let Some(branch) = branch {
+                verify_branch_ref(checkout, branch)?;
+                args.push("--end-of-options");
+                args.push(branch);
+            }
+            args.push("--");
+            args.push(path);
+            worktrees::git(checkout, &args)?
+        }
+        None => {
+            let skip_arg = format!("--skip={skip}");
+            let max_arg = format!("--max-count={}", HISTORY_PAGE + 1);
+            // `--topo-order` keeps every parent after its children before
+            // `--skip` and `--max-count` page the ordered walk; date order can
+            // emit a parent first.
+            let mut args = vec![
+                "log",
+                "--format=%H%x00%P%x00%an%x00%at%x00%D%x00%s",
+                "--topo-order",
+                skip_arg.as_str(),
+                max_arg.as_str(),
+            ];
+            match branch {
+                Some(branch) => {
+                    verify_branch_ref(checkout, branch)?;
+                    args.push("--end-of-options");
+                    args.push(branch);
+                }
+                None => args.extend(["--branches", "--tags", "--remotes"]),
+            }
+            worktrees::git(checkout, &args)?
+        }
+    };
     if started.elapsed() >= SLOW_HISTORY_PAGE {
         write_commit_graph_in_background(checkout);
     }
+    let mut commits = parse_history(&out, &head_oid);
+    if path.is_some() {
+        let start = usize::try_from(skip).unwrap_or(usize::MAX);
+        let start = start.min(commits.len());
+        commits.drain(..start);
+    }
+    let next_skip = if commits.len() as u64 > HISTORY_PAGE {
+        commits.truncate(HISTORY_PAGE as usize);
+        Some(skip + HISTORY_PAGE)
+    } else {
+        None
+    };
+    Ok(GitViewHistory {
+        commits,
+        next_skip,
+        empty_repo: head_oid.is_empty(),
+    })
+}
+
+/// A file scope is one checkout-relative path with no parent or root
+/// components; `--` and `--literal-pathspecs` keep it from reading as a
+/// revision or glob.
+fn validate_history_path(path: &str) -> Result<&str, BridgeError> {
+    if path.is_empty() || path == "." || path.contains('\0') || path.ends_with('/') {
+        return Err(invalid("the file path must be a non-empty file path"));
+    }
+    let path_obj = Path::new(path);
+    if path_obj.is_absolute()
+        || path_obj.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(invalid("the file path must be checkout-relative"));
+    }
+    Ok(path)
+}
+
+/// HEAD's oid, or an empty string when the repository has no commit yet.
+fn head_oid(checkout: &Path) -> Result<String, BridgeError> {
     let head = worktrees::run(checkout, &["rev-parse", "HEAD"], None)?;
-    let head_oid = if head.status.success() {
+    Ok(if head.status.success() {
         trim_str(&head.stdout).to_owned()
     } else {
         String::new()
-    };
+    })
+}
+
+/// Parse the NUL-separated `--format` rows into commits.
+fn parse_history(out: &[u8], head_oid: &str) -> Vec<GitViewCommit> {
     let mut commits = Vec::new();
     for line in out.split(|b| *b == b'\n') {
         if line.is_empty() {
@@ -653,13 +788,7 @@ pub fn history(
             subject: lossy(f[5]),
         });
     }
-    let next_skip = if commits.len() as u64 > HISTORY_PAGE {
-        commits.truncate(HISTORY_PAGE as usize);
-        Some(skip + HISTORY_PAGE)
-    } else {
-        None
-    };
-    Ok(GitViewHistory { commits, next_skip })
+    commits
 }
 
 /// Start writing the repository's commit-graph on a thread of its own when
@@ -2445,7 +2574,7 @@ mod tests {
         git_ok(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         let oid = head(&root);
 
-        let page = history(&root, 0, None).unwrap();
+        let page = history(&root, 0, None, None).unwrap();
         assert_eq!(page.commits.len(), 2);
         assert_eq!(page.next_skip, None);
         let top = &page.commits[0];
@@ -2468,7 +2597,7 @@ mod tests {
         for i in 0..5 {
             commit(&root, &format!("f{i}.txt"), "x\n");
         }
-        let before = history(&root, 0, None).unwrap();
+        let before = history(&root, 0, None, None).unwrap();
         let graph = root.join(".git/objects/info/commit-graph");
         assert!(!graph.exists(), "a quick page writes nothing");
 
@@ -2477,7 +2606,7 @@ mod tests {
         assert!(write_commit_graph(&root));
         assert!(graph.exists());
         assert_eq!(commit_graph_missing(&root), None, "nothing left to write");
-        assert_eq!(history(&root, 0, None).unwrap(), before);
+        assert_eq!(history(&root, 0, None, None).unwrap(), before);
     }
 
     #[test]
@@ -2496,10 +2625,10 @@ mod tests {
                 &["commit", "-q", "--allow-empty", "-m", &format!("c{i}")],
             );
         }
-        let page0 = history(&root, 0, None).unwrap();
+        let page0 = history(&root, 0, None, None).unwrap();
         assert_eq!(page0.commits.len(), 100);
         assert_eq!(page0.next_skip, Some(100));
-        let page1 = history(&root, 100, None).unwrap();
+        let page1 = history(&root, 100, None, None).unwrap();
         // 105 new commits plus the init commit on the second page.
         assert_eq!(page1.commits.len(), 6);
         assert_eq!(page1.next_skip, None);
@@ -2507,8 +2636,107 @@ mod tests {
         let dir = TempDir::new("empty-history");
         let empty = dir.path().canonicalize().unwrap();
         git_ok(&empty, &["init", "-b", "main"]);
-        let page = history(&empty, 0, None).unwrap();
-        assert!(page.commits.is_empty() && page.next_skip.is_none());
+        let page = history(&empty, 0, None, None).unwrap();
+        assert!(page.commits.is_empty() && page.next_skip.is_none() && page.empty_repo);
+    }
+
+    #[test]
+    fn file_history_pages_one_hundred_file_commits_without_duplicates() {
+        let (_t, root) = repository("file-pages");
+        for i in 0..105 {
+            fs::write(root.join("watched.txt"), format!("watched {i}\n")).unwrap();
+            git_ok(&root, &["add", "watched.txt"]);
+            git_ok(&root, &["commit", "-qm", &format!("watched {i}")]);
+            // Interleave commits that do not touch the file.
+            git_ok(
+                &root,
+                &["commit", "-q", "--allow-empty", "-m", &format!("noise {i}")],
+            );
+        }
+        let page0 = history(&root, 0, None, Some("watched.txt")).unwrap();
+        assert_eq!(page0.commits.len(), 100);
+        assert_eq!(page0.next_skip, Some(100));
+        assert!(page0
+            .commits
+            .iter()
+            .all(|c| c.subject.starts_with("watched")));
+        let page1 = history(&root, 100, None, Some("watched.txt")).unwrap();
+        assert_eq!(page1.commits.len(), 5);
+        assert_eq!(page1.next_skip, None);
+        assert_eq!(page1.commits.last().unwrap().subject, "watched 0");
+        assert!(
+            !page0
+                .commits
+                .iter()
+                .any(|c| page1.commits.iter().any(|p| p.id == c.id)),
+            "pages never repeat a commit"
+        );
+    }
+
+    #[test]
+    fn file_history_follows_a_rename() {
+        let (_t, root) = repository("file-rename");
+        fs::write(root.join("old.txt"), "old\n").unwrap();
+        git_ok(&root, &["add", "old.txt"]);
+        git_ok(&root, &["commit", "-qm", "add old"]);
+        git_ok(&root, &["mv", "old.txt", "new.txt"]);
+        git_ok(&root, &["commit", "-qm", "rename"]);
+
+        let page = history(&root, 0, None, Some("new.txt")).unwrap();
+        let subjects: Vec<&str> = page.commits.iter().map(|c| c.subject.as_str()).collect();
+        assert!(subjects.contains(&"rename"));
+        assert!(
+            subjects.contains(&"add old"),
+            "rename following reaches the old name"
+        );
+    }
+
+    #[test]
+    fn file_history_treats_the_path_as_a_literal() {
+        let (_t, root) = repository("file-literal");
+        fs::write(root.join("file1.txt"), "one\n").unwrap();
+        git_ok(&root, &["add", "file1.txt"]);
+        git_ok(&root, &["commit", "-qm", "glob"]);
+        fs::write(root.join("file[1].txt"), "literal\n").unwrap();
+        git_ok(&root, &["--literal-pathspecs", "add", "file[1].txt"]);
+        git_ok(&root, &["commit", "-qm", "literal"]);
+
+        let page = history(&root, 0, None, Some("file[1].txt")).unwrap();
+        assert_eq!(page.commits.len(), 1);
+        assert_eq!(page.commits[0].subject, "literal");
+    }
+
+    #[test]
+    fn file_history_validates_paths_and_unborn_head() {
+        let (_t, root) = repository("file-validate");
+        for bad in ["", ".", "../escape", "/abs", "dir/"] {
+            assert!(
+                history(&root, 0, None, Some(bad)).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        let missing = history(&root, 0, None, Some("nope.txt")).unwrap();
+        assert!(missing.commits.is_empty() && !missing.empty_repo);
+
+        let dir = TempDir::new("unborn-file-history");
+        let empty = dir.path().canonicalize().unwrap();
+        git_ok(&empty, &["init", "-b", "main"]);
+        let page = history(&empty, 0, None, Some("a.txt")).unwrap();
+        assert!(page.commits.is_empty() && page.empty_repo);
+    }
+
+    #[test]
+    fn file_history_walks_only_the_selected_tip() {
+        let (_t, root) = repository("file-tip");
+        fs::write(root.join("only-main.txt"), "main\n").unwrap();
+        git_ok(&root, &["add", "only-main.txt"]);
+        git_ok(&root, &["commit", "-qm", "main file"]);
+        git_ok(&root, &["checkout", "-qb", "side", "HEAD~1"]);
+
+        let side = history(&root, 0, Some("refs/heads/side"), Some("only-main.txt")).unwrap();
+        assert!(side.commits.is_empty(), "side never had the file");
+        let main = history(&root, 0, Some("refs/heads/main"), Some("only-main.txt")).unwrap();
+        assert_eq!(main.commits.len(), 1);
     }
 
     #[test]
@@ -2529,7 +2757,7 @@ mod tests {
 
         // Only commits reachable from the branch are listed; refs still
         // decorate every row and HEAD keeps marking the checkout tip.
-        let page = history(&root, 0, Some("refs/heads/side")).unwrap();
+        let page = history(&root, 0, Some("refs/heads/side"), None).unwrap();
         assert_eq!(page.commits.len(), 2);
         assert_eq!(page.commits[0].id, side_tip);
         assert!(!page.commits[0].head);
@@ -2537,7 +2765,7 @@ mod tests {
         assert!(!page.commits.iter().any(|c| c.id == main_tip));
 
         // Remote-tracking refs scope the walk the same way.
-        let remote = history(&root, 0, Some("refs/remotes/origin/side")).unwrap();
+        let remote = history(&root, 0, Some("refs/remotes/origin/side"), None).unwrap();
         assert_eq!(remote.commits.len(), 2);
         assert_eq!(remote.commits[0].id, side_tip);
     }
@@ -2565,7 +2793,7 @@ mod tests {
             "refs/heads/../tags/v1",
             "refs/heads/with space",
         ] {
-            let error = history(&root, 0, Some(branch)).unwrap_err();
+            let error = history(&root, 0, Some(branch), None).unwrap_err();
             assert_eq!(
                 error.code,
                 Code::Daemon(ErrorCode::InvalidArgument),
@@ -2612,7 +2840,7 @@ mod tests {
             let mut commits = Vec::new();
             let mut skip = 0;
             loop {
-                let page = history(&root, skip, branch).unwrap();
+                let page = history(&root, skip, branch, None).unwrap();
                 let next = page.next_skip;
                 commits.extend(page.commits);
                 match next {
@@ -2752,6 +2980,23 @@ mod tests {
         assert_eq!(added.status, "added");
         assert_eq!(added.added, Some(1));
         assert_eq!(added.removed, Some(0));
+    }
+
+    #[test]
+    fn a_commit_diff_can_be_scoped_to_one_path() {
+        let (_t, root) = repository("commit-path");
+        fs::write(root.join("tracked.txt"), "tracked\nmore\n").unwrap();
+        fs::write(root.join("second.txt"), "second\nmore\n").unwrap();
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "-qm", "change"]);
+        let oid = head(&root);
+
+        let view = diff(&root, "commit", Some("second.txt"), Some(&oid)).unwrap();
+        assert_eq!(view.files.len(), 1);
+        assert_eq!(view.files[0].path, "second.txt");
+        assert!(view.patch.contains("b/second.txt"), "{}", view.patch);
+        assert!(!view.patch.contains("b/tracked.txt"));
+        assert!(view.detail.is_some());
     }
 
     #[test]
@@ -3052,7 +3297,7 @@ mod tests {
         assert!(stashes(&root).unwrap().len() == 1);
         // Stash commits are never surfaced in History: `refs/stash` is not a
         // branch, remote-tracking ref, or tag.
-        let page = history(&root, 0, None).unwrap();
+        let page = history(&root, 0, None, None).unwrap();
         assert!(!page.commits.iter().any(|c| c.id == list[0].id));
     }
 
@@ -3074,7 +3319,7 @@ mod tests {
         diff(&root, "unstaged", Some("second.txt"), None).unwrap();
         diff(&root, "untracked", Some("loose.txt"), None).unwrap();
         diff(&root, "commit", None, Some(&head(&root))).unwrap();
-        history(&root, 0, None).unwrap();
+        history(&root, 0, None, None).unwrap();
         tree(&root, "").unwrap();
         search(&root, "second").unwrap();
         file(&root, "second.txt").unwrap();

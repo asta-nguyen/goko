@@ -44,6 +44,9 @@ const TABLE_MIN_W: f32 = 360.0;
 /// Fixed toolbar height (`toolbar` below) — subtracted from the measured root
 /// when clamping the detail pane so the patch never lands below the window.
 const TOOLBAR_H: f32 = 34.0;
+/// File-scope chip row height (`scope_chip_row`), part of the chrome above
+/// the table when a file scope is active.
+const SCOPE_CHIP_H: f32 = 26.0;
 /// `stale_notice` row height when a refresh error shows above the table.
 const STALE_H: f32 = 30.0;
 /// Cell padding shared by `TableStyle` and the graph cell's negative margin
@@ -500,29 +503,37 @@ fn layout_px(l: &HistoryLayout, f: HistoryField) -> f64 {
 fn history_view_impl(s: &State, ink: &Ink, k: &Kit) -> El {
     let h = &s.editor.history;
 
-    if h.commits.is_empty() && h.branch.is_none() && !h.loading {
-        if let Some(err) = &h.error {
-            return error_pane(err, ink);
-        }
-        return empty_history_pane(ink);
-    }
-    if h.loading && h.commits.is_empty() && h.error.is_none() {
-        return loading_pane("Loading history…", ink);
-    }
-    if h.error.is_some() && h.commits.is_empty() {
-        return error_pane(h.error.as_deref().unwrap_or("failed"), ink);
-    }
-
     let mut root = col().grow(1.0).min_w(0.0).h_full().min_h(0.0);
     let mut layer = Vec::new();
     root = root.child(toolbar(s, ink, k, &mut layer));
+    if h.path.is_some() {
+        root = root.child(scope_chip_row(s, ink));
+    }
     if let Some(err) = &h.error
         && !h.commits.is_empty()
     {
         root = root.child(stale_notice(err, ink));
     }
 
-    if h.layout.detail_position == DetailPosition::Right {
+    // A file scope with no committed history still shows its working-tree
+    // row when that path has changes.
+    let show_table = !h.commits.is_empty() || uncommitted_visible(s);
+    if !show_table {
+        // The toolbar and scope chip stay mounted so a zero-result scope can
+        // always be cleared or retried.
+        let body = if h.loading && h.error.is_none() {
+            skeleton_pane(ink)
+        } else if let Some(err) = &h.error {
+            error_pane(err, ink)
+        } else if h.empty_repo {
+            empty_history_pane(ink)
+        } else if h.path.is_some() {
+            scoped_empty_pane(ink)
+        } else {
+            no_commits_pane(ink)
+        };
+        root = root.child(body.grow(1.0));
+    } else if h.layout.detail_position == DetailPosition::Right {
         // Lazygit-style column layout:
         // Left column: Commits table on top + Commit details & changed files on bottom.
         // Right column: Full-height, prominent Diff / changes pane.
@@ -690,13 +701,17 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if s.editor.section != Section::History {
         return false;
     }
-    if s.editor.history.graph.is_none() && !s.editor.history.commits.is_empty() {
+    if s.editor.history.graph.is_none()
+        && s.editor.history.path.is_none()
+        && !s.editor.history.commits.is_empty()
+    {
         s.editor.history.graph = Some(std::sync::Arc::new(
             crate::editor::history_graph::layout_graph(&s.editor.history.commits),
         ));
     }
     let mut changed = auto_select(s);
     changed |= consume_jump_to(s, tx);
+    changed |= consume_scroll_to_file(s, tx);
     changed |= sync_layout_from_table(s);
     changed |= ensure_changes_data(s);
     changed |= clear_expired_copy_feedback(s);
@@ -818,18 +833,50 @@ fn enqueue_commit_diff(s: &mut State, id: &str) {
     else {
         return;
     };
+    let path = if s.editor.history.show_all_files {
+        None
+    } else {
+        s.editor.history.path.clone()
+    };
     s.editor.history.detail_loading = true;
     if !s.editor.enqueue_read(
         checkout,
         key,
         Req::Diff {
             layer: "commit".into(),
-            path: None,
+            path,
             commit: Some(id.to_string()),
         },
     ) {
         s.editor.history.detail_loading = false;
+    } else {
+        s.editor.history.scroll_pending = s.editor.history.path.is_some();
     }
+}
+
+/// Scroll the installed commit patch to the file scope once, after the diff
+/// lands. The limited detail already holds only that file, so this runs only
+/// while the whole commit is shown.
+fn consume_scroll_to_file(s: &mut State, tx: &mut Tx) -> bool {
+    if !s.editor.history.scroll_pending {
+        return false;
+    }
+    if !s.editor.history.show_all_files {
+        s.editor.history.scroll_pending = false;
+        return true;
+    }
+    let Some(path) = s.editor.history.path.clone() else {
+        s.editor.history.scroll_pending = false;
+        return true;
+    };
+    if s.editor.history.detail.is_none() {
+        return false;
+    }
+    s.editor.history.scroll_pending = false;
+    if let Some(idx) = s.editor.history.diff.file_index(&path) {
+        s.editor.history.diff.scroll_to_file(idx, tx);
+    }
+    true
 }
 
 /// Select a commit and enqueue its detail diff — shared by the table, Jump to
@@ -868,10 +915,11 @@ fn load_more(s: &mut State) {
         return;
     };
     let branch = h.branch.clone();
+    let path = h.path.clone();
     s.editor.history.loading_more = true;
     if !s
         .editor
-        .enqueue_read(checkout, key, Req::History { skip, branch })
+        .enqueue_read(checkout, key, Req::History { skip, branch, path })
     {
         s.editor.history.loading_more = false;
     }
@@ -975,10 +1023,20 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
     // optgroups flatten; remote display names already carry their remote
     // prefix). Option ids are ref names; `ALL_BRANCHES` stands for none.
     const ALL_BRANCHES: &str = "";
-    let mut options = vec![rune_kit::ComboboxOption::new(ALL_BRANCHES, "All branches")];
+    let all_label = if h.path.is_some() {
+        "Current branch"
+    } else {
+        "All branches"
+    };
+    let mut options = vec![rune_kit::ComboboxOption::new(ALL_BRANCHES, all_label)];
     for remote in [false, true] {
         for b in h.branches.iter().filter(|b| b.remote == remote) {
-            options.push(rune_kit::ComboboxOption::new(&b.ref_name, &b.name));
+            let label = if b.current {
+                format!("{} ●", b.name)
+            } else {
+                b.name.clone()
+            };
+            options.push(rune_kit::ComboboxOption::new(&b.ref_name, label));
         }
     }
     let select = rune_kit::Combobox::new(
@@ -988,7 +1046,7 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
         |st: &mut State| &mut st.editor.history.branch_picker,
     )
     .current(Some(h.branch.as_deref().unwrap_or(ALL_BRANCHES)))
-    .placeholder("All branches")
+    .placeholder(all_label)
     .search_placeholder("Search branches")
     .width(160.0)
     .popover_width(crate::picker::list_width(160.0))
@@ -1008,11 +1066,18 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
         st.editor.history.loading = true;
         st.editor.history.loading_more = false;
         st.editor.history.error = None;
+        let path = st.editor.history.path.clone();
         if let (Some(checkout), Some(key)) =
             (st.editor.checkout.clone(), st.editor.checkout_key.clone())
-            && !st
-                .editor
-                .enqueue_read(checkout, key, Req::History { skip: 0, branch })
+            && !st.editor.enqueue_read(
+                checkout,
+                key,
+                Req::History {
+                    skip: 0,
+                    branch,
+                    path,
+                },
+            )
         {
             st.editor.history.loading = false;
             st.editor.history.error = Some("Backend queue is full — try again".into());
@@ -1269,17 +1334,22 @@ pub(crate) fn changes_fresh(s: &State) -> bool {
     s.editor.changes.data.is_some() && s.editor.changes.checkout == s.editor.checkout_key
 }
 
-/// Desktop rule: the uncommitted row shows when entries exist AND a HEAD commit
-/// is loaded (the dashed connector needs a lane to land on).
-fn uncommitted_visible(s: &State) -> bool {
+/// Desktop rule: the uncommitted row shows when entries exist AND a HEAD
+/// commit is loaded (the dashed connector needs a lane to land on). In a
+/// file scope it shows for that path's entries alone, even before HEAD loads.
+pub(crate) fn uncommitted_visible(s: &State) -> bool {
     let Some(data) = changes_fresh(s)
         .then_some(s.editor.changes.data.as_ref())
         .flatten()
     else {
         return false;
     };
-    let n = data.conflicts.len() + data.staged.len() + data.unstaged.len() + data.untracked.len();
-    n > 0 && s.editor.history.commits.iter().any(|c| c.head)
+    let n = matching_entry_count(data, s.editor.history.path.as_deref());
+    if s.editor.history.path.is_some() {
+        n > 0
+    } else {
+        n > 0 && s.editor.history.commits.iter().any(|c| c.head)
+    }
 }
 
 fn uncommitted_count(s: &State) -> usize {
@@ -1289,15 +1359,43 @@ fn uncommitted_count(s: &State) -> usize {
     else {
         return 0;
     };
-    data.conflicts.len() + data.staged.len() + data.unstaged.len() + data.untracked.len()
+    matching_entry_count(data, s.editor.history.path.as_deref())
+}
+
+fn matching_entry_count(data: &app_core::git_view::GitViewChanges, path: Option<&str>) -> usize {
+    [
+        &data.conflicts,
+        &data.staged,
+        &data.unstaged,
+        &data.untracked,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|entry| entry_matches_path(entry, path))
+    .count()
+}
+
+/// Whether a changed entry belongs to the file scope. A rename's source path
+/// counts (the scope may name the old name); a copy's source does not, since
+/// it still exists.
+pub(crate) fn entry_matches_path(
+    entry: &app_core::git_view::StatusEntry,
+    path: Option<&str>,
+) -> bool {
+    path.is_none_or(|path| {
+        entry.path == path || (entry.status != "copied" && entry.orig_path.as_deref() == Some(path))
+    })
 }
 
 fn table_view(s: &State, ink: &Ink, k: &Kit) -> El {
     let h = &s.editor.history;
-    let graph = h
-        .graph
-        .clone()
-        .unwrap_or_else(|| std::sync::Arc::new(layout_graph(&h.commits)));
+    let graph = if h.path.is_some() {
+        std::sync::Arc::new(crate::editor::history_graph::flat_graph(&h.commits))
+    } else {
+        h.graph
+            .clone()
+            .unwrap_or_else(|| std::sync::Arc::new(layout_graph(&h.commits)))
+    };
     let graph_w = h
         .layout
         .graph
@@ -1382,6 +1480,7 @@ fn table_view(s: &State, ink: &Ink, k: &Kit) -> El {
         remote_refs,
         font: cell_font,
         mono: cell_mono,
+        author_width: h.layout.author as f32,
     };
     t = t.cell(move |st: &State, i: usize, col_id: &str| cell_content(st, i, col_id, &ctx));
     t = t.on_select(|st: &mut State, id: &str, tx: &mut Tx| {
@@ -1418,6 +1517,8 @@ struct CellCtx {
     /// exact kit styling: font, truncate, tooltip, shrink.
     font: TextStyle,
     mono: TextStyle,
+    /// Effective Author column width; avatars only fit above 150pt.
+    author_width: f32,
 }
 
 fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
@@ -1529,13 +1630,25 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
             );
             content
         }
-        "date" => cell_text(format_relative(c.time, now), false, color(ink.muted), ctx),
-        "author" => cell_text(
-            c.author.clone(),
+        "date" => cell_text_help(
+            format_relative(c.time, now),
             false,
-            color(if merge { ink.muted } else { ink.text }),
+            color(ink.muted),
             ctx,
+            format_time(c.time),
         ),
+        "author" => {
+            let mut content = row().w_full().h_full().items_center().gap(6.0).min_w(0.0);
+            if ctx.author_width >= 150.0 {
+                content = content.child(author_avatar(&c.author, ink));
+            }
+            content.child(cell_text(
+                c.author.clone(),
+                false,
+                color(if merge { ink.muted } else { ink.text }),
+                ctx,
+            ))
+        }
         "commit" => cell_text(
             c.id.chars().take(8).collect(),
             true,
@@ -1562,11 +1675,47 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
 /// the row's context-menu handler (kit `Cell` exposes no handler surface):
 /// same font face, truncate, shrink and truncated-text tooltip.
 fn cell_text(t: String, mono: bool, color: Color, ctx: &CellCtx) -> El {
+    cell_text_help(t.clone(), mono, color, ctx, t)
+}
+
+fn cell_text_help(t: String, mono: bool, color: Color, ctx: &CellCtx, help: String) -> El {
     txt(&t, if mono { ctx.mono } else { ctx.font }, color)
         .truncate_middle()
         .shrink()
         .min_w(0.0)
-        .help_when_truncated(t)
+        .help(help)
+}
+
+/// A 20pt initials avatar with a colour derived from the author name. The
+/// adjacent name carries the accessible text, so the avatar is decorative.
+pub(crate) fn author_avatar(name: &str, ink: &Ink) -> El {
+    let (initials, fill) = author_badge(name);
+    el().size(20.0, 20.0)
+        .radius(10.0)
+        .items_center()
+        .justify_center()
+        .shrink()
+        .fill(fill)
+        .child(txt(&initials, T11MN_BADGE, ink.white))
+}
+
+/// Deterministic initials and colour for an author name.
+fn author_badge(name: &str) -> (String, Color) {
+    let mut words = name.split_whitespace();
+    let first = words.next().and_then(|word| word.chars().next());
+    let last = words.last().and_then(|word| word.chars().next());
+    let initials = match (first, last) {
+        (Some(a), Some(b)) => format!("{}{}", a.to_uppercase(), b.to_uppercase()),
+        (Some(a), None) => a.to_uppercase().to_string(),
+        _ => "?".into(),
+    };
+    let mut hash = 2166136261u32;
+    for byte in name.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16777619);
+    }
+    let colors = crate::editor::history_graph::GRAPH_PALETTE.len();
+    (initials, palette(hash as usize % colors))
 }
 
 /// Table ref badge: desktop colours every badge's text and border with the
@@ -1608,6 +1757,9 @@ fn ref_badge_el(pill: &RefPill, paint: Color, ink: &Ink, color: impl Fn(Color) -
             badge = badge.label(name);
             text = text.help_when_truncated(label.clone());
         }
+    }
+    if *is_tag {
+        badge = badge.child(txt("◇", T11MN_BADGE, color(paint)));
     }
     badge = badge.child(text);
     // A remote-tracking twin rides on the local pill as a quieter suffix.
@@ -1865,7 +2017,13 @@ fn detail_height_bounds(h: &HistoryState) -> (f64, f64) {
     } else {
         0.0
     };
-    let chrome_h = TOOLBAR_H as f64 + stale_h;
+    let chrome_h = TOOLBAR_H as f64
+        + if h.path.is_some() {
+            SCOPE_CHIP_H as f64
+        } else {
+            0.0
+        }
+        + stale_h;
     let dmax = if container_h <= 0.0 {
         f64::from(u32::MAX)
     } else {
@@ -2024,6 +2182,266 @@ pub(crate) fn error_pane(err: &str, ink: &Ink) -> El {
                 st.editor.refresh_active();
             }),
         )
+}
+
+/// Scope chip under the toolbar for file-scoped history.
+fn scope_chip_row(s: &State, ink: &Ink) -> El {
+    let h = &s.editor.history;
+    let Some(path) = h.path.as_deref() else {
+        return row();
+    };
+    let tip = h
+        .branch
+        .as_deref()
+        .map(branch_label)
+        .unwrap_or_else(|| "HEAD".into());
+    let label = format!("File: {path} · {tip}");
+    row()
+        .w_full()
+        .h(26.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
+        .child(
+            txt(&label, T12, ink.muted)
+                .min_w(0.0)
+                .grow(1.0)
+                .truncate_middle()
+                .help(label.clone()),
+        )
+        .child(
+            btn_sm(
+                if h.show_all_files {
+                    "This file"
+                } else {
+                    "All files"
+                },
+                None,
+                h.show_all_files,
+                ink,
+            )
+            .label(if h.show_all_files {
+                "Show only the scoped file"
+            } else {
+                "Show the whole commit"
+            })
+            .on_press_tx(|st: &mut State, _tx: &mut Tx| toggle_show_all_files(st)),
+        )
+        .child(
+            btn_sm("Clear", None, false, ink)
+                .label("Clear file history")
+                .on_press_tx(|st: &mut State, _tx: &mut Tx| clear_file_scope(st)),
+        )
+}
+
+fn branch_label(ref_name: &str) -> String {
+    ref_name
+        .strip_prefix("refs/heads/")
+        .or_else(|| ref_name.strip_prefix("refs/remotes/"))
+        .unwrap_or(ref_name)
+        .to_string()
+}
+
+/// First-load placeholder in the results body; cached rows never see it.
+fn skeleton_pane(ink: &Ink) -> El {
+    let mut pane = col().w_full().px(8.0).py(4.0).gap(2.0);
+    for i in 0..8 {
+        let bar = 120.0 + (i % 3) as f32 * 36.0;
+        pane = pane.child(
+            row()
+                .w_full()
+                .h(ROW_H)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    el().size(10.0, 10.0)
+                        .radius(5.0)
+                        .fill(ink.muted.alpha(0.22)),
+                )
+                .child(el().h(10.0).w(bar).radius(5.0).fill(ink.muted.alpha(0.14)))
+                .child(el().grow(1.0))
+                .child(el().h(10.0).w(64.0).radius(5.0).fill(ink.muted.alpha(0.10))),
+        );
+    }
+    pane
+}
+
+fn scoped_empty_pane(ink: &Ink) -> El {
+    empty_pane(
+        ink,
+        "No history for this file",
+        "It may be new, renamed, or not reachable from the selected branch.",
+    )
+    .child(
+        btn_sm("Clear file history", None, true, ink)
+            .on_press_tx(|st: &mut State, _tx: &mut Tx| clear_file_scope(st)),
+    )
+}
+
+fn no_commits_pane(ink: &Ink) -> El {
+    empty_pane(ink, "No commits", "This branch has no commits.").child(
+        btn_sm("Refresh", None, true, ink)
+            .on_press_tx(|st: &mut State, _tx: &mut Tx| st.editor.refresh_active()),
+    )
+}
+
+/// Clear the rows and every per-row surface a query change invalidates.
+fn clear_rows(h: &mut HistoryState) {
+    h.commits.clear();
+    h.graph = None;
+    h.next_skip = None;
+    h.selected = None;
+    h.detail = None;
+    h.detail_loading = false;
+    h.error = None;
+    h.empty_repo = false;
+    h.row_menu = None;
+    h.file_menu = None;
+    h.scroll_pending = false;
+}
+
+/// Set the file scope before `set_section(History)` issues its page-one read.
+pub(crate) fn set_file_scope(s: &mut State, path: String) {
+    let h = &mut s.editor.history;
+    h.path = Some(path);
+    h.show_all_files = false;
+    clear_rows(h);
+    h.loading = false;
+    h.loading_more = false;
+    h.filter.text.clear();
+}
+
+/// Drop the file scope and reload repository history.
+pub(crate) fn clear_file_scope(s: &mut State) {
+    let h = &mut s.editor.history;
+    h.show_all_files = false;
+    if h.path.take().is_none() {
+        return;
+    }
+    clear_rows(h);
+    h.filter.text.clear();
+    s.editor.refresh_history();
+}
+
+/// Swap the commit detail between the scoped file and the whole commit.
+fn toggle_show_all_files(s: &mut State) {
+    let h = &mut s.editor.history;
+    h.show_all_files = !h.show_all_files;
+    let Some(id) = h.selected.clone() else {
+        return;
+    };
+    h.detail = None;
+    h.diff.set_files(Vec::new());
+    h.scroll_pending = false;
+    enqueue_commit_diff(s, &id);
+}
+
+/// The parsed commit files a file scope renders: the scoped path's entry (its
+/// destination or rename source), or every file when the patch has no entry
+/// for it.
+pub(crate) fn scope_diff_files(
+    files: Vec<rune_kit::diff::FileDiff>,
+    path: Option<&str>,
+) -> Vec<rune_kit::diff::FileDiff> {
+    let Some(path) = path else {
+        return files;
+    };
+    let Some(index) = files.iter().position(|f| {
+        f.path() == path
+            || (f.status != rune_kit::diff::FileStatus::Copied
+                && f.old_path.as_deref() == Some(path))
+    }) else {
+        return files;
+    };
+    let mut files = files;
+    vec![files.swap_remove(index)]
+}
+
+/// The changed-file entries a History detail renders under the file scope:
+/// the scoped path's entry, or every entry when the patch has none.
+pub(crate) fn scoped_entries<'a>(
+    s: &State,
+    files: &'a [app_core::git_view::StatusEntry],
+) -> Cow<'a, [app_core::git_view::StatusEntry]> {
+    let Some(path) = s.editor.history.path.as_deref() else {
+        return Cow::Borrowed(files);
+    };
+    if s.editor.history.show_all_files {
+        return Cow::Borrowed(files);
+    }
+    match files.iter().position(|f| entry_matches_path(f, Some(path))) {
+        Some(index) => Cow::Owned(vec![files[index].clone()]),
+        None => Cow::Borrowed(files),
+    }
+}
+
+/// Clear every query field when the checkout changes: a path and a branch
+/// ref from the old checkout must not narrow the new one.
+pub(crate) fn reset_for_checkout(h: &mut HistoryState) {
+    h.path = None;
+    h.show_all_files = false;
+    h.branch = None;
+    h.branches.clear();
+    h.branch_picker = rune_kit::ComboboxState::default();
+    clear_rows(h);
+    h.filter.text.clear();
+    h.loading = false;
+    h.loading_more = false;
+}
+
+/// Drop the file and branch scope so an external jump (blame) can page to a
+/// commit the narrowed result set may never contain.
+pub(crate) fn reset_scope_for_jump(s: &mut State) {
+    let h = &mut s.editor.history;
+    h.path = None;
+    h.show_all_files = false;
+    h.branch = None;
+    clear_rows(h);
+    h.filter.text.clear();
+    h.loading = false;
+    h.loading_more = false;
+}
+
+/// Open file history for `path` through the draft guard. Folder projects and
+/// submodule paths have no history in this checkout.
+pub(crate) fn open_file_history(s: &mut State, path: &str, tx: &mut Tx) {
+    if s.editor.folder_project {
+        return;
+    }
+    let Some(checkout) = s.editor.checkout.clone() else {
+        return;
+    };
+    if path.is_empty() {
+        s.notice = Some("No file to show history for".into());
+        return;
+    }
+    if inside_submodule(&checkout, path) {
+        s.notice = Some(
+            "This file belongs to a submodule; open that repository to see its history".into(),
+        );
+        return;
+    }
+    crate::editor::navigation::navigate(
+        s,
+        crate::editor::navigation::PendingNav::ShowFileHistory {
+            path: path.to_string(),
+        },
+        tx,
+    );
+}
+
+fn inside_submodule(checkout: &std::path::Path, path: &str) -> bool {
+    let mut dir = Some(std::path::Path::new(path));
+    while let Some(d) = dir {
+        // A worktree root has a `.git` file too; only a path below the root
+        // can be a submodule (or nested repository).
+        if !d.as_os_str().is_empty() && checkout.join(d).join(".git").is_file() {
+            return true;
+        }
+        dir = d.parent();
+    }
+    false
 }
 
 /// The initial empty repository: the first commit can land outside Goko
@@ -2300,6 +2718,51 @@ mod tests {
             ("origin/main".into(), false, true)
         );
         assert_eq!(ref_badge("main"), ("main".into(), false, false));
+    }
+
+    #[test]
+    fn author_badge_uses_initials_and_a_stable_colour() {
+        assert_eq!(author_badge("Tai Nguyen").0, "TN");
+        assert_eq!(author_badge("JoeJoeflyn").0, "J");
+        assert_eq!(author_badge("  ").0, "?");
+        assert_eq!(author_badge("Tai Nguyen"), author_badge("Tai Nguyen"));
+    }
+
+    #[test]
+    fn a_worktree_root_is_not_a_submodule_but_a_nested_repository_is() {
+        let dir = std::env::temp_dir().join(format!("goko-submodule-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // A worktree root carries a `.git` file; that is not a submodule.
+        std::fs::write(dir.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert!(!inside_submodule(&dir, "src/a.rs"));
+        // A path below a nested repository is not this checkout's history.
+        std::fs::write(dir.join("sub/.git"), "gitdir: /elsewhere\n").unwrap();
+        assert!(inside_submodule(&dir, "sub/a.rs"));
+        assert!(inside_submodule(&dir, "sub"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_scope_matches_a_renames_source_but_not_a_copys() {
+        let entry = |path: &str, orig: Option<&str>, status: &'static str| {
+            app_core::git_view::StatusEntry {
+                path: path.into(),
+                orig_path: orig.map(str::to_string),
+                status,
+                added: None,
+                removed: None,
+            }
+        };
+        let renamed = entry("new.rs", Some("old.rs"), "renamed");
+        assert!(entry_matches_path(&renamed, Some("new.rs")));
+        assert!(entry_matches_path(&renamed, Some("old.rs")));
+        assert!(!entry_matches_path(&renamed, Some("other.rs")));
+        assert!(entry_matches_path(&renamed, None));
+
+        let copied = entry("new.rs", Some("old.rs"), "copied");
+        assert!(!entry_matches_path(&copied, Some("old.rs")));
+        assert!(entry_matches_path(&copied, Some("new.rs")));
     }
 
     #[test]
@@ -3722,7 +4185,7 @@ mod tests {
         let mut branches = false;
         while let Ok(job) = jobs.try_recv() {
             match job.req {
-                Req::History { skip, branch } => {
+                Req::History { skip, branch, .. } => {
                     assert_eq!(skip, 0);
                     assert_eq!(branch, None);
                     page = Some(());
@@ -3733,6 +4196,43 @@ mod tests {
         }
         assert!(page.is_some(), "page one queued from the empty pane");
         assert!(branches, "the branch list is re-read too");
+    }
+
+    /// A new file with no committed history still gets its working-tree row.
+    #[test]
+    fn a_file_scope_with_only_working_tree_changes_shows_the_uncommitted_row() {
+        use rune::{Env, Runtime};
+
+        let mut s = State::new(crate::test_handle());
+        s.view = crate::View::Editor;
+        s.editor.project_id = Some("p1".into());
+        let co = PathBuf::from("/tmp/goko-qa-file");
+        s.editor.checkout_key = Some(checkout_key("p1", &co));
+        s.editor.checkout = Some(co);
+        s.editor.section = Section::History;
+        s.editor.history.path = Some("a.rs".into());
+        s.editor.changes.checkout = s.editor.checkout_key.clone();
+        s.editor.changes.data = Some(app_core::git_view::GitViewChanges {
+            branch: None,
+            head: String::new(),
+            conflicts: Vec::new(),
+            staged: Vec::new(),
+            unstaged: vec![app_core::git_view::StatusEntry {
+                path: "a.rs".into(),
+                orig_path: None,
+                status: "modified",
+                added: Some(1),
+                removed: Some(0),
+            }],
+            untracked: Vec::new(),
+            ahead: None,
+            operation: None,
+            merge_message: None,
+        });
+        let mut rt = Runtime::new(s, crate::view, (900.0, 600.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(uncommitted_visible(&rt.state));
+        assert_eq!(table_len(&rt.state), 1, "the working-tree row is the table");
     }
 
     /// A page-one reload is in flight: a "Load more" press must not enqueue a
@@ -3751,5 +4251,125 @@ mod tests {
         load_more(&mut s);
         assert!(jobs.try_recv().is_err(), "no page queued");
         assert!(!s.editor.history.loading_more);
+    }
+
+    const TWO_FILE_DIFF: &str = "\
+diff --git a/a.rs b/a.rs
+index 1111111..2222222 100644
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-old a
++new a
+diff --git a/b.rs b/b.rs
+index 3333333..4444444 100644
+--- a/b.rs
++++ b/b.rs
+@@ -1 +1 @@
+-old b
++new b
+";
+
+    const RENAME_DIFF: &str = "\
+diff --git a/old.rs b/new.rs
+similarity index 90%
+rename from old.rs
+rename to new.rs
+index 1111111..2222222 100644
+--- a/old.rs
++++ b/new.rs
+@@ -1 +1 @@
+-old
++new
+";
+
+    #[test]
+    fn a_file_scope_keeps_only_its_diff_file() {
+        let files = scope_diff_files(rune_kit::diff::parse(TWO_FILE_DIFF), Some("b.rs"));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), "b.rs");
+    }
+
+    #[test]
+    fn a_file_scope_matches_the_rename_source() {
+        let files = scope_diff_files(rune_kit::diff::parse(RENAME_DIFF), Some("old.rs"));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), "new.rs");
+    }
+
+    #[test]
+    fn a_file_scope_without_an_entry_keeps_the_whole_patch() {
+        let files = scope_diff_files(rune_kit::diff::parse(TWO_FILE_DIFF), Some("c.rs"));
+        assert_eq!(files.len(), 2);
+    }
+
+    fn entry(path: &str, orig: Option<&str>) -> app_core::git_view::StatusEntry {
+        app_core::git_view::StatusEntry {
+            path: path.into(),
+            orig_path: orig.map(str::to_string),
+            status: "modified",
+            added: Some(1),
+            removed: Some(0),
+        }
+    }
+
+    #[test]
+    fn the_file_scope_narrows_changed_files_until_all_files() {
+        let mut s = State::new(crate::test_handle());
+        let files = [entry("a.rs", None), entry("b.rs", None)];
+        s.editor.history.path = Some("b.rs".into());
+        let scoped = scoped_entries(&s, &files);
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].path, "b.rs");
+        s.editor.history.show_all_files = true;
+        assert_eq!(scoped_entries(&s, &files).len(), 2);
+    }
+
+    #[test]
+    fn the_file_scope_matches_a_rename_source_in_the_file_list() {
+        let mut s = State::new(crate::test_handle());
+        let files = [entry("new.rs", Some("old.rs"))];
+        s.editor.history.path = Some("old.rs".into());
+        assert_eq!(scoped_entries(&s, &files).len(), 1);
+    }
+
+    #[test]
+    fn all_files_swaps_the_detail_between_one_file_and_the_commit() {
+        let mut s = State::new(crate::test_handle());
+        let (backend, jobs) = crate::editor::backend::channel_backend();
+        s.editor.backend = backend;
+        s.editor.project_id = Some("p1".into());
+        let co = PathBuf::from("/tmp/goko-qa-scope");
+        s.editor.checkout = Some(co.clone());
+        s.editor.checkout_key = Some(checkout_key("p1", &co));
+        s.editor.history.path = Some("b.rs".into());
+        s.editor.history.selected = Some("abc".into());
+        s.editor.history.detail = Some(crate::editor::state::Patch {
+            label: "abc".into(),
+            raw: TWO_FILE_DIFF.into(),
+            truncated: false,
+            binary: false,
+            files: Vec::new(),
+            detail: None,
+            checkout: "ck".into(),
+        });
+
+        toggle_show_all_files(&mut s);
+        assert!(s.editor.history.show_all_files);
+        assert!(s.editor.history.detail.is_none());
+        match jobs.try_recv().expect("full commit diff queued").req {
+            Req::Diff { path, commit, .. } => {
+                assert_eq!(path, None);
+                assert_eq!(commit.as_deref(), Some("abc"));
+            }
+            _ => panic!("expected a commit diff request"),
+        }
+
+        toggle_show_all_files(&mut s);
+        assert!(!s.editor.history.show_all_files);
+        match jobs.try_recv().expect("scoped commit diff queued").req {
+            Req::Diff { path, .. } => assert_eq!(path.as_deref(), Some("b.rs")),
+            _ => panic!("expected a commit diff request"),
+        }
     }
 }

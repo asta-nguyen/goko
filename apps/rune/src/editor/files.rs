@@ -662,28 +662,38 @@ pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         y: menu.y,
     };
     let move_id = id.clone();
+    let mut row_menu = context_menu("files-row", rune::el(), Some(at))
+        .item(
+            MenuItem::new("Copy Path").on_select_tx(move |st: &mut State, tx: &mut Tx| {
+                st.editor.files.menu = None;
+                tx.copy(full.clone());
+                st.notice = Some("Copied to clipboard".into());
+            }),
+        )
+        .item(MenuItem::new("Copy Relative Path").on_select_tx(
+            move |st: &mut State, tx: &mut Tx| {
+                st.editor.files.menu = None;
+                tx.copy(relative.clone());
+                st.notice = Some("Copied to clipboard".into());
+            },
+        ))
+        .item(
+            MenuItem::new("Reveal in Finder").on_select(move |st: &mut State| {
+                st.editor.files.menu = None;
+                reveal(&reveal_path);
+            }),
+        );
+    if !s.editor.folder_project && tree_get(s).get(&menu.id).is_some_and(|node| !node.dir) {
+        let history_id = id.clone();
+        row_menu = row_menu.item(MenuItem::new("Show History").on_select_tx(
+            move |st: &mut State, tx: &mut Tx| {
+                st.editor.files.menu = None;
+                crate::editor::history::open_file_history(st, &history_id, tx);
+            },
+        ));
+    }
     Some(
-        context_menu("files-row", rune::el(), Some(at))
-            .item(
-                MenuItem::new("Copy Path").on_select_tx(move |st: &mut State, tx: &mut Tx| {
-                    st.editor.files.menu = None;
-                    tx.copy(full.clone());
-                    st.notice = Some("Copied to clipboard".into());
-                }),
-            )
-            .item(MenuItem::new("Copy Relative Path").on_select_tx(
-                move |st: &mut State, tx: &mut Tx| {
-                    st.editor.files.menu = None;
-                    tx.copy(relative.clone());
-                    st.notice = Some("Copied to clipboard".into());
-                },
-            ))
-            .item(
-                MenuItem::new("Reveal in Finder").on_select(move |st: &mut State| {
-                    st.editor.files.menu = None;
-                    reveal(&reveal_path);
-                }),
-            )
+        row_menu
             .separator()
             .item(MenuItem::new("New File…").on_select(move |st: &mut State| {
                 st.editor.files.menu = None;
@@ -1705,7 +1715,7 @@ fn editor_pane(s: &State, ink: &Ink, k: &Kit) -> El {
 /// Gutter + scroll-synced text input. `TextEdit` owns selection/undo/IME;
 /// the gutter re-derives line numbers from `edit.text` each frame.
 fn editor_surface(s: &State, ink: &Ink, k: &Kit) -> El {
-    crate::editor::code::Code::<State>::new(code_get, code_get_mut)
+    let code = crate::editor::code::Code::<State>::new(code_get, code_get_mut)
         .register(|s: &mut State| &mut s.editor.vim_register)
         // The tab chords get first refusal: `Tab` would indent and `⌘⌥→`
         // would word-move before `AppSpec::on_key` ever saw them.
@@ -1757,8 +1767,17 @@ fn editor_surface(s: &State, ink: &Ink, k: &Kit) -> El {
         })
         .on_secondary(|st: &mut State, p: rune::PointerPress, _tx: &mut Tx| {
             st.editor.files.code_menu = Some((p.x, p.y));
+        });
+    let code = if s.editor.folder_project {
+        code
+    } else {
+        code.on_history(|st: &mut State, tx: &mut Tx| {
+            if let Some(path) = st.editor.doc.as_ref().map(|d| d.path.clone()) {
+                crate::editor::history::open_file_history(st, &path, tx);
+            }
         })
-        .build(s, ink, k)
+    };
+    code.build(s, ink, k)
 }
 
 fn close_code_menu(st: &mut State) {
@@ -2078,6 +2097,46 @@ mod tests {
     use crate::editor::code::{BLAME_NOTE_KEY, CODE_STYLE, FIELD_KEY, VIM_CARET_KEY};
     use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime};
     use std::path::PathBuf;
+
+    /// A file row's menu offers file history; a directory row's does not.
+    #[test]
+    fn a_file_row_menu_offers_show_history() {
+        fn labels(id: &str) -> Vec<String> {
+            let mut s = scene();
+            s.editor.files.menu = Some(crate::editor::state::FileMenu {
+                id: id.into(),
+                x: 10.0,
+                y: 10.0,
+            });
+            let mut rt = Runtime::new(
+                s,
+                |s, cx| {
+                    let content = files_only(s, cx);
+                    let mut layer = Vec::new();
+                    menu_layer(s, &mut layer);
+                    rune_kit::root(content, layer)
+                },
+                (900.0, 700.0),
+                Env::new(true, 2.0),
+            );
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt.elements()
+                .iter()
+                .filter(|e| !e.exiting && e.role == "menuitem")
+                .filter_map(|e| e.label.clone())
+                .collect()
+        }
+
+        assert!(
+            labels("src/a.rs").iter().any(|l| l == "Show History"),
+            "file row offers Show History"
+        );
+        assert!(
+            !labels("src").iter().any(|l| l == "Show History"),
+            "directory row does not offer Show History"
+        );
+    }
 
     /// Files section with a populated tree: root file + two folders, one
     /// checkout selected, no document open.

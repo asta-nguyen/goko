@@ -920,7 +920,7 @@ fn refresh_active_history_reloads_page_one_over_cached_commits() {
     e.refresh_active();
     let job = jobs.try_recv().expect("page one queued");
     assert!(
-        matches!(job.req, Req::History { skip: 0, ref branch } if branch.as_deref() == Some("refs/heads/dev")),
+        matches!(job.req, Req::History { skip: 0, ref branch, .. } if branch.as_deref() == Some("refs/heads/dev")),
         "the current branch filter is kept"
     );
     assert!(e.history.loading, "the reload is in flight");
@@ -981,7 +981,7 @@ fn push_refreshes_visible_history() {
     assert!(matches!(jobs.try_recv().unwrap().req, Req::Changes));
     let page = jobs.try_recv().unwrap();
     assert!(
-        matches!(page.req, Req::History { skip: 0, ref branch } if branch.as_deref() == Some("refs/heads/dev"))
+        matches!(page.req, Req::History { skip: 0, ref branch, .. } if branch.as_deref() == Some("refs/heads/dev"))
     );
     assert!(matches!(jobs.try_recv().unwrap().req, Req::Branches));
     assert!(e.history.loading);
@@ -1003,6 +1003,7 @@ fn history_refresh_error_keeps_cached_rows_and_reports_stale() {
         Req::History {
             skip: 0,
             branch: None,
+            path: None,
         },
         generation,
         key,
@@ -1035,16 +1036,83 @@ fn history_page_at_an_obsolete_offset_is_not_appended() {
         Req::History {
             skip: 100,
             branch: None,
+            path: None,
         },
         generation,
         key,
         Ok(ReplyData::History(app_core::git_view::GitViewHistory {
             commits: vec![history_commit("stale")],
             next_skip: None,
+            empty_repo: false,
         })),
     ));
     assert_eq!(e.history.commits.len(), 1, "stale page not spliced in");
     assert!(!e.history.loading_more);
+}
+
+/// A reply from an older file scope must not replace the active scope's rows.
+#[test]
+fn history_page_for_an_old_file_scope_is_not_applied() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.path = Some("new.rs".into());
+    e.history.commits = vec![history_commit("a")];
+    e.refresh_history();
+    let key = e.checkout_key.clone();
+    let generation = e.req_gens["history"];
+    e.apply_reply(reply(
+        Req::History {
+            skip: 0,
+            branch: None,
+            path: Some("old.rs".into()),
+        },
+        generation,
+        key,
+        Ok(ReplyData::History(app_core::git_view::GitViewHistory {
+            commits: vec![history_commit("stale")],
+            next_skip: None,
+            empty_repo: false,
+        })),
+    ));
+    assert_eq!(e.history.commits.len(), 1);
+    assert_eq!(
+        e.history.commits[0].id, "a",
+        "old scope did not replace rows"
+    );
+}
+
+/// A moved tip can repeat the boundary row; an appended page drops ids
+/// already listed.
+#[test]
+fn history_page_drops_ids_already_listed() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("a"), history_commit("b")];
+    let key = e.checkout_key.clone();
+    e.apply_reply(reply(
+        Req::History {
+            skip: 2,
+            branch: None,
+            path: None,
+        },
+        0,
+        key,
+        Ok(ReplyData::History(app_core::git_view::GitViewHistory {
+            commits: vec![history_commit("b"), history_commit("c")],
+            next_skip: None,
+            empty_repo: false,
+        })),
+    ));
+    assert_eq!(
+        e.history
+            .commits
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b", "c"]
+    );
 }
 
 /// A page-one reload may omit the selected commit (it sits beyond the first
@@ -1063,12 +1131,14 @@ fn history_reload_keeps_a_selection_beyond_page_one() {
         Req::History {
             skip: 0,
             branch: None,
+            path: None,
         },
         generation,
         key,
         Ok(ReplyData::History(app_core::git_view::GitViewHistory {
             commits: vec![history_commit("a")],
             next_skip: Some(100),
+            empty_repo: false,
         })),
     ));
     assert_eq!(e.history.selected.as_deref(), Some("old"));

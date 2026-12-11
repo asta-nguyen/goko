@@ -362,7 +362,7 @@ mod tests {
         assert!(matches!(jobs.try_recv().unwrap().req, Req::FileList));
         let page = jobs.try_recv().unwrap();
         assert!(
-            matches!(page.req, Req::History { skip: 0, ref branch } if branch.as_deref() == Some("refs/heads/dev"))
+            matches!(page.req, Req::History { skip: 0, ref branch, .. } if branch.as_deref() == Some("refs/heads/dev"))
         );
         assert!(matches!(jobs.try_recv().unwrap().req, Req::Branches));
         rt.update(|ed, tx| assert!(!poll(ed, true, true, 0.1, tx)));

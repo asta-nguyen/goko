@@ -284,6 +284,8 @@ pub enum Req {
     History {
         skip: u64,
         branch: Option<String>,
+        /// Checkout-relative file scope; `Some` follows renames from one tip.
+        path: Option<String>,
     },
     Branches,
     FileList,
@@ -1827,9 +1829,11 @@ fn run_checkout(
                 .map(ReplyData::File)
                 .map_err(|e| e.to_string())
         }
-        Req::History { skip, branch } => git_view::history(checkout, *skip, branch.as_deref())
-            .map(ReplyData::History)
-            .map_err(|e| e.to_string()),
+        Req::History { skip, branch, path } => {
+            git_view::history(checkout, *skip, branch.as_deref(), path.as_deref())
+                .map(ReplyData::History)
+                .map_err(|e| e.to_string())
+        }
         Req::Branches => git_view::branches(checkout)
             .map(ReplyData::Branches)
             .map_err(|e| e.to_string()),
@@ -2522,6 +2526,7 @@ impl EditorState {
             Req::History {
                 skip: 0,
                 branch: self.history.branch.clone(),
+                path: self.history.path.clone(),
             },
         ) {
             self.history.loading = false;

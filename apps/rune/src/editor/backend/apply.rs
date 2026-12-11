@@ -420,9 +420,16 @@ impl EditorState {
                 if let Some(commit) = commit {
                     // Commit detail (history pane): only the selected commit.
                     if self.history.selected.as_deref() == Some(commit.as_str()) {
-                        self.history
-                            .diff
-                            .set_files(rune_kit::diff::parse(&patch.raw));
+                        let files = rune_kit::diff::parse(&patch.raw);
+                        let files = if self.history.show_all_files {
+                            files
+                        } else {
+                            crate::editor::history::scope_diff_files(
+                                files,
+                                self.history.path.as_deref(),
+                            )
+                        };
+                        self.history.diff.set_files(files);
                         self.history.detail = Some(patch);
                         self.history.detail_loading = false;
                     }
@@ -451,25 +458,38 @@ impl EditorState {
                 self.changes.patch_loading = false;
                 self.changes.error = Some(e);
             }
-            (Req::History { skip, branch }, Ok(ReplyData::History(page))) => {
-                let matches_filter = self.history.branch == *branch;
+            (Req::History { skip, branch, path }, Ok(ReplyData::History(page))) => {
+                let matches_filter = self.history.branch == *branch && self.history.path == *path;
                 if matches_filter {
                     // A page applies only at the offset it was read from: a
                     // reload can replace the list while a slower page flies,
-                    // and appending that page would splice two snapshots.
+                    // and appending that page would splice two snapshots. A
+                    // moved tip can still repeat a boundary row, so ids
+                    // already listed are dropped.
                     let applied = if *skip == 0 {
                         self.history.commits = page.commits;
                         true
                     } else if *skip as usize == self.history.commits.len() {
-                        self.history.commits.extend(page.commits);
+                        let listed: std::collections::HashSet<String> =
+                            self.history.commits.iter().map(|c| c.id.clone()).collect();
+                        self.history
+                            .commits
+                            .extend(page.commits.into_iter().filter(|c| !listed.contains(&c.id)));
                         true
                     } else {
                         false
                     };
                     if applied {
-                        self.history.graph = Some(std::sync::Arc::new(
-                            crate::editor::history_graph::layout_graph(&self.history.commits),
-                        ));
+                        if *skip == 0 {
+                            self.history.empty_repo = page.empty_repo;
+                        }
+                        self.history.graph = if self.history.path.is_some() {
+                            None
+                        } else {
+                            Some(std::sync::Arc::new(
+                                crate::editor::history_graph::layout_graph(&self.history.commits),
+                            ))
+                        };
                         self.history.next_skip = page.next_skip;
                         self.history.checkout = current.clone();
                         self.history.error = None;

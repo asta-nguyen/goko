@@ -19,6 +19,10 @@
 
 ## Archived changes
 
+- [File-scoped commit detail](changes/archive/history-file-scope-detail/delta.md)
+
+- [History file scope and polish](changes/archive/history-file-history-polish/delta.md)
+
 - [Project-scoped terminal tabs and agent icons](changes/archive/terminal-project-tabs/delta.md)
 
 - [Move files and folders in the editor](changes/archive/2026-12-07-36-editor-file-move/delta.md)
