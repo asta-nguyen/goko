@@ -529,6 +529,30 @@ impl BotStore {
         Ok((messages, has_more))
     }
 
+    /// The texts of the last `limit` user and assistant messages of a chat,
+    /// oldest first. Tool calls, thoughts and turn markers are skipped before
+    /// counting, so a turn with many tool calls cannot crowd out the talk.
+    pub fn recent_texts(&self, chat_id: &str, limit: u32) -> Result<Vec<String>, BotError> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT body FROM bot_messages
+             WHERE chat_id = ?1 AND kind = 'text' AND role IN ('user', 'assistant')
+             ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![chat_id, i64::from(limit)], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut texts = Vec::new();
+        for row in rows {
+            let body: Value = serde_json::from_str(&row?).unwrap_or(Value::Null);
+            if let Some(text) = body.get("text").and_then(Value::as_str) {
+                texts.push(text.to_owned());
+            }
+        }
+        texts.reverse();
+        Ok(texts)
+    }
+
     /// The text of the newest assistant message of a chat, if any.
     pub fn last_assistant_text(&self, chat_id: &str) -> Result<Option<String>, BotError> {
         let conn = self.lock()?;
@@ -1135,6 +1159,57 @@ mod tests {
     #[cfg(unix)]
     fn mode(path: &std::path::Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn recent_texts_skip_tool_calls_before_counting() {
+        let temp = TempDir::new("bot-store-recent");
+        let store = BotStore::open(temp.path()).unwrap();
+        let bot = store.create_bot(new_bot("scout")).unwrap();
+        let chat = &bot.chat_id;
+        store
+            .append_message(
+                chat,
+                MessageRole::User,
+                MessageKind::Text,
+                &json!({"text": "hi"}),
+            )
+            .unwrap();
+        store
+            .append_message(
+                chat,
+                MessageRole::Assistant,
+                MessageKind::Text,
+                &json!({"text": "hello"}),
+            )
+            .unwrap();
+        for _ in 0..12 {
+            store
+                .append_message(
+                    chat,
+                    MessageRole::Assistant,
+                    MessageKind::ToolCall,
+                    &json!({"title": "Read"}),
+                )
+                .unwrap();
+        }
+        store
+            .append_message(
+                chat,
+                MessageRole::User,
+                MessageKind::Text,
+                &json!({"text": "next"}),
+            )
+            .unwrap();
+        assert_eq!(
+            store.recent_texts(chat, 10).unwrap(),
+            vec!["hi", "hello", "next"]
+        );
+        assert_eq!(store.recent_texts(chat, 2).unwrap(), vec!["hello", "next"]);
+        assert_eq!(
+            store.last_assistant_text(chat).unwrap().as_deref(),
+            Some("hello")
+        );
     }
 
     #[test]

@@ -1494,7 +1494,10 @@ async fn execute_turn(
     assistant: &mut Option<(String, String)>,
 ) -> Result<(), TurnFailure> {
     // The earlier conversation, read before this turn's user message lands.
-    let recent = recent_texts(&job.store, &job.chat_id, CONTEXT_MESSAGES);
+    let recent = job
+        .store
+        .recent_texts(&job.chat_id, CONTEXT_MESSAGES)
+        .unwrap_or_default();
     let (user_message, block) = match &job.origin {
         TurnOrigin::Owner => (Some(json!({ "text": job.text })), None),
         TurnOrigin::Project(_) => (None, None),
@@ -1770,7 +1773,9 @@ async fn execute_turn(
         format!("{context}\n\n{skills}\n\n{body}")
     } else {
         let skills = skills_index;
-        if fresh {
+        // After the agent compacted, its summary may have lost the soul, the
+        // memory and the recent talk, so they go again with the skills index.
+        if fresh || compacted {
             let soul = home.read_soul()?;
             let memory = home.read_memory()?;
             let context = preamble::compose_context(&soul, &memory, &recent);
@@ -2089,26 +2094,6 @@ fn request_id_text(id: &Value) -> String {
         Value::String(text) => text.clone(),
         other => other.to_string(),
     }
-}
-
-fn recent_texts(store: &BotStore, chat_id: &str, limit: u32) -> Vec<String> {
-    let Ok((messages, _)) = store.messages(chat_id, None, limit) else {
-        return Vec::new();
-    };
-    messages
-        .into_iter()
-        .filter(|message| {
-            message.kind == MessageKind::Text
-                && matches!(message.role, MessageRole::User | MessageRole::Assistant)
-        })
-        .filter_map(|message| {
-            message
-                .body
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect()
 }
 
 async fn finish_turn(
@@ -3464,7 +3449,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_live_session_gets_the_skills_index_again_only_after_it_compacts() {
+    async fn a_live_session_gets_its_context_again_only_after_it_compacts() {
         let h = Harness::new(
             "ok FAKE_ACP_USED=900,1000,400,500",
             PermissionMode::Ask,
@@ -3481,8 +3466,12 @@ mod tests {
         // The same session already holds the index.
         assert_eq!(prompts[1], "two");
         assert_eq!(prompts[2], "three");
-        // Its context shrank during the third turn, so the fourth resends it.
+        // Its context shrank during the third turn, so the fourth resends the
+        // index, the soul, the memory and the recent talk.
         assert!(prompts[3].contains(index), "{}", prompts[3]);
+        assert!(prompts[3].contains("<bot-context>"), "{}", prompts[3]);
+        assert!(prompts[3].contains("three"), "{}", prompts[3]);
+        assert!(prompts[3].contains("feat: demo"), "{}", prompts[3]);
         assert!(prompts[3].ends_with("\n\nfour"), "{}", prompts[3]);
         h.manager.shutdown().await;
     }
