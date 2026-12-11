@@ -568,7 +568,7 @@ The system SHALL let the lead of an enabled and bound thread keep tasks with dep
 
 - GIVEN a worker turn ends normally with no done report and no pending question
 - WHEN Goko settles the dispatch
-- THEN the worker first gets one reminder turn in the same chat and worktree, and only if that turn also ends without a report does the dispatch fail as ended without reporting, the task return to ready, and the task fail after three failed dispatches
+- THEN the worker first gets one reminder turn in the same chat and worktree, and only if that turn also ends without a report or a pending question does the dispatch fail as ended without reporting, the task return to ready, and the task fail after three failed dispatches
 
 #### Scenario: A worker asks the lead
 

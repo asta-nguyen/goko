@@ -28,14 +28,15 @@ pub enum DispatchOutcome {
 }
 
 /// The worker's `done`. The first report wins: a repeat returns the dispatch
-/// as it already stands.
-pub(crate) fn team_dispatch_done(
+/// as it already stands, with false, so only the first of concurrent or
+/// repeated reports counts.
+pub(crate) fn report_done(
     store: &BotStore,
     thread_id: &str,
     dispatch_id: &str,
     outcome: DispatchOutcome,
     summary: &str,
-) -> Result<TeamDispatch, BotError> {
+) -> Result<(TeamDispatch, bool), BotError> {
     check_text("summary", summary, SUMMARY_CAP)?;
     {
         let conn = store.lock()?;
@@ -53,7 +54,7 @@ pub(crate) fn team_dispatch_done(
         DispatchOutcome::Succeeded => "succeeded",
         DispatchOutcome::Failed => "failed",
     };
-    settle(store, thread_id, dispatch_id, status, summary)
+    settle_once(store, thread_id, dispatch_id, status, summary)
 }
 
 /// A turn that ended with neither `done` nor a pending `ask`. A worker the
@@ -176,6 +177,18 @@ fn settle(
     status: &str,
     summary: &str,
 ) -> Result<TeamDispatch, BotError> {
+    settle_once(store, thread_id, dispatch_id, status, summary).map(|(dispatch, _)| dispatch)
+}
+
+/// Settles an open dispatch in one transaction. The flag is true only for the
+/// call that moved it out of Running or WaitingForLead.
+fn settle_once(
+    store: &BotStore,
+    thread_id: &str,
+    dispatch_id: &str,
+    status: &str,
+    summary: &str,
+) -> Result<(TeamDispatch, bool), BotError> {
     let now = now_ms();
     let summary = excerpt(summary);
     let outcome = if status == "ended" {
@@ -196,11 +209,11 @@ fn settle(
             current.status,
             TeamDispatchStatus::Running | TeamDispatchStatus::WaitingForLead
         ) {
-            return Ok(current);
+            return Ok((current, false));
         }
         // An ended turn with a question pending keeps waiting for the lead.
         if status == "ended" && current.status == TeamDispatchStatus::WaitingForLead {
-            return Ok(current);
+            return Ok((current, false));
         }
         tx.execute(
             "UPDATE bot_team_dispatches SET status=?3, outcome=?4, summary=?5, updated_at=?6
@@ -250,7 +263,7 @@ fn settle(
     let text = format!("Worker {outcome}.\n\n{summary}\n\n{}", describe(&facts));
     post(store, thread_id, &worker.id, &text)?;
     let conn = store.lock()?;
-    find_dispatch(&conn, thread_id, &dispatch.id)
+    Ok((find_dispatch(&conn, thread_id, &dispatch.id)?, true))
 }
 
 /// What the worktree shows once the dispatch has settled. Observed only: it

@@ -783,19 +783,10 @@ impl BotService {
         summary: &str,
     ) -> Result<protocol::team::TeamDispatch, BotError> {
         let before = self.dispatch_status(thread_id, dispatch_id);
-        let dispatch = team_dispatch::team_dispatch_done(
-            &self.store,
-            thread_id,
-            dispatch_id,
-            outcome,
-            summary,
-        )?;
+        let (dispatch, settled) =
+            team_dispatch::report_done(&self.store, thread_id, dispatch_id, outcome, summary)?;
         self.emit_thread(thread_id);
-        let first_report = matches!(
-            before,
-            Some(TeamDispatchStatus::Running | TeamDispatchStatus::WaitingForLead)
-        );
-        if first_report && dispatch.status == TeamDispatchStatus::Succeeded {
+        if settled && dispatch.status == TeamDispatchStatus::Succeeded {
             self.team_chat
                 .credit_completed(thread_id, &dispatch.worker_id);
         }

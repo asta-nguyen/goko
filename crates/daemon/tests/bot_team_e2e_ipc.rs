@@ -164,6 +164,9 @@ fn running(detail: &Value) -> bool {
             .unwrap()
             .iter()
             .any(|worker| worker["status"] == "running")
+        || detail["waiting"]
+            .as_array()
+            .is_some_and(|waiting| !waiting.is_empty())
 }
 
 async fn wait_idle(owner: &mut Client, thread_id: &str) {

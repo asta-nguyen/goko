@@ -2188,6 +2188,7 @@ fn watch_turn(
                     {
                         return;
                     }
+                    forget_reminded(&dispatch_id);
                     let _ =
                         service.team_dispatch_ended_without_report(&thread_id, &dispatch_id, &text);
                 }
@@ -2196,8 +2197,17 @@ fn watch_turn(
     });
 }
 
-/// Dispatches already reminded to report; a second silent end settles them.
+/// Dispatches whose reminder turn is under way; a second silent end settles
+/// them. An id leaves when its dispatch's last turn ends, so only dispatches
+/// with a live reminder are kept.
 static REMINDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn forget_reminded(dispatch_id: &str) {
+    REMINDED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|id| id != dispatch_id);
+}
 
 /// Agents often finish the work and end the turn without running `done`. A
 /// dispatch still running after a normal turn end gets one reminder turn in
@@ -3655,7 +3665,7 @@ mod tests {
         .await
         .unwrap();
         let dispatch = first.dispatch.id.clone();
-        crate::team_dispatch::team_dispatch_done(
+        crate::team_dispatch::report_done(
             &l.service.store,
             "thread",
             &dispatch,
