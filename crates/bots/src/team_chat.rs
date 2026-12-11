@@ -1932,11 +1932,33 @@ fn history(store: &BotStore, thread_id: &str) -> String {
 }
 
 fn format_post(post: &TeamPost) -> String {
+    let text = tidy_post_text(&post.text);
     match post.kind {
-        TeamPostKind::Owner => format!("[owner] You: {}", post.text),
-        TeamPostKind::Member => format!("[member] {}: {}", post.name, post.text),
-        TeamPostKind::System => format!("[system] {}", post.text),
+        TeamPostKind::Owner => format!("[owner] You: {text}"),
+        TeamPostKind::Member => format!("[member] {}: {text}", post.name),
+        TeamPostKind::System => format!("[system] {text}"),
     }
+}
+
+/// A reply streamed around tool calls can open with, or carry, long runs of
+/// blank lines. In the transcript they become a tall empty gap after the
+/// `[member] Name:` label and cost tokens, so the text is trimmed and every run
+/// of blank lines is kept as one.
+fn tidy_post_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blank = false;
+    for line in text.trim().lines() {
+        if line.trim().is_empty() {
+            blank = true;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank { "\n\n" } else { "\n" });
+        }
+        blank = false;
+        out.push_str(line.trim_end());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2017,6 +2039,31 @@ mod tests {
             .into_iter()
             .map(|index| roster[index].name.clone())
             .collect()
+    }
+
+    #[test]
+    fn a_member_reply_with_leading_blank_lines_reads_without_a_gap() {
+        let text = "\n\n\n  \n\nTraced the backend.\n\n\n\n**1. Upload**\n- returns a URL  \n\n";
+        assert_eq!(
+            tidy_post_text(text),
+            "Traced the backend.\n\n**1. Upload**\n- returns a URL"
+        );
+        let post = TeamPost {
+            id: "p".into(),
+            thread_id: "t".into(),
+            seq: 1,
+            kind: TeamPostKind::Member,
+            bot_id: None,
+            name: "Dev".into(),
+            text: text.into(),
+            chat_id: None,
+            status: TeamPostStatus::Done,
+            created_at: 0,
+            run_id: None,
+            task_brief: None,
+            worker_id: None,
+        };
+        assert!(format_post(&post).starts_with("[member] Dev: Traced the backend."));
     }
 
     #[test]
