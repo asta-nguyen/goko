@@ -7197,6 +7197,7 @@ fn team_post(
         created_at: seq,
         run_id: None,
         worker_id: None,
+        context: None,
     }
 }
 
@@ -7432,6 +7433,44 @@ fn alpha_team() -> protocol::team::TeamPreset {
     );
     preset.members[1].role = "backend".into();
     preset
+}
+
+#[test]
+fn a_member_post_shows_how_full_its_context_was() {
+    let thread = team_thread("th1", "t1", "Plan it", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    for (seq, (name, bot, used)) in [("Scout", "b1", 40_000), ("Dev", "b2", 170_000)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut post = team_post(
+            &format!("p{seq}"),
+            "th1",
+            seq as i64 + 1,
+            protocol::team::TeamPostKind::Member,
+            Some(bot),
+            name,
+            "Done.",
+            protocol::team::TeamPostStatus::Done,
+        );
+        post.context = Some(protocol::team::ContextUsage {
+            used,
+            size: 200_000,
+        });
+        detail.posts.push(post);
+    }
+    let rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let label = |text: &str| {
+        els(&rt)
+            .into_iter()
+            .find(|element| element.text.as_deref() == Some(text))
+            .unwrap_or_else(|| panic!("{text} is shown"))
+    };
+    assert_eq!(label("20% context").text_color, Some(rt.state.ink.muted));
+    assert_eq!(
+        label("85% context, almost full").text_color,
+        Some(rt.state.ink.warning)
+    );
 }
 
 #[test]
@@ -7720,6 +7759,7 @@ fn bots_team_chat_shows_tasks_gates_and_worker_facts_without_rendering_report_li
         accepted_sha: None,
         created_at: 1,
         updated_at: 2,
+        context: None,
     });
     detail.workers.push(TeamWorker {
         id: "member-worker".into(),
@@ -7739,6 +7779,7 @@ fn bots_team_chat_shows_tasks_gates_and_worker_facts_without_rendering_report_li
         accepted_sha: None,
         created_at: 2,
         updated_at: 3,
+        context: None,
     });
     detail.dispatches.push(TeamDispatch {
         id: "d1".into(),
@@ -7868,6 +7909,7 @@ fn bots_team_chat_new_posts_stay_visible_beside_many_settled_workers() {
             accepted_sha: None,
             created_at: i64::from(number),
             updated_at: i64::from(number),
+            context: None,
         });
     }
     let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
@@ -8020,6 +8062,7 @@ fn bots_team_chat_worker_card_keeps_a_bounded_previous_report_during_follow_up()
         accepted_sha: None,
         created_at: 1,
         updated_at: 2,
+        context: None,
     });
     let summary = format!("Review summary: {}", "word ".repeat(1200));
     detail.dispatches.push(TeamDispatch {
@@ -10246,6 +10289,7 @@ fn worker_entry(
         accepted_sha: None,
         created_at: 1,
         updated_at: 2,
+        context: None,
     }
 }
 

@@ -550,6 +550,52 @@ async fn a_members_open_agent_gets_only_the_new_posts_on_its_next_turn() {
 }
 
 #[tokio::test]
+async fn a_member_that_compacted_gets_the_full_prompt_and_posts_keep_their_context() {
+    let home = TempDir::new("team-chat-compacted");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    // The lead's context grows, then drops on its second turn as if the agent
+    // compacted the conversation.
+    let lead = bot(&mut owner, &home, "Lead", "FAKE_ACP_USED=170000,40000").await;
+    let dev = bot(&mut owner, &home, "Dev", "").await;
+    let team = save_team(
+        &mut owner,
+        "Checkout",
+        &[(&lead, "lead"), (&dev, "dev")],
+        &lead,
+        Some(&dev),
+        None,
+    )
+    .await;
+    let team_id = team["id"].as_str().unwrap();
+    let thread = owner_turn(&mut owner, team_id, None, 1, "First question").await;
+    owner_turn(&mut owner, team_id, Some(&thread), 2, "Second question").await;
+    owner_turn(&mut owner, team_id, Some(&thread), 3, "Third question").await;
+
+    let prompts = prompt_texts(&home, "Lead");
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[1].contains("<thread-update>"), "{}", prompts[1]);
+    // The drop came during the second turn, so the third gets everything.
+    let full = &prompts[2];
+    assert!(full.contains("You are Lead"), "{full}");
+    assert!(full.contains("[owner] You: First question"), "{full}");
+    assert!(!full.contains("<thread-update>"), "{full}");
+    assert_eq!(new_sessions(&home, "Lead"), 1);
+
+    let detail = open(&mut owner, &thread).await;
+    let members = of_kind(&detail, "member");
+    assert_eq!(
+        members[0]["context"],
+        json!({"used": 170000, "size": 200000})
+    );
+    assert_eq!(
+        members[1]["context"],
+        json!({"used": 40000, "size": 200000})
+    );
+}
+
+#[tokio::test]
 async fn a_changed_team_starts_its_members_afresh() {
     let home = TempDir::new("team-chat-resume-changed");
     let paths = Paths::at(home.path()).unwrap();

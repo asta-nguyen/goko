@@ -247,6 +247,13 @@ pub(super) fn worker(
                         .min_w(0.0)
                         .truncate(),
                 )
+                .children(super::context_label(
+                    s,
+                    ink,
+                    worker.chat_id.as_deref(),
+                    true,
+                    worker.context,
+                ))
                 .child(theme::txt(status(worker.status), T11M, ink.muted)),
         )
         .child(

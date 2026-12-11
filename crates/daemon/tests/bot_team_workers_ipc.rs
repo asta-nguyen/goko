@@ -1058,8 +1058,12 @@ async fn a_lead_start_and_a_worker_done_settle_over_the_wire() {
     let home_path = home.path().to_path_buf();
     let server = TestServer::start_with_bots_in(home);
     let mut owner = server.authenticated().await;
-    let (team, lead, _dev) =
-        team_with_member_case(&mut owner, &home_path, "team_worker_done").await;
+    let (team, lead, _dev) = team_with_member_case(
+        &mut owner,
+        &home_path,
+        "team_worker_done FAKE_ACP_USED=5000",
+    )
+    .await;
     let team_id = team["id"].as_str().unwrap();
     let thread_id = new_thread(&mut owner, team_id, 1).await;
     set_target(&mut owner, team_id, &thread_id, &project).await;
@@ -1092,6 +1096,8 @@ async fn a_lead_start_and_a_worker_done_settle_over_the_wire() {
         .find(|worker| worker["id"] == worker_id)
         .unwrap();
     assert_eq!(worker["status"], "done");
+    // The card shows how full the worker's context got.
+    assert_eq!(worker["context"], json!({"used": 5000, "size": 200000}));
     let dispatch = detail["dispatches"]
         .as_array()
         .unwrap()

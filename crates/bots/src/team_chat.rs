@@ -41,7 +41,7 @@ const THREAD_COLUMNS: &str = "t.id, t.team_id, t.title, t.created_at, t.updated_
     t.project_id, t.project_skills_disabled";
 
 const POST_SELECT: &str = "SELECT id, thread_id, seq, kind, bot_id, name, text, chat_id, status,
-    created_at, run_id, worker_id FROM bot_team_posts";
+    created_at, run_id, worker_id, context_used, context_size FROM bot_team_posts";
 
 fn thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamThread> {
     Ok(TeamThread {
@@ -59,6 +59,16 @@ fn thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamThread> {
     })
 }
 
+pub(crate) fn context_usage(used: Option<i64>, size: Option<i64>) -> Option<ContextUsage> {
+    match (used, size) {
+        (Some(used), Some(size)) if used >= 0 && size > 0 => Some(ContextUsage {
+            used: used as u64,
+            size: size as u64,
+        }),
+        _ => None,
+    }
+}
+
 fn post_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPost> {
     Ok(TeamPost {
         id: row.get(0)?,
@@ -73,6 +83,7 @@ fn post_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPost> {
         created_at: row.get(9)?,
         run_id: row.get(10)?,
         worker_id: row.get(11)?,
+        context: context_usage(row.get(12)?, row.get(13)?),
     })
 }
 
@@ -202,6 +213,7 @@ fn insert_post(
         created_at: now,
         run_id: run_id.map(str::to_owned),
         worker_id: None,
+        context: None,
     })
 }
 
@@ -218,8 +230,13 @@ fn update_post(
         [id],
         |row| row.get(0),
     )?;
+    // The post keeps how full its member's context was when the reply
+    // finished, so the thread shows it after the agent closes.
     conn.execute(
-        "UPDATE bot_team_posts SET status=?2, text=?3 WHERE id=?1",
+        "UPDATE bot_team_posts SET status=?2, text=?3,
+            context_used=(SELECT c.context_used FROM bot_chats c WHERE c.id=bot_team_posts.chat_id),
+            context_size=(SELECT c.context_size FROM bot_chats c WHERE c.id=bot_team_posts.chat_id)
+         WHERE id=?1",
         params![id, status.as_str(), text],
     )?;
     conn.execute(
@@ -2152,6 +2169,7 @@ mod tests {
             created_at: 0,
             run_id: None,
             worker_id: None,
+            context: None,
         };
         assert!(format_post(&post).starts_with("[member] Dev: Traced the backend."));
     }

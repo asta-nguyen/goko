@@ -316,6 +316,11 @@ UPDATE bot_team_posts SET request_project_skills_disabled = COALESCE((
 ), 0) WHERE seq = 1;
 UPDATE bot_team_posts SET request_project_skills_disabled = 0
     WHERE request_project_skills_disabled IS NULL;
+", "
+ALTER TABLE bot_chats ADD COLUMN context_used INTEGER;
+ALTER TABLE bot_chats ADD COLUMN context_size INTEGER;
+ALTER TABLE bot_team_posts ADD COLUMN context_used INTEGER;
+ALTER TABLE bot_team_posts ADD COLUMN context_size INTEGER;
 "];
 
 /// Apply every migration the database has not seen. Reopening an up-to-date

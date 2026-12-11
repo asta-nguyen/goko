@@ -500,6 +500,12 @@ The system SHALL let the owner create teams with any number of member bots, a le
 - WHEN the lead replies to a request for a code change
 - THEN the lead has no capability, and no worktree, worker or check process is created
 
+#### Scenario: A member's context fills up
+
+- GIVEN a member or worker agent reports how much of its context it uses
+- WHEN the owner reads the thread or a worker card, even after the agent closed or the daemon restarted
+- THEN each member reply shows the percentage its context had when that reply finished and each worker card shows its latest one, both in the warning color with "almost full" from 80%, with no cost; and when a kept member's reported context drops because the agent compacted, its next turn gets the full prompt instead of only the new posts
+
 #### Scenario: A member has its own instructions
 
 - GIVEN the owner opens the team settings, where each member's Instructions box starts with the app's default for that member (the lead's default for the lead)

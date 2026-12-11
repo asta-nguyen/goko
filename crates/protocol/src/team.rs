@@ -486,6 +486,17 @@ pub struct TeamPost {
     /// The worker whose reply or report this post carries, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
+    /// How full the member's context was when this reply finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
+}
+
+/// How much of an agent's context window a chat uses, as the agent last
+/// reported it. Size is the whole window, in tokens.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ContextUsage {
+    pub used: u64,
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -599,6 +610,9 @@ pub struct TeamWorker {
     pub accepted_sha: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// How full the worker's context was when its agent last reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
 }
 
 /// What an owner does to a worker from its card. `Verify` and `Accept` are

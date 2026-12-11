@@ -416,6 +416,35 @@ impl BotStore {
         Ok(())
     }
 
+    /// Keep the context size the chat's agent last reported, so it outlives
+    /// the agent process and a daemon restart.
+    pub fn set_chat_context(&self, chat_id: &str, used: u64, size: u64) -> Result<(), BotError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE bot_chats SET context_used = ?2, context_size = ?3 WHERE id = ?1",
+            params![chat_id, used as i64, size as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The context size the chat's agent last reported, if any.
+    pub fn chat_context(&self, chat_id: &str) -> Result<Option<(u64, u64)>, BotError> {
+        let conn = self.lock()?;
+        let row: Option<(Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT context_used, context_size FROM bot_chats WHERE id = ?1",
+                [chat_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(used), Some(size))) if used >= 0 && size > 0 => {
+                Some((used as u64, size as u64))
+            }
+            _ => None,
+        })
+    }
+
     /// Append one message, allocating the chat's next sequence number in the
     /// same transaction.
     pub fn append_message(

@@ -95,7 +95,9 @@ const WORKER_COLUMNS: &str = "thread_id, id, label, task_id, bot_id, ad_hoc, cha
     path, base_sha, status, created_at, updated_at,
     COALESCE((SELECT agent_id FROM bots WHERE bots.id=bot_team_workers.bot_id), ''),
     COALESCE((SELECT agent_label FROM bots WHERE bots.id=bot_team_workers.bot_id), ''),
-    cleared, accepted_sha";
+    cleared, accepted_sha,
+    (SELECT context_used FROM bot_chats WHERE bot_chats.id=bot_team_workers.chat_id),
+    (SELECT context_size FROM bot_chats WHERE bot_chats.id=bot_team_workers.chat_id)";
 
 pub(crate) const DISPATCH_COLUMNS: &str =
     "thread_id, id, worker_id, task_id, attempt, status, outcome,
@@ -1385,6 +1387,7 @@ fn worker_row(row: &Row<'_>) -> rusqlite::Result<TeamWorker> {
         updated_at: row.get(12)?,
         cleared: row.get::<_, i64>(15)? != 0,
         accepted_sha: row.get(16)?,
+        context: crate::team_chat::context_usage(row.get(17)?, row.get(18)?),
     })
 }
 

@@ -347,13 +347,21 @@ impl ChatManager {
     pub(crate) fn open_chat_at(&self, bot: &BotRecord, chat_id: &str) -> Result<BotChat, BotError> {
         let chat = self.chat_of(bot, chat_id)?;
         let (messages, _) = self.store.messages(&chat.id, None, HISTORY_LIMIT)?;
+        let stored = self.store.chat_context(&chat.id)?;
         let slots = self.chats.lock().unwrap();
         let slot = slots.get(&chat.id);
         Ok(BotChat {
             chat,
             messages,
             turn: slot.and_then(|slot| slot.turn.as_ref().map(|running| running.turn.clone())),
-            usage: slot.and_then(|slot| slot.usage.clone()),
+            usage: match slot.and_then(|slot| slot.usage.clone()) {
+                Some(usage) => Some(usage),
+                None => stored.map(|(used, size)| BotUsage {
+                    used,
+                    size,
+                    cost: None,
+                }),
+            },
         })
     }
 
@@ -1742,7 +1750,9 @@ async fn execute_turn(
         .unwrap_or(&job.text);
     let prompt = if let Some(team) = team_worker {
         match &team.resume {
-            Some(resume) if reused => resume.clone(),
+            // After the agent compacted, its own copy of the thread is gone,
+            // so it gets the full prompt again.
+            Some(resume) if reused && !compacted => resume.clone(),
             _ => body.to_owned(),
         }
     } else if project_worker.is_some() {
@@ -1891,6 +1901,9 @@ fn publish_usage(job: &TurnJob, usage: BotUsage) {
                 slot.compacted = true;
             }
             slot.usage = Some(usage.clone());
+            let _ = job
+                .store
+                .set_chat_context(&job.chat_id, usage.used, usage.size);
             job.emit(Event::BotChatUsage {
                 chat_id: job.chat_id.clone(),
                 usage,
@@ -2677,6 +2690,11 @@ mod tests {
         assert_eq!(reported.len(), 2, "duplicate updates are not emitted");
         assert!(reported[0].cost.is_none());
         assert_eq!(reported[1], usage);
+        // The size is kept in bot.db, so it outlives the agent and a restart.
+        assert_eq!(
+            h.manager.store.chat_context(&h.chat()).unwrap(),
+            Some((15022, 200000))
+        );
     }
 
     #[tokio::test]

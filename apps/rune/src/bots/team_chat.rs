@@ -2095,6 +2095,48 @@ fn system_line(ink: &Ink, text: &str) -> El {
     )
 }
 
+/// How full an agent's context is, as a short label: the live size its agent
+/// reports when `live`, else the size kept with the post or worker. From 80%
+/// it is shown in the warning color.
+pub(super) fn context_label(
+    s: &State,
+    ink: &Ink,
+    chat_id: Option<&str>,
+    live: bool,
+    kept: Option<ContextUsage>,
+) -> Option<El> {
+    let current = chat_id
+        .filter(|_| live)
+        .and_then(|chat_id| s.bots.usage.get(chat_id))
+        .map(|usage| (usage.used, usage.size))
+        .or(kept.map(|usage| (usage.used, usage.size)))?;
+    let (used, size) = current;
+    if size == 0 {
+        return None;
+    }
+    let pct = (used.min(size) as f64 * 100.0 / size as f64).round();
+    let full = pct >= 80.0;
+    let text = if full {
+        format!("{pct:.0}% context, almost full")
+    } else {
+        format!("{pct:.0}% context")
+    };
+    let tokens = |n: u64| {
+        if n < 1000 {
+            n.to_string()
+        } else {
+            format!("{}k", (n + 500) / 1000)
+        }
+    };
+    Some(
+        theme::txt(&text, T11, if full { ink.warning } else { ink.muted }).help(format!(
+            "{} of {} tokens",
+            tokens(used),
+            tokens(size)
+        )),
+    )
+}
+
 fn member_post(s: &State, ink: &Ink, members: &[TeamMember], post: &TeamPost) -> El {
     let kit = &s.editor.kit;
     let bot_id = post.bot_id.as_deref();
@@ -2105,6 +2147,15 @@ fn member_post(s: &State, ink: &Ink, members: &[TeamMember], post: &TeamPost) ->
         .items_center()
         .child(super::avatar(ink, bot_id, &post.name, 22.0))
         .child(theme::txt(&post.name, T11M, ink.text).min_w(0.0).truncate());
+    if let Some(context) = context_label(
+        s,
+        ink,
+        post.chat_id.as_deref(),
+        post.status == TeamPostStatus::Running,
+        post.context,
+    ) {
+        author = author.child(theme::txt("·", T11, ink.muted)).child(context);
+    }
     if !role.is_empty() {
         author = author
             .child(theme::txt("·", T11, ink.muted))
