@@ -24,6 +24,9 @@ pub(crate) struct LiveSession {
     native: Option<NativeSkills>,
     /// A hash of the skills index this session was last prompted with.
     pub sent_skills: Option<u64>,
+    /// Why the stored session could not be reloaded, when this session is a
+    /// new one opened in its place. Taken once, by the turn that reports it.
+    pub reload_failed: Option<String>,
 }
 
 const OWNER_OPTIONS: [(&str, &str); 2] = [("model", "model"), ("thought_level", "effort")];
@@ -68,12 +71,22 @@ pub(crate) async fn start(
     } else {
         Connection::connect_project_worker(&spec, cwd).await?
     };
+    let mut reload_failed = None;
     let loaded = if connection.supports_load_session() {
         match stored_session {
-            Some(id) => connection
+            Some(id) => match connection
                 .load_session_with_meta(id, cwd, meta.clone())
                 .await
-                .ok(),
+            {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    tracing::warn!(
+                        "bot agent {agent}: could not reload session {id}, starting a new one: {error}"
+                    );
+                    reload_failed = Some(error.to_string());
+                    None
+                }
+            },
             None => None,
         }
     } else {
@@ -103,6 +116,7 @@ pub(crate) async fn start(
             configured: [false; 2],
             native,
             sent_skills: None,
+            reload_failed,
         },
         fresh,
     ))

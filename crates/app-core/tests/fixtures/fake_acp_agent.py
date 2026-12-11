@@ -186,6 +186,10 @@ def load_session(request_id, params):
             "meta": params.get("_meta"),
         }
     )
+    if os.environ.get("FAKE_ACP_LOAD_FAIL"):
+        send({"jsonrpc": "2.0", "id": request_id,
+              "error": {"code": -32002, "message": "session not found"}})
+        return
     result = config_result(params.get("sessionId")) if CASE == "config" else {}
     send({"jsonrpc": "2.0", "id": request_id, "result": result})
 

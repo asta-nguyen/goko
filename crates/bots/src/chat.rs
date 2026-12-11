@@ -1700,8 +1700,19 @@ async fn execute_turn(
         };
         job.store
             .set_chat_session(&job.chat_id, Some(started.session.session_id()))?;
+        let reload_failed = started.reload_failed.clone();
         *live = Some(started);
         fresh = is_fresh;
+        if let Some(error) = reload_failed {
+            job.persist(
+                MessageRole::System,
+                MessageKind::Error,
+                json!({ "text": format!(
+                    "The agent could not reopen its earlier session ({error}), so this turn \
+                     starts a new one with the bot's context and recent conversation."
+                ) }),
+            )?;
+        }
     }
     let compacted = job
         .chats
@@ -3407,6 +3418,46 @@ mod tests {
                 == Some("deny")
         }));
         read_only.manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_says_so_and_rehydrates_the_context() {
+        let h = Harness::new(
+            "load FAKE_ACP_LOAD_FAIL=1",
+            PermissionMode::Ask,
+            Duration::from_millis(100),
+            Duration::from_secs(60),
+        );
+        let first = h.send("one");
+        assert_eq!(
+            wait_status(&h.store, &h.chat(), &first).await,
+            TurnStatus::Done
+        );
+        wait_log(&h.log, "session_close").await;
+        let second = h.send("two");
+        assert_eq!(
+            wait_status(&h.store, &h.chat(), &second).await,
+            TurnStatus::Done
+        );
+        let events = log_events(&h.log);
+        assert!(events
+            .iter()
+            .any(|entry| entry["event"].as_str() == Some("session_load")));
+        let prompts: Vec<String> = events
+            .iter()
+            .filter(|entry| entry["event"].as_str() == Some("prompt"))
+            .map(|entry| entry["text"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert!(prompts[1].contains("<bot-context>"), "{}", prompts[1]);
+        assert!(prompts[1].contains("one"), "{}", prompts[1]);
+        let (messages, _) = h.store.messages(&h.chat(), None, 50).unwrap();
+        assert!(messages.iter().any(|message| {
+            message.kind == MessageKind::Error
+                && message.body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("could not reopen its earlier session"))
+        }));
+        h.manager.shutdown().await;
     }
 
     #[tokio::test]
