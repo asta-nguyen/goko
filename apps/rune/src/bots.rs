@@ -3,6 +3,7 @@
 //! and bot forms and the delete confirmations.
 
 pub mod chat;
+pub(crate) mod copy;
 pub mod create;
 pub mod home;
 pub(crate) mod links;

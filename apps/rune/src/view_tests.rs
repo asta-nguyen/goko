@@ -10895,3 +10895,37 @@ fn bots_starter_team_waits_for_an_enabled_agent() {
         "Enable an agent in Settings → ACP agents first."
     ));
 }
+
+#[test]
+fn a_bot_reply_and_its_code_block_copy_their_raw_text() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    let source = "Run **this**:\n\n```sh\necho hi\n```\n";
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({ "text": source }),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let clipboard = rune::clipboard::memory();
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.use_clipboard(&clipboard);
+    rt.frame(0.0);
+    let copied = || clipboard.text().map(|text| text.to_string());
+    click_label(&mut rt, "Copy message");
+    assert_eq!(
+        copied().as_deref(),
+        Some(source),
+        "the Markdown, not the drawn text"
+    );
+    click_label(&mut rt, "Copy code");
+    assert_eq!(
+        copied().map(|text| text.trim_end().to_owned()).as_deref(),
+        Some("echo hi"),
+        "a code block copies its code without the fence"
+    );
+    assert_eq!(rt.state.notice.as_deref(), Some("Copied to clipboard"));
+}
