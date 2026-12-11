@@ -785,6 +785,8 @@ pub fn tab_bar(s: &State, ink: &Ink) -> El {
         .child(
             theme::btn_sm("New tab", Some((&theme::PLUS, 14.0)), false, ink)
                 .help(format!("New tab ({})", theme::app_chord_label("T")))
+                // Above: below it the tooltip covered the controls bar's Stop.
+                .help_above()
                 .on_press(|s: &mut State| {
                     // From Bots the new tab would open out of sight, so show
                     // the terminal once the session exists; a failed launch
@@ -825,6 +827,7 @@ fn new_tab_menu(ink: &Ink) -> El {
         .role("button")
         .label("New tab menu")
         .help("Start an agent or a custom command")
+        .help_above()
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
         .child(theme::ic(&theme::CHEVRON_DOWN, 14.0, ink.text))
@@ -877,7 +880,8 @@ fn split_button(
             "{label} — connect the daemon and focus a terminal pane"
         ));
     }
-    b
+    // Above, like New tab's: below, it covered the controls bar's buttons.
+    b.help_above()
 }
 
 /// Session tab pill: `bg-bg/50 rounded-lg`; the active tab gets `bg-bg`. Close X on
@@ -927,6 +931,7 @@ fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &In
             .press(ink.text.alpha(0.18))
             .press_scale(0.9)
             .help("Close tab".to_string())
+            .help_above()
             .focusable(true)
             .tab_index(-1)
             .on_press_tx(move |s: &mut State, tx: &mut Tx| {

@@ -1692,7 +1692,6 @@ fn thread_row(s: &State, ink: &Ink, thread: &TeamThread) -> El {
         .radius(6.0)
         .role("button")
         .label(&thread.title)
-        .help(&thread.title)
         .hover(ink.text.alpha(0.06))
         .press(ink.text.alpha(0.10))
         .on_press(move |s: &mut State| select_thread(s, &thread_id));
@@ -1711,7 +1710,8 @@ fn thread_row(s: &State, ink: &Ink, thread: &TeamThread) -> El {
             .child(
                 theme::txt(&thread.title, T12M, ink.text)
                     .w_full()
-                    .truncate(),
+                    .truncate()
+                    .help_when_truncated(thread.title.clone()),
             )
             .child(
                 theme::txt(
