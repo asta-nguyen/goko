@@ -2011,12 +2011,28 @@ fn blame_el<S: 'static>(
     Some(note)
 }
 
-/// Token hues on the editor surface: VS Code Dark+'s on a dark palette,
-/// Light+'s on a light one — the Dark+ hues were unreadable on paper.
+/// Token hues on the editor surface: a named theme's own (`syntax_hues`),
+/// else VS Code Dark+'s on a dark palette, Light+'s on a light one — the Dark+ hues were unreadable on paper.
 /// Status-ink kinds (punctuation, diffs, parameters) follow the palette.
 pub(crate) fn syntax_theme(ink: &Ink) -> SyntaxTheme {
     let theme = SyntaxTheme::neutral(ink.dark);
-    if ink.dark {
+    if let Some([keyword, string, number, comment, kind, function, property]) =
+        ink.theme.syntax_hues()
+    {
+        // A named theme's own hues, so its editor matches its chrome.
+        theme
+            .with(Syntax::Keyword, theme::c(keyword))
+            .with(Syntax::String, theme::c(string))
+            .with(Syntax::Number, theme::c(number))
+            .with(Syntax::Comment, theme::c(comment))
+            .with(Syntax::Type, theme::c(kind))
+            .with(Syntax::Function, theme::c(function))
+            .with(Syntax::Property, theme::c(property))
+            .with(Syntax::Punctuation, ink.muted)
+            .with(Syntax::Inserted, ink.success)
+            .with(Syntax::Deleted, ink.danger)
+            .with(Syntax::Parameter, ink.text)
+    } else if ink.dark {
         theme
             .with(Syntax::Keyword, theme::c("#569cd6"))
             .with(Syntax::String, theme::c("#ce9178"))

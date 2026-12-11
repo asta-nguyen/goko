@@ -454,9 +454,9 @@ impl State {
     /// Rebuild the palette (and the kit's) for the current theme choice:
     /// `System` resolves through the OS's last-reported appearance.
     fn apply_theme(&mut self) {
-        let dark = self.theme_choice.resolve(self.os_dark).dark();
-        self.ink = Ink::for_theme(self.theme_choice.resolve(self.os_dark));
-        self.editor.kit = rune_kit::Kit::neutral(dark);
+        let resolved = self.theme_choice.resolve(self.os_dark);
+        self.ink = Ink::for_theme(resolved);
+        self.editor.kit = resolved.kit();
         let ink = self.ink;
         // Every pane's terminal holds rows rendered in the old palette:
         // repaint them in the new one — parser, stream and PTY untouched.

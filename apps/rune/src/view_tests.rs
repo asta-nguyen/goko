@@ -4568,6 +4568,43 @@ fn theme_parse_and_resolve_follow_the_desktop() {
     );
 }
 
+/// Every theme's secondary text stays readable on its background (WCAG AA,
+/// 4.5:1), and the named themes carry their own kit, code hues and terminal
+/// colours rather than Dark+'s.
+#[test]
+fn every_theme_reads_and_the_named_ones_carry_their_own_colours() {
+    use crate::theme::{Ink, Theme};
+    fn contrast(a: rune::Color, b: rune::Color) -> f32 {
+        let (a, b) = (a.luminance(), b.luminance());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+    let dark_plus = Theme::Dark.kit();
+    for theme in Theme::OPTIONS {
+        let ink = Ink::for_theme(theme);
+        assert!(
+            contrast(ink.muted, ink.bg) >= 4.5,
+            "{}: muted text is {:.2}:1",
+            theme.label(),
+            contrast(ink.muted, ink.bg)
+        );
+        if matches!(theme, Theme::System | Theme::Dark | Theme::Light) {
+            assert!(theme.syntax_hues().is_none());
+            continue;
+        }
+        assert!(theme.syntax_hues().is_some(), "{}", theme.label());
+        assert_ne!(theme.ansi16(), Theme::Dark.ansi16(), "{}", theme.label());
+        assert_ne!(
+            theme.kit().c.bg_base,
+            dark_plus.c.bg_base,
+            "{}: the kit follows the theme",
+            theme.label()
+        );
+    }
+    // Light's terminal white and yellow are dark enough to read on paper.
+    let light = Theme::Light.ansi16();
+    assert_ne!(light[7], Theme::Dark.ansi16()[7]);
+}
+
 /// The Agents dropdown mounts only while it is open, and needs neither an
 /// accounts view nor usage data to do so.
 #[test]
