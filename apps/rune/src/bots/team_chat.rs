@@ -9,7 +9,7 @@ use protocol::message::Request;
 use protocol::team::*;
 use rune::edit::TextEdit;
 use rune::{El, ScrollSpec, Tx, col, el, row};
-use rune_kit::{Button, ButtonVariant, Markdown, TextArea};
+use rune_kit::{Button, ButtonVariant, TextArea};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -2079,7 +2079,8 @@ fn worker_post(
             theme::txt(&post.text, T12, ink.text)
                 .w_full()
                 .min_w(0.0)
-                .wrap_anywhere(),
+                .wrap_anywhere()
+                .selectable(true),
         )
 }
 
@@ -2109,19 +2110,24 @@ fn member_post(s: &State, ink: &Ink, members: &[TeamMember], post: &TeamPost) ->
             .child(theme::txt("·", T11, ink.muted))
             .child(theme::txt(role, T11, ink.muted).min_w(0.0).truncate());
     }
+    if post.status == TeamPostStatus::Done && !post.text.trim().is_empty() {
+        author = super::copy::header_with_copy(author, &post.text, ink);
+    }
     let mut block = col()
         .key(format!("post:{}", post.id))
         .w_full()
         .gap(6.0)
+        .hover_group_focus()
         .child(author);
     if matches!(post.status, TeamPostStatus::Done | TeamPostStatus::Running)
         && !post.text.trim().is_empty()
     {
-        block = block.child(
-            Markdown::new(&post.text)
-                .on_link_tx(super::links::open)
-                .build(kit),
-        );
+        block = block.child(super::copy::reply_markdown(
+            &post.text,
+            post.status == TeamPostStatus::Running,
+            ink,
+            kit,
+        ));
     }
     match post.status {
         TeamPostStatus::Running => {

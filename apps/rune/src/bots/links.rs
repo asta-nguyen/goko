@@ -9,7 +9,10 @@ use crate::theme::{self, T12};
 
 pub(super) fn plain_text(text: &str, color: Color, accent: Color) -> El {
     let links = rune_kit::markdown::file_uris(text);
-    let mut view = theme::txt(text, T12, color).w_full().wrap();
+    let mut view = theme::txt(text, T12, color)
+        .w_full()
+        .wrap()
+        .selectable(true);
     if links.is_empty() {
         return view;
     }

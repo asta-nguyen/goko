@@ -231,10 +231,8 @@ pub(super) fn transcript(s: &State, ink: &Ink, compose: bool) -> El {
             ink,
             bot,
             id,
-            rune_kit::Markdown::new(text)
-                .streaming(true)
-                .on_link_tx(super::links::open)
-                .build(kit),
+            super::copy::reply_markdown(text, true, ink, kit),
+            None,
         ));
     } else if live && chat.permissions.is_empty() {
         thread = thread.child(
@@ -397,13 +395,21 @@ fn author(ink: &Ink, id: Option<&str>, name: &str, label: &str) -> El {
         .child(theme::txt(label, T11M, ink.text).min_w(0.0).truncate())
 }
 
-fn reply(ink: &Ink, bot: Option<&BotInfo>, id: &str, content: El) -> El {
+/// A bot's reply under its author line. A finished reply (`copy` set) gets a
+/// Copy button on that line, shown while the pointer is over the reply.
+fn reply(ink: &Ink, bot: Option<&BotInfo>, id: &str, content: El, copy: Option<&str>) -> El {
     let name = bot.map_or("Bot", |bot| bot.name.as_str());
+    let header = author(ink, bot.map(|bot| bot.id.as_str()), name, name);
+    let header = match copy {
+        Some(text) => super::copy::header_with_copy(header, text, ink),
+        None => header,
+    };
     col()
         .key(format!("message:{id}"))
         .w_full()
         .gap(6.0)
-        .child(author(ink, bot.map(|bot| bot.id.as_str()), name, name))
+        .hover_group_focus()
+        .child(header)
         .child(content)
 }
 
@@ -483,9 +489,8 @@ fn message_view(s: &State, ink: &Ink, bot: Option<&BotInfo>, message: &BotMessag
                 ink,
                 bot,
                 &message.id,
-                rune_kit::Markdown::new(text)
-                    .on_link_tx(super::links::open)
-                    .build(&s.editor.kit),
+                super::copy::reply_markdown(&text, false, ink, &s.editor.kit),
+                Some(&text),
             ))
         }
         MessageKind::Error => {
