@@ -8301,6 +8301,42 @@ fn bots_team_chat_composer_shows_the_audience_and_member_chips_insert_mentions()
 }
 
 #[test]
+fn bots_team_chat_recipient_chip_picks_who_gets_an_unaddressed_message() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), Vec::new(), None),
+    );
+    assert!(bot_has(&rt, "To Scout (lead)"));
+    assert!(!bot_has(&rt, "To Lead (lead)"));
+    click_key(&mut rt, "team-recipient");
+    settle(&mut rt);
+    // Scout, Dev, QA, a separator, then Everyone.
+    click_key(&mut rt, "team-recipient-menu-item1");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.bots.teams.thread.recipient,
+        bots::team_chat::Recipient::Member("b2".into())
+    );
+    assert!(bot_has(&rt, "To Dev"), "{:?}", texts_on(&rt));
+
+    // A mention in the message wins over the chip.
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("@QA check this");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "To QA"), "{:?}", texts_on(&rt));
+
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("please fix the cart");
+    bots::team_chat::send(&mut rt.state);
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadPost { text, .. }) => {
+            assert_eq!(text, "@Dev please fix the cart");
+        }
+        other => panic!("expected bot.team_thread.post, got {other:?}"),
+    }
+}
+
+#[test]
 fn bots_team_chat_enter_sends_and_a_retry_reuses_the_message_id() {
     let thread = team_thread("th1", "t1", "Plan", 100);
     let mut rt = team_chat_scene(

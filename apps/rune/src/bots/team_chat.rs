@@ -158,6 +158,18 @@ pub(crate) struct TeamChatState {
     pub(crate) clearing: usize,
     /// The task and worker side panel is open; remembered across restarts.
     pub(crate) panel_open: bool,
+    /// Who a message without @mentions goes to; the lead by default.
+    pub(crate) recipient: Recipient,
+    recipient_menu: bool,
+}
+
+/// The composer's recipient when the message names nobody itself.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Recipient {
+    #[default]
+    Lead,
+    Member(String),
+    Everyone,
 }
 
 impl Default for TeamChatState {
@@ -199,6 +211,8 @@ impl Default for TeamChatState {
             worker_diff: None,
             clearing: 0,
             panel_open: true,
+            recipient: Recipient::Lead,
+            recipient_menu: false,
         }
     }
 }
@@ -609,6 +623,7 @@ pub(crate) fn send(s: &mut State) {
         s.bots.teams.thread.error = Some(reason.into());
         return;
     }
+    let text = addressed(s, text);
     let chat = &mut s.bots.teams.thread;
     if chat.posting {
         return;
@@ -706,6 +721,26 @@ pub(crate) fn composer_key(s: &mut State, key: &rune::KeyEvent) -> bool {
         send(s);
     }
     true
+}
+
+/// The recipient picked in the composer, as the mention the daemon routes
+/// by. A message that names anyone itself goes as written.
+fn addressed(s: &State, text: String) -> String {
+    let Some(preset) = selected_preset(s) else {
+        return text;
+    };
+    let members = members_of(preset);
+    if parse_mentions(&text, &members).attempted {
+        return text;
+    }
+    match &s.bots.teams.thread.recipient {
+        Recipient::Lead => text,
+        Recipient::Everyone => format!("@all {text}"),
+        Recipient::Member(bot_id) => match member_name(preset, bot_id) {
+            Some(name) if bot_id != &preset.roles.pm.bot_id => format!("@{name} {text}"),
+            _ => text,
+        },
+    }
 }
 
 fn insert_mention(s: &mut State, name: &str) {
@@ -1800,7 +1835,7 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
         return column
             .child(body.grow(1.0).min_h(0.0))
             .child(project_context_row(s, ink, layer))
-            .child(composer_row(s, ink, preset));
+            .child(composer_row(s, ink, preset, layer));
     };
     let mut thread = col().w_full().max_w(chat::CHAT_WIDTH).gap(14.0);
     if detail.has_more {
@@ -1866,7 +1901,7 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
     if let Some(error) = &chat.error {
         column = column.child(error_row(s, ink, error));
     }
-    column.child(composer_row(s, ink, preset))
+    column.child(composer_row(s, ink, preset, layer))
 }
 
 /// The thread's project and target, as one chip in its top bar.
@@ -1939,7 +1974,7 @@ fn project_context_row(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
     )
 }
 
-fn composer_row(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
+fn composer_row(s: &State, ink: &Ink, preset: &TeamPreset, layer: &mut Vec<El>) -> El {
     let mut column = col().w_full().px(20.0).pt(8.0).pb(14.0).items_center();
     if let Some(pinned) = pinned_permissions(s, ink) {
         column = column.child(pinned.max_w(chat::CHAT_WIDTH).w_full().min_w(0.0));
@@ -1954,7 +1989,7 @@ fn composer_row(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
     {
         column = column.child(line.max_w(chat::CHAT_WIDTH).w_full().min_w(0.0));
     }
-    column.child(composer(s, ink, preset))
+    column.child(composer(s, ink, preset, layer))
 }
 
 /// The pending permission cards of the active workers, pinned above the composer.
@@ -2569,7 +2604,7 @@ fn review_actions(s: &State, run: &BotTeamRun) -> El {
     actions
 }
 
-fn composer(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
+fn composer(s: &State, ink: &Ink, preset: &TeamPreset, layer: &mut Vec<El>) -> El {
     let kit = &s.editor.kit;
     let chat = &s.bots.teams.thread;
     let draft = &chat.draft;
@@ -2615,11 +2650,12 @@ fn composer(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
             .any(|post| post.status == TeamPostStatus::Running)
             || !detail.waiting.is_empty()
     });
-    let mut actions = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(audience_line(s, ink, preset, &members).grow(1.0).min_w(0.0));
+    let mut actions = row().w_full().gap(8.0).items_center().child(
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(audience_line(s, ink, preset, &members, layer)),
+    );
     if running {
         let mut stop = Button::new("Stop")
             .variant(ButtonVariant::Outline)
@@ -2687,7 +2723,13 @@ fn member_chips(ink: &Ink, members: &[TeamMember]) -> El {
     chips
 }
 
-fn audience_line(s: &State, ink: &Ink, preset: &TeamPreset, members: &[TeamMember]) -> El {
+fn audience_line(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    members: &[TeamMember],
+    layer: &mut Vec<El>,
+) -> El {
     let mentions = parse_mentions(&s.bots.teams.thread.draft.text, members);
     if let Some(name) = mentions.unresolved.first() {
         return theme::txt(&format!("@{name} isn't in this team"), T11, ink.danger).truncate();
@@ -2704,10 +2746,114 @@ fn audience_line(s: &State, ink: &Ink, preset: &TeamPreset, members: &[TeamMembe
             .collect();
         return theme::txt(&format!("To {}", names.join(", ")), T11, ink.muted).truncate();
     }
+    if pending_question(s).is_some() {
+        let lead = member_name(preset, &preset.roles.pm.bot_id).unwrap_or("the lead");
+        return theme::txt(&format!("Answering {lead}"), T11, ink.muted).truncate();
+    }
+    recipient_chip(s, ink, preset, members, layer)
+}
+
+/// Who a message goes to when it names nobody: the lead unless the owner
+/// picks another member, or everyone.
+fn recipient_chip(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    members: &[TeamMember],
+    layer: &mut Vec<El>,
+) -> El {
     let lead = member_name(preset, &preset.roles.pm.bot_id);
+    let (text, color) = match &s.bots.teams.thread.recipient {
+        Recipient::Everyone => ("To everyone".to_owned(), ink.text),
+        Recipient::Member(bot_id) if Some(bot_id) != Some(&preset.roles.pm.bot_id) => {
+            match member_name(preset, bot_id) {
+                Some(name) => (format!("To {name}"), ink.text),
+                None => lead_text(lead, ink),
+            }
+        }
+        _ => lead_text(lead, ink),
+    };
+    let chip = row()
+        .key("team-recipient")
+        .min_w(0.0)
+        .h(22.0)
+        .px(6.0)
+        .gap(4.0)
+        .items_center()
+        .radius(6.0)
+        .fill(ink.text.alpha(0.06))
+        .hover(ink.text.alpha(0.10))
+        .press(ink.text.alpha(0.16))
+        .role("button")
+        .label(format!("Recipient: {text}"))
+        .help("Who gets a message that mentions nobody. An @mention in the message wins.")
+        .focusable(true)
+        .focus_ring(2.0, 1.0, ink.accent)
+        .on_press(|s: &mut State| {
+            let chat = &mut s.bots.teams.thread;
+            chat.recipient_menu = !chat.recipient_menu;
+        })
+        .child(theme::txt(&text, T11, color).min_w(0.0).truncate())
+        .child(theme::ic(&theme::CHEVRON_DOWN, 11.0, ink.muted));
+    let close = |s: &mut State| s.bots.teams.thread.recipient_menu = false;
+    let mut menu = rune_kit::Menu::new("team-recipient-menu")
+        .trigger(chip)
+        .placement(rune_kit::Placement::TopStart)
+        .open(s.bots.teams.thread.recipient_menu)
+        .on_close(close);
+    let picked = &s.bots.teams.thread.recipient;
+    for member in members {
+        let is_lead = member.bot_id == preset.roles.pm.bot_id;
+        let name = if member.name.is_empty() {
+            "Bot".to_owned()
+        } else {
+            member.name.clone()
+        };
+        let checked = if is_lead {
+            matches!(picked, Recipient::Lead)
+                || matches!(picked, Recipient::Member(id) if member_name(preset, id).is_none())
+        } else {
+            matches!(picked, Recipient::Member(id) if id == &member.bot_id)
+        };
+        let choice = if is_lead {
+            Recipient::Lead
+        } else {
+            Recipient::Member(member.bot_id.clone())
+        };
+        let title = if is_lead {
+            format!("{name} (lead)")
+        } else {
+            name
+        };
+        menu = menu.item(rune_kit::MenuItem::new(title).checked(checked).on_select(
+            move |s: &mut State| {
+                let chat = &mut s.bots.teams.thread;
+                chat.recipient = choice.clone();
+                chat.recipient_menu = false;
+                chat.draft.focused = true;
+            },
+        ));
+    }
+    menu = menu.separator().item(
+        rune_kit::MenuItem::new("Everyone")
+            .checked(matches!(picked, Recipient::Everyone))
+            .on_select(|s: &mut State| {
+                let chat = &mut s.bots.teams.thread;
+                chat.recipient = Recipient::Everyone;
+                chat.recipient_menu = false;
+                chat.draft.focused = true;
+            }),
+    );
+    menu.build(&s.editor.kit, layer)
+}
+
+fn lead_text(lead: Option<&str>, ink: &Ink) -> (String, rune::Color) {
     match lead {
-        Some(lead) => theme::txt(&format!("To {lead} (lead)"), T11, ink.muted).truncate(),
-        None => theme::txt("No lead. Choose one in Team settings.", T11, ink.danger).truncate(),
+        Some(lead) => (format!("To {lead} (lead)"), ink.text),
+        None => (
+            "No lead. Choose one in Team settings.".to_owned(),
+            ink.danger,
+        ),
     }
 }
 
