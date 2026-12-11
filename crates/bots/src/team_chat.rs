@@ -729,6 +729,8 @@ struct MemberSession {
     fingerprint: u64,
     /// The member's own post of its last turn; later posts are new to it.
     seen_seq: i64,
+    /// For the lead: the state parts it was last shown.
+    lead_seen: LeadSeen,
 }
 
 pub(crate) struct TeamChat {
@@ -1521,8 +1523,8 @@ async fn run_member_turn(service: &Arc<BotService>, thread_id: &str, wake: Wake,
             None => None,
         }
     };
-    let (chat_id, seen_seq) = match kept {
-        Some(session) => (session.chat_id, Some(session.seen_seq)),
+    let (chat_id, seen) = match kept {
+        Some(session) => (session.chat_id, Some((session.seen_seq, session.lead_seen))),
         None => match create_worker_chat(&service.store, &bot.id) {
             Ok(chat_id) => (chat_id, None),
             Err(error) => {
@@ -1560,6 +1562,13 @@ async fn run_member_turn(service: &Arc<BotService>, thread_id: &str, wake: Wake,
         }
     };
     changed(service, &thread, post.seq);
+    // Read before the prompts, so a change made while they are built is sent
+    // again next turn rather than missed.
+    let lead_blocks = if is_lead {
+        lead_workers(&service.store, &team, &members, thread_id).1
+    } else {
+        LeadBlocks::new()
+    };
     let prompt = build_prompt(
         &team,
         &member,
@@ -1570,15 +1579,15 @@ async fn run_member_turn(service: &Arc<BotService>, thread_id: &str, wake: Wake,
     );
     // Sent instead when the kept agent is still open: it already holds the
     // setup and every post up to its own last one.
-    let resume = seen_seq.map(|seen| {
+    let resume = seen.as_ref().map(|(seen_seq, lead_seen)| {
         resume_prompt(
             &team,
             &member,
-            &members,
             thread_id,
             &service.store,
-            seen,
+            *seen_seq,
             &chat_id,
+            (lead_seen, &lead_blocks),
         )
     });
     service.team_chat.members.lock().unwrap().insert(
@@ -1587,6 +1596,7 @@ async fn run_member_turn(service: &Arc<BotService>, thread_id: &str, wake: Wake,
             chat_id: chat_id.clone(),
             fingerprint,
             seen_seq: post.seq,
+            lead_seen: lead_seen(&lead_blocks),
         },
     );
     let turn_id = uuid::Uuid::new_v4().to_string();
@@ -1729,15 +1739,15 @@ fn build_prompt(
 
 /// The prompt for a member whose agent from its last turn in this thread is
 /// still open and set up: the posts after its own last one, and for the lead
-/// its current task and worker state.
+/// the parts of its task and worker state that changed since its last turn.
 fn resume_prompt(
     team: &TeamPreset,
     member: &TeamMember,
-    members: &[TeamMember],
     thread_id: &str,
     store: &BotStore,
     seen_seq: i64,
     own_chat: &str,
+    (lead_seen, lead_blocks): (&LeadSeen, &LeadBlocks),
 ) -> String {
     let posts = history_after(store, thread_id, seen_seq, Some(own_chat));
     let mut prompt = format!(
@@ -1751,9 +1761,9 @@ fn resume_prompt(
             posts
         }
     );
-    if member.bot_id == team.roles.pm.bot_id {
+    if member.bot_id == team.roles.pm.bot_id && team.lead_runs_workers {
         prompt.push_str("\n\n");
-        prompt.push_str(&lead_workers_section(store, team, members, thread_id));
+        prompt.push_str(&lead_update(lead_seen, lead_blocks));
     }
     prompt
 }
@@ -1836,15 +1846,36 @@ fn lead_workers_section(
     members: &[TeamMember],
     thread_id: &str,
 ) -> String {
+    lead_workers(store, team, members, thread_id).0
+}
+
+/// One part of the lead's state (a task, a worker and its report, the open
+/// gates, the startable members) under a key that stays the same while the
+/// part changes, so a kept agent can be sent only the parts that changed.
+type LeadBlocks = Vec<(String, String)>;
+
+/// The hash of each part of the lead's state a kept agent was last shown.
+type LeadSeen = HashMap<String, u64>;
+
+/// The lead's full section, and its state split into keyed parts.
+fn lead_workers(
+    store: &BotStore,
+    team: &TeamPreset,
+    members: &[TeamMember],
+    thread_id: &str,
+) -> (String, LeadBlocks) {
     if !team.lead_runs_workers {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     let unavailable = "<lead-workers>\nWorkers are unavailable here: this thread has no project target. Ask the owner to press Set target in this thread's top bar and pick the project and branch; do not start workers.\n</lead-workers>\n\n";
     let Some(target) = read_thread(store, thread_id)
         .ok()
         .and_then(|thread| thread.target)
     else {
-        return unavailable.to_owned();
+        return (
+            unavailable.to_owned(),
+            vec![("unavailable".to_owned(), unavailable.to_owned())],
+        );
     };
     let tasks = team_tasks::list_tasks(store, thread_id).unwrap_or_default();
     let gates = team_tasks::list_gates(store, thread_id).unwrap_or_default();
@@ -1871,14 +1902,17 @@ fn lead_workers_section(
         target.base_ref,
         target.checks.len()
     );
+    let mut blocks = LeadBlocks::new();
     let mut state = String::from("Tasks:\n");
     for task in &tasks {
-        state.push_str(&format!(
+        let line = format!(
             "- {} {} {}\n",
             task.id,
             wire_name(task.status),
             json_text(&task.title)
-        ));
+        );
+        state.push_str(&line);
+        blocks.push((format!("task {}", task.id), line));
     }
     if tasks.is_empty() {
         state.push_str("(none)\n");
@@ -1891,18 +1925,20 @@ fn lead_workers_section(
             .find(|dispatch| dispatch.worker_id == worker.id)
             .and_then(|dispatch| dispatch.summary.as_deref())
             .filter(|summary| !summary.trim().is_empty());
-        state.push_str(&format!(
+        let mut entry = format!(
             "- {} on {} is {}\n",
             worker.label,
             worker.task_id,
             wire_name(worker.status)
-        ));
+        );
         if let Some(report) = report {
             let report = crate::home::truncate(report, WORKER_REPORT_CAP);
             for line in report.lines() {
-                state.push_str(&format!("  > {line}\n"));
+                entry.push_str(&format!("  > {line}\n"));
             }
         }
+        state.push_str(&entry);
+        blocks.push((format!("worker {}", worker.label), entry));
     }
     if workers.is_empty() {
         state.push_str("(none)\n");
@@ -1921,6 +1957,7 @@ fn lead_workers_section(
     if gates.iter().all(|gate| gate.resolution.is_some()) {
         tail.push_str("(none)\n");
     }
+    blocks.push(("gates".to_owned(), tail.clone()));
     let startable: Vec<String> = members
         .iter()
         .filter(|member| member.bot_id != team.roles.pm.bot_id)
@@ -1934,14 +1971,16 @@ fn lead_workers_section(
         .filter(|member| team_workers::ensure_free(store, &member.bot_id).is_ok())
         .map(|member| json_text(&member.name))
         .collect();
-    tail.push_str(&format!(
+    let startable = format!(
         "Startable members: {}\n",
         if startable.is_empty() {
             "none".to_owned()
         } else {
             startable.join(", ")
         }
-    ));
+    );
+    tail.push_str(&startable);
+    blocks.push(("startable".to_owned(), startable));
     tail.push_str("Startable agents (the daemon picks each agent's permission mode):\n");
     for id in WORKER_AGENTS
         .iter()
@@ -1986,7 +2025,46 @@ fn lead_workers_section(
     body.push_str(&state);
     body.push_str(&tail);
     let body = crate::home::truncate(&body, LEAD_SECTION_CAP);
-    format!("<lead-workers>\n{body}\n</lead-workers>\n\n")
+    (
+        format!("<lead-workers>\n{body}\n</lead-workers>\n\n"),
+        blocks,
+    )
+}
+
+fn lead_seen(blocks: &LeadBlocks) -> LeadSeen {
+    blocks
+        .iter()
+        .map(|(key, text)| (key.clone(), crate::chat::text_hash(text)))
+        .collect()
+}
+
+/// For a kept lead agent: only the parts of its state that changed since its
+/// last turn. The commands, the target and the rules it already holds.
+fn lead_update(seen: &LeadSeen, blocks: &LeadBlocks) -> String {
+    let mut changed = String::new();
+    for (key, text) in blocks {
+        if seen.get(key) != Some(&crate::chat::text_hash(text)) {
+            changed.push_str(text);
+        }
+    }
+    let mut removed: Vec<&str> = seen
+        .keys()
+        .filter(|key| !blocks.iter().any(|(block, _)| block == *key))
+        .map(String::as_str)
+        .collect();
+    removed.sort_unstable();
+    if changed.is_empty() && removed.is_empty() {
+        return "<lead-workers-update>\nNo change in tasks, workers, gates or startable members since your last turn. The commands, target and rules are as before.\n</lead-workers-update>\n\n".to_owned();
+    }
+    let mut body = String::from(
+        "Changed since your last turn. The commands, target and rules are as before; run task list or worker list for the whole state.\n",
+    );
+    body.push_str(&changed);
+    if !removed.is_empty() {
+        body.push_str(&format!("No longer listed: {}\n", removed.join(", ")));
+    }
+    let body = crate::home::truncate(&body, LEAD_SECTION_CAP);
+    format!("<lead-workers-update>\n{body}\n</lead-workers-update>\n\n")
 }
 
 fn wire_name<T: serde::Serialize>(value: T) -> String {
@@ -2394,6 +2472,51 @@ mod tests {
         fn section(l: &Live, lead: &str, dev: &str) -> String {
             let team = TeamPresets::load(&l.service.store, "team").unwrap();
             lead_workers_section(&l.service.store, &team, &roster(lead, dev), "thread")
+        }
+
+        #[test]
+        fn a_kept_lead_gets_only_the_state_that_changed() {
+            let l = live(Some(&target()));
+            let (lead, dev) = (bot(&l.service, "Lead"), bot(&l.service, "Dev"));
+            put_preset(&l.service, true, &lead, &dev);
+            exec(
+                &l.service,
+                "INSERT INTO bot_team_tasks (thread_id,id,title,spec,status,created_at,updated_at)
+                    VALUES ('thread','T1','Parser','spec','open',1,1);
+                 INSERT INTO bot_team_tasks (thread_id,id,title,spec,status,created_at,updated_at)
+                    VALUES ('thread','T2','Docs','spec','open',1,1);",
+            );
+            let team = TeamPresets::load(&l.service.store, "team").unwrap();
+            let roster = roster(&lead, &dev);
+            let blocks = |l: &Live| lead_workers(&l.service.store, &team, &roster, "thread").1;
+            let seen = lead_seen(&blocks(&l));
+
+            let same = lead_update(&seen, &blocks(&l));
+            assert!(same.contains("No change in tasks, workers"), "{same}");
+            assert!(!same.contains("gokoc team worker start"), "{same}");
+
+            exec(
+                &l.service,
+                &"UPDATE bot_team_tasks SET status='dispatched' WHERE id='T1';
+                 INSERT INTO bot_team_workers (thread_id,id,label,task_id,bot_id,ad_hoc,chat_id,branch,path,base_sha,status,request_id,created_at,updated_at)
+                    VALUES ('thread','W1','W1','T1','{dev}',0,NULL,'b','/p','sha','running','r1',1,1);"
+                    .replace("{dev}", &dev),
+            );
+            let update = lead_update(&seen, &blocks(&l));
+            assert!(update.starts_with("<lead-workers-update>\n"), "{update}");
+            assert!(update.contains("- T1 dispatched \"Parser\"\n"), "{update}");
+            assert!(update.contains("- W1 on T1 is running\n"), "{update}");
+            assert!(!update.contains("- T2 "), "{update}");
+            assert!(!update.contains("Rules:"), "{update}");
+            assert!(!update.contains("gokoc team worker start"), "{update}");
+            // Dev now runs W1, so it is no longer startable.
+            assert!(update.contains("Startable members: none\n"), "{update}");
+
+            exec(&l.service, "DELETE FROM bot_team_tasks WHERE id='T2';");
+            let gone = lead_update(&lead_seen(&blocks(&l)), &blocks(&l));
+            assert!(gone.contains("No change"), "{gone}");
+            let removed = lead_update(&seen, &blocks(&l));
+            assert!(removed.contains("No longer listed: task T2"), "{removed}");
         }
 
         #[test]
