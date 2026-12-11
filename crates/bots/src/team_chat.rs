@@ -1700,14 +1700,19 @@ fn build_prompt(
              The owner decides whether to start it. Do not use this block for questions or plans that need no code change.\n\n",
         );
     }
-    if member.bot_id == team.roles.pm.bot_id {
-        prompt.push_str(&lead_workers_section(store, team, members, thread_id));
-    }
+    // Stable text comes first and what changes most comes last, so an agent's
+    // prompt cache can reuse the rules, the skills and the older posts: the
+    // thread only grows at its end, while the lead's task and worker lists can
+    // change between any two turns.
     prompt.push_str(&skills.index);
     prompt.push_str("\n\n");
     prompt.push_str("<thread>\n");
     prompt.push_str(&history(store, thread_id));
     prompt.push_str("</thread>");
+    if member.bot_id == team.roles.pm.bot_id {
+        prompt.push_str("\n\n");
+        prompt.push_str(&lead_workers_section(store, team, members, thread_id));
+    }
     prompt
 }
 
@@ -2595,6 +2600,41 @@ mod tests {
             );
             assert!(lead_prompt.contains("<lead-workers>"));
             assert!(!dev_prompt.contains("<lead-workers>"));
+        }
+
+        #[test]
+        fn the_lead_state_comes_after_the_thread_so_the_rest_stays_cacheable() {
+            let l = live(Some(&target()));
+            let (lead, dev) = (bot(&l.service, "Lead"), bot(&l.service, "Dev"));
+            put_preset(&l.service, true, &lead, &dev);
+            let team = TeamPresets::load(&l.service.store, "team").unwrap();
+            let members = roster(&lead, &dev);
+            let skills = thread_skill_context(&l.service.home, &l.service.store, "thread");
+            let prompt = || {
+                build_prompt(
+                    &team,
+                    &members[0],
+                    &members,
+                    "thread",
+                    &l.service.store,
+                    &skills,
+                )
+            };
+            let before = prompt();
+            let skills_at = before.find(skills.index.as_str()).unwrap();
+            let thread_at = before.find("<thread>").unwrap();
+            let thread_end = before.find("</thread>").unwrap() + "</thread>".len();
+            let lead_at = before.find("<lead-workers>").unwrap();
+            assert!(skills_at < thread_at && thread_end <= lead_at, "{before}");
+            exec(
+                &l.service,
+                "INSERT INTO bot_team_tasks (thread_id,id,title,spec,status,created_at,updated_at)
+                    VALUES ('thread','T1','Parser','spec','open',1,1);",
+            );
+            let after = prompt();
+            assert_ne!(before, after);
+            // A new task changes only the tail after the thread.
+            assert_eq!(before[..thread_end], after[..thread_end]);
         }
     }
 }
