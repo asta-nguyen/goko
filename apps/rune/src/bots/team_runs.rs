@@ -696,16 +696,19 @@ fn team_header(
                 .map_or_else(|| snapshot.bot_id.clone(), |member| member.name.clone()),
         )
     };
-    // "Lead: Ana · QA: Bo · 3 members": a role with nobody in it is left out
-    // (the chip below says what is missing) rather than shown as a dash.
+    // "Lead: Ana · QA: Bo · 3 members": an empty Dev or QA is left out (the
+    // chip below says what is missing) rather than shown as a dash.
     let mut parts: Vec<String> = [
         ("Lead", TeamRole::Pm, &preset.roles.pm),
         ("Dev", TeamRole::Dev, &preset.roles.dev),
         ("QA", TeamRole::Qa, &preset.roles.qa),
     ]
     .into_iter()
-    .filter_map(|(label, role, snapshot)| {
-        name(role, snapshot).map(|name| format!("{label}: {name}"))
+    .filter_map(|(label, role, snapshot)| match name(role, snapshot) {
+        Some(name) => Some(format!("{label}: {name}")),
+        // Every team needs a lead, so its absence is said, not hidden.
+        None if role == TeamRole::Pm => Some("No lead".to_owned()),
+        None => None,
     })
     .collect();
     parts.push(super::list::member_count(members.len()));

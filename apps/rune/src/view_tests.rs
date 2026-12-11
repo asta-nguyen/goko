@@ -6697,6 +6697,28 @@ fn bots_selecting_a_team_opens_its_header_and_missing_dev_warns() {
 }
 
 #[test]
+fn bots_team_header_says_when_the_lead_is_missing() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    let mut preset = team_preset(
+        "t1",
+        "Alpha",
+        &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+    );
+    preset.roles.pm = empty_role();
+    feed_team_list(&mut s, vec![(preset, Vec::new())]);
+    let mut rt = Runtime::new(s, view, (1260.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    rt.frame(0.1);
+    assert!(
+        bot_has(&rt, "No lead · Dev: Dev · QA: QA · 3 members"),
+        "{:?}",
+        texts_on(&rt)
+    );
+}
+
+#[test]
 fn bots_new_team_requires_name_member_and_lead_then_saves_members_and_roles() {
     let mut s = bots_scene();
     s.daemon.set_version("0.6.0");
