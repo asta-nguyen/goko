@@ -4,10 +4,11 @@ use app_core::error::BridgeError;
 use app_core::projects::ProjectView;
 use protocol::bot::{BotSkillAvailability, BotSkillProject};
 use protocol::message::Request;
-use protocol::team::TeamThread;
+use protocol::team::{TeamPreset, TeamThread, TeamThreadDetail};
 use rune::{El, ScrollSpec, col, el, row};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, Combobox, ComboboxOption, ComboboxState, ControlSize,
+    Button, ButtonVariant, Checkbox, Combobox, ComboboxOption, ComboboxState, ControlSize, Menu,
+    MenuItem, Placement,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -40,6 +41,8 @@ pub(crate) struct ProjectControls {
     choosing: bool,
     picker: ComboboxState,
     preview: Option<Preview>,
+    /// The target chip's menu is open.
+    menu: bool,
 }
 
 struct Preview {
@@ -589,6 +592,184 @@ pub(super) fn context(s: &State, ink: &Ink, layers: &mut Vec<El>) -> El {
         preview_layers(s, ink, preview, skills_disabled, layers);
     }
     body
+}
+
+fn close_menu(s: &mut State) {
+    s.bots.teams.thread.project_controls.menu = false;
+}
+
+/// The thread's project and target as one chip in its top bar: "project ·
+/// branch" when a target is set, a warning when the lead needs one. A press
+/// opens the Set target sheet; its menu holds Skills and the new-thread moves.
+pub(super) fn target_chip(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    detail: &TeamThreadDetail,
+    layers: &mut Vec<El>,
+) -> El {
+    let chat = &s.bots.teams.thread;
+    let controls = &chat.project_controls;
+    let supports = s.daemon.supports_team_thread_projects();
+    let id = detail.thread.project_id.as_deref();
+    let unavailable = code_project_unavailable(s);
+    let chat_label = label(s, id);
+    let (text, tone) = match &detail.target {
+        Some(target) => {
+            let project = project(s, &target.project_id)
+                .map_or(target.project_id.as_str(), |view| {
+                    view.project.name.as_str()
+                });
+            let branch = target
+                .base_ref
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&target.base_ref);
+            (format!("{project} · {branch}"), ink.muted)
+        }
+        None if unavailable => (chat_label.clone(), ink.warning),
+        None if preset.lead_runs_workers => ("Set project and branch".into(), ink.warning),
+        None => (chat_label.clone(), ink.muted),
+    };
+    let status = if detail.active_run.is_some() {
+        "Code task active"
+    } else if detail.thread.target.is_some() {
+        "Code target set"
+    } else {
+        "Chat only"
+    };
+    let skills = match (id, unavailable, detail.thread.project_skills_disabled) {
+        (_, true, _) => "Skills unavailable".into(),
+        (Some(_), _, true) => "Skills off".into(),
+        (Some(_), _, false) => format!("Skills from {chat_label}"),
+        _ => "No project skills".into(),
+    };
+    let mut help = match &detail.target {
+        Some(target) => format!("Workers start from {}. ", target.base_ref),
+        None if preset.lead_runs_workers && !unavailable => {
+            "Set a project and branch so the lead can run workers. ".into()
+        }
+        None => String::new(),
+    };
+    if unavailable {
+        help.push_str(
+            "This thread's project is unavailable. Start a new thread for another project. ",
+        );
+    }
+    help.push_str(&format!("{skills} · {status}"));
+    let warn = tone == ink.warning;
+    let mut chip = row()
+        .key("team-target-chip")
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center()
+        .px(8.0)
+        .py(3.0)
+        .radius(6.0)
+        .fill(if warn {
+            ink.warning.alpha(0.12)
+        } else {
+            ink.text.alpha(0.06)
+        })
+        .role("button")
+        .label(format!("Set target: {text}"))
+        .help(&help)
+        .child(
+            theme::txt(&text, T11, tone)
+                .min_w(0.0)
+                .max_w(320.0)
+                .truncate(),
+        );
+    if !unavailable {
+        chip = chip
+            .hover(ink.text.alpha(0.10))
+            .press(ink.text.alpha(0.16))
+            .focusable(true)
+            .focus_ring(2.0, 1.0, ink.accent)
+            .on_press(super::team_chat_start::open_target);
+    }
+    let caret = el()
+        .size(22.0, 22.0)
+        .center()
+        .radius(6.0)
+        .hover(ink.text.alpha(0.10))
+        .press(ink.text.alpha(0.16))
+        .role("button")
+        .label("Thread options")
+        .help("Thread options")
+        .focusable(true)
+        .focus_ring(2.0, 1.0, ink.accent)
+        .child(theme::ic(&theme::CHEVRON_DOWN, 12.0, ink.muted))
+        .on_press(|s: &mut State| {
+            let controls = &mut s.bots.teams.thread.project_controls;
+            controls.menu = !controls.menu;
+        });
+    let mut menu = Menu::new("team-target-menu")
+        .trigger(caret)
+        .placement(Placement::BottomStart)
+        .open(controls.menu)
+        .on_close(close_menu)
+        .item(
+            MenuItem::new("Set target")
+                .disabled(unavailable)
+                .on_select(|s: &mut State| {
+                    close_menu(s);
+                    super::team_chat_start::open_target(s);
+                }),
+        );
+    if supports && id.is_some() {
+        menu = menu.item(MenuItem::new("Project skills").on_select(|s: &mut State| {
+            close_menu(s);
+            open_preview(s);
+        }));
+    }
+    if let Some(editor) = active_project(s).filter(|view| Some(view.project.id.as_str()) != id) {
+        let project_id = editor.project.id.clone();
+        menu = menu.separator().item(
+            MenuItem::new(format!("New thread for {}", editor.project.name)).on_select(
+                move |s: &mut State| {
+                    close_menu(s);
+                    team_chat::new_thread_for(s, Some(&project_id));
+                },
+            ),
+        );
+    } else if unavailable {
+        menu = menu
+            .separator()
+            .item(MenuItem::new("New thread").on_select(|s: &mut State| {
+                close_menu(s);
+                team_chat::new_thread(s);
+            }));
+    }
+    let trigger = menu.build(&s.editor.kit, layers);
+    if let Some(preview) = &controls.preview {
+        preview_layers(
+            s,
+            ink,
+            preview,
+            detail.thread.project_skills_disabled,
+            layers,
+        );
+    }
+    let mut bar = row()
+        .key("team-target-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .items_center()
+        .child(chip)
+        .child(trigger);
+    if !supports && s.daemon.supports_bot_skills() {
+        bar = bar.child(
+            theme::txt(
+                "This daemon uses each bot's linked skills. Update Goko for project threads.",
+                T11,
+                ink.muted,
+            )
+            .min_w(0.0)
+            .wrap(),
+        );
+    }
+    bar
 }
 
 fn preview_layers(

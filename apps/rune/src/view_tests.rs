@@ -8487,9 +8487,14 @@ fn bots_team_thread_target_chip_warning_and_target_sheet_needs_only_project_and_
     );
     rt.invalidate();
     settle(&mut rt);
-    assert!(bot_has(&rt, "Set a project to let the lead run workers"));
+    assert!(
+        bot_has(&rt, "Set project and branch"),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(!bot_has(&rt, "Set a project to let the lead run workers"));
 
-    click_label(&mut rt, "Set target");
+    click_key(&mut rt, "team-target-chip");
     settle(&mut rt);
     {
         let sheet = rt.state.bots.teams.thread.start.as_ref().unwrap();
@@ -8608,8 +8613,36 @@ fn bots_team_thread_target_chip_warning_and_target_sheet_needs_only_project_and_
     );
     rt.invalidate();
     settle(&mut rt);
-    assert!(bot_has(&rt, "web · refs/heads/main"), "{:?}", texts_on(&rt));
-    assert!(!bot_has(&rt, "Set a project to let the lead run workers"));
+    assert!(bot_has(&rt, "web · main"), "{:?}", texts_on(&rt));
+    assert!(!bot_has(&rt, "Set project and branch"));
+}
+
+#[test]
+fn bots_team_thread_target_chip_menu_holds_skills_and_a_new_thread_for_the_editor() {
+    let mut thread = team_thread("th1", "t1", "Plan the work", 100);
+    thread.project_id = Some("p1".into());
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![
+        project("p1", "Checkout", "/work/checkout"),
+        project("p2", "Payments", "/work/payments"),
+    ];
+    rt.state.editor.project_id = Some("p2".into());
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!bot_has(&rt, "New thread for Payments"));
+    click_label(&mut rt, "Thread options");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Set target"));
+    assert!(bot_has(&rt, "Project skills"));
+    click_label(&mut rt, "New thread for Payments");
+    settle(&mut rt);
+    assert!(rt.state.bots.teams.thread.selected_thread.is_none());
+    assert!(matches!(
+        rt.state.bots.teams.thread.choice,
+        bots::team_thread_project::Choice::Project(ref id) if id == "p2"
+    ));
 }
 
 #[test]
@@ -9774,23 +9807,17 @@ fn bots_team_thread_project_controls_are_gated_on_0_8_0() {
     }
     rt.invalidate();
     settle(&mut rt);
-    assert!(bot_has(&rt, "Project: Checkout"));
+    // The thread's project is one chip in the top bar; the bottom card is gone.
+    assert!(bot_has(&rt, "Checkout"), "{:?}", texts_on(&rt));
+    assert!(!bot_has(&rt, "Project: Checkout"));
     assert!(
-        texts_on(&rt).iter().any(|text| text.contains("Checkout ·")),
-        "{:?}",
-        texts_on(&rt)
-    );
-    assert!(
-        texts_on(&rt)
+        !els(&rt)
             .iter()
-            .any(|text| text.contains("Skills from Checkout")),
-        "{:?}",
-        texts_on(&rt)
+            .any(|e| e.key.as_deref() == Some("team-thread-context"))
     );
-    assert!(
-        bot_has(&rt, "Chat only") || texts_on(&rt).iter().any(|text| text.contains("Chat only"))
-    );
-    click_label(&mut rt, "Skills");
+    click_label(&mut rt, "Thread options");
+    settle(&mut rt);
+    click_label(&mut rt, "Project skills");
     rt.frame(0.1);
     assert_ne!(
         bots::team_thread_project::preview_request(&rt.state),
@@ -9895,7 +9922,7 @@ fn bots_team_code_setup_uses_the_thread_project_and_resets_trust() {
     rt.state.editor.projects = vec![project("p1", "Checkout", "/work/checkout")];
     rt.invalidate();
     settle(&mut rt);
-    click_label(&mut rt, "Set target");
+    click_key(&mut rt, "team-target-chip");
     rt.frame(0.1);
     let sheet = rt
         .state
@@ -9943,8 +9970,8 @@ fn bots_skill_and_thread_project_context_fit_a_narrow_window() {
     rt.state.editor.projects = vec![project("p1", "Checkout", "/work/checkout")];
     rt.invalidate();
     settle(&mut rt);
-    assert_element_fits(&rt, "team-thread-context", 1024.0);
-    assert!(bot_has(&rt, "Project: Checkout"));
+    assert_element_fits(&rt, "team-target-bar", 1024.0);
+    assert!(bot_has(&rt, "Checkout"));
 }
 
 #[test]

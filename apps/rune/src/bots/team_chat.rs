@@ -1841,7 +1841,7 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
             .scroll(ScrollSpec { stick_bottom: true })
             .child(thread)
     };
-    column = column.child(target_bar(s, ink, preset, detail));
+    column = column.child(target_bar(s, ink, preset, detail, layer));
     if let Some(tasks) = workers::tasks(ink, detail) {
         column = column.child(tasks);
     }
@@ -1849,65 +1849,28 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
         column = column.child(context);
     }
     column = column.child(messages);
-    column = column.child(project_context_row(s, ink, layer));
     if let Some(error) = &chat.error {
         column = column.child(error_row(s, ink, error));
     }
     column.child(composer_row(s, ink, preset))
 }
 
-/// The thread's target chip, or the warning that a lead who runs workers needs one.
-fn target_bar(s: &State, ink: &Ink, preset: &TeamPreset, detail: &TeamThreadDetail) -> El {
-    let mut bar = row()
+/// The thread's project and target, as one chip in its top bar.
+fn target_bar(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    detail: &TeamThreadDetail,
+    layer: &mut Vec<El>,
+) -> El {
+    row()
         .w_full()
-        .gap(8.0)
-        .items_center()
-        .flex_wrap()
+        .min_w(0.0)
         .px(20.0)
-        .pt(8.0);
-    match &detail.target {
-        Some(target) => {
-            let project = s
-                .editor
-                .projects
-                .iter()
-                .find(|view| view.project.id == target.project_id)
-                .map_or(target.project_id.as_str(), |view| {
-                    view.project.name.as_str()
-                });
-            bar = bar.child(
-                theme::txt(&format!("{project} · {}", target.base_ref), T11, ink.muted)
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(6.0)
-                    .fill(ink.text.alpha(0.06)),
-            );
-        }
-        None if preset.lead_runs_workers => {
-            bar = bar.child(
-                theme::txt(
-                    "Set a project to let the lead run workers",
-                    T11,
-                    ink.warning,
-                )
-                .px(8.0)
-                .py(3.0)
-                .radius(6.0)
-                .fill(ink.warning.alpha(0.12)),
-            );
-        }
-        None => {}
-    }
-    let unavailable = super::team_thread_project::code_project_unavailable(s);
-    let mut target = Button::new("Set target")
-        .variant(ButtonVariant::Outline)
-        .on_press(super::team_chat_start::open_target);
-    if unavailable {
-        target = target
-            .disabled(true)
-            .help("This thread's project is unavailable. Start a new thread for another project.");
-    }
-    bar.child(target.build(&s.editor.kit))
+        .pt(8.0)
+        .child(super::team_thread_project::target_chip(
+            s, ink, preset, detail, layer,
+        ))
 }
 
 /// The composer sits at the bottom, centred on the chat column.
