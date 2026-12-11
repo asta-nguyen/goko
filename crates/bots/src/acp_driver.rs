@@ -22,6 +22,8 @@ pub(crate) struct LiveSession {
     defaults: [Option<String>; 2],
     configured: [bool; 2],
     native: Option<NativeSkills>,
+    /// A hash of the skills index this session was last prompted with.
+    pub sent_skills: Option<u64>,
 }
 
 const OWNER_OPTIONS: [(&str, &str); 2] = [("model", "model"), ("thought_level", "effort")];
@@ -100,6 +102,7 @@ pub(crate) async fn start(
             defaults,
             configured: [false; 2],
             native,
+            sent_skills: None,
         },
         fresh,
     ))

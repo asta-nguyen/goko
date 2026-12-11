@@ -431,6 +431,166 @@ async fn a_named_mention_wakes_that_member_and_all_wakes_everyone() {
 }
 
 #[tokio::test]
+async fn a_reply_over_64_kib_is_cut_and_still_wakes_its_mention() {
+    let home = TempDir::new("team-chat-long-reply");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let lead = bot(
+        &mut owner,
+        &home,
+        "Lead",
+        "FAKE_ACP_MENTION=Dev FAKE_ACP_PAD=70000",
+    )
+    .await;
+    let dev = bot(&mut owner, &home, "Dev", "").await;
+    let team = save_team(
+        &mut owner,
+        "Checkout",
+        &[(&lead, "lead"), (&dev, "dev")],
+        &lead,
+        Some(&dev),
+        None,
+    )
+    .await;
+    let reply = post(
+        &mut owner,
+        team["id"].as_str().unwrap(),
+        None,
+        &message_id(1),
+        "Please plan the work",
+    )
+    .await;
+    let thread_id = reply["result"]["thread"]["id"].as_str().unwrap();
+    let detail = wait_posts(&mut owner, thread_id, 30, |detail| {
+        of_kind(detail, "member").len() == 2 && settled(detail)
+    })
+    .await;
+    let members = of_kind(&detail, "member");
+    assert_eq!(members[0]["name"], "Lead");
+    assert_eq!(members[0]["status"], "done", "{}", members[0]["text"]);
+    let text = members[0]["text"].as_str().unwrap();
+    assert!(text.len() <= 64 * 1024, "{}", text.len());
+    assert!(text.ends_with("(reply cut at 64 KiB)"));
+    assert_eq!(members[1]["name"], "Dev");
+    assert_eq!(members[1]["status"], "done");
+}
+
+fn new_sessions(home: &TempDir, name: &str) -> usize {
+    fs::read_to_string(home.path().join(format!("{name}.log")))
+        .unwrap_or_default()
+        .matches("\"event\": \"session_new\"")
+        .count()
+}
+
+async fn lead_and_dev_team(owner: &mut Client, home: &TempDir) -> (String, String, Value) {
+    let lead = bot(owner, home, "Lead", "").await;
+    let dev = bot(owner, home, "Dev", "").await;
+    let team = save_team(
+        owner,
+        "Checkout",
+        &[(&lead, "lead"), (&dev, "dev")],
+        &lead,
+        Some(&dev),
+        None,
+    )
+    .await;
+    (lead, dev, team)
+}
+
+async fn owner_turn(
+    owner: &mut Client,
+    team_id: &str,
+    thread: Option<&str>,
+    n: u32,
+    text: &str,
+) -> String {
+    let reply = post(owner, team_id, thread, &message_id(n), text).await;
+    let thread_id = reply["result"]["thread"]["id"].as_str().unwrap().to_owned();
+    let replies = n as usize;
+    wait_posts(owner, &thread_id, 20, |detail| {
+        of_kind(detail, "member").len() == replies && settled(detail)
+    })
+    .await;
+    thread_id
+}
+
+#[tokio::test]
+async fn a_members_open_agent_gets_only_the_new_posts_on_its_next_turn() {
+    let home = TempDir::new("team-chat-resume");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let (_lead, _dev, team) = lead_and_dev_team(&mut owner, &home).await;
+    let team_id = team["id"].as_str().unwrap();
+    let thread = owner_turn(&mut owner, team_id, None, 1, "First question").await;
+    owner_turn(&mut owner, team_id, Some(&thread), 2, "Second question").await;
+
+    let prompts = prompt_texts(&home, "Lead");
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[0].contains("You are Lead"));
+    assert!(prompts[0].contains("<thread>\n[owner] You: First question"));
+    // The same agent session gets only what came after its own reply.
+    assert_eq!(new_sessions(&home, "Lead"), 1);
+    let update = &prompts[1];
+    assert!(
+        update.contains("<thread-update>\n[owner] You: Second question\n</thread-update>"),
+        "{update}"
+    );
+    assert!(!update.contains("You are Lead"), "{update}");
+    assert!(!update.contains("First question"), "{update}");
+    assert!(!update.contains("Lead heard"), "{update}");
+    let detail = open(&mut owner, &thread).await;
+    let members = of_kind(&detail, "member");
+    assert_eq!(members[0]["chat_id"], members[1]["chat_id"]);
+    assert!(members[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Second question"));
+}
+
+#[tokio::test]
+async fn a_changed_team_starts_its_members_afresh() {
+    let home = TempDir::new("team-chat-resume-changed");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let (lead, dev, team) = lead_and_dev_team(&mut owner, &home).await;
+    let team_id = team["id"].as_str().unwrap();
+    let thread = owner_turn(&mut owner, team_id, None, 1, "First question").await;
+    result(
+        &mut owner,
+        json!({
+            "type": "bot.team_preset.act",
+            "action": {
+                "kind":"save", "preset_id": team_id, "revision": team["revision"],
+                "name":"Checkout",
+                "roles": {
+                    "pm": role(&lead),
+                    "dev": role(&dev),
+                    "qa": {"bot_id":"", "name":"", "guidance":""},
+                },
+                "members": [member(&lead, "lead"), member(&dev, "dev")],
+                "instructions": "Answer in one line.",
+            }
+        }),
+    )
+    .await;
+    owner_turn(&mut owner, team_id, Some(&thread), 2, "Second question").await;
+
+    let prompts = prompt_texts(&home, "Lead");
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("You are Lead"), "{}", prompts[1]);
+    assert!(prompts[1].contains("Answer in one line."));
+    assert!(prompts[1].contains("[owner] You: First question"));
+    assert!(!prompts[1].contains("<thread-update>"));
+    assert_eq!(new_sessions(&home, "Lead"), 2);
+    let detail = open(&mut owner, &thread).await;
+    let members = of_kind(&detail, "member");
+    assert_ne!(members[0]["chat_id"], members[1]["chat_id"]);
+}
+
+#[tokio::test]
 async fn a_mention_chain_stops_after_twelve_replies() {
     let home = TempDir::new("team-chat-budget");
     let paths = Paths::at(home.path()).unwrap();
@@ -1106,52 +1266,31 @@ async fn start_settings_suggest_and_remember_the_project_branch_and_checks() {
 }
 
 #[tokio::test]
-async fn only_the_leads_final_goko_task_block_becomes_a_brief() {
-    let home = TempDir::new("team-task-brief");
+async fn the_lead_is_pointed_to_set_target_and_never_to_a_start_button() {
+    let home = TempDir::new("team-no-start");
     let paths = Paths::at(home.path()).unwrap();
     let _daemon = Daemon::start(&home);
     let mut owner = common::connect(&paths).await;
-    let lead = bot(&mut owner, &home, "Lead", "FAKE_ACP_TASK='Fix checkout'").await;
-    let dev = bot(&mut owner, &home, "Dev", "FAKE_ACP_TASK='Fix checkout'").await;
-    let team = save_team(
+    let (_lead, _dev, team) = lead_and_dev_team(&mut owner, &home).await;
+    let team_id = team["id"].as_str().unwrap();
+    let thread = owner_turn(&mut owner, team_id, None, 1, "Fix the checkout bug").await;
+    owner_turn(
         &mut owner,
-        "Checkout",
-        &[(&lead, "lead"), (&dev, "dev")],
-        &lead,
-        Some(&dev),
-        None,
+        team_id,
+        Some(&thread),
+        2,
+        "@Dev what do you think",
     )
     .await;
-    let team_id = team["id"].as_str().unwrap();
-    let thread_id = thread_for(&mut owner, team_id, "Plan the work", 1).await;
-    let detail = wait_posts(&mut owner, &thread_id, 20, |detail| {
-        of_kind(detail, "member").len() == 1 && settled(detail)
-    })
-    .await;
-    let member = &of_kind(&detail, "member")[0];
-    assert_eq!(member["bot_id"], lead, "{detail}");
-    assert_eq!(member["task_brief"], "Fix checkout", "{detail}");
-
-    let thread_id = thread_for(&mut owner, team_id, "@Dev please look", 2).await;
-    let detail = wait_posts(&mut owner, &thread_id, 20, |detail| {
-        of_kind(detail, "member").len() == 1 && settled(detail)
-    })
-    .await;
-    let member = &of_kind(&detail, "member")[0];
-    assert_eq!(member["bot_id"], dev, "{detail}");
-    assert!(member["task_brief"].is_null(), "{detail}");
-
-    let bad = bot(&mut owner, &home, "Bad", "FAKE_ACP_BAD_TASK=1").await;
-    let bad_team = save_team(&mut owner, "Bad", &[(&bad, "lead")], &bad, None, None).await;
-    let thread_id = thread_for(&mut owner, bad_team["id"].as_str().unwrap(), "Plan", 3).await;
-    let detail = wait_posts(&mut owner, &thread_id, 20, |detail| {
-        of_kind(detail, "member").len() == 1 && settled(detail)
-    })
-    .await;
-    assert!(
-        of_kind(&detail, "member")[0]["task_brief"].is_null(),
-        "{detail}"
-    );
+    let lead = prompt_texts(&home, "Lead").remove(0);
+    assert!(lead.contains("Lead can run workers"), "{lead}");
+    assert!(lead.contains("press Set target"), "{lead}");
+    assert!(lead.contains("There is no Start button"), "{lead}");
+    assert!(!lead.contains("goko-task"), "{lead}");
+    assert!(!lead.contains("presses Start"), "{lead}");
+    let dev = prompt_texts(&home, "Dev").remove(0);
+    assert!(!dev.contains("presses Start"), "{dev}");
+    assert!(dev.contains("workers that the lead starts"), "{dev}");
 }
 
 #[tokio::test]

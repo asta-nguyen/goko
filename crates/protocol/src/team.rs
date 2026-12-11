@@ -438,9 +438,6 @@ pub struct TeamPost {
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-    /// A lead's final `goko-task` block, parsed when the post is read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_brief: Option<String>,
     /// The worker whose reply or report this post carries, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,

@@ -332,6 +332,12 @@ Evidence: `crates/bots/src/project_runs.rs`, `crates/bots/src/chat.rs`, `crates/
 
 The system SHALL let the owner preview and link registered projects for Home Chat, default Team Chat to the skills of its own fixed project with a per-thread opt-out, and supply code workers with skills only from their assigned checkouts, without granting permissions through skill settings.
 
+#### Scenario: A live Home Chat session already has the skills index
+
+- GIVEN a Home Chat whose agent session stayed open after its last turn
+- WHEN the owner sends another message and the skills index is unchanged
+- THEN the prompt carries only the message; the index is sent again on a new session, when it changes, or after the agent's reported context shrinks, as it does when the agent compacts its history
+
 #### Scenario: A bot has a personal link
 
 - GIVEN a bot whose owner linked a project in its Skills settings
@@ -476,11 +482,29 @@ The system SHALL let the owner create teams with any number of member bots, a le
 - WHEN twelve member turns have run for one owner post
 - THEN no further member turn starts and the thread asks the owner to reply to continue
 
+#### Scenario: A member answers again in the same thread
+
+- GIVEN a member whose last turn in a thread ended well less than 10 minutes ago
+- WHEN a new post wakes it and the team, its instructions, the thread's skills and the member's scope are unchanged
+- THEN the same agent session gets only the posts after its own last reply, and for the lead its current task and worker state; after a failed or stopped turn, an idle close, a daemon restart or any such change, the member starts a new session with the full prompt
+
+#### Scenario: A member reply runs past 64 KiB
+
+- GIVEN a member whose reply keeps streaming past 64 KiB
+- WHEN the turn ends
+- THEN the post keeps the first part of the reply ending with "(reply cut at 64 KiB)", is marked done, and mentions in the kept part still wake their members
+
 #### Scenario: The lead cannot run workers yet
 
 - GIVEN a team whose Lead can run workers setting is off, or a thread with no bound project
 - WHEN the lead replies to a request for a code change
 - THEN the lead has no capability, and no worktree, worker or check process is created
+
+#### Scenario: A request needs code changes
+
+- GIVEN the owner asks the lead for a code change
+- WHEN the lead answers
+- THEN its prompt tells it to run the work through its workers, or to ask the owner to turn on Lead can run workers or press Set target, and that there is no Start button
 
 #### Scenario: The owner binds a thread
 

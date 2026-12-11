@@ -7139,7 +7139,6 @@ fn team_post(
         status,
         created_at: seq,
         run_id: None,
-        task_brief: None,
         worker_id: None,
     }
 }
@@ -10403,7 +10402,7 @@ fn bots_team_chat_pinned_permission_allows_for_this_worker() {
 fn bots_team_chat_has_no_start_task_or_code_task_card() {
     let thread = team_thread("th1", "t1", "Ship", 100);
     let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
-    let mut post = team_post(
+    let post = team_post(
         "p1",
         "th1",
         1,
@@ -10413,7 +10412,6 @@ fn bots_team_chat_has_no_start_task_or_code_task_card() {
         "Do it.\n\n```goko-task\n{\"brief\": \"Fix checkout\"}\n```",
         protocol::team::TeamPostStatus::Done,
     );
-    post.task_brief = Some("Fix checkout".into());
     detail.posts.push(post);
     let rt = team_chat_scene(alpha_team(), detail);
     let lines = texts_on(&rt);

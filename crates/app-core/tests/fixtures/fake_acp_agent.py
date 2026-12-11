@@ -43,6 +43,7 @@ if CASE == "with_grandchild" and CHILD_PIDFILE:
 
 _sessions = 0
 _prompts = 0
+_usage_prompts = 0
 _configs = {}
 CONFIG_CASES = ("config", "config_noload")
 OPTION_CASES = CONFIG_CASES + ("perm_options", "perm_kinds", "perm_repeat", "team_pm", "team_dev", "team_qa", "team_chat")
@@ -327,6 +328,15 @@ def prompt(request_id, params):
         str(part.get("text", "")) for part in params.get("prompt") or []
     )
     log({"event": "prompt", "sessionId": session_id, "text": text})
+    # FAKE_ACP_USED="900,1000,400" reports one context size per prompt; the
+    # last value repeats.
+    used = os.environ.get("FAKE_ACP_USED")
+    if used:
+        global _usage_prompts
+        values = used.split(",")
+        value = int(values[min(_usage_prompts, len(values) - 1)])
+        _usage_prompts += 1
+        session_update(session_id, {"sessionUpdate": "usage_update", "used": value, "size": 200000})
     if CASE in ("team_pm", "team_dev", "team_qa"):
         import subprocess
         if CASE == "team_pm":
@@ -371,11 +381,9 @@ def prompt(request_id, params):
         mention = os.environ.get("FAKE_ACP_MENTION")
         if mention:
             response += " @" + mention
-        task = os.environ.get("FAKE_ACP_TASK")
-        if task:
-            response += '\n\n```goko-task\n{"brief": "' + task + '"}\n```'
-        if os.environ.get("FAKE_ACP_BAD_TASK"):
-            response += "\n\n```goko-task\n{brief: oops}\n```"
+        pad = os.environ.get("FAKE_ACP_PAD")
+        if pad:
+            response += "\n" + "x" * int(pad)
         update(session_id, response)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return

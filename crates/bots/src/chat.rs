@@ -33,6 +33,9 @@ pub const MESSAGE_CAP: usize = 1 << 20;
 pub const TEXT_CAP: usize = 64 * 1024;
 /// An idle chat closes its ACP session after this long without a turn.
 pub const DEFAULT_IDLE: Duration = Duration::from_secs(30 * 60);
+/// A team chat member's agent stays open this long after its turn, so its
+/// next turn in that thread gets only the new posts.
+pub const TEAM_IDLE: Duration = Duration::from_secs(10 * 60);
 /// A capability stays valid this long after its turn ends.
 pub const DEFAULT_CAPABILITY_GRACE: Duration = Duration::from_secs(60);
 /// A chat page is this many messages unless the caller asks for fewer.
@@ -64,6 +67,12 @@ struct TeamWorker {
     scope: Option<CallerScope>,
     /// The thread's project skill index, when this is a chat turn.
     skills: Option<SkillContext>,
+    /// A team chat member's turn keeps its agent open after it ends well, so
+    /// the next turn of that member in that thread can reuse it.
+    keep: bool,
+    /// The shorter prompt sent instead of the full one when the kept session
+    /// is reused: only what changed since that member's last turn.
+    resume: Option<String>,
     outcome: Arc<Mutex<Option<oneshot::Sender<TeamTurnResult>>>>,
 }
 
@@ -171,6 +180,11 @@ struct ChatSlot {
     restart: bool,
     shutting_down: bool,
     usage: Option<BotUsage>,
+    /// The agent's context shrank since the skills index was last sent, as it
+    /// does when the agent compacts its history; the index is sent again.
+    compacted: bool,
+    /// A kept team member agent: the slot goes away with its idle close.
+    team_member: bool,
 }
 
 impl ChatSlot {
@@ -186,6 +200,8 @@ impl ChatSlot {
             restart: false,
             shutting_down: false,
             usage: None,
+            compacted: false,
+            team_member: false,
         }
     }
 }
@@ -418,6 +434,67 @@ impl ChatManager {
         skills: Option<SkillContext>,
         text: String,
     ) -> Result<oneshot::Receiver<TeamTurnResult>, BotError> {
+        self.start_team_turn(
+            bot, run_id, turn_id, chat_id, cwd, scope, skills, text, false, None,
+        )
+    }
+
+    /// Start a team chat member's turn whose agent stays open afterwards for
+    /// [`TEAM_IDLE`]. `resume` is sent instead of `text` when that open agent
+    /// is reused.
+    #[allow(clippy::too_many_arguments)] // the team turn's identity and scope are all required
+    pub(crate) fn start_team_member(
+        &self,
+        bot: BotRecord,
+        turn_id: String,
+        chat_id: String,
+        cwd: PathBuf,
+        scope: Option<CallerScope>,
+        skills: Option<SkillContext>,
+        text: String,
+        resume: Option<String>,
+    ) -> Result<oneshot::Receiver<TeamTurnResult>, BotError> {
+        self.start_team_turn(
+            bot, None, turn_id, chat_id, cwd, scope, skills, text, true, resume,
+        )
+    }
+
+    /// Close a kept team member agent that will not be reused. A running turn
+    /// is left alone; it closes its own agent when it ends.
+    pub(crate) fn close_team_member(&self, chat_id: &str) {
+        let (live, token) = {
+            let mut chats = self.chats.lock().unwrap();
+            if chats.get(chat_id).is_none_or(|slot| slot.turn.is_some()) {
+                return;
+            }
+            let mut slot = chats.remove(chat_id).expect("the slot exists");
+            if let Some(idle) = slot.idle.take() {
+                idle.abort();
+            }
+            (slot.live.take(), slot.session_token.take())
+        };
+        if let Some(token) = token {
+            self.capabilities.revoke(&token);
+        }
+        if let Some(live) = live {
+            tokio::spawn(live.close());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // the team turn's identity and scope are all required
+    fn start_team_turn(
+        &self,
+        bot: BotRecord,
+        run_id: Option<String>,
+        turn_id: String,
+        chat_id: String,
+        cwd: PathBuf,
+        scope: Option<CallerScope>,
+        skills: Option<SkillContext>,
+        text: String,
+        keep: bool,
+        resume: Option<String>,
+    ) -> Result<oneshot::Receiver<TeamTurnResult>, BotError> {
         if self.chat_of(&bot, &chat_id)?.kind != ChatKind::Worker {
             return Err(BotError::invalid("a team turn requires a worker chat"));
         }
@@ -436,6 +513,8 @@ impl ChatManager {
                 cwd,
                 scope,
                 skills,
+                keep,
+                resume,
                 outcome: Arc::new(Mutex::new(Some(send))),
             })),
             &mut slots,
@@ -1540,11 +1619,14 @@ async fn execute_turn(
     }
     let mut reused = false;
     if live.is_some() {
+        // A kept team member without a scope was launched with no capability.
+        let unscoped_member = team_worker.is_some_and(|team| team.keep && team.scope.is_none());
         match session_token.as_deref() {
             Some(token) if job.capabilities.rearm(token, &job.turn_id) => {
                 *capability = Some(token.to_owned());
                 reused = true;
             }
+            None if unscoped_member => reused = true,
             _ => {
                 job.store.set_chat_session(&job.chat_id, None)?;
                 live.take().unwrap().close().await;
@@ -1610,6 +1692,12 @@ async fn execute_turn(
         *live = Some(started);
         fresh = is_fresh;
     }
+    let compacted = job
+        .chats
+        .lock()
+        .unwrap()
+        .get_mut(&job.chat_id)
+        .is_some_and(|slot| std::mem::take(&mut slot.compacted));
     let current = live.as_mut().expect("a live session exists");
     let configure = acp_driver::apply_options(current, &job.bot, launch.mode_value, cwd, |text| {
         if team_worker.is_some() {
@@ -1635,14 +1723,28 @@ async fn execute_turn(
     } else {
         configure.await?;
     }
+    // A live session already holds the skills index it was given; it is sent
+    // again only when it changed, the session is new, or the agent compacted.
+    let skills_index = skill_context
+        .as_ref()
+        .map(|skills| skills.index.as_str())
+        .unwrap_or_default();
+    let skills_hash = text_hash(skills_index);
+    let send_skills = fresh || compacted || current.sent_skills != Some(skills_hash);
+    if team_worker.is_none() && project_worker.is_none() {
+        current.sent_skills = Some(skills_hash);
+    }
     let session = &mut current.session;
 
     let body = block
         .as_ref()
         .map(|(text, _)| text.as_str())
         .unwrap_or(&job.text);
-    let prompt = if team_worker.is_some() {
-        body.to_owned()
+    let prompt = if let Some(team) = team_worker {
+        match &team.resume {
+            Some(resume) if reused => resume.clone(),
+            _ => body.to_owned(),
+        }
     } else if project_worker.is_some() {
         let context = format!("You are {}, a Goko project worker. Purpose: {}\nWork only in the assigned checkout. Do not commit, push, merge, or write outside this checkout. Report the changes and checks performed.", job.bot.name, home.read_purpose()?);
         job.store.append_message(
@@ -1657,10 +1759,7 @@ async fn execute_turn(
             .unwrap_or_default();
         format!("{context}\n\n{skills}\n\n{body}")
     } else {
-        let skills = skill_context
-            .as_ref()
-            .map(|skills| skills.index.as_str())
-            .unwrap_or_default();
+        let skills = skills_index;
         if fresh {
             let soul = home.read_soul()?;
             let memory = home.read_memory()?;
@@ -1672,8 +1771,10 @@ async fn execute_turn(
                 &json!({ "text": context }),
             )?;
             format!("{context}\n\n{skills}\n\n{body}")
-        } else {
+        } else if send_skills {
             format!("{skills}\n\n{body}")
+        } else {
+            body.to_owned()
         }
     };
 
@@ -1687,6 +1788,9 @@ async fn execute_turn(
     let mut turn = session.prompt(&prompt)?;
     let mut awaiting_worker = project_worker;
     let mut awaiting_team = team_worker;
+    // A team reply over the cap keeps its first part and a note; the rest of
+    // the stream is dropped and the turn ends as usual.
+    let mut reply_cut = false;
     let stop_reason = loop {
         tokio::select! {
             item = turn.next() => {
@@ -1706,10 +1810,12 @@ async fn execute_turn(
                     match acp_driver::translate(&update) {
                         Update::Config => turn.track_config_update(&update),
                         Update::Usage(usage) => publish_usage(job, usage),
+                        Update::Text(_) if reply_cut => {}
                         Update::Text(chunk) => {
-                            if team_worker.is_some() && text.len().saturating_add(chunk.len()) > TEXT_CAP {
-                                return Err(BotError::invalid("the team response exceeded 64 KiB").into());
-                            }
+                            let chunk = match team_worker {
+                                Some(_) => cap_team_reply(&text, chunk, &mut reply_cut),
+                                None => chunk,
+                            };
                             text.push_str(&chunk);
                             job.emit(Event::BotChatDelta {
                                 chat_id: job.chat_id.clone(),
@@ -1753,10 +1859,37 @@ async fn execute_turn(
     Ok(())
 }
 
+/// FNV-1a over `text`, to notice a changed skills index without keeping it.
+pub(crate) fn text_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// Marks a team reply cut at [`TEXT_CAP`].
+pub(crate) const TEAM_REPLY_CUT: &str = "\n\n(reply cut at 64 KiB)";
+
+/// The part of `chunk` that keeps a team reply within [`TEXT_CAP`]. Room for
+/// [`TEAM_REPLY_CUT`] is always kept, so the chunk that would pass it is cut at
+/// a character boundary and ends with the note; `cut` is set so later chunks
+/// are dropped.
+fn cap_team_reply(text: &str, chunk: String, cut: &mut bool) -> String {
+    let room = TEXT_CAP.saturating_sub(TEAM_REPLY_CUT.len());
+    if text.len().saturating_add(chunk.len()) <= room {
+        return chunk;
+    }
+    *cut = true;
+    let kept = crate::home::truncate(&chunk, room.saturating_sub(text.len()));
+    format!("{kept}{TEAM_REPLY_CUT}")
+}
+
 fn publish_usage(job: &TurnJob, usage: BotUsage) {
     let mut chats = job.chats.lock().unwrap();
     if let Some(slot) = chats.get_mut(&job.chat_id) {
         if slot.usage.as_ref() != Some(&usage) {
+            if slot.usage.as_ref().is_some_and(|old| usage.used < old.used) {
+                slot.compacted = true;
+            }
             slot.usage = Some(usage.clone());
             job.emit(Event::BotChatUsage {
                 chat_id: job.chat_id.clone(),
@@ -2055,11 +2188,17 @@ async fn finish_turn(
         let mut chats = job.chats.lock().unwrap();
         let mut kept = false;
         if let Some(slot) = chats.get_mut(&job.chat_id) {
+            let keep_member = status == TurnStatus::Done
+                && matches!(&job.origin, TurnOrigin::Team(team) if team.keep)
+                && !slot.shutting_down;
             if std::mem::take(&mut slot.restart) {
                 let _ = job.store.set_chat_session(&job.chat_id, None);
-            } else if !worker && live.as_ref().is_some_and(|live| live.connection.is_alive()) {
+            } else if (!worker || keep_member)
+                && live.as_ref().is_some_and(|live| live.connection.is_alive())
+            {
                 slot.live = live.take();
                 slot.session_token = capability.clone();
+                slot.team_member = keep_member;
                 kept = true;
             }
             if let Some(mut running) = slot.turn.take() {
@@ -2099,7 +2238,11 @@ async fn finish_turn(
     }
 
     if let TurnOrigin::Team(team) = &job.origin {
-        job.chats.lock().unwrap().remove(&job.chat_id);
+        if kept {
+            schedule_idle(&job);
+        } else {
+            job.chats.lock().unwrap().remove(&job.chat_id);
+        }
         if let Some(sender) = team.outcome.lock().unwrap().take() {
             let (status, error) = match written {
                 Ok(_) => (status, (!error_text.is_empty()).then_some(error_text)),
@@ -2170,10 +2313,14 @@ fn schedule_idle(job: &TurnJob) {
     if let Some(idle) = slot.idle.take() {
         idle.abort();
     }
+    let idle_timeout = if slot.team_member {
+        job.idle_timeout.min(TEAM_IDLE)
+    } else {
+        job.idle_timeout
+    };
     let chats = Arc::clone(&job.chats);
     let capabilities = Arc::clone(&job.capabilities);
     let chat_id = job.chat_id.clone();
-    let idle_timeout = job.idle_timeout;
     slot.idle = Some(tokio::spawn(async move {
         tokio::time::sleep(idle_timeout).await;
         let (live, token) = {
@@ -2184,7 +2331,11 @@ fn schedule_idle(job: &TurnJob) {
             if slot.turn.is_some() || !slot.pending.is_empty() {
                 return;
             }
-            (slot.live.take(), slot.session_token.take())
+            let taken = (slot.live.take(), slot.session_token.take());
+            if slot.team_member && slot.queued.is_empty() {
+                chats.remove(&chat_id);
+            }
+            taken
         };
         if let Some(token) = token {
             capabilities.revoke(&token);
@@ -2243,7 +2394,10 @@ fn now_ms() -> i64 {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{AnswerTurn, ChatManager, RequestTurn, TurnOrigin, MESSAGE_CAP, TEXT_CAP};
+    use super::{
+        cap_team_reply, AnswerTurn, ChatManager, RequestTurn, TurnOrigin, MESSAGE_CAP,
+        TEAM_REPLY_CUT, TEXT_CAP,
+    };
     use crate::capability::CapabilityRegistry;
     use crate::error::BotError;
     use crate::home::BotsHome;
@@ -2836,6 +2990,25 @@ mod tests {
     }
 
     #[test]
+    fn a_team_reply_over_the_cap_keeps_its_start_and_a_note() {
+        let mut cut = false;
+        let head = "a".repeat(TEXT_CAP - 100);
+        assert_eq!(cap_team_reply("", head.clone(), &mut cut), head);
+        assert!(!cut);
+        // A multi-byte character straddling the cut is dropped whole.
+        let chunk = format!(
+            "{}é{}",
+            "b".repeat(100 - TEAM_REPLY_CUT.len() - 1),
+            "c".repeat(500)
+        );
+        let kept = cap_team_reply(&head, chunk, &mut cut);
+        assert!(cut);
+        assert!(kept.ends_with(TEAM_REPLY_CUT), "{kept}");
+        assert!(!kept.contains('é'));
+        assert!(head.len() + kept.len() <= TEXT_CAP);
+    }
+
+    #[test]
     fn a_remembered_allowance_matches_only_the_identical_request() {
         let allowances = Mutex::new(HashMap::new());
         let card = BotPermission {
@@ -3269,6 +3442,30 @@ mod tests {
         assert!(!prompts[1].contains("<bot-context>"));
         assert!(prompts[1].contains("No available project skills."));
         assert!(prompts[1].ends_with("\n\ntwo"), "{}", prompts[1]);
+        h.manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_live_session_gets_the_skills_index_again_only_after_it_compacts() {
+        let h = Harness::new(
+            "ok FAKE_ACP_USED=900,1000,400,500",
+            PermissionMode::Ask,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        for text in ["one", "two", "three", "four"] {
+            assert_eq!(h.turn(text).await, TurnStatus::Done);
+        }
+        let prompts = prompts(&h.log);
+        assert_eq!(prompts.len(), 4, "{prompts:?}");
+        let index = "No available project skills.";
+        assert!(prompts[0].contains(index));
+        // The same session already holds the index.
+        assert_eq!(prompts[1], "two");
+        assert_eq!(prompts[2], "three");
+        // Its context shrank during the third turn, so the fourth resends it.
+        assert!(prompts[3].contains(index), "{}", prompts[3]);
+        assert!(prompts[3].ends_with("\n\nfour"), "{}", prompts[3]);
         h.manager.shutdown().await;
     }
 
