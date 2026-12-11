@@ -1517,6 +1517,31 @@ fn member_role<'a>(members: &'a [TeamMember], bot_id: &str) -> &'a str {
         .map_or("", |member| member.role.as_str())
 }
 
+/// A member's place in the team in one word, for the chip beside its name.
+pub(super) fn role_label(preset: Option<&TeamPreset>, bot_id: &str) -> &'static str {
+    let Some(preset) = preset.filter(|_| !bot_id.is_empty()) else {
+        return "Member";
+    };
+    if preset.roles.pm.bot_id == bot_id {
+        "Lead"
+    } else if preset.roles.dev.bot_id == bot_id {
+        "Dev"
+    } else if preset.roles.qa.bot_id == bot_id {
+        "QA"
+    } else {
+        "Member"
+    }
+}
+
+/// A small muted chip, used for a member's role label.
+pub(super) fn chip(ink: &Ink, text: &str) -> El {
+    el().px(6.0)
+        .py(1.0)
+        .radius(6.0)
+        .fill(ink.text.alpha(0.06))
+        .child(theme::txt(text, T11, ink.muted))
+}
+
 fn active_run(s: &State) -> Option<&BotTeamRun> {
     let detail = s.bots.teams.thread.detail.as_ref()?;
     let id = detail.active_run.as_deref()?;
@@ -2154,12 +2179,24 @@ fn member_post(s: &State, ink: &Ink, members: &[TeamMember], post: &TeamPost) ->
     let kit = &s.editor.kit;
     let bot_id = post.bot_id.as_deref();
     let role = bot_id.map_or("", |id| member_role(members, id));
+    let label = role_label(selected_preset(s), bot_id.unwrap_or_default());
+    let mut name = theme::txt(&post.name, T11M, ink.text).min_w(0.0).truncate();
+    if !role.is_empty() {
+        name = name.help(role.to_owned());
+    }
     let mut author = row()
         .w_full()
         .gap(6.0)
         .items_center()
         .child(super::avatar(ink, bot_id, &post.name, 22.0))
-        .child(theme::txt(&post.name, T11M, ink.text).min_w(0.0).truncate());
+        .child(name);
+    if !label.eq_ignore_ascii_case(post.name.trim()) {
+        let mut tag = chip(ink, label).key(format!("post-role:{}", post.id));
+        if !role.is_empty() {
+            tag = tag.help(role.to_owned());
+        }
+        author = author.child(tag);
+    }
     if let Some(context) = context_label(
         s,
         ink,
@@ -2168,11 +2205,6 @@ fn member_post(s: &State, ink: &Ink, members: &[TeamMember], post: &TeamPost) ->
         post.context,
     ) {
         author = author.child(theme::txt("·", T11, ink.muted)).child(context);
-    }
-    if !role.is_empty() {
-        author = author
-            .child(theme::txt("·", T11, ink.muted))
-            .child(theme::txt(role, T11, ink.muted).min_w(0.0).truncate());
     }
     if post.status == TeamPostStatus::Done && !post.text.trim().is_empty() {
         author = super::copy::header_with_copy(author, &post.text, ink);

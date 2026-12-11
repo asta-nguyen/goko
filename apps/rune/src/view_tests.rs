@@ -7436,6 +7436,57 @@ fn alpha_team() -> protocol::team::TeamPreset {
 }
 
 #[test]
+fn a_member_post_shows_its_name_and_a_short_role_chip() {
+    let thread = team_thread("th1", "t1", "Plan it", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    for (seq, (name, bot)) in [("Scout", "b1"), ("Dev", "b2")].into_iter().enumerate() {
+        detail.posts.push(team_post(
+            &format!("p{seq}"),
+            "th1",
+            seq as i64 + 1,
+            protocol::team::TeamPostKind::Member,
+            Some(bot),
+            name,
+            "Done.",
+            protocol::team::TeamPostStatus::Done,
+        ));
+    }
+    let mut preset = alpha_team();
+    preset.members[1].role =
+        "Makes the code changes the lead assigns and checks them before handing them on.".into();
+    let rt = team_chat_scene_at(preset, detail, (1100.0, 720.0));
+    let elements = els(&rt);
+    let lead_chip = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("post-role:p0"))
+        .expect("the lead's post has a role chip");
+    assert!(
+        elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Lead") && e.rect[1] >= lead_chip.rect[1] - 1.0)
+    );
+    // Dev's name already says its role, so no chip; the long description stays out of the row.
+    assert!(
+        !elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("post-role:p1"))
+    );
+    assert!(!bot_has(
+        &rt,
+        "Makes the code changes the lead assigns and checks them before handing them on."
+    ));
+    let name = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some("Scout"))
+        .expect("the name is shown");
+    assert!(
+        name.rect[2] > 30.0,
+        "the name is not cut short: {:?}",
+        name.rect
+    );
+}
+
+#[test]
 fn a_member_post_shows_how_full_its_context_was() {
     let thread = team_thread("th1", "t1", "Plan it", 100);
     let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
