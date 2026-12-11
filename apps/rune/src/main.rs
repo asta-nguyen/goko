@@ -236,6 +236,9 @@ pub struct State {
     workspace_remove_confirm: Option<String>,
     /// The worktree or project removal awaiting confirmation.
     sidebar_confirm: Option<sidebar::SidebarConfirm>,
+    /// A tab or pane close that would stop a running agent, awaiting the
+    /// user's word.
+    pub close_confirm: Option<panes::CloseConfirm>,
     /// Monotonic token correlating a workspace-name prompt with its reply.
     workspace_token: u64,
     /// The workspace-name submission in flight, by token.
@@ -409,6 +412,7 @@ impl State {
             workspace_restore_pending: true,
             workspace_remove_confirm: None,
             sidebar_confirm: None,
+            close_confirm: None,
             workspace_token: 0,
             workspace_pending: None,
             pending_argv: Vec::new(),
@@ -1398,6 +1402,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .min_h(0.0)
             .child(chrome::tab_bar(s, ink));
+        if let Some(confirm) = &s.close_confirm {
+            stack = stack.child(chrome::close_confirm_bar(s, ink, confirm));
+        }
         if s.view == View::Terminal {
             stack = stack.child(chrome::controls_bar(s, ink));
         }
@@ -1847,6 +1854,9 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if s.tab_menu.is_some() {
         return true;
     }
+    if ev.key == rune::Key::Escape && s.close_confirm.take().is_some() {
+        return true;
+    }
     if s.project_map.open {
         return project_map::key(s, ev, tx);
     }
@@ -1949,6 +1959,7 @@ pub(crate) fn yield_focus(s: &State, tx: &mut Tx) {
 fn shortcut_owned(s: &State) -> bool {
     // The worktree form also holds `sidebar_input`, which `on_key` checked.
     s.sidebar_confirm.is_some()
+        || s.close_confirm_subject().is_some()
         || s.workspace_remove_confirm.is_some()
         || s.sidebar_menu.is_some()
         || s.sidebar_picker_open()

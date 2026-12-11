@@ -932,7 +932,7 @@ fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &In
             .on_press_tx(move |s: &mut State, tx: &mut Tx| {
                 // Every pane in the tab enters the close lifecycle; the
                 // tab itself drops when its last pane leaves.
-                s.begin_close_tab(index);
+                s.request_close_tab(index);
                 crate::yield_focus(s, tx);
             });
     }
@@ -1149,6 +1149,69 @@ fn switch_item(
     b
 }
 
+/// The question a close asks before it stops a running agent: which agent,
+/// in which tab, with Stop and close and Cancel.
+pub fn close_confirm_bar(s: &State, ink: &Ink, _confirm: &crate::panes::CloseConfirm) -> El {
+    let Some((agents, title)) = s.close_confirm_subject() else {
+        return el();
+    };
+    let who = match agents.as_slice() {
+        [] => "A session".to_string(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+    };
+    let verb = if agents.len() > 1 { "are" } else { "is" };
+    let message = if title.is_empty() {
+        format!("{who} {verb} still running. Closing stops it.")
+    } else {
+        format!("{who} {verb} still running in {title}. Closing stops it.")
+    };
+    let stop = row()
+        .key("close-confirm-stop")
+        .h(28.0)
+        .px(10.0)
+        .items_center()
+        .radius(8.0)
+        .fill(ink.danger.alpha(0.16))
+        .hover(ink.danger.alpha(0.24))
+        .press(ink.danger.alpha(0.30))
+        .press_scale(0.97)
+        .role("button")
+        .label("Stop and close")
+        .focusable(true)
+        .focus_ring(2.0, 1.0, ink.accent)
+        .child(theme::txt("Stop and close", theme::T128, ink.danger))
+        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            s.confirm_close();
+            crate::yield_focus(s, tx);
+        });
+    let cancel = theme::btn_sm("Cancel", None, true, ink)
+        .key("close-confirm-cancel")
+        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            s.close_confirm = None;
+            crate::yield_focus(s, tx);
+        });
+    row()
+        .key("close-confirm")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(16.0)
+        .py(8.0)
+        .fill(ink.warning.alpha(0.08))
+        .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
+        .role("alert")
+        .child(
+            theme::txt(&message, T14, ink.text)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(el().grow(1.0))
+        .child(cancel)
+        .child(stop)
+}
+
 // ---------------------------------------------------------------------------
 // Controls strip — SessionControls: breadcrumb + StateBadge + elapsed + Stop /
 // Close pane. Renders only while a session is selected (the real component
@@ -1287,7 +1350,7 @@ pub fn controls_bar(s: &State, ink: &Ink) -> El {
     // stays on the pane until Retry.
     let close =
         theme::btn_sm("Close pane", None, false, ink).on_press_tx(|s: &mut State, tx: &mut Tx| {
-            s.close_focused_pane();
+            s.request_close_focused_pane();
             crate::yield_focus(s, tx);
         });
 

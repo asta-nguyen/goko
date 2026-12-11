@@ -75,6 +75,13 @@ pub struct Pane {
     pub close_error: Option<String>,
 }
 
+/// A close that would stop a running agent, waiting on the user's word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseConfirm {
+    Tab { tab: String },
+    Pane { tab: String, pane: String },
+}
+
 /// A binary split: `first` takes `ratio` of the space, `second` the rest,
 /// with the separator between them.
 #[derive(Clone, Debug)]
@@ -1281,6 +1288,91 @@ impl State {
         };
         mark_layout_closing(&mut tab.layout, self.now_ms);
         tab.closing = true;
+    }
+
+    /// The running agents (not plain shells) among `panes`, by label: a
+    /// close stops them, so it asks first.
+    pub fn running_agents_in(&self, panes: &[&Pane]) -> Vec<String> {
+        panes
+            .iter()
+            .filter(|pane| pane.closing_at.is_none())
+            .filter_map(|pane| self.session_by_key(&pane.session))
+            .filter(|view| !view.ended())
+            .filter(|view| view.agent_id().is_some_and(|agent| agent != "shell"))
+            .filter_map(|view| view.agent_label(&self.data.agents).map(str::to_owned))
+            .collect()
+    }
+
+    /// The tab's close X: close at once, or ask first when the tab runs an
+    /// agent the close would stop.
+    pub fn request_close_tab(&mut self, index: usize) {
+        let Some(tab) = self.open_tabs.get(index) else {
+            return;
+        };
+        if self
+            .running_agents_in(&collect_panes(&tab.layout))
+            .is_empty()
+        {
+            self.begin_close_tab(index);
+        } else {
+            self.close_confirm = Some(CloseConfirm::Tab {
+                tab: tab.id.clone(),
+            });
+        }
+    }
+
+    /// The controls bar's Close pane: close at once, or ask first when the
+    /// pane runs an agent.
+    pub fn request_close_focused_pane(&mut self) {
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let (tab_id, pane_id) = (tab.id.clone(), tab.active_pane.clone());
+        let pane = collect_panes(&tab.layout)
+            .into_iter()
+            .filter(|pane| pane.id == pane_id)
+            .collect::<Vec<_>>();
+        if self.running_agents_in(&pane).is_empty() {
+            self.begin_close_pane(&tab_id, &pane_id);
+        } else {
+            self.close_confirm = Some(CloseConfirm::Pane {
+                tab: tab_id,
+                pane: pane_id,
+            });
+        }
+    }
+
+    /// The confirmation's Stop and close: run the close it held. A tab or
+    /// pane that went away meanwhile closes nothing.
+    pub fn confirm_close(&mut self) {
+        match self.close_confirm.take() {
+            Some(CloseConfirm::Tab { tab }) => {
+                if let Some(index) = self.open_tabs.iter().position(|t| t.id == tab) {
+                    self.begin_close_tab(index);
+                }
+            }
+            Some(CloseConfirm::Pane { tab, pane }) => self.begin_close_pane(&tab, &pane),
+            None => {}
+        }
+    }
+
+    /// The agents the pending confirmation would stop and the tab it is
+    /// about, for its message; `None` once its tab is gone.
+    pub fn close_confirm_subject(&self) -> Option<(Vec<String>, String)> {
+        let (tab_id, pane_id) = match self.close_confirm.as_ref()? {
+            CloseConfirm::Tab { tab } => (tab, None),
+            CloseConfirm::Pane { tab, pane } => (tab, Some(pane)),
+        };
+        let tab = self.open_tabs.iter().find(|t| &t.id == tab_id)?;
+        let panes: Vec<&Pane> = collect_panes(&tab.layout)
+            .into_iter()
+            .filter(|p| pane_id.is_none_or(|id| &p.id == id))
+            .collect();
+        let title = State::focused_pane(tab)
+            .and_then(|pane| self.session_by_key(&pane.session))
+            .map(|view| view.title())
+            .unwrap_or_default();
+        Some((self.running_agents_in(&panes), title))
     }
 
     /// The controls bar's Close pane: begin the focused pane's close.
@@ -2721,6 +2813,65 @@ mod tests {
         s.upsert_session(info.clone());
         s.focus_session_tab(&key);
         (key, info)
+    }
+
+    fn give_agent(s: &mut State, key: &str, agent: &str) {
+        let view = s
+            .data
+            .sessions
+            .iter_mut()
+            .find(|v| v.info.id == key)
+            .unwrap();
+        view.meta = Some(app_core::store::SessionMeta {
+            session_id: key.to_owned(),
+            project_id: None,
+            agent: agent.into(),
+            argv: vec![],
+            cwd: "/work/repo".into(),
+            title: String::new(),
+            created_at: 0,
+            workspace_id: None,
+        });
+    }
+
+    #[test]
+    fn closing_a_running_agent_asks_first_and_a_shell_closes_at_once() {
+        let mut s = state();
+        let (agent, _) = tabbed_session(&mut s, "fix the parser");
+        give_agent(&mut s, &agent, "claude");
+        let agent_tab = s.active_tab;
+        s.request_close_tab(agent_tab);
+        assert!(
+            !s.open_tabs[agent_tab].closing,
+            "the agent keeps running until the user says"
+        );
+        assert_eq!(
+            s.close_confirm,
+            Some(CloseConfirm::Tab {
+                tab: s.open_tabs[agent_tab].id.clone()
+            })
+        );
+        let (agents, title) = s.close_confirm_subject().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(title, "fix the parser");
+        // Cancel keeps the tab; asking again and confirming closes it.
+        s.close_confirm = None;
+        s.request_close_focused_pane();
+        assert!(matches!(s.close_confirm, Some(CloseConfirm::Pane { .. })));
+        s.confirm_close();
+        assert!(s.close_confirm.is_none());
+        assert!(
+            collect_panes(&s.open_tabs[agent_tab].layout)[0]
+                .closing_at
+                .is_some()
+        );
+
+        let (shell, _) = tabbed_session(&mut s, "zsh");
+        give_agent(&mut s, &shell, "shell");
+        let shell_tab = s.active_tab;
+        s.request_close_tab(shell_tab);
+        assert!(s.close_confirm.is_none(), "a plain shell needs no question");
+        assert!(s.open_tabs[shell_tab].closing);
     }
 
     /// An attachment whose terminal printed `line0` … `line99`, rows drawn.
