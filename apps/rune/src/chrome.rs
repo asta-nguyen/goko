@@ -57,7 +57,7 @@ fn settings_button(open: bool, ink: &Ink) -> El {
         .role("toggle")
         .label("Settings")
         .checked(open)
-        .help("Settings (⌘,)")
+        .help(format!("Settings ({})", theme::app_chord_label(",")))
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
         .child(
@@ -784,7 +784,7 @@ pub fn tab_bar(s: &State, ink: &Ink) -> El {
         .child(tabs)
         .child(
             theme::btn_sm("New tab", Some((&theme::PLUS, 14.0)), false, ink)
-                .help("New tab (⌘T)")
+                .help(format!("New tab ({})", theme::app_chord_label("T")))
                 .on_press(|s: &mut State| {
                     // From Bots the new tab would open out of sight, so show
                     // the terminal once the session exists; a failed launch

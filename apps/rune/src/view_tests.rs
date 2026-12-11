@@ -3329,6 +3329,68 @@ fn new_tab_still_starts_one_shell() {
 
 // -- Task 6: app shortcuts ----------------------------------------------
 
+/// Off macOS Rune sets `cmd` with every Ctrl, so the app's chords are
+/// Ctrl+Shift there; Ctrl alone stays the shell's, and macOS keeps ⌘.
+#[test]
+fn app_chords_are_ctrl_shift_off_macos_and_cmd_on_it() {
+    let chord = |c: char, mods: Mods| KeyEvent {
+        key: Key::Command(c),
+        mods,
+    };
+    let ctrl = Mods {
+        cmd: true,
+        ctrl: true,
+        ..Mods::default()
+    };
+    let ctrl_shift = Mods {
+        shift: true,
+        ..ctrl
+    };
+    let cmd = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    // Linux and Windows.
+    assert_eq!(
+        app_chord(&chord('t', ctrl_shift), Some('t'), false),
+        Some('t')
+    );
+    assert_eq!(
+        app_chord(&chord('<', ctrl_shift), Some(','), false),
+        Some(',')
+    );
+    assert_eq!(
+        app_chord(&chord('!', ctrl_shift), Some('1'), false),
+        Some('1')
+    );
+    assert_eq!(
+        app_chord(&chord('t', ctrl), Some('t'), false),
+        None,
+        "Ctrl+T is the shell's"
+    );
+    // macOS: ⌘ alone; ⌃⇧ is not an app chord there.
+    assert_eq!(app_chord(&chord('t', cmd), Some('t'), true), Some('t'));
+    assert_eq!(app_chord(&chord('t', ctrl_shift), Some('t'), true), None);
+    let cmd_shift = Mods { shift: true, ..cmd };
+    assert_eq!(
+        app_chord(&chord('t', cmd_shift), Some('t'), true),
+        None,
+        "⇧⌘T is not ⌘T"
+    );
+}
+
+/// The tooltips name the chord the platform takes.
+#[test]
+fn chord_labels_follow_the_platform() {
+    let label = crate::theme::app_chord_label("T");
+    if cfg!(target_os = "macos") {
+        assert_eq!(label, "⌘T");
+    } else {
+        assert_eq!(label, "Ctrl+Shift+T");
+        assert_eq!(crate::theme::primary_chord_label("C", false), "Ctrl+C");
+    }
+}
+
 fn cmd_key(c: char) -> KeyEvent {
     KeyEvent {
         key: Key::Command(c),
@@ -4500,7 +4562,10 @@ fn theme_parse_and_resolve_follow_the_desktop() {
     assert_eq!(Theme::parse("github-dark"), Theme::GitHubDark);
     assert_eq!(Theme::parse("github-light"), Theme::GitHubLight);
     assert!(Theme::GitHubDark.dark());
-    assert!(!Theme::GitHubLight.dark(), "GitHub Light uses the light kit");
+    assert!(
+        !Theme::GitHubLight.dark(),
+        "GitHub Light uses the light kit"
+    );
 }
 
 /// The Agents dropdown mounts only while it is open, and needs neither an

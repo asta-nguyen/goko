@@ -111,6 +111,28 @@ impl Theme {
     }
 }
 
+/// How one of the app's own chords reads on this platform: "⌘T" on macOS,
+/// "Ctrl+Shift+T" on Linux and Windows, where Ctrl alone belongs to the shell
+/// (see `app_chord` in `main.rs`).
+pub fn app_chord_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+Shift+{key}")
+    }
+}
+
+/// How an editor chord on the platform's primary modifier reads: "⌘C" and
+/// "⇧⌘C" on macOS, "Ctrl+C" and "Ctrl+Shift+C" elsewhere.
+pub fn primary_chord_label(key: &str, shift: bool) -> String {
+    match (cfg!(target_os = "macos"), shift) {
+        (true, false) => format!("⌘{key}"),
+        (true, true) => format!("⇧⌘{key}"),
+        (false, false) => format!("Ctrl+{key}"),
+        (false, true) => format!("Ctrl+Shift+{key}"),
+    }
+}
+
 /// The settings key the theme choice is stored under (`goko.theme`, the
 /// same name the desktop persists in local storage).
 pub const THEME_KEY: &str = "goko.theme";

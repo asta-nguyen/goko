@@ -847,7 +847,7 @@ pub fn sidebar(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
                     .center()
                     .role("button")
                     .label("Project Map")
-                    .help("Project Map (⌘K)")
+                    .help(format!("Project Map ({})", theme::app_chord_label("K")))
                     .focusable(true)
                     .disabled(!crate::project_map::available(s))
                     .hover(ink.text.alpha(0.08))

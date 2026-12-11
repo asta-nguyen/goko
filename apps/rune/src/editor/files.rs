@@ -1800,7 +1800,7 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         )
         .item(
             MenuItem::new("Cut")
-                .shortcut("⌘X")
+                .shortcut(crate::theme::primary_chord_label("X", false))
                 .disabled(!selected)
                 .on_select_tx(|st: &mut State, tx: &mut Tx| {
                     close_code_menu(st);
@@ -1813,7 +1813,7 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         )
         .item(
             MenuItem::new("Copy")
-                .shortcut("⌘C")
+                .shortcut(crate::theme::primary_chord_label("C", false))
                 .disabled(!selected)
                 .on_select_tx(|st: &mut State, tx: &mut Tx| {
                     close_code_menu(st);
@@ -1822,7 +1822,7 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         )
         .item(
             MenuItem::new("Paste")
-                .shortcut("⌘V")
+                .shortcut(crate::theme::primary_chord_label("V", false))
                 .on_select_tx(|st: &mut State, tx: &mut Tx| {
                     close_code_menu(st);
                     tx.read_clipboard(|st: &mut State, clip, tx: &mut Tx| {
@@ -1835,7 +1835,7 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         )
         .item(
             MenuItem::new("Select All")
-                .shortcut("⌘A")
+                .shortcut(crate::theme::primary_chord_label("A", false))
                 .on_select(|st: &mut State| {
                     close_code_menu(st);
                     let edit = &mut code_get_mut(st).edit;
@@ -1844,15 +1844,17 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
                 }),
         )
         .separator()
-        .item(MenuItem::new("Copy Snapshot").shortcut("⌘⇧C").on_select_tx(
-            |st: &mut State, tx: &mut Tx| {
-                close_code_menu(st);
-                crate::editor::snapshot::copy_unfocused(st, tx);
-            },
-        ))
+        .item(
+            MenuItem::new("Copy Snapshot")
+                .shortcut(crate::theme::primary_chord_label("C", true))
+                .on_select_tx(|st: &mut State, tx: &mut Tx| {
+                    close_code_menu(st);
+                    crate::editor::snapshot::copy_unfocused(st, tx);
+                }),
+        )
         .item(
             MenuItem::new("Send Snapshot to Terminal")
-                .shortcut("⌘⇧↵")
+                .shortcut(crate::theme::primary_chord_label("↵", true))
                 .on_select_tx(|st: &mut State, tx: &mut Tx| {
                     close_code_menu(st);
                     crate::editor::snapshot::send(st, tx);

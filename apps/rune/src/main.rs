@@ -1862,16 +1862,16 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     // App shortcuts come before the Terminal forwards keys to the shell.
-    if ev.mods.cmd && !ev.mods.ctrl {
-        if matches!(ev.key, rune::Key::Command('c')) {
-            if s.view == View::Terminal && s.copy_pane_selection(tx) {
-                return true;
-            }
-            s.notice = Some("Copied to clipboard".into());
-        }
-        if app_shortcut(s, ev, tx) {
+    if ev.mods.cmd && !ev.mods.ctrl && matches!(ev.key, rune::Key::Command('c')) {
+        if s.view == View::Terminal && s.copy_pane_selection(tx) {
             return true;
         }
+        s.notice = Some("Copied to clipboard".into());
+    }
+    if let Some(c) = app_chord(ev, tx.key_base(), cfg!(target_os = "macos"))
+        && app_shortcut(s, c, tx)
+    {
+        return true;
     }
     if ev.mods.alt && alt_shortcut(s, ev, tx) {
         return true;
@@ -1967,15 +1967,37 @@ fn shortcut_owned(s: &State) -> bool {
         || (s.view == View::Terminal && !s.preedit.is_empty())
 }
 
+/// The key of an app chord (`app_shortcut`), or `None` for any other key.
+/// macOS takes ⌘ alone. Linux and Windows take Ctrl+Shift, as GNOME Terminal
+/// and VS Code's terminal do: Ctrl alone belongs to the shell (Ctrl+T, Ctrl+K)
+/// and Rune sets `cmd` with every Ctrl there, so ⌘ alone never arrives. The
+/// key is the unshifted one, so Ctrl+Shift+, is `,` rather than `<`. A bare
+/// `cmd` (a script or test) still counts everywhere.
+fn app_chord(ev: &rune::KeyEvent, base: Option<char>, mac: bool) -> Option<char> {
+    let rune::Key::Command(c) = ev.key else {
+        return None;
+    };
+    let m = ev.mods;
+    if m.alt {
+        return None;
+    }
+    if m.cmd && !m.ctrl && !m.shift {
+        return Some(c);
+    }
+    (!mac && m.ctrl && m.shift && !m.logo).then(|| {
+        base.filter(char::is_ascii_graphic)
+            .unwrap_or(c)
+            .to_ascii_lowercase()
+    })
+}
+
 /// The ⌘ shortcuts: `⌘T` a new shell tab, `⌘1`–`⌘9` the Nth tab, `⌘,` the
 /// Settings toggle. `⌘W` stays window close. Only plain ⌘ chords count: ⇧ and
 /// ⌥ chords belong to other commands. Returns `true` when one ran;
-/// none runs while a surface owns the keyboard.
-fn app_shortcut(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    let rune::Key::Command(c) = ev.key else {
-        return false;
-    };
-    if shortcut_owned(s) || ev.mods.shift || ev.mods.alt {
+/// none runs while a surface owns the keyboard. Off macOS each is
+/// Ctrl+Shift instead (`app_chord`).
+fn app_shortcut(s: &mut State, c: char, tx: &mut Tx) -> bool {
+    if shortcut_owned(s) {
         return false;
     }
     match c {
