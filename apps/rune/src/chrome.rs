@@ -67,14 +67,11 @@ fn settings_button(open: bool, ink: &Ink) -> El {
                 .motion(GEAR_SPRING),
         )
         // Settings toggles the app-level settings mode like App.tsx's gear;
-        // pressing it again returns to the terminal. Routed through the
-        // editor's draft guard so an unsaved file can't be hidden silently.
+        // pressing it again returns to the view it was opened from. Routed
+        // through the editor's draft guard so an unsaved file can't be
+        // hidden silently.
         .on_press_tx(|s: &mut State, tx: &mut Tx| {
-            let target = if s.view == View::Settings {
-                View::Terminal
-            } else {
-                View::Settings
-            };
+            let target = s.settings_toggle_target();
             navigation::navigate(s, PendingNav::SetView(target), tx);
             crate::yield_focus(s, tx);
         })

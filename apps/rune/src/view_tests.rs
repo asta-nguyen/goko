@@ -3480,7 +3480,19 @@ fn cmd_comma_opens_then_closes_settings() {
     press_cmd(&mut rt, ',');
     assert_eq!(rt.state.view, View::Settings);
     press_cmd(&mut rt, ',');
-    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(rt.state.view, View::Editor, "back where it was opened");
+}
+
+#[test]
+fn closing_settings_goes_back_to_the_view_it_was_opened_from() {
+    for start in [View::Bots, View::Editor, View::Terminal] {
+        let mut rt = key_runtime(editor_scene());
+        rt.update(move |s, _| s.view = start);
+        press_cmd(&mut rt, ',');
+        assert_eq!(rt.state.view, View::Settings, "from {start:?}");
+        press_cmd(&mut rt, ',');
+        assert_eq!(rt.state.view, start, "back to {start:?}");
+    }
 }
 
 #[test]

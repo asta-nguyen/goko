@@ -504,6 +504,9 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             }
         }
         PendingNav::SetView(view) => {
+            if view == View::Settings && s.view != View::Settings {
+                s.view_before_settings = s.view;
+            }
             s.view = view;
             // Go-to-definition belongs to the Editor view's Files surface:
             // leaving the view cancels the lookup so a late reply cannot

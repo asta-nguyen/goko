@@ -120,6 +120,9 @@ pub struct State {
     worktrees_open: HashMap<String, bool>,
     /// Workspace column mode (terminal / editor / bots / settings).
     view: View,
+    /// Where Settings was opened from, so closing it goes back there rather
+    /// than always to the terminal.
+    view_before_settings: View,
     /// The Bots view: the list, the selected bot, Home items, and the chat.
     bots: bots::BotsState,
     /// The native editor workspace: projects/checkouts, sections, docs,
@@ -361,6 +364,7 @@ impl State {
             worktree_groups: HashMap::new(),
             worktrees_open: HashMap::new(),
             view: View::Terminal,
+            view_before_settings: View::Terminal,
             bots: Default::default(),
             editor,
             preview: Default::default(),
@@ -2022,11 +2026,7 @@ fn app_shortcut(s: &mut State, c: char, tx: &mut Tx) -> bool {
         }
         'f' if s.view == View::Terminal => s.open_terminal_find(),
         ',' => {
-            let target = if s.view == View::Settings {
-                View::Terminal
-            } else {
-                View::Settings
-            };
+            let target = s.settings_toggle_target();
             editor::navigation::navigate(s, editor::navigation::PendingNav::SetView(target), tx);
             true
         }
@@ -2037,6 +2037,22 @@ fn app_shortcut(s: &mut State, c: char, tx: &mut Tx) -> bool {
             activate_visible_tab(s, c as usize - '1' as usize, tx)
         }
         _ => false,
+    }
+}
+
+impl State {
+    /// Where the Settings toggle goes: into Settings, or out of it back to
+    /// the view it was opened from. A Preview with nothing left to show
+    /// falls back to the terminal.
+    pub fn settings_toggle_target(&self) -> View {
+        if self.view != View::Settings {
+            return View::Settings;
+        }
+        match self.view_before_settings {
+            View::Settings => View::Terminal,
+            View::Preview if self.preview.active.is_none() => View::Terminal,
+            view => view,
+        }
     }
 }
 
