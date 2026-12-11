@@ -51,6 +51,28 @@ fn member_role(value: &str) -> Result<(), BotError> {
     Ok(())
 }
 
+fn member_instructions(value: &str) -> Result<(), BotError> {
+    if value.len() > MEMBER_INSTRUCTIONS_CAP
+        || value.chars().any(|ch| ch.is_control() && ch != '\n')
+    {
+        return Err(BotError::invalid(
+            "member instructions must be at most 4 KiB without control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// A member's instructions as saved: trimmed, and empty when they match the
+/// app's default, so a team keeps following the default as it changes.
+fn saved_member_instructions(member: &TeamMember, lead: bool) -> String {
+    let text = member.instructions.trim();
+    if text == default_member_instructions(lead) {
+        String::new()
+    } else {
+        text.to_owned()
+    }
+}
+
 fn instructions(value: &str) -> Result<(), BotError> {
     if value.len() > 2048 || value.chars().any(|ch| ch.is_control() && ch != '\n') {
         return Err(BotError::invalid(
@@ -68,6 +90,7 @@ fn members_from_roles(roles: &TeamRoles<TeamRoleSnapshot>) -> Vec<TeamMember> {
             bot_id: member.bot_id.clone(),
             name: member.name.clone(),
             role: String::new(),
+            instructions: String::new(),
         })
         .collect()
 }
@@ -82,6 +105,7 @@ fn members_with_default_roles(roles: &TeamRoles<TeamRoleSnapshot>) -> Vec<TeamMe
             bot_id: member.bot_id.clone(),
             name: member.name.clone(),
             role: slot.default_member_role().into(),
+            instructions: String::new(),
         })
         .collect()
 }
@@ -245,6 +269,7 @@ impl TeamPresets {
                         bot_id: member.bot_id.clone(),
                         name: bot.name,
                         role: member.role.clone(),
+                        instructions: member.instructions.clone(),
                     });
                 }
             }
@@ -302,6 +327,9 @@ impl TeamPresets {
                         return Err(BotError::invalid("each team member can appear only once"));
                     }
                     member_role(&member.role)?;
+                    member_instructions(&member.instructions)?;
+                    member.instructions =
+                        saved_member_instructions(member, member.bot_id == roles.pm.bot_id);
                     member.name = service.bot(&member.bot_id)?.name;
                 }
                 let snapshot = |slot: TeamRole| -> Result<TeamRoleSnapshot, BotError> {
@@ -428,6 +456,10 @@ impl TeamPresets {
                         .members
                         .iter()
                         .any(|member| custom_member_role(&preset, member))
+                    || preset
+                        .members
+                        .iter()
+                        .any(|member| !member.instructions.is_empty())
                     || preset.members.iter().any(|member| {
                         !preset
                             .roles
@@ -823,5 +855,65 @@ mod tests {
         let lead = service.bot(&second.roles.pm.bot_id).unwrap();
         assert_eq!(lead.agent_id, "codex");
         assert_eq!(lead.permission_mode, PermissionMode::FullAccess);
+    }
+
+    #[test]
+    fn member_instructions_are_saved_only_when_they_differ_from_the_default() {
+        let dir = TempDir::new("team-member-instructions");
+        let service = BotService::open(dir.path()).unwrap();
+        let first = preview(&service, "claude");
+        let preset = confirm(&service, "7c1f2a3b-4d5e-4f60-8a71-92b3c4d5e6f7", &first);
+        let save = |preset: &TeamPreset, members: Vec<TeamMember>| {
+            TeamPresets::act(
+                &service,
+                TeamPresetAction::Save {
+                    preset_id: Some(preset.id.clone()),
+                    revision: Some(preset.revision),
+                    name: preset.name.clone(),
+                    roles: Box::new(preset.roles.clone()),
+                    members,
+                    instructions: String::new(),
+                    lead_runs_workers: true,
+                    lead_answers_prompts: false,
+                    worker_agent_id: String::new(),
+                    worker_model: None,
+                    worker_effort: None,
+                    worker_permission: None,
+                },
+            )
+            .map(|saved| serde_json::from_value::<TeamPreset>(saved).unwrap())
+        };
+        let mut members = preset.members.clone();
+        // The lead's box still shows the lead default; the dev's was edited.
+        members[0].instructions = format!("{DEFAULT_LEAD_INSTRUCTIONS}\n");
+        members[1].instructions = "  Only answer about tests.  ".into();
+        members[2].instructions = DEFAULT_MEMBER_INSTRUCTIONS.into();
+        let saved = save(&preset, members.clone()).unwrap();
+        let texts: Vec<_> = saved
+            .members
+            .iter()
+            .map(|member| member.instructions.as_str())
+            .collect();
+        assert_eq!(texts, ["", "Only answer about tests.", ""]);
+        let stored = TeamPresets::load(&service.store, &saved.id).unwrap();
+        assert_eq!(stored.members[1].instructions, "Only answer about tests.");
+        assert_eq!(
+            stored.members[0].instructions_or_default(true),
+            DEFAULT_LEAD_INSTRUCTIONS
+        );
+        // The team file cannot carry them, so export says so.
+        let export = TeamPresets::act(
+            &service,
+            TeamPresetAction::Export {
+                preset_id: saved.id.clone(),
+                revision: saved.revision,
+            },
+        )
+        .unwrap();
+        assert_eq!(export["omitted_team_fields"], true);
+
+        members[1].instructions = "x".repeat(MEMBER_INSTRUCTIONS_CAP + 1);
+        let err = save(&saved, members).unwrap_err();
+        assert!(err.to_string().contains("member instructions"), "{err}");
     }
 }

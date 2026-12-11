@@ -4493,6 +4493,7 @@ mod tests {
                 bot_id: bot_id.into(),
                 name: role.into(),
                 role: role.into(),
+                instructions: String::new(),
             })
         });
     }

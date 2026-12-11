@@ -6444,6 +6444,7 @@ fn team_preset(id: &str, name: &str, members: &[(&str, &str)]) -> protocol::team
             bot_id: (*bot_id).into(),
             name: (*name).into(),
             role: String::new(),
+            instructions: String::new(),
         })
         .collect();
     let role = |index: usize| {
@@ -6881,6 +6882,52 @@ fn bots_new_team_requires_name_member_and_lead_then_saves_members_and_roles() {
     rt.frame(0.1);
     assert!(button_enabled(&rt, "Create team"));
 
+    // Each member's own instructions start as the default for its place, and
+    // follow the lead while nobody has edited them.
+    let texts = |rt: &Runtime<State>| -> Vec<String> {
+        rt.state
+            .bots
+            .teams
+            .form
+            .as_ref()
+            .unwrap()
+            .members
+            .iter()
+            .map(|member| member.instructions.text.clone())
+            .collect()
+    };
+    let (lead_default, member_default) = (
+        protocol::team::DEFAULT_LEAD_INSTRUCTIONS.to_owned(),
+        protocol::team::DEFAULT_MEMBER_INSTRUCTIONS.to_owned(),
+    );
+    assert_eq!(texts(&rt), [lead_default.clone(), member_default.clone()]);
+    assert!(bot_has(&rt, "Instructions (default)"));
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Pm, Some("b2"));
+    assert_eq!(texts(&rt), [member_default.clone(), lead_default.clone()]);
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Pm, Some("b1"));
+    rt.state.bots.teams.form.as_mut().unwrap().members[1].instructions =
+        rune::edit::TextEdit::new("Only answer about tests.");
+    rt.state.bots.teams.form.as_mut().unwrap().members[1].instructions_open = true;
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(bot_has(&rt, "Reset to default"));
+    assert!(button_enabled(&rt, "Reset to default"));
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Pm, Some("b2"));
+    assert_eq!(
+        texts(&rt),
+        [
+            member_default.clone(),
+            "Only answer about tests.".to_owned()
+        ],
+        "an edited text stays when its member becomes the lead"
+    );
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Pm, Some("b1"));
+    rt.invalidate();
+    rt.frame(0.1);
+    click_label(&mut rt, "Reset to default");
+    assert_eq!(texts(&rt), [lead_default.clone(), member_default.clone()]);
+    rt.state.bots.teams.form.as_mut().unwrap().members[1].instructions_open = false;
+
     bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Dev, Some("b1"));
     rt.invalidate();
     rt.frame(0.1);
@@ -6938,6 +6985,16 @@ fn bots_new_team_requires_name_member_and_lead_then_saves_members_and_roles() {
                         vec!["b1", "b2"]
                     );
                     assert!(instructions.is_empty());
+                    assert_eq!(
+                        members
+                            .iter()
+                            .map(|member| member.instructions.as_str())
+                            .collect::<Vec<_>>(),
+                        vec![
+                            protocol::team::DEFAULT_LEAD_INSTRUCTIONS,
+                            protocol::team::DEFAULT_MEMBER_INSTRUCTIONS
+                        ]
+                    );
                 }
                 other => panic!("expected a save action, got {other:?}"),
             }
@@ -8797,11 +8854,13 @@ fn team_mention_parser_matches_the_daemon_rules() {
             bot_id: "b1".into(),
             name: "Dev".into(),
             role: String::new(),
+            instructions: String::new(),
         },
         protocol::team::TeamMember {
             bot_id: "b2".into(),
             name: "Dev Two".into(),
             role: String::new(),
+            instructions: String::new(),
         },
     ];
     assert_eq!(

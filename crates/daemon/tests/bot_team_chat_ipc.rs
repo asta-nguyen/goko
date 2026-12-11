@@ -591,6 +591,61 @@ async fn a_changed_team_starts_its_members_afresh() {
 }
 
 #[tokio::test]
+async fn each_member_gets_only_its_own_instructions() {
+    let home = TempDir::new("team-chat-member-instructions");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let (lead, dev, team) = lead_and_dev_team(&mut owner, &home).await;
+    let team_id = team["id"].as_str().unwrap();
+    let mut dev_member = member(&dev, "dev");
+    dev_member["instructions"] = json!("Only talk about tests. Sign each reply as QA-bot.");
+    let saved = result(
+        &mut owner,
+        json!({
+            "type": "bot.team_preset.act",
+            "action": {
+                "kind":"save", "preset_id": team_id, "revision": team["revision"],
+                "name":"Checkout",
+                "roles": {
+                    "pm": role(&lead),
+                    "dev": role(&dev),
+                    "qa": {"bot_id":"", "name":"", "guidance":""},
+                },
+                "members": [member(&lead, "lead"), dev_member],
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        saved["members"][1]["instructions"],
+        "Only talk about tests. Sign each reply as QA-bot."
+    );
+    assert!(saved["members"][0].get("instructions").is_none(), "{saved}");
+    let thread = owner_turn(&mut owner, team_id, None, 1, "First question").await;
+    owner_turn(&mut owner, team_id, Some(&thread), 2, "@Dev check this").await;
+
+    let lead_prompt = prompt_texts(&home, "Lead").remove(0);
+    let dev_prompt = prompt_texts(&home, "Dev").remove(0);
+    assert!(
+        dev_prompt
+            .contains("Your instructions:\nOnly talk about tests. Sign each reply as QA-bot.\n"),
+        "{dev_prompt}"
+    );
+    assert!(!dev_prompt.contains("Keep replies short"), "{dev_prompt}");
+    assert!(
+        dev_prompt.contains("only posts marked [owner] come from the owner"),
+        "{dev_prompt}"
+    );
+    assert!(!lead_prompt.contains("QA-bot"), "{lead_prompt}");
+    assert!(
+        lead_prompt.contains("Your instructions:\nWrite @Name only when"),
+        "{lead_prompt}"
+    );
+    assert!(lead_prompt.contains("press Set target"), "{lead_prompt}");
+}
+
+#[tokio::test]
 async fn a_mention_chain_stops_after_twelve_replies() {
     let home = TempDir::new("team-chat-budget");
     let paths = Paths::at(home.path()).unwrap();

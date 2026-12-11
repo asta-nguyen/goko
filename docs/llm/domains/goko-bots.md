@@ -500,6 +500,12 @@ The system SHALL let the owner create teams with any number of member bots, a le
 - WHEN the lead replies to a request for a code change
 - THEN the lead has no capability, and no worktree, worker or check process is created
 
+#### Scenario: A member has its own instructions
+
+- GIVEN the owner opens the team settings, where each member's Instructions box starts with the app's default for that member (the lead's default for the lead)
+- WHEN the owner edits one member's instructions and saves
+- THEN only that member's prompt carries the edited text in place of the default, the member list, thread framing, [owner] rule and lead worker facts stay fixed, text equal to the default is saved empty so it keeps following the default, Reset to default brings the default back, and the text is capped at 4 KiB and left out of an exported team file
+
 #### Scenario: A request needs code changes
 
 - GIVEN the owner asks the lead for a code change

@@ -211,6 +211,7 @@ pub(super) fn team_members(preset: &TeamPreset) -> Vec<TeamMember> {
                 bot_id: role.bot_id.clone(),
                 name: role.name.clone(),
                 role: String::new(),
+                instructions: String::new(),
             })
             .collect()
     } else {

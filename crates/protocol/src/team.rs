@@ -228,6 +228,51 @@ pub struct TeamMember {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub role: String,
+    /// This member's own instructions in team chat. Empty means the app's
+    /// default for the member's place in the team (see
+    /// [`default_member_instructions`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
+}
+
+/// Largest saved per-member instructions, in bytes.
+pub const MEMBER_INSTRUCTIONS_CAP: usize = 4 * 1024;
+
+/// What every team member is told by default about how to reply.
+pub const DEFAULT_MEMBER_INSTRUCTIONS: &str = "\
+Write @Name only when you need that member to do something or answer a question now.
+Never @mention a member to acknowledge, thank, agree, confirm, or say you are standing by. If no one else needs to act, reply without any @mention.
+Keep replies short and address the owner when the discussion reaches a conclusion.
+Reply to the latest post that addresses you.";
+
+/// The lead's default: the member default plus how it plans and hands out
+/// code work.
+pub const DEFAULT_LEAD_INSTRUCTIONS: &str = "\
+Write @Name only when you need that member to do something or answer a question now.
+Never @mention a member to acknowledge, thank, agree, confirm, or say you are standing by. If no one else needs to act, reply without any @mention.
+Keep replies short and address the owner when the discussion reaches a conclusion.
+Reply to the latest post that addresses you.
+When the request needs code changes, plan it, then create tasks and start workers with the commands in the lead-workers section. \
+If that section says workers are unavailable, ask the owner to press Set target in this thread's top bar and pick the project, base branch and checks.";
+
+/// The default instructions for a member, by whether it leads the team.
+pub fn default_member_instructions(lead: bool) -> &'static str {
+    if lead {
+        DEFAULT_LEAD_INSTRUCTIONS
+    } else {
+        DEFAULT_MEMBER_INSTRUCTIONS
+    }
+}
+
+impl TeamMember {
+    /// The instructions this member gets: its own text, or the default.
+    pub fn instructions_or_default(&self, lead: bool) -> &str {
+        if self.instructions.trim().is_empty() {
+            default_member_instructions(lead)
+        } else {
+            self.instructions.trim()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
