@@ -230,14 +230,22 @@ pub(super) fn pick_import(_s: &mut State, tx: &mut Tx) {
     );
 }
 
-/// The agent every starter bot starts on: the one a new bot would get.
-pub(super) fn starter_agent(agents: &[app_core::acp::AcpAgent]) -> String {
-    state::default_agent(agents).unwrap_or_else(|| "claude".into())
+/// The agent every starter bot starts on: the one a new bot would get, or
+/// none while no agent is enabled.
+pub(super) fn starter_agent(agents: &[app_core::acp::AcpAgent]) -> Option<String> {
+    state::default_agent(agents)
 }
+
+/// Why Use starter team cannot run yet.
+pub(super) const NO_STARTER_AGENT: &str = "Enable an agent in Settings → ACP agents first";
 
 /// Review the built-in Lead/PM, Dev and QA team before any bot is created.
 pub(super) fn use_starter(s: &mut State) {
-    let team = starter_team(&starter_agent(&s.editor.acp.agents));
+    let Some(agent) = starter_agent(&s.editor.acp.agents) else {
+        s.bots.teams.error = Some(format!("{NO_STARTER_AGENT}."));
+        return;
+    };
+    let team = starter_team(&agent);
     match serde_json::to_string(&team) {
         Ok(text) => act(
             s,
@@ -850,6 +858,11 @@ fn member_card(
 }
 
 /// Test hook: pick a member's model as its picker would.
+#[cfg(test)]
+pub(crate) fn use_starter_for_test(s: &mut State) {
+    use_starter(s);
+}
+
 #[cfg(test)]
 pub(crate) fn choose_import_model(s: &mut State, index: usize, model: &str) {
     if let Some(form) = s.bots.teams.presets.import.as_mut() {

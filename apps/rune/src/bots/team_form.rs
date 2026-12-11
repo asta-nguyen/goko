@@ -556,14 +556,7 @@ pub(super) fn view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) 
         title_row = title_row.child(
             row()
                 .gap(8.0)
-                .child(busy_button(
-                    Button::new("Use starter team")
-                        .variant(ButtonVariant::Outline)
-                        .help("A lead who also acts as PM, a developer and QA, ready to edit")
-                        .on_press(team_presets::use_starter),
-                    s.bots.teams.presets.busy(),
-                    kit,
-                ))
+                .child(starter_button(s, kit))
                 .child(busy_button(
                     Button::new("Import team file")
                         .variant(ButtonVariant::Outline)
@@ -1125,6 +1118,25 @@ fn danger_view(s: &State, ink: &Ink, form: &TeamDraft) -> El {
                 busy,
                 kit,
             )),
+    )
+}
+
+/// Use starter team, unavailable until some agent is enabled so its bots
+/// never land on an agent the owner turned off.
+fn starter_button(s: &State, kit: &rune_kit::Kit) -> El {
+    let button = Button::new("Use starter team")
+        .variant(ButtonVariant::Outline)
+        .on_press(team_presets::use_starter);
+    if team_presets::starter_agent(&s.editor.acp.agents).is_none() {
+        return button
+            .disabled(true)
+            .help(team_presets::NO_STARTER_AGENT)
+            .build(kit);
+    }
+    busy_button(
+        button.help("A lead who also acts as PM, a developer and QA, ready to edit"),
+        s.bots.teams.presets.busy(),
+        kit,
     )
 }
 

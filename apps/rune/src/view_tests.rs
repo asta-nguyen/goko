@@ -10727,4 +10727,53 @@ fn bots_starter_team_is_reviewed_then_created_with_full_access() {
         }
         other => panic!("expected a team preset action, got {other:?}"),
     }
+    let mut created = team_preset(
+        "starter",
+        "Starter team",
+        &[("lead", "Lead"), ("dev", "Dev"), ("qa", "QA")],
+    );
+    created.lead_runs_workers = true;
+    bots::state::feed_teams(
+        &mut rt.state,
+        bots::team_runs::Pending::Preset(bots::team_presets::Pending::Imported),
+        serde_json::to_value(&created).unwrap(),
+    );
+    assert_eq!(
+        rt.state.bots.teams.selected_team.as_deref(),
+        Some("starter"),
+        "the new team opens"
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!bot_has(&rt, "Review starter team"));
+    assert!(bot_has(&rt, "Team created."));
+}
+
+#[test]
+fn bots_starter_team_waits_for_an_enabled_agent() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(&mut s, Vec::new());
+    for agent in &mut s.editor.acp.agents {
+        agent.enabled = false;
+    }
+    let mut rt = Runtime::new(s, view, (1400.0, 1200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "New team");
+    settle(&mut rt);
+    let sent = rt.state.bots.sent.len();
+    click_label(&mut rt, "Use starter team");
+    assert_eq!(
+        rt.state.bots.sent.len(),
+        sent,
+        "no starter team is made on an agent the owner turned off"
+    );
+    bots::team_presets::use_starter_for_test(&mut rt.state);
+    assert_eq!(rt.state.bots.sent.len(), sent);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(
+        &rt,
+        "Enable an agent in Settings → ACP agents first."
+    ));
 }

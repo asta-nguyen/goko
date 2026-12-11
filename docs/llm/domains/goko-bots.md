@@ -510,7 +510,7 @@ The system SHALL let the owner save multiple named PM, Dev and QA presets that c
 
 - GIVEN the owner has no team yet
 - WHEN they choose Use starter team, review the names and agents, and confirm
-- THEN Goko creates a preset and three new bots named Lead, Dev and QA with their purposes, guidance and member roles, each with its agent's default mode and Lead can run workers on, and the owner can rename, reconfigure or remove any of them afterwards
+- THEN Goko creates a preset and three new bots using the reviewed names and agents, with their purposes, guidance and member roles, each with its agent's default mode and Lead can run workers on, and the owner can rename, reconfigure or remove any of them afterwards
 
 #### Scenario: Import cannot finish safely
 
