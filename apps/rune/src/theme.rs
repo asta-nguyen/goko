@@ -40,17 +40,21 @@ pub enum Theme {
     OneDark,
     CatppuccinMocha,
     Dracula,
+    GitHubDark,
+    GitHubLight,
 }
 
 impl Theme {
     /// `use-theme.ts` `THEME_OPTIONS`, in the Settings picker's order.
-    pub const OPTIONS: [Theme; 6] = [
+    pub const OPTIONS: [Theme; 8] = [
         Theme::System,
         Theme::Dark,
         Theme::Light,
         Theme::OneDark,
         Theme::CatppuccinMocha,
         Theme::Dracula,
+        Theme::GitHubDark,
+        Theme::GitHubLight,
     ];
 
     /// The option's label in the picker ("Dark+" is the dark default).
@@ -62,6 +66,8 @@ impl Theme {
             Theme::OneDark => "One Dark",
             Theme::CatppuccinMocha => "Catppuccin Mocha",
             Theme::Dracula => "Dracula",
+            Theme::GitHubDark => "GitHub Dark",
+            Theme::GitHubLight => "GitHub Light",
         }
     }
 
@@ -74,6 +80,8 @@ impl Theme {
             Theme::OneDark => "one-dark",
             Theme::CatppuccinMocha => "catppuccin-mocha",
             Theme::Dracula => "dracula",
+            Theme::GitHubDark => "github-dark",
+            Theme::GitHubLight => "github-light",
         }
     }
 
@@ -99,7 +107,7 @@ impl Theme {
     /// Whether the resolved palette is a dark one — the kit palettes and
     /// light-on-dark details (submit ink, halo alphas) follow it.
     pub fn dark(self) -> bool {
-        !matches!(self, Theme::Light)
+        !matches!(self, Theme::Light | Theme::GitHubLight)
     }
 }
 
@@ -135,6 +143,15 @@ impl Ink {
                 Theme::Dracula => (
                     "#282a36", "#21222c", "#f8f8f2", "#6272a4", "#8be9fd", "#bd93f9", "#44475a",
                     "#50fa7b", "#f1fa8c", "#ff5555", "#282a36",
+                ),
+                // GitHub's Primer tokens (github.com's dark and light defaults).
+                Theme::GitHubDark => (
+                    "#0d1117", "#161b22", "#e6edf3", "#8b949e", "#4493f8", "#1f6feb", "#30363d",
+                    "#3fb950", "#d29922", "#f85149", "#ffffff",
+                ),
+                Theme::GitHubLight => (
+                    "#f6f8fa", "#ffffff", "#1f2328", "#59636e", "#0969da", "#0969da", "#d1d9e0",
+                    "#1a7f37", "#9a6700", "#d1242f", "#ffffff",
                 ),
                 // Dark+ (and System before the OS answer is in).
                 _ => (

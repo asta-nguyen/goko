@@ -4497,6 +4497,10 @@ fn theme_parse_and_resolve_follow_the_desktop() {
     assert_eq!(Theme::System.resolve(true), Theme::Dark);
     assert_eq!(Theme::System.resolve(false), Theme::Light);
     assert_eq!(Theme::Dracula.resolve(false), Theme::Dracula);
+    assert_eq!(Theme::parse("github-dark"), Theme::GitHubDark);
+    assert_eq!(Theme::parse("github-light"), Theme::GitHubLight);
+    assert!(Theme::GitHubDark.dark());
+    assert!(!Theme::GitHubLight.dark(), "GitHub Light uses the light kit");
 }
 
 /// The Agents dropdown mounts only while it is open, and needs neither an
