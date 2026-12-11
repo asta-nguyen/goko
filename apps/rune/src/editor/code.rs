@@ -659,6 +659,7 @@ pub struct Code<S> {
     on_blame: Option<BlameCallback<S>>,
     on_blame_open: Option<BlameOpenCallback<S>>,
     on_send: Option<StateCallback<S>>,
+    on_history: Option<StateCallback<S>>,
     on_secondary: Option<PressCallback<S>>,
     on_vim_command: Option<VimCommandCallback<S>>,
     preempt_key: Option<KeyCallback<S>>,
@@ -677,6 +678,7 @@ impl<S: 'static> Code<S> {
             on_blame: None,
             on_blame_open: None,
             on_send: None,
+            on_history: None,
             on_secondary: None,
             on_vim_command: None,
             preempt_key: None,
@@ -726,6 +728,12 @@ impl<S: 'static> Code<S> {
     /// Called when the Send chip is pressed: send the snapshot to the terminal.
     pub fn on_send(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Code<S> {
         self.on_send = Some(Rc::new(f));
+        self
+    }
+
+    /// Called when the History chip is pressed: show the open file's history.
+    pub fn on_history(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Code<S> {
+        self.on_history = Some(Rc::new(f));
         self
     }
 
@@ -1157,9 +1165,35 @@ impl<S: 'static> Code<S> {
             }
             bar = bar.child(rune::spacer());
         }
-        bar.child(self.send_chip(ink))
-            .child(self.blame_chip(s, ink))
+        bar = bar.child(self.send_chip(ink));
+        if self.on_history.is_some() {
+            bar = bar.child(self.history_chip(ink));
+        }
+        bar.child(self.blame_chip(s, ink))
             .child(self.indent_chip(s, ink))
+    }
+
+    /// The History chip: narrow History to the open file.
+    fn history_chip(&self, ink: &Ink) -> El {
+        let on_history = self.on_history.clone();
+        row()
+            .h(28.0)
+            .px(10.0)
+            .items_center()
+            .radius(8.0)
+            .child(theme::txt("History", T128, ink.text))
+            .hover(ink.text.alpha(0.08))
+            .press(ink.text.alpha(0.12))
+            .press_scale(0.97)
+            .role("button")
+            .label("Show file history")
+            .focusable(true)
+            .focus_ring(2.0, 1.0, ink.accent)
+            .on_press_tx(move |st, tx| {
+                if let Some(cb) = &on_history {
+                    cb(st, tx);
+                }
+            })
     }
 
     /// The Send chip: snapshot the selection (or the whole file) into the
@@ -1977,12 +2011,28 @@ fn blame_el<S: 'static>(
     Some(note)
 }
 
-/// Token hues on the editor surface: VS Code Dark+'s on a dark palette,
-/// Light+'s on a light one — the Dark+ hues were unreadable on paper.
+/// Token hues on the editor surface: a named theme's own (`syntax_hues`),
+/// else VS Code Dark+'s on a dark palette, Light+'s on a light one — the Dark+ hues were unreadable on paper.
 /// Status-ink kinds (punctuation, diffs, parameters) follow the palette.
 pub(crate) fn syntax_theme(ink: &Ink) -> SyntaxTheme {
     let theme = SyntaxTheme::neutral(ink.dark);
-    if ink.dark {
+    if let Some([keyword, string, number, comment, kind, function, property]) =
+        ink.theme.syntax_hues()
+    {
+        // A named theme's own hues, so its editor matches its chrome.
+        theme
+            .with(Syntax::Keyword, theme::c(keyword))
+            .with(Syntax::String, theme::c(string))
+            .with(Syntax::Number, theme::c(number))
+            .with(Syntax::Comment, theme::c(comment))
+            .with(Syntax::Type, theme::c(kind))
+            .with(Syntax::Function, theme::c(function))
+            .with(Syntax::Property, theme::c(property))
+            .with(Syntax::Punctuation, ink.muted)
+            .with(Syntax::Inserted, ink.success)
+            .with(Syntax::Deleted, ink.danger)
+            .with(Syntax::Parameter, ink.text)
+    } else if ink.dark {
         theme
             .with(Syntax::Keyword, theme::c("#569cd6"))
             .with(Syntax::String, theme::c("#ce9178"))

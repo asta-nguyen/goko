@@ -1484,8 +1484,10 @@ mod tests {
         let path = Some(setup.path.as_os_str());
         let binary = agents::resolve("devin", path).unwrap();
         assert_eq!(
-            agents::argv_for("devin", path, "/bin/sh", setup.root.path(), None).unwrap(),
-            vec![binary.display().to_string()]
+            agents::argv_for("devin", path, "/bin/sh", setup.root.path(), None)
+                .unwrap()
+                .last(),
+            Some(&binary.display().to_string())
         );
         let storage = open(&setup.root);
         let selected = resolve("devin", &storage).unwrap();

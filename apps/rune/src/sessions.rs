@@ -39,6 +39,38 @@ pub const AUTO_FORCE_AFTER_MS: i64 = 2_000;
 // The automatic force kill fires before the manual one is offered.
 const _: () = assert!(AUTO_FORCE_AFTER_MS < FORCE_KILL_AFTER_MS);
 
+/// How long a polite stop waits for its pane's conversation sample before
+/// stopping anyway: a missing, ambiguous or slow capture never blocks Stop.
+pub const CAPTURE_DEADLINE: f64 = 1.0;
+
+/// The presets whose CLI can switch conversations inside a pane, so their
+/// launch argv cannot name what it shows: Stop samples the process instead.
+/// Claude records its conversation ID in the launch argv.
+fn samples_identity(agent: &str) -> bool {
+    matches!(agent, "codex" | "devin" | "opencode" | "agy")
+}
+
+/// The agent's display label for a Resume message.
+fn resume_label(agent: &str) -> &str {
+    app_core::agents::label(agent).unwrap_or(agent)
+}
+
+/// A pane's row in the daemon's shape, for a worker that samples its process.
+fn daemon_info(info: &data::SessionInfo) -> SessionInfo {
+    SessionInfo {
+        id: info.session_id,
+        title: info.title.clone(),
+        argv: info.argv.clone(),
+        cwd: info.cwd.clone(),
+        state: info.state.into(),
+        pid: info.pid,
+        exit_code: info.exit_code,
+        error: info.error.clone(),
+        started_at: info.started_at,
+        ended_at: info.ended_at,
+    }
+}
+
 /// Adjectives for generated session names (`brave-meadow`).
 pub const NAME_ADJECTIVES: &[&str] = &[
     "amber", "bold", "brave", "bright", "calm", "clever", "cosmic", "crisp", "eager", "frosty",
@@ -145,6 +177,9 @@ pub enum Pending {
         /// The handoff dialog request this create answers: its approved
         /// copy is released only when this create succeeds.
         handoff: Option<u64>,
+        /// Switch to the terminal once the session exists: a launch picked
+        /// from another view. A failed create leaves the user where they were.
+        show: bool,
     },
     /// `session.stop`: the daemon's answer updates the row. The key lets a
     /// closing pane see the stop's failure instead of a global notice.
@@ -170,41 +205,55 @@ impl State {
     /// workspace, else a `$HOME` shell belonging to that workspace under a
     /// generated name: New tab, ⌘T and the sidebar's `+`. Either way it lands
     /// where the sidebar and tab bar are looking, so it is never hidden.
-    pub fn new_shell_tab(&mut self) {
+    /// Returns whether the request went out.
+    pub fn new_shell_tab(&mut self) -> bool {
+        self.new_shell_tab_with(false)
+    }
+
+    /// `new_shell_tab`, switching to the terminal once the session exists
+    /// when `show` is set.
+    pub fn new_shell_tab_with(&mut self, show: bool) -> bool {
         // A real shell session: the daemon owns the session, the app records
         // why it exists.
-        let project_id = self.active_project_in_view().map(str::to_string);
-        let cwd = project_id
-            .as_ref()
-            .and(self.editor.checkout.as_ref())
-            .map(|path| path.display().to_string())
-            .or_else(|| std::env::var("HOME").ok())
-            .unwrap_or_else(|| "/".to_string());
+        let target = self
+            .active_checkout_target()
+            .unwrap_or(crate::sidebar::RowTarget::Workspace);
+        let (cwd, project_id) = self.checkout_of(&target);
         let title = if project_id.is_none() {
             generate_session_name()
         } else {
             String::new()
         };
-        self.launch_session(SessionLaunch {
-            argv: vec![backend::default_shell()],
-            cwd,
-            project_id,
-            agent: "shell".to_string(),
-            title,
-        });
+        self.launch_session_with(
+            SessionLaunch {
+                argv: vec![backend::default_shell()],
+                cwd,
+                project_id,
+                agent: "shell".to_string(),
+                title,
+            },
+            Placement::Tab,
+            None,
+            show,
+        )
     }
 
     /// `launch_session` with a chosen landing spot for the new session —
     /// a fresh tab or a pane splitting an existing one. Returns whether the
     /// request went out.
     pub fn launch_session_placed(&mut self, launch: SessionLaunch, placement: Placement) -> bool {
-        self.launch_session_with(launch, placement, None)
+        self.launch_session_with(launch, placement, None, false)
+    }
+
+    /// A new tab that the terminal switches to once the session exists.
+    pub fn launch_session_shown(&mut self, launch: SessionLaunch) -> bool {
+        self.launch_session_with(launch, Placement::Tab, None, true)
     }
 
     /// A handoff's destination session in a new tab. The dialog that asked
     /// (`token`) hears whether the create succeeded.
     pub fn launch_handoff(&mut self, launch: SessionLaunch, token: u64) -> bool {
-        self.launch_session_with(launch, Placement::Tab, Some(token))
+        self.launch_session_with(launch, Placement::Tab, Some(token), false)
     }
 
     fn launch_session_with(
@@ -212,6 +261,7 @@ impl State {
         launch: SessionLaunch,
         placement: Placement,
         handoff: Option<u64>,
+        show: bool,
     ) -> bool {
         let asked = launch.clone();
         let reply = self
@@ -219,16 +269,20 @@ impl State {
             .call_json::<SessionInfo>(move |id| create_request(id, &asked));
         match reply {
             Some(reply) => {
-                let workspace_id = launch
-                    .project_id
-                    .is_none()
-                    .then(|| self.workspace_id().to_string());
+                let workspace_id = launch.project_id.is_none().then(|| match &placement {
+                    Placement::Resume { session } => self
+                        .session_by_key(session)
+                        .map_or(self.workspace_id(), |view| self.loose_workspace(view))
+                        .to_owned(),
+                    _ => self.workspace_id().to_owned(),
+                });
                 self.pending.push(Pending::Create {
                     reply,
                     launch,
                     placement,
                     workspace_id,
                     handoff,
+                    show,
                 });
                 true
             }
@@ -239,11 +293,209 @@ impl State {
         }
     }
 
+    pub fn resume_pending(&self, key: &str) -> bool {
+        self.resume_preparing.contains(key)
+            || self.pending.iter().any(|pending| {
+                matches!(pending, Pending::Create {
+                    placement: Placement::Resume { session }, ..
+                } if session == key)
+            })
+    }
+
+    /// Offer Resume on an ended preset pane: recheck the captured
+    /// conversation in the pane's own profile and checkout, then reopen it in
+    /// the same pane. A pane whose identity was never captured stays stopped
+    /// and is told why.
+    pub fn request_resume(&mut self, key: &str) {
+        let Some(view) = self.session_by_key(key) else {
+            return;
+        };
+        let Some(meta) = &view.meta else {
+            return;
+        };
+        let agent = meta.agent.clone();
+        if !self.data.connected
+            || !app_core::agents::resumable(&agent)
+            || !view.ended()
+            || self.resume_pending(key)
+            || !self.can_resume_pane(key)
+        {
+            return;
+        }
+        let job = Job::project(Req::AgentResume {
+            session: key.to_owned(),
+            agent: agent.clone(),
+            argv: view.info.argv.clone(),
+            cwd: meta.cwd.clone(),
+            identity: self.resume_identity.get(key).cloned(),
+        });
+        if backend::enqueue(&mut self.editor.backend, job) {
+            self.resume_preparing.insert(key.to_owned());
+        } else {
+            self.notice = Some(format!(
+                "Could not resume {}: the worker queue is full",
+                resume_label(&agent)
+            ));
+        }
+    }
+
+    pub fn apply_resume(
+        &mut self,
+        key: &str,
+        cwd: &str,
+        agent: &str,
+        result: Result<Vec<String>, String>,
+    ) {
+        if !self.resume_preparing.remove(key) || !self.can_resume_pane(key) {
+            return;
+        }
+        let Some(view) = self.session_by_key(key).filter(|view| view.ended()) else {
+            return;
+        };
+        let argv = match result {
+            Ok(argv) => argv,
+            Err(error) => {
+                self.notice = Some(format!("Could not resume {}: {error}", resume_label(agent)));
+                return;
+            }
+        };
+        let launch = SessionLaunch {
+            argv,
+            cwd: cwd.to_owned(),
+            project_id: view.meta.as_ref().and_then(|meta| meta.project_id.clone()),
+            agent: agent.to_owned(),
+            title: view.title(),
+        };
+        self.launch_session_placed(
+            launch,
+            Placement::Resume {
+                session: key.to_owned(),
+            },
+        );
+    }
+
     /// Stop a session: the daemon decides when it is really gone, and the
     /// row follows its `session.updated` event. `force` kills the process
-    /// group outright. Returns whether the request went out — a pane close
-    /// needs to know, since nothing else will retry it.
+    /// group outright and never waits for anything. A polite stop of a preset
+    /// whose CLI can switch conversations inside the pane first samples that
+    /// conversation, so Resume can name exactly it; a slow or missing sample
+    /// only delays the stop to [`CAPTURE_DEADLINE`]. Returns whether the
+    /// request went out — a pane close needs to know, since nothing else will
+    /// retry it.
     pub fn stop_session(&mut self, key: &str, force: bool) -> bool {
+        if force {
+            self.stop_captures.remove(key);
+            return self.issue_stop(key, true);
+        }
+        if self.stop_captures.contains_key(key)
+            || self
+                .pending
+                .iter()
+                .any(|pending| matches!(pending, Pending::Stop { key: at, .. } if at == key))
+        {
+            return true;
+        }
+        let samples = self.session_by_key(key).is_some_and(|view| {
+            view.meta
+                .as_ref()
+                .is_some_and(|meta| samples_identity(&meta.agent))
+                && !view.ended()
+        });
+        if samples {
+            self.resume_identity.remove(key);
+            if self.begin_stop_capture(key) {
+                return true;
+            }
+        }
+        self.issue_stop(key, false)
+    }
+
+    /// Sample the pane's conversation now; its Stop goes out when the reply
+    /// lands or the deadline passes. `false` when the sample could not be
+    /// queued, so the caller stops without it.
+    fn begin_stop_capture(&mut self, key: &str) -> bool {
+        let Some(view) = self.session_by_key(key) else {
+            return false;
+        };
+        let Some(meta) = view.meta.as_ref() else {
+            return false;
+        };
+        let session = daemon_info(&view.info);
+        let checkout = meta.cwd.clone();
+        self.argv_token = self.argv_token.wrapping_add(1);
+        let token = self.argv_token;
+        let job = Job::project(Req::SessionIdentity {
+            session,
+            checkout,
+            token,
+        });
+        if !backend::enqueue(&mut self.editor.backend, job) {
+            return false;
+        }
+        self.stop_captures
+            .insert(key.to_owned(), (token, self.clock + CAPTURE_DEADLINE));
+        true
+    }
+
+    /// A pane's conversation sample landed: keep it for Resume, then send the
+    /// Stop it was waiting for. A reply that arrives after the deadline, or
+    /// names another pane, changes nothing.
+    pub fn apply_stop_capture(
+        &mut self,
+        key: &str,
+        token: u64,
+        result: Result<app_core::session_debug::Identity, String>,
+    ) {
+        let Some(&(expected, deadline)) = self.stop_captures.get(key) else {
+            return;
+        };
+        if token != expected {
+            return;
+        }
+        self.stop_captures.remove(key);
+        let Some(view) = self.session_by_key(key) else {
+            return;
+        };
+        let agent = view.agent_id().map(str::to_owned);
+        let ended = view.ended();
+        if self.clock < deadline
+            && let Ok(identity) = result
+            && agent.as_deref() == Some(identity.agent.as_str())
+        {
+            self.resume_identity.insert(key.to_owned(), identity);
+        }
+        if !ended && !self.issue_stop(key, false) {
+            self.resume_identity.remove(key);
+        }
+    }
+
+    /// Stops whose sample missed their deadline go out anyway: a missing,
+    /// ambiguous or slow capture never blocks Stop.
+    pub fn poll_stop_captures(&mut self) -> bool {
+        let due: Vec<String> = self
+            .stop_captures
+            .iter()
+            .filter(|(_, (_, deadline))| self.clock >= *deadline)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut changed = false;
+        for key in due {
+            self.stop_captures.remove(&key);
+            changed |= self.issue_stop(&key, false);
+        }
+        changed
+    }
+
+    /// The seconds until the next Stop sample's deadline, for the idle wake.
+    pub fn capture_remaining(&self, now: f64) -> Option<f64> {
+        self.stop_captures
+            .values()
+            .map(|(_, deadline)| deadline - now)
+            .reduce(f64::min)
+    }
+
+    /// Send the stop request itself.
+    fn issue_stop(&mut self, key: &str, force: bool) -> bool {
         let Some(session_id) = self.session_id(key) else {
             return false;
         };
@@ -448,16 +700,24 @@ impl State {
                     placement,
                     workspace_id,
                     handoff,
+                    show,
                 } => match reply.try_recv() {
                     Ok(Ok(info)) => {
                         self.session_created(info, &launch, placement, workspace_id);
+                        if show {
+                            self.view = crate::View::Terminal;
+                        }
                         if let Some(token) = handoff {
                             crate::handoff::created(self, token);
                         }
                         changed = true;
                     }
                     Ok(Err(error)) => {
-                        let message = format!("could not start the session: {error}");
+                        let message = if matches!(placement, Placement::Resume { .. }) {
+                            format!("Could not resume {}: {error}", resume_label(&launch.agent))
+                        } else {
+                            format!("could not start the session: {error}")
+                        };
                         match handoff {
                             Some(token) => crate::handoff::create_failed(self, token, message),
                             None => self.notice = Some(message),
@@ -470,6 +730,7 @@ impl State {
                         placement,
                         workspace_id,
                         handoff,
+                        show,
                     }),
                     Err(TryRecvError::Disconnected) => {
                         let message = "the Goko daemon is not reachable".to_owned();
@@ -488,6 +749,7 @@ impl State {
                     }
                     Ok(Err(error)) => {
                         self.close_inflight.remove(&key);
+                        self.resume_identity.remove(&key);
                         let message = format!("could not stop the session: {error}");
                         if !self.set_pane_close_error(&key, &message) {
                             self.notice = Some(message);
@@ -497,6 +759,7 @@ impl State {
                     Err(TryRecvError::Empty) => waiting.push(Pending::Stop { reply, key }),
                     Err(TryRecvError::Disconnected) => {
                         self.close_inflight.remove(&key);
+                        self.resume_identity.remove(&key);
                         self.notice = Some("the Goko daemon is not reachable".into());
                         changed = true;
                     }
@@ -524,6 +787,7 @@ impl State {
                 },
             }
         }
+        waiting.append(&mut self.pending);
         self.pending = waiting;
         if let Some(rx) = &self.pending_output {
             match rx.try_recv() {
@@ -547,8 +811,7 @@ impl State {
         changed
     }
 
-    /// A session exists: record why it exists, then place it — its own
-    /// tab or a split pane, per the launch's placement.
+    /// A session exists: record why it exists, then place it.
     fn session_created(
         &mut self,
         mut info: SessionInfo,
@@ -556,11 +819,38 @@ impl State {
         placement: Placement,
         workspace_id: Option<String>,
     ) {
+        let old = match &placement {
+            Placement::Resume { session } => Some(session.clone()),
+            _ => None,
+        };
+        let key = data::SessionInfo::key(info.id);
+        if old.is_some() {
+            if let Some(view) = self.session_by_key(&key).filter(|view| view.ended()) {
+                info.state = view.info.state.into();
+                info.error.clone_from(&view.info.error);
+                info.exit_code = view.info.exit_code;
+                info.ended_at = view.info.ended_at;
+            }
+            if matches!(
+                info.state,
+                protocol::session::SessionState::Failed | protocol::session::SessionState::Exited
+            ) {
+                let error = info.error.as_deref().unwrap_or("the new process exited");
+                self.notice = Some(format!(
+                    "Could not resume {}: {error}",
+                    resume_label(&launch.agent)
+                ));
+                // A spawn failure still creates a daemon row, but must not
+                // replace the stopped pane or its retained terminal history.
+                self.upsert_session(info);
+                self.delete_session(&key);
+                return;
+            }
+        }
         if !launch.title.is_empty() && info.title.is_empty() {
             info.title = launch.title.clone();
         }
         let view = self.view_for(info.clone());
-        let key = view.info.id.clone();
         let title = if !launch.title.is_empty() {
             launch.title.clone()
         } else {
@@ -584,7 +874,19 @@ impl State {
             Job::project(Req::InsertSessionMeta(meta)),
         );
         self.upsert_session(info);
-        self.place_session(&key, &title, placement);
+        // A launch that finishes after the user moved on keeps its tab for its
+        // own project instead of taking over Terminal.
+        if matches!(placement, Placement::Tab) && self.active_project_in_view().is_none() {
+            self.select_terminal_project_for_session(&key);
+        }
+        let placed = self.place_session(&key, &title, placement);
+        if let Some(old) = old {
+            if placed {
+                self.delete_session(&old);
+            } else {
+                self.close_session(&key);
+            }
+        }
     }
 
     /// A session is gone: drop its row; its pane collapses with it and the
@@ -781,17 +1083,33 @@ impl State {
         self.session_project(view).is_none() && self.loose_workspace(view) == self.workspace_id()
     }
 
-    /// The active project when it is in the selected workspace. Selecting
-    /// another workspace leaves the editor's project alone, but the sidebar
-    /// and tab bar then show that workspace instead of filtering it down to a
-    /// project it does not contain.
+    /// The project Terminal and the sidebar show in this workspace: the one a
+    /// session opened, else the editor's — without moving the editor's checkout.
     pub fn active_project_in_view(&self) -> Option<&str> {
-        let id = self.editor.project_id.as_deref()?;
-        self.editor
-            .projects
-            .iter()
-            .any(|p| p.project.id == id && p.project.workspace_id == self.workspace_id())
-            .then_some(id)
+        [
+            self.terminal_project.as_deref(),
+            self.editor.project_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|id| {
+            self.editor
+                .projects
+                .iter()
+                .any(|p| p.project.id == *id && p.project.workspace_id == self.workspace_id())
+        })
+    }
+
+    /// A session row or a new session in a project makes that project Terminal's,
+    /// while the editor keeps its own checkout.
+    pub fn select_terminal_project_for_session(&mut self, key: &str) {
+        if let Some(project) = self
+            .session_by_key(key)
+            .and_then(|view| self.session_project(view))
+            && project.project.workspace_id == self.workspace_id()
+        {
+            self.terminal_project = Some(project.project.id.clone());
+        }
     }
 
     /// Match a session's `cwd` against registered projects or their worktrees.
@@ -1129,6 +1447,17 @@ impl State {
     /// at the same time (two rows, or the same agent twice), and each
     /// reply must start the session it belongs to.
     pub fn request_session_argv(&mut self, target: crate::sidebar::RowTarget, agent: String) {
+        self.request_session_argv_with(target, agent, false);
+    }
+
+    /// `request_session_argv`, switching to the terminal once the session
+    /// exists when `show` is set.
+    pub fn request_session_argv_with(
+        &mut self,
+        target: crate::sidebar::RowTarget,
+        agent: String,
+        show: bool,
+    ) {
         self.argv_token = self.argv_token.wrapping_add(1);
         let token = self.argv_token;
         let reply = crate::editor::backend::enqueue(
@@ -1146,6 +1475,7 @@ impl State {
             token,
             target,
             agent,
+            show,
         });
     }
 
@@ -1163,15 +1493,35 @@ impl State {
     /// The launch a resolved agent-argv reply starts: the pending
     /// request's own row plus the argv the worker resolved for it.
     pub fn resolved_launch(&mut self, token: u64, argv: Vec<String>) -> Option<SessionLaunch> {
+        self.resolved_launch_shown(token, argv)
+            .map(|(launch, _)| launch)
+    }
+
+    /// `resolved_launch` with whether the request asked to show the terminal.
+    pub fn resolved_launch_shown(
+        &mut self,
+        token: u64,
+        argv: Vec<String>,
+    ) -> Option<(SessionLaunch, bool)> {
         let pending = self.take_pending_argv(token)?;
+        let show = pending.show;
         let (cwd, project_id) = self.checkout_of(&pending.target);
-        Some(SessionLaunch {
-            argv,
-            cwd,
-            project_id,
-            agent: pending.agent,
-            title: String::new(),
-        })
+        // The daemon would otherwise title a preset launched through env "env".
+        let title = if argv.first().is_some_and(|word| word == "/usr/bin/env") {
+            pending.agent.clone()
+        } else {
+            String::new()
+        };
+        Some((
+            SessionLaunch {
+                argv,
+                cwd,
+                project_id,
+                agent: pending.agent,
+                title,
+            },
+            show,
+        ))
     }
 
     /// Remove a linked worktree through the worker lane.
@@ -1256,6 +1606,17 @@ impl State {
     /// command is split like a shell would — quoted words stay one word —
     /// and an empty or unparseable one is refused.
     pub fn launch_custom_session(&mut self, target: crate::sidebar::RowTarget, command: &str) {
+        self.launch_custom_session_with(target, command, false);
+    }
+
+    /// `launch_custom_session`, switching to the terminal once the session
+    /// exists when `show` is set.
+    pub fn launch_custom_session_with(
+        &mut self,
+        target: crate::sidebar::RowTarget,
+        command: &str,
+        show: bool,
+    ) {
         let argv = match parse_custom_command(command) {
             Ok(argv) => argv,
             Err(reason) => {
@@ -1264,20 +1625,45 @@ impl State {
             }
         };
         let (cwd, project_id) = self.checkout_of(&target);
-        self.launch_session(SessionLaunch {
-            argv,
-            cwd,
-            project_id,
-            agent: "custom".to_string(),
-            title: String::new(),
-        });
+        self.launch_session_with(
+            SessionLaunch {
+                argv,
+                cwd,
+                project_id,
+                agent: "custom".to_string(),
+                title: String::new(),
+            },
+            Placement::Tab,
+            None,
+            show,
+        );
     }
 
-    /// The editor's active checkout as a launch target, when one is selected.
+    /// The active project's checkout as a launch target.
     pub fn active_checkout_target(&self) -> Option<crate::sidebar::RowTarget> {
-        let project_id = self.editor.project_id.clone()?;
-        let path = self.editor.checkout.as_ref()?.display().to_string();
-        Some(crate::sidebar::RowTarget::Worktree { project_id, path })
+        use crate::sidebar::RowTarget;
+        let id = self.active_project_in_view()?;
+        let project_id = id.to_owned();
+        if self.editor.project_id.as_deref() == Some(id)
+            && let Some(path) = &self.editor.checkout
+        {
+            return Some(RowTarget::Worktree {
+                project_id,
+                path: path.display().to_string(),
+            });
+        }
+        if let Some((project, path)) = self
+            .active_workspace
+            .as_deref()
+            .and_then(data::checkout_context)
+            && project == id
+        {
+            return Some(RowTarget::Worktree {
+                project_id,
+                path: path.to_owned(),
+            });
+        }
+        Some(RowTarget::Project { project_id })
     }
 
     /// The checkout a row's session runs in, and the project it belongs to.
@@ -1361,6 +1747,8 @@ pub struct PendingArgv {
     pub target: crate::sidebar::RowTarget,
     /// The agent the user picked.
     pub agent: String,
+    /// Switch to the terminal once the session exists.
+    pub show: bool,
 }
 
 #[cfg(test)]
@@ -1390,6 +1778,44 @@ mod tests {
 
     fn state() -> State {
         State::new(test_handle())
+    }
+
+    /// A pane running `agent`, joined to its metadata and placed in a tab.
+    fn add_agent_pane(s: &mut State, state: DaemonState, agent: &str) -> String {
+        let info = daemon_session(state);
+        let key = data::SessionInfo::key(info.id);
+        s.session_metas.insert(
+            key.clone(),
+            SessionMeta {
+                session_id: key.clone(),
+                project_id: None,
+                agent: agent.into(),
+                argv: info.argv.clone(),
+                cwd: info.cwd.clone(),
+                title: info.title.clone(),
+                created_at: 0,
+                workspace_id: None,
+            },
+        );
+        s.upsert_session(info);
+        s.place_session(&key, agent, Placement::Tab);
+        key
+    }
+
+    /// Whether a Stop for `key` is already queued for the daemon.
+    fn stop_pending(s: &State, key: &str) -> bool {
+        s.pending
+            .iter()
+            .any(|pending| matches!(pending, Pending::Stop { key: at, .. } if at == key))
+    }
+
+    /// The session each open pane shows, in tab order.
+    fn pane_sessions(s: &State) -> Vec<String> {
+        s.open_tabs
+            .iter()
+            .flat_map(|tab| crate::panes::collect_panes(&tab.layout))
+            .map(|pane| pane.session.clone())
+            .collect()
     }
 
     #[test]
@@ -1584,6 +2010,279 @@ mod tests {
         }
         assert!(s.open_tabs.is_empty());
         assert!(s.notice.is_some());
+    }
+
+    #[test]
+    fn claude_resume_replaces_only_the_ended_pane_after_a_successful_spawn() {
+        use crate::panes::{Direction, collect_panes};
+        use std::sync::mpsc;
+
+        let mut s = state();
+        let source = daemon_session(DaemonState::Exited);
+        let old = data::SessionInfo::key(source.id);
+        s.upsert_session(source);
+        s.place_session(&old, "review", Placement::Tab);
+        let tab = s.open_tabs[0].id.clone();
+        let pane = s.open_tabs[0].active_pane.clone();
+        s.pane_grids.insert(old.clone(), (96, 24));
+
+        let sibling = daemon_session(DaemonState::Running);
+        let sibling_key = data::SessionInfo::key(sibling.id);
+        s.upsert_session(sibling);
+        s.place_session(
+            &sibling_key,
+            "shell",
+            Placement::Split {
+                tab: tab.clone(),
+                pane: pane.clone(),
+                direction: Direction::Stacked,
+            },
+        );
+
+        let mut next = daemon_session(DaemonState::Failed);
+        next.error = Some("executable not found".into());
+        for info in [next, daemon_session(DaemonState::Running)] {
+            let key = data::SessionInfo::key(info.id);
+            let failed = info.state == DaemonState::Failed;
+            let (tx, reply) = mpsc::channel();
+            let launch = SessionLaunch {
+                argv: info.argv.clone(),
+                cwd: info.cwd.clone(),
+                project_id: None,
+                agent: "claude".into(),
+                title: "Claude Code".into(),
+            };
+            s.pending.push(Pending::Create {
+                reply,
+                launch,
+                placement: Placement::Resume {
+                    session: old.clone(),
+                },
+                workspace_id: None,
+                handoff: None,
+                show: false,
+            });
+            assert!(s.resume_pending(&old));
+            tx.send(Ok(info)).unwrap();
+            s.drain_pending();
+            assert!(!s.resume_pending(&old));
+            assert_eq!(s.open_tabs.len(), 1);
+            let current = &s.open_tabs[0];
+            assert_eq!(current.id, tab);
+            assert_eq!(current.title, "review");
+            let layout = collect_panes(&current.layout);
+            assert_eq!(layout[0].id, pane);
+            assert_eq!(layout[1].session, sibling_key);
+            assert_eq!(s.selected_session.as_deref(), Some(sibling_key.as_str()));
+            if failed {
+                assert_eq!(layout[0].session, old);
+                assert_eq!(s.pane_grids.get(&old), Some(&(96, 24)));
+                assert!(
+                    s.notice
+                        .as_deref()
+                        .unwrap()
+                        .contains("executable not found")
+                );
+            } else {
+                assert_eq!(layout[0].session, key);
+                assert_eq!(s.pane_grids.get(&key), Some(&(96, 24)));
+                assert!(!s.pane_grids.contains_key(&old));
+                assert_eq!(s.session_metas[&key].agent, "claude");
+            }
+        }
+    }
+
+    /// A pane whose CLI can switch conversations is sampled before Stop; the
+    /// sample is kept for Resume and the stop goes out after it.
+    #[test]
+    fn stop_samples_a_codex_pane_then_stops_it() {
+        let mut s = state();
+        let key = add_agent_pane(&mut s, DaemonState::Running, "codex");
+
+        assert!(s.stop_session(&key, false));
+        assert!(
+            s.stop_captures.contains_key(&key),
+            "the stop waits for the sample"
+        );
+        assert!(
+            !stop_pending(&s, &key),
+            "nothing was sent to the daemon yet"
+        );
+
+        s.apply_stop_capture(
+            &key,
+            s.stop_captures[&key].0,
+            Ok(app_core::session_debug::Identity {
+                agent: "codex".into(),
+                id: "01a230db-ae59-7c30-8b84-08cf0c694aff".into(),
+                source: "test".into(),
+            }),
+        );
+        assert!(!s.stop_captures.contains_key(&key));
+        assert_eq!(
+            s.resume_identity[&key].id,
+            "01a230db-ae59-7c30-8b84-08cf0c694aff"
+        );
+        assert!(stop_pending(&s, &key), "the stop went out after the sample");
+    }
+
+    /// A missing, ambiguous or late sample never blocks Stop, and a reply for
+    /// another pane never touches this one.
+    #[test]
+    fn a_slow_or_late_sample_never_blocks_or_misplaces_stop() {
+        let mut s = state();
+        let key = add_agent_pane(&mut s, DaemonState::Running, "devin");
+        let other = add_agent_pane(&mut s, DaemonState::Running, "agy");
+
+        assert!(s.stop_session(&key, false));
+        // A second press does not queue a second sample.
+        assert!(s.stop_session(&key, false));
+        assert_eq!(s.stop_captures.len(), 1);
+        assert!(!stop_pending(&s, &key), "Stop still waits for the sample");
+        let token = s.stop_captures[&key].0;
+
+        s.clock = CAPTURE_DEADLINE + 0.1;
+        assert!(s.poll_stop_captures());
+        assert!(s.stop_captures.is_empty());
+        assert!(stop_pending(&s, &key), "the stop went out at the deadline");
+
+        // The late sample is dropped, even if its reply is drained before
+        // the next timer callback.
+        assert!(s.stop_session(&other, false));
+        s.clock += CAPTURE_DEADLINE + 0.1;
+        s.apply_stop_capture(
+            &key,
+            token,
+            Ok(app_core::session_debug::Identity {
+                agent: "devin".into(),
+                id: "private-peanut".into(),
+                source: "test".into(),
+            }),
+        );
+        s.apply_stop_capture(
+            &other,
+            s.stop_captures[&other].0,
+            Ok(app_core::session_debug::Identity {
+                agent: "agy".into(),
+                id: "00000000-0000-0000-0000-0000000000aa".into(),
+                source: "test".into(),
+            }),
+        );
+        assert!(s.resume_identity.is_empty());
+        assert!(stop_pending(&s, &other));
+    }
+
+    /// A sample that names another agent is not this pane's conversation.
+    #[test]
+    fn a_sample_of_another_agent_is_not_kept() {
+        let mut s = state();
+        let key = add_agent_pane(&mut s, DaemonState::Running, "opencode");
+        assert!(s.stop_session(&key, false));
+        s.apply_stop_capture(
+            &key,
+            s.stop_captures[&key].0,
+            Ok(app_core::session_debug::Identity {
+                agent: "codex".into(),
+                id: "ses_1".into(),
+                source: "test".into(),
+            }),
+        );
+        assert!(s.resume_identity.is_empty());
+        assert!(s.stop_captures.is_empty());
+    }
+
+    /// Force kill never waits for a sample. A new stop of a live pane
+    /// samples again instead of reusing an earlier capture.
+    #[test]
+    fn force_stop_bypasses_capture_and_a_new_stop_requires_fresh_proof() {
+        let mut s = state();
+        let key = add_agent_pane(&mut s, DaemonState::Running, "codex");
+        assert!(s.stop_session(&key, false));
+        assert!(s.stop_captures.contains_key(&key));
+        assert!(s.stop_session(&key, true));
+        assert!(s.stop_captures.is_empty());
+
+        let other = add_agent_pane(&mut s, DaemonState::Running, "codex");
+        s.resume_identity.insert(
+            other.clone(),
+            app_core::session_debug::Identity {
+                agent: "codex".into(),
+                id: "01a230db-ae59-7c30-8b84-08cf0c694aff".into(),
+                source: "test".into(),
+            },
+        );
+        assert!(s.stop_session(&other, false));
+        assert!(s.stop_captures.contains_key(&other));
+        assert!(!s.resume_identity.contains_key(&other));
+    }
+
+    /// Claude records its ID in the launch argv, so Stop stays immediate.
+    #[test]
+    fn a_claude_stop_is_not_sampled() {
+        let mut s = state();
+        let key = add_agent_pane(&mut s, DaemonState::Running, "claude");
+        assert!(s.stop_session(&key, false));
+        assert!(s.stop_captures.is_empty());
+    }
+
+    /// Resume reopens the captured conversation in the same pane; a refusal
+    /// keeps the stopped pane and says why.
+    #[test]
+    fn resume_reopens_the_captured_conversation_in_the_same_pane() {
+        let mut s = state();
+        s.data.connected = true;
+        let key = add_agent_pane(&mut s, DaemonState::Exited, "codex");
+        s.resume_identity.insert(
+            key.clone(),
+            app_core::session_debug::Identity {
+                agent: "codex".into(),
+                id: "01a230db-ae59-7c30-8b84-08cf0c694aff".into(),
+                source: "test".into(),
+            },
+        );
+        let tab = s.open_tabs[0].id.clone();
+        let pane = s.open_tabs[0].active_pane.clone();
+
+        s.request_resume(&key);
+        assert!(s.resume_pending(&key));
+
+        // The worker refuses: the stopped pane stays and explains why.
+        s.apply_resume(
+            &key,
+            "/work/repo",
+            "codex",
+            Err("the conversation is not in this account's local history".into()),
+        );
+        assert!(!s.resume_pending(&key));
+        assert_eq!(s.open_tabs.len(), 1);
+        assert_eq!(s.open_tabs[0].id, tab);
+        assert_eq!(s.open_tabs[0].active_pane, pane);
+        assert_eq!(pane_sessions(&s), std::slice::from_ref(&key));
+        assert!(
+            s.notice
+                .as_deref()
+                .unwrap()
+                .contains("Could not resume Codex")
+        );
+    }
+
+    /// A pane whose conversation was never sampled still offers Resume: the
+    /// refusal names the missing conversation instead of opening a new one.
+    #[test]
+    fn resume_without_a_sample_reports_and_keeps_the_pane() {
+        let mut s = state();
+        s.data.connected = true;
+        let key = add_agent_pane(&mut s, DaemonState::Exited, "agy");
+        s.request_resume(&key);
+        assert!(s.resume_pending(&key));
+        s.apply_resume(
+            &key,
+            "/work/repo",
+            "agy",
+            Err("no Antigravity conversation was captured for this pane before it stopped".into()),
+        );
+        assert!(s.notice.as_deref().unwrap().contains("Antigravity"));
+        assert_eq!(pane_sessions(&s), std::slice::from_ref(&key));
     }
 
     #[test]

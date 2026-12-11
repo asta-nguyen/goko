@@ -17,7 +17,7 @@ use crate::team_presets::TeamPresets;
 use crate::team_runs::TeamRuns;
 use crate::team_tasks::{self, Move};
 use app_core::worktrees;
-use protocol::bot::{BotAgent, BotAgentOptions, BotChatHistory, PermissionMode};
+use protocol::bot::{BotAgent, BotAgentOptions, BotChatHistory, PermissionMode, TurnStatus};
 use protocol::team::{
     TeamCheckOutcome, TeamCheckResult, TeamDispatch, TeamDispatchStatus, TeamTarget,
     TeamTaskStatus, TeamWorker, TeamWorkerOpen, TeamWorkerStatus, TeamWorkerVerifyReceipt,
@@ -535,6 +535,81 @@ pub(crate) fn recover(store: &BotStore) -> Result<(), BotError> {
     tx.execute("DELETE FROM bot_team_worker_inbox", [])?;
     tx.commit()?;
     Ok(())
+}
+
+/// Sweeps `thread_id` on a background sweeper once the hand-off lock is free,
+/// so a caller that already holds it (a follow-up whose launch fails) cannot
+/// block. Requests are coalesced: one sweeper per service drains every thread
+/// that asked, so a burst of settled dispatches starts at most one thread.
+pub(crate) fn sweep_ad_hoc_homes_soon(service: &Arc<BotService>, thread_id: &str) {
+    {
+        let mut sweeps = service.sweeps.lock().unwrap_or_else(|e| e.into_inner());
+        sweeps.1.insert(thread_id.to_owned());
+        if sweeps.0 {
+            return;
+        }
+        sweeps.0 = true;
+    }
+    let service = Arc::clone(service);
+    std::thread::spawn(move || loop {
+        let threads = {
+            let mut sweeps = service.sweeps.lock().unwrap_or_else(|e| e.into_inner());
+            if sweeps.1.is_empty() {
+                sweeps.0 = false;
+                return;
+            }
+            std::mem::take(&mut sweeps.1)
+        };
+        for thread_id in threads {
+            sweep_ad_hoc_homes(&service, Some(&thread_id));
+        }
+    });
+}
+
+/// Removes the home folder of every ad-hoc worker bot whose worker is done,
+/// failed, stopped or abandoned and has no turn running, in `thread_id` or in
+/// every thread. The hidden bot record and its chat stay, so the worker card
+/// and transcript still open; a follow-up seeds a fresh folder before its turn.
+/// It holds the hand-off lock, so a follow-up never starts between its check
+/// and the removal; never call it while holding that lock.
+pub(crate) fn sweep_ad_hoc_homes(service: &BotService, thread_id: Option<&str>) {
+    let _guard = handoff_lock();
+    let rows: Vec<(String, Option<String>)> = {
+        let Ok(conn) = service.store.lock() else {
+            return;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT bot_id, chat_id FROM bot_team_workers
+             WHERE ad_hoc=1 AND status IN ('done','failed','stopped','abandoned')
+               AND (?1 IS NULL OR thread_id=?1)",
+        ) else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map(params![thread_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        else {
+            return;
+        };
+        rows.filter_map(Result::ok).collect()
+    };
+    for (bot_id, chat_id) in rows {
+        if chat_id
+            .as_deref()
+            .is_some_and(|chat_id| service.chats.turn(chat_id).is_some())
+        {
+            continue;
+        }
+        let Ok(Some(bot)) = service.store.bot(&bot_id) else {
+            continue;
+        };
+        let path = PathBuf::from(&bot.home_path);
+        // Only a folder directly under the bots root is ours to remove.
+        if path.parent() != Some(service.bots_root.as_path()) || !path.is_dir() {
+            continue;
+        }
+        if let Ok(home) = BotsHome::at(&path) {
+            let _ = home.remove();
+        }
+    }
 }
 
 /// Stops a worker: its turn is cancelled and its process group killed. The
@@ -1103,6 +1178,8 @@ fn spawn_active_limit(
     let limit = Duration::from_millis(service.active_limit_ms.load(Ordering::Relaxed));
     let poll = Duration::from_millis(service.active_poll_ms.load(Ordering::Relaxed));
     tokio::spawn(async move {
+        // Time spent paused is not silence: the baseline moves past each pause.
+        let mut resumed_at = 0;
         loop {
             tokio::time::sleep(poll).await;
             let state = {
@@ -1119,14 +1196,18 @@ fn spawn_active_limit(
             let Some(dispatch) =
                 dispatch.filter(|dispatch| dispatch.status == TeamDispatchStatus::Running)
             else {
+                forget_silence(&dispatch_id);
                 return;
             };
             if !is_active(worker.status) {
+                forget_silence(&dispatch_id);
                 return;
             }
             if worker_paused(&service, &worker, &dispatch) {
+                resumed_at = crate::store::now_ms();
                 continue;
             }
+            notice_silence(&service, &worker, &dispatch, resumed_at);
             // The limit is the worker's, not one turn's: follow-ups keep spending it,
             // and the consumed time survives a daemon restart.
             let active = {
@@ -1171,6 +1252,78 @@ fn spawn_active_limit(
             return;
         }
     });
+}
+
+/// Dispatches the lead already heard about, with the activity time it heard
+/// about; new activity lets a later silence be reported again.
+static SILENCE_NOTED: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
+
+/// A heartbeat: a running worker's chat records every message it streams. When
+/// nothing new lands for the silent limit, post a note and wake the lead once,
+/// so a stuck agent does not hold the task until the active limit ends it.
+fn notice_silence(
+    service: &Arc<BotService>,
+    worker: &TeamWorker,
+    dispatch: &TeamDispatch,
+    resumed_at: i64,
+) {
+    let limit = service.silent_limit_ms.load(Ordering::Relaxed) as i64;
+    let Some(chat_id) = worker.chat_id.as_deref() else {
+        return;
+    };
+    let last = service
+        .store
+        .last_message_at(chat_id)
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+        .max(dispatch.created_at)
+        .max(resumed_at);
+    if crate::store::now_ms() - last < limit {
+        return;
+    }
+    {
+        let mut noted = SILENCE_NOTED
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if noted
+            .iter()
+            .any(|(id, at)| *id == dispatch.id && *at == last)
+        {
+            return;
+        }
+        noted.retain(|(id, _)| *id != dispatch.id);
+        noted.push((dispatch.id.clone(), last));
+    }
+    let text = format!(
+        "{} has shown no activity for {}. Its turn is still running: message it, or stop it if it is stuck.",
+        worker.label,
+        quiet_for(limit)
+    );
+    let _ = team_dispatch::post_worker_note(&service.store, &worker.thread_id, &worker.id, &text);
+    if let Some(event) = crate::team_chat::TeamChat::thread_event(&service.store, &worker.thread_id)
+    {
+        service.emit(event);
+    }
+    if !service.shutting_down.load(Ordering::Acquire) {
+        crate::team_chat::wake_lead(service, &worker.thread_id, &worker.id);
+    }
+}
+
+fn forget_silence(dispatch_id: &str) {
+    SILENCE_NOTED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|(id, _)| id != dispatch_id);
+}
+
+fn quiet_for(ms: i64) -> String {
+    let minutes = ms / 60_000;
+    match minutes {
+        0 => "under a minute".to_owned(),
+        1 => "1 minute".to_owned(),
+        n => format!("{n} minutes"),
+    }
 }
 
 fn worker_paused(service: &BotService, worker: &TeamWorker, dispatch: &TeamDispatch) -> bool {
@@ -2038,6 +2191,9 @@ pub(crate) fn team_worker_follow_up(
         return Ok(WorkerFollowUp::Started(receipt));
     }
     let worker = worker_by_ref(&service.store, thread_id, worker_ref)?;
+    if !live(worker.status) {
+        restore_ad_hoc_home(service, &worker)?;
+    }
     if live(worker.status) {
         let chain = crate::team_chat::TeamChat::spend_action(service, thread_id, Some(&worker.id))?;
         match queue_message(&service.store, thread_id, &worker.id, message, request_id) {
@@ -2065,6 +2221,23 @@ pub(crate) fn team_worker_follow_up(
         .ok_or_else(|| BotError::internal("the follow-up worker vanished"))?;
     let dispatch = find_dispatch(&conn, thread_id, &receipt.dispatch.id)?;
     Ok(WorkerFollowUp::Started(WorkerReceipt { worker, dispatch }))
+}
+
+/// A settled ad-hoc worker may have lost its home folder to the sweep; a
+/// follow-up turn needs one, so a fresh home is seeded where the bot expects it.
+fn restore_ad_hoc_home(service: &BotService, worker: &TeamWorker) -> Result<(), BotError> {
+    if !worker.ad_hoc {
+        return Ok(());
+    }
+    let Some(bot) = service.store.bot(&worker.bot_id)? else {
+        return Ok(());
+    };
+    let path = PathBuf::from(&bot.home_path);
+    if path.parent() != Some(service.bots_root.as_path()) || path.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    BotsHome::create_exclusive(&path, &bot.name, PURPOSE)?;
+    Ok(())
 }
 
 /// An existing worker chat keeps its transcript when a follow-up begins.
@@ -2151,10 +2324,16 @@ fn watch_turn(
         dispatch_id.to_owned(),
     );
     tokio::spawn(async move {
-        let text = match receiver.await {
-            Ok(result) if result.text.is_empty() => result.error.unwrap_or_default(),
-            Ok(result) => result.text,
-            Err(_) => String::new(),
+        let (finished, text) = match receiver.await {
+            Ok(result) => (
+                result.status == TurnStatus::Done,
+                if result.text.is_empty() {
+                    result.error.unwrap_or_default()
+                } else {
+                    result.text
+                },
+            ),
+            Err(_) => (false, String::new()),
         };
         let _guard = handoff_lock();
         match start_queued_turn(&service, &thread_id, &worker_id, &dispatch_id) {
@@ -2177,13 +2356,85 @@ fn watch_turn(
                         if let Some(worker) = worker {
                             let _ = launch_follow_up_turn(&service, &thread_id, &worker, &next);
                         }
+                    } else if finished
+                        && remind_unreported(&service, &thread_id, &worker_id, &dispatch_id)
+                    {
+                        return;
                     }
+                    forget_reminded(&dispatch_id);
                     let _ =
                         service.team_dispatch_ended_without_report(&thread_id, &dispatch_id, &text);
                 }
             }
         }
     });
+}
+
+/// Dispatches whose reminder turn is under way; a second silent end settles
+/// them. An id leaves when its dispatch's last turn ends, so only dispatches
+/// with a live reminder are kept.
+static REMINDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn forget_reminded(dispatch_id: &str) {
+    REMINDED
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|id| id != dispatch_id);
+}
+
+/// Agents often finish the work and end the turn without running `done`. A
+/// dispatch still running after a normal turn end gets one reminder turn in
+/// the same chat and worktree before it counts as ended without reporting.
+/// The caller holds `HANDOFF`.
+fn remind_unreported(
+    service: &Arc<BotService>,
+    thread_id: &str,
+    worker_id: &str,
+    dispatch_id: &str,
+) -> bool {
+    let current = service.store.lock().ok().and_then(|conn| {
+        let worker = find_worker(&conn, thread_id, worker_id).ok().flatten()?;
+        let dispatch = find_dispatch(&conn, thread_id, dispatch_id).ok()?;
+        Some((worker, dispatch))
+    });
+    let Some((worker, dispatch)) = current else {
+        return false;
+    };
+    if worker.status != TeamWorkerStatus::Running || dispatch.status != TeamDispatchStatus::Running
+    {
+        return false;
+    }
+    {
+        let mut reminded = REMINDED.lock().unwrap_or_else(|error| error.into_inner());
+        if reminded.iter().any(|id| id == dispatch_id) {
+            return false;
+        }
+        reminded.push(dispatch_id.to_owned());
+    }
+    match continue_worker_turn(
+        service,
+        &worker,
+        &dispatch,
+        reminder_prompt(&worker.task_id),
+    ) {
+        Ok(receiver) => {
+            watch_turn(service, thread_id, worker_id, dispatch_id, receiver);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn reminder_prompt(task_id: &str) -> String {
+    format!(
+        "Your turn ended without a report, so Goko does not know how task {task_id} went.\n\n\
+         {GOKO_CLI_NOTE}\n\n\
+         If the task is finished, commit your changes and run \
+         `gokoc team done --outcome succeeded --summary <text>`. If you cannot finish it, run \
+         `gokoc team done --outcome failed --summary <why>`. If you need the lead's answer, run \
+         `gokoc team ask --question <text> [--options a,b]` and stop. If a gokoc command fails, \
+         say so with its exact error in your reply. Do not start new work.\n"
+    )
 }
 
 fn worker_turn_running(service: &BotService, thread_id: &str, worker_id: &str) -> bool {
@@ -3135,6 +3386,208 @@ mod tests {
         assert_eq!(git(&l.root, &["rev-parse", "HEAD"]).unwrap().trim(), l.base);
     }
 
+    #[tokio::test]
+    async fn a_finished_ad_hoc_worker_loses_its_home_folder_but_keeps_its_transcript() {
+        let l = live("worker-adhoc-sweep");
+        let (pm, dev) = (bot(&l.service, "Lead"), bot(&l.service, "Dev"));
+        put_preset(&l.service, true, &pm, &dev);
+        let task =
+            team_tasks::create(&l.service.store, "thread", "Docs", "Write docs", &[]).unwrap();
+        let s = start(
+            WorkerWho::Agent {
+                id: "devin".into(),
+                model: None,
+                effort: None,
+            },
+            WorkerWhat::Task(task.id.clone()),
+        );
+        let planned = plan(&l.service, &s, Some(&options(&[], &[]))).unwrap();
+        let receipt = create(&l.service, &s, planned).unwrap();
+        let store = &l.service.store;
+        let hidden = store.bot(&receipt.worker.bot_id).unwrap().unwrap();
+        let member_home = store.bot(&dev).unwrap().unwrap().home_path;
+        fs::create_dir_all(&member_home).unwrap();
+        store
+            .append_message(
+                &hidden.chat_id,
+                MessageRole::Assistant,
+                MessageKind::Text,
+                &serde_json::json!({ "text": "wrote the docs" }),
+            )
+            .unwrap();
+
+        sweep_ad_hoc_homes(&l.service, None);
+        assert!(
+            Path::new(&hidden.home_path).is_dir(),
+            "a running worker keeps its home"
+        );
+
+        l.service
+            .team_dispatch_done(
+                "thread",
+                &receipt.dispatch.id,
+                DispatchOutcome::Succeeded,
+                "shipped",
+            )
+            .unwrap();
+        assert_eq!(worker_field(store, &receipt.worker.id, "status"), "done");
+        wait_for_gone(Path::new(&hidden.home_path)).await;
+        assert!(
+            Path::new(&member_home).is_dir(),
+            "member homes are not touched"
+        );
+        assert!(store.bot(&hidden.id).unwrap().is_some());
+        let opened = l
+            .service
+            .team_worker_open("thread", &receipt.worker.id, None, false)
+            .unwrap();
+        assert_eq!(opened.worker.agent_id, "devin");
+        let (messages, _) = store.messages(&hidden.chat_id, None, 50).unwrap();
+        assert!(messages
+            .iter()
+            .any(|message| message.body["text"] == "wrote the docs"));
+    }
+
+    #[tokio::test]
+    async fn a_report_whose_note_fails_after_commit_still_counts_as_settled() {
+        let l = live("worker-report-note-fails");
+        let (pm, dev) = (bot(&l.service, "Lead"), bot(&l.service, "Dev"));
+        put_preset(&l.service, true, &pm, &dev);
+        let task =
+            team_tasks::create(&l.service.store, "thread", "Docs", "Write docs", &[]).unwrap();
+        let s = start(
+            WorkerWho::Agent {
+                id: "devin".into(),
+                model: None,
+                effort: None,
+            },
+            WorkerWhat::Task(task.id.clone()),
+        );
+        let planned = plan(&l.service, &s, Some(&options(&[], &[]))).unwrap();
+        let receipt = create(&l.service, &s, planned).unwrap();
+        let store = &l.service.store;
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER no_posts BEFORE INSERT ON bot_team_posts
+                 BEGIN SELECT RAISE(ABORT, 'posts are down'); END;",
+            )
+            .unwrap();
+        let (dispatch, settled) = team_dispatch::report_done(
+            store,
+            "thread",
+            &receipt.dispatch.id,
+            DispatchOutcome::Succeeded,
+            "shipped",
+        )
+        .unwrap();
+        assert!(settled, "the committed settlement is reported once");
+        assert_eq!(dispatch.status, TeamDispatchStatus::Succeeded);
+        assert_eq!(dispatch.summary.as_deref(), Some("shipped"));
+        assert_eq!(worker_field(store, &receipt.worker.id, "status"), "done");
+        let (_, again) = team_dispatch::report_done(
+            store,
+            "thread",
+            &receipt.dispatch.id,
+            DispatchOutcome::Succeeded,
+            "shipped",
+        )
+        .unwrap();
+        assert!(!again, "a repeated report is not settled twice");
+    }
+
+    #[test]
+    fn a_burst_of_sweep_requests_runs_one_sweeper() {
+        let l = live("worker-sweep-burst");
+        let guard = handoff_lock();
+        for _ in 0..100 {
+            sweep_ad_hoc_homes_soon(&l.service, "thread");
+        }
+        {
+            let sweeps = l.service.sweeps.lock().unwrap();
+            assert!(sweeps.0, "one sweeper is running");
+            assert!(sweeps.1.len() <= 1, "the requests are coalesced");
+        }
+        drop(guard);
+        for _ in 0..200 {
+            if !l.service.sweeps.lock().unwrap().0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the sweeper did not finish");
+    }
+
+    async fn wait_for_gone(path: &Path) {
+        for _ in 0..200 {
+            if !path.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{} was not removed", path.display());
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_to_a_swept_ad_hoc_worker_gets_a_fresh_home_and_runs() {
+        let l = live("worker-adhoc-follow-up");
+        let dir = l.home.path().to_path_buf();
+        let (pm, dev) = (bot(&l.service, "Lead"), bot(&l.service, "Dev"));
+        put_preset(&l.service, true, &pm, &dev);
+        let task =
+            team_tasks::create(&l.service.store, "thread", "Docs", "Write docs", &[]).unwrap();
+        let s = start(
+            WorkerWho::Agent {
+                id: "devin".into(),
+                model: None,
+                effort: None,
+            },
+            WorkerWhat::Task(task.id.clone()),
+        );
+        let planned = plan(&l.service, &s, Some(&options(&[], &[]))).unwrap();
+        let receipt = create(&l.service, &s, planned).unwrap();
+        let store = &l.service.store;
+        let hidden = store.bot(&receipt.worker.bot_id).unwrap().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../app-core/tests/fixtures/fake_acp_agent.py");
+        let command = format!(
+            "FAKE_ACP_CASE=gate FAKE_ACP_LOG={} FAKE_ACP_PIDFILE={} FAKE_ACP_GATE={} python3 {}",
+            dir.join("Adhoc.log").display(),
+            dir.join("Adhoc.pid").display(),
+            dir.join("Adhoc.gate").display(),
+            fixture.display()
+        );
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE bots SET agent_id='codex', agent_command=?2 WHERE id=?1",
+                params![hidden.id, command],
+            )
+            .unwrap();
+        l.service
+            .team_dispatch_done(
+                "thread",
+                &receipt.dispatch.id,
+                DispatchOutcome::Succeeded,
+                "shipped",
+            )
+            .unwrap();
+        let home = Path::new(&hidden.home_path);
+        wait_for_gone(home).await;
+
+        let follow_up = l
+            .service
+            .team_worker_follow_up("thread", &receipt.worker.label, "One more fix", "f1")
+            .unwrap();
+        assert!(matches!(follow_up, WorkerFollowUp::Started(_)));
+        assert!(home.join("SOUL.md").is_file(), "the follow-up seeds a home");
+        wait_for_prompts(&dir, "Adhoc", 1).await;
+        assert!(home.is_dir(), "a running follow-up keeps its home");
+        std::fs::write(dir.join("Adhoc.gate"), b"").unwrap();
+    }
+
     #[test]
     fn an_ad_hoc_start_hides_a_bot_with_the_worker_defaults() {
         let l = live("worker-adhoc");
@@ -3587,7 +4040,7 @@ mod tests {
         .await
         .unwrap();
         let dispatch = first.dispatch.id.clone();
-        crate::team_dispatch::team_dispatch_done(
+        crate::team_dispatch::report_done(
             &l.service.store,
             "thread",
             &dispatch,
@@ -4298,7 +4751,11 @@ mod tests {
         assert_eq!(settled_status(store, &did).await, "ended");
         wait_for_prompts(&dir, "Dev", 2).await;
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 2, "the answer should start one more turn");
+        assert_eq!(prompts.len(), 3, "the answer should start one more turn");
+        assert!(
+            prompts[2].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("<question>\nwhich db?\n</question>"));
         assert!(prompts[1].contains("<answer>\npg\n</answer>"));
         assert_eq!(count(store, "bot_team_worker_inbox"), 0);
@@ -4551,7 +5008,11 @@ mod tests {
         assert_eq!(settled_status(store, &did).await, "ended");
         wait_for_prompts(&dir, "Dev", 2).await;
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 2, "the queued answer should start once");
+        assert_eq!(prompts.len(), 3, "the queued answer should start once");
+        assert!(
+            prompts[2].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("<answer>\npg\n</answer>"));
         assert_eq!(count(store, "bot_team_worker_inbox"), 0);
         assert_eq!(take_pending_message(store, "thread", &wid).unwrap(), None);
@@ -4588,7 +5049,11 @@ mod tests {
         wait_for_prompts(&dir, "Dev", 2).await;
         assert_eq!(settled_status(&service.store, &dispatch_id).await, "ended");
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts.len(), 3);
+        assert!(
+            prompts[2].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("<message>\nRemember the tests\n</message>"));
         assert_eq!(count(&service.store, "bot_team_worker_messages"), 0);
     }
@@ -4654,7 +5119,11 @@ mod tests {
             chat
         );
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts.len(), 3);
+        assert!(
+            prompts[2].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("First task"));
         assert!(prompts[1].contains("Previous report"));
         assert!(prompts[1].contains("Add a regression test"));
@@ -4707,7 +5176,11 @@ mod tests {
         assert_eq!(settled_status(&service.store, &next.id).await, "ended");
         assert_eq!(count(&service.store, "bot_team_worker_messages"), 0);
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts.len(), 3);
+        assert!(
+            prompts[2].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("Initial work"));
         assert!(prompts[1].contains("First report"));
         assert!(prompts[1].contains("Please add tests"));
@@ -4751,7 +5224,11 @@ mod tests {
         wait_for_prompts(&dir, "Dev", 3).await;
         assert_eq!(settled_status(&service.store, &dispatch_id).await, "ended");
         let prompts = logged_prompts(&dir, "Dev");
-        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts.len(), 4);
+        assert!(
+            prompts[3].contains("ended without a report"),
+            "the silent end gets one reminder"
+        );
         assert!(prompts[1].contains("<answer>\nUse v2\n</answer>"));
         assert!(prompts[2].contains("<message>\nKeep the error case\n</message>"));
         assert_eq!(count(&service.store, "bot_team_worker_messages"), 0);
@@ -5047,6 +5524,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_completed_task_refills_its_window_up_to_twelve() {
+        let l = live("wake-credit");
+        let service = l.service.clone();
+        let (pm, dev) = (bot(&service, "Lead"), bot(&service, "Dev"));
+        put_preset(&service, true, &pm, &dev);
+        // Workers start inside the lead turn of an owner post's window.
+        service.team_chat.open_window("thread", 12);
+        let (wid, did) = worker_for(&service, &dev).await;
+        service.team_chat.set_chain_budget("thread", &wid, 1);
+        service
+            .team_dispatch_done("thread", &did, DispatchOutcome::Succeeded, "one")
+            .unwrap();
+        assert_eq!(service.team_chat.chain_budget("thread", &wid), Some(5));
+        // A repeated report is ignored and refills nothing.
+        service
+            .team_dispatch_done("thread", &did, DispatchOutcome::Succeeded, "again")
+            .unwrap();
+        assert_eq!(service.team_chat.chain_budget("thread", &wid), Some(5));
+        service.team_chat.set_chain_budget("thread", &wid, 10);
+        service.team_chat.drain_wakes("thread");
+        let receipt = team_worker_start(
+            &service,
+            member_start(&dev, WorkerWhat::Spec("two".into()), "r2"),
+        )
+        .await
+        .unwrap();
+        let (second, did) = (receipt.worker.id, receipt.dispatch.id);
+        service.team_chat.set_chain_budget("thread", &second, 10);
+        service
+            .team_dispatch_done("thread", &did, DispatchOutcome::Succeeded, "two")
+            .unwrap();
+        assert_eq!(service.team_chat.chain_budget("thread", &second), Some(12));
+        service.team_chat.drain_wakes("thread");
+    }
+
+    #[tokio::test]
+    async fn a_failed_report_does_not_refill_the_window() {
+        let l = live("wake-no-credit");
+        let service = l.service.clone();
+        let (pm, dev) = (bot(&service, "Lead"), bot(&service, "Dev"));
+        put_preset(&service, true, &pm, &dev);
+        // Workers start inside the lead turn of an owner post's window.
+        service.team_chat.open_window("thread", 12);
+        let (wid, did) = worker_for(&service, &dev).await;
+        service.team_chat.set_chain_budget("thread", &wid, 1);
+        service
+            .team_dispatch_done("thread", &did, DispatchOutcome::Failed, "broke")
+            .unwrap();
+        assert_eq!(service.team_chat.chain_budget("thread", &wid), Some(1));
+        service.team_chat.drain_wakes("thread");
+    }
+
+    #[tokio::test]
     async fn a_wake_after_restart_uses_the_fresh_budget_of_six() {
         let l = live("wake-restart");
         let service = l.service.clone();
@@ -5269,6 +5799,63 @@ mod tests {
             "{:?}",
             dispatch.summary
         );
+    }
+
+    fn silence_notes(store: &BotStore) -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM bot_team_posts WHERE thread_id='thread' AND text LIKE '%has shown no activity%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    async fn wait_for_silence_notes(store: &BotStore, count: i64) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while silence_notes(store) < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("silence note");
+    }
+
+    #[tokio::test]
+    async fn a_silent_worker_is_reported_once_until_it_shows_activity_again() {
+        let l = live("silent-worker");
+        let service = l.service.clone();
+        let dir = l.home.path().to_path_buf();
+        let (pm, dev) = (
+            fake_bot(&service, &dir, "Lead", "gate"),
+            bot(&service, "Dev"),
+        );
+        put_preset(&service, true, &pm, &dev);
+        let (wid, did) = worker_for(&service, &dev).await;
+        service.active_limit_ms.store(60_000, Ordering::Relaxed);
+        service.active_poll_ms.store(10, Ordering::Relaxed);
+        service.silent_limit_ms.store(60, Ordering::Relaxed);
+        spawn_active_limit(&service, "thread", &wid, &did);
+        wait_for_silence_notes(&service.store, 1).await;
+        wait_for_env(&dir, "Lead", 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(silence_notes(&service.store), 1, "one note per silence");
+        assert_eq!(worker_field(&service.store, &wid, "status"), "running");
+
+        let chat_id = worker_field(&service.store, &wid, "chat_id");
+        service
+            .store
+            .append_message(
+                &chat_id,
+                MessageRole::Assistant,
+                MessageKind::Text,
+                &serde_json::json!({ "text": "still working" }),
+            )
+            .unwrap();
+        wait_for_silence_notes(&service.store, 2).await;
+        assert_eq!(worker_field(&service.store, &wid, "status"), "running");
     }
 
     #[tokio::test]

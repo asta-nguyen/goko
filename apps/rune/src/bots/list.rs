@@ -101,7 +101,6 @@ fn teams_section(s: &State, ink: &Ink) -> El {
             .radius(6.0)
             .role("button")
             .label(&preset.name)
-            .help(&preset.name)
             .hover(ink.text.alpha(0.06))
             .press(ink.text.alpha(0.10))
             .on_press(move |s: &mut State| team_runs::select_team(s, &team_id));
@@ -113,7 +112,14 @@ fn teams_section(s: &State, ink: &Ink) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(1.0)
-                .child(theme::txt(&preset.name, T12M, ink.text).w_full().truncate())
+                .child(
+                    theme::txt(&preset.name, T12M, ink.text)
+                        .w_full()
+                        .truncate()
+                        // Only a cut name needs a tooltip; a whole one only
+                        // covered New bot under it.
+                        .help_when_truncated(preset.name.clone()),
+                )
                 .child(
                     theme::txt(&member_count(members.len()), T11, ink.muted)
                         .w_full()
@@ -160,7 +166,6 @@ fn bot_row(s: &State, ink: &Ink, entry: &protocol::bot::BotListEntry) -> El {
         .radius(6.0)
         .role("button")
         .label(&entry.bot.name)
-        .help(&entry.bot.name)
         .hover(ink.text.alpha(0.06))
         .press(ink.text.alpha(0.10))
         .on_press(move |s: &mut State| state::select_bot(s, &bot_id));
@@ -175,7 +180,8 @@ fn bot_row(s: &State, ink: &Ink, entry: &protocol::bot::BotListEntry) -> El {
             .child(
                 theme::txt(&entry.bot.name, T12M, ink.text)
                     .w_full()
-                    .truncate(),
+                    .truncate()
+                    .help_when_truncated(entry.bot.name.clone()),
             )
             .child(
                 theme::txt(&entry.bot.agent_label, T11, ink.muted)

@@ -553,14 +553,19 @@ pub(super) fn view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) 
                 .truncate(),
         );
     if form.existing.is_none() {
-        title_row = title_row.child(busy_button(
-            Button::new("Import team file")
-                .variant(ButtonVariant::Outline)
-                .icon(&theme::FILE_UP)
-                .on_press_tx(team_presets::pick_import),
-            s.bots.teams.presets.busy(),
-            kit,
-        ));
+        title_row = title_row.child(
+            row()
+                .gap(8.0)
+                .child(starter_button(s, kit))
+                .child(busy_button(
+                    Button::new("Import team file")
+                        .variant(ButtonVariant::Outline)
+                        .icon(&theme::FILE_UP)
+                        .on_press_tx(team_presets::pick_import),
+                    s.bots.teams.presets.busy(),
+                    kit,
+                )),
+        );
     }
     content = content.child(title_row);
     content = content.child(section(
@@ -686,7 +691,7 @@ fn worker_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) -> E
     let agent_choices = if agents.is_empty() {
         theme::txt("No ACP agent is enabled in Settings.", T12, ink.muted)
     } else {
-        let mut choices = row().w_full().gap(6.0).wrap();
+        let mut choices = row().w_full().gap(6.0).flex_wrap();
         for (id, label, available) in agents {
             let active = form.worker_agent_id == id;
             let (glyph, _) = theme::agent_glyph(Some(&id), ink);
@@ -951,6 +956,7 @@ fn members_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) -> 
                     |s: &mut State| &mut s.bots.teams.form.as_mut().unwrap().add_picker,
                 )
                 .label("Add a bot")
+                .placeholder("Choose a bot")
                 .current(None)
                 .width(260.0)
                 .on_choose(|s: &mut State, id: &str, _: &mut Tx| add_member(s, id))
@@ -1017,11 +1023,15 @@ fn roles_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>, full:
                 ),
         );
     }
-    body.child(theme::txt(
-        "The lead answers messages that mention no one. Dev and QA are needed for code tasks.",
-        T11,
-        ink.muted,
-    ))
+    // Dev and QA are only shown here once Team settings is open, so the short
+    // form says where they are instead of naming fields that aren't on screen.
+    let help = if full {
+        "The lead answers messages that mention no one. Dev and QA are needed for code tasks."
+    } else {
+        "The lead answers messages that mention no one. Set Dev and QA for code tasks under \
+         Team settings."
+    };
+    body.child(theme::txt(help, T11, ink.muted))
 }
 
 fn instructions_view(s: &State, ink: &Ink, form: &TeamDraft) -> El {
@@ -1108,6 +1118,25 @@ fn danger_view(s: &State, ink: &Ink, form: &TeamDraft) -> El {
                 busy,
                 kit,
             )),
+    )
+}
+
+/// Use starter team, unavailable until some agent is enabled so its bots
+/// never land on an agent the owner turned off.
+fn starter_button(s: &State, kit: &rune_kit::Kit) -> El {
+    let button = Button::new("Use starter team")
+        .variant(ButtonVariant::Outline)
+        .on_press(team_presets::use_starter);
+    if team_presets::starter_agent(&s.editor.acp.agents).is_none() {
+        return button
+            .disabled(true)
+            .help(team_presets::NO_STARTER_AGENT)
+            .build(kit);
+    }
+    busy_button(
+        button.help("A lead who also acts as PM, a developer and QA, ready to edit"),
+        s.bots.teams.presets.busy(),
+        kit,
     )
 }
 

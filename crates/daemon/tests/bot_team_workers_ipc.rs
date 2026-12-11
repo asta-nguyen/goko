@@ -883,6 +883,33 @@ async fn lead_approve_and_deny_need_the_switch_and_the_first_answer_wins() {
         )
         .await;
     assert!(again.get("error").is_some(), "{again}");
+    // The approved turn ends without a report, so the worker gets one reminder
+    // turn; this fixture asks for permission again there.
+    let reminded = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let pending: Vec<String> = worker_messages(&mut owner, &thread_id, &worker)
+                .await
+                .into_iter()
+                .filter(|message| {
+                    message["kind"] == "permission" && message["body"]["state"] == "pending"
+                })
+                .map(|message| message["body"]["request_id"].as_str().unwrap().to_owned())
+                .collect();
+            if pending.len() == 2 {
+                return pending[1].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("the reminder turn asked for permission");
+    let approved = lead_client
+        .request(
+            json!({"type":"bot.team_worker.approve","id":40,"worker_id":worker,
+                        "prompt_id":reminded}),
+        )
+        .await;
+    assert!(approved.get("result").is_some(), "{approved}");
     wait_for_worker(&mut owner, &thread_id, &worker, "failed").await;
 
     let second = start_worker(&mut lead_client, 5, "r2", "Edit it again").await;

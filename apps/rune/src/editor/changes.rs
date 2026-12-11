@@ -504,6 +504,23 @@ pub fn needs_whole_file_choice(kind: &str) -> bool {
     )
 }
 
+/// An unstaged deletion wins over a staged add/modify of the same path.
+fn can_reveal_in_files(data: &app_core::git_view::GitViewChanges, path: &str) -> bool {
+    if data.conflicts.iter().any(|e| e.path == path) {
+        return false;
+    }
+    let unstaged = data.unstaged.iter().find(|e| e.path == path);
+    if unstaged.is_some_and(|e| e.status == "deleted") {
+        return false;
+    }
+    data.untracked.iter().any(|e| e.path == path)
+        || unstaged.is_some()
+        || data
+            .staged
+            .iter()
+            .any(|e| e.path == path && e.status != "deleted")
+}
+
 /// Find the entry a `(layer, path)` selection points at.
 pub fn find_entry<'a>(
     data: &'a app_core::git_view::GitViewChanges,
@@ -1201,16 +1218,19 @@ fn list_menu(s: &State, layer: &mut Vec<El>) -> Option<El> {
         ),
         ListMenu::Anchor => Menu::new("changes-list").anchor(VIEW_MENU_KEY).open(true),
     };
-    // A menu opened on a file row leads with Open File for that row; a
-    // conflicted row also offers the whole-file actions its kind admits.
+    // A menu opened on a file row leads with Open File for that row, plus
+    // Open in Files when the path still exists in the working tree; a
+    // conflicted row offers only the whole-file actions its kind admits.
     let mut menu = menu;
     if let Some(open_path) = m.path().map(str::to_string) {
-        let kind = s.editor.changes.data.as_ref().and_then(|d| {
+        let data = s.editor.changes.data.as_ref();
+        let kind = data.and_then(|d| {
             d.conflicts
                 .iter()
                 .find(|e| e.path == open_path)
                 .map(|e| e.status)
         });
+        let revealable = data.is_some_and(|d| can_reveal_in_files(d, &open_path));
         let open = open_path.clone();
         menu = menu.item(MenuItem::new("Open File").on_select_tx(
             move |st: &mut State, tx: &mut Tx| {
@@ -1218,6 +1238,15 @@ fn list_menu(s: &State, layer: &mut Vec<El>) -> Option<El> {
                 crate::editor::files::open_doc(st, &open, None, tx);
             },
         ));
+        if revealable {
+            let reveal = open_path.clone();
+            menu = menu.item(MenuItem::new("Open in Files").on_select_tx(
+                move |st: &mut State, tx: &mut Tx| {
+                    st.editor.changes.menu = None;
+                    crate::editor::files::reveal_path(st, &reveal, tx);
+                },
+            ));
+        }
         if let Some(kind) = kind {
             for &(action, label) in conflict_actions(kind) {
                 let (path, act) = (open_path.clone(), action);
@@ -1463,7 +1492,7 @@ fn entry_row(
         );
     }
     // A secondary press on the row opens the list menu scoped to this path —
-    // it leads with Open File and keeps the View/Group-By items.
+    // it leads with Open File/Open in Files and keeps the View/Group-By items.
     row_el.on_secondary_press(move |st: &mut State, p: rune::PointerPress, _tx: &mut Tx| {
         st.editor.changes.menu = Some(ListMenu::Point {
             x: p.x,
@@ -1728,6 +1757,40 @@ mod tests {
         assert!(find_entry(&d, "conflict", "c.rs").is_some());
         assert!(find_entry(&d, "staged", "src/a.rs").is_some());
         assert!(find_entry(&d, "staged", "nope").is_none());
+    }
+
+    /// `Open in Files` needs the path on disk: a staged deletion (which
+    /// `git --cached` still lists) is offered only while an untracked or
+    /// live unstaged row keeps it, and any unstaged deletion or conflict
+    /// hides it.
+    #[test]
+    fn open_in_files_needs_a_working_tree_path() {
+        let mut d = changes();
+        for path in ["src/a.rs", "src/b.rs", "new.txt"] {
+            assert!(can_reveal_in_files(&d, path), "{path} exists");
+        }
+        assert!(!can_reveal_in_files(&d, "src/missing.rs"), "unknown path");
+
+        // A staged deletion with nothing else listing the path is gone.
+        d.staged.push(entry("src/gone.rs", None, "deleted"));
+        assert!(!can_reveal_in_files(&d, "src/gone.rs"));
+
+        // A staged deletion the working tree keeps (untracked or modified).
+        d.staged.push(entry("src/kept.rs", None, "deleted"));
+        d.untracked.push(entry("src/kept.rs", None, "untracked"));
+        assert!(can_reveal_in_files(&d, "src/kept.rs"));
+        d.staged.push(entry("src/kept2.rs", None, "deleted"));
+        d.unstaged.push(entry("src/kept2.rs", None, "modified"));
+        assert!(can_reveal_in_files(&d, "src/kept2.rs"));
+
+        // An unstaged deletion proves the path is gone, even when staged.
+        d.staged.push(entry("src/vanished.rs", None, "modified"));
+        d.unstaged.push(entry("src/vanished.rs", None, "deleted"));
+        assert!(!can_reveal_in_files(&d, "src/vanished.rs"));
+
+        // Conflicts keep their own actions.
+        d.conflicts.push(entry("src/bm.rs", None, "both-modified"));
+        assert!(!can_reveal_in_files(&d, "src/bm.rs"));
     }
 
     // -- headless runtime: real widget input + full-scene footer layout ---
@@ -2445,6 +2508,105 @@ mod tests {
         assert!(
             rt.state.editor.doc_load.is_some(),
             "open_doc armed a file read"
+        );
+    }
+
+    /// A normal row's menu offers `Open in Files` after the unchanged
+    /// `Open File`; picking it selects the exact path in a warm Files tree
+    /// without reading a doc, opening a tab or replacing either draft.
+    #[test]
+    fn row_menu_open_in_files_reveals_without_opening() {
+        let (mut s, _home, _guard) = editor_scene();
+        let file = |path: &str| app_core::git_view::GitViewFile {
+            path: path.into(),
+            kind: "text",
+            text: Some("orig\n".into()),
+            truncated: false,
+            size: 5,
+        };
+        // A warm tree already lists the row's path; the obstructing filter,
+        // the dirty active draft and the parked dirty tab must survive.
+        s.editor.files.paths = vec!["src/staged-00.rs".into(), "src/other.rs".into()];
+        s.editor.rebuild_file_model();
+        s.editor.files.filter = rune::edit::TextEdit::new("zzz");
+        s.editor.tabs.open(
+            &mut s.editor.doc,
+            crate::editor::draft::OpenDoc::new("src/keep.rs", &file("src/keep.rs")),
+        );
+        s.editor.doc.as_mut().unwrap().code.edit.insert("parked\n");
+        s.editor.tabs.open(
+            &mut s.editor.doc,
+            crate::editor::draft::OpenDoc::new("src/other.rs", &file("src/other.rs")),
+        );
+        s.editor.doc.as_mut().unwrap().code.edit.insert("dirty\n");
+        let order = s.editor.tabs.order.clone();
+        let draft = s.editor.doc.as_ref().unwrap().code.edit.text.clone();
+
+        let mut rt = Runtime::new(s, changes_only, (900.0, 700.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button" && e.label.as_deref() == Some("src/staged-00.rs"))
+            .expect("staged row mounted");
+        let (x, y) = (
+            row.rect[0] + row.rect[2] / 2.0,
+            row.rect[1] + row.rect[3] / 2.0,
+        );
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        let labels: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.role == "menuitem")
+            .filter_map(|e| e.label)
+            .collect();
+        assert_eq!(labels[0], "Open File");
+        assert_eq!(
+            labels[1], "Open in Files",
+            "Open in Files is a separate item after Open File"
+        );
+        let reveal = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.label.as_deref() == Some("Open in Files"))
+            .expect("Open in Files mounted");
+        click(
+            &mut rt,
+            reveal.rect[0] + reveal.rect[2] / 2.0,
+            reveal.rect[1] + reveal.rect[3] / 2.0,
+        );
+
+        let ed = &rt.state.editor;
+        assert!(ed.changes.menu.is_none(), "picking closes the menu");
+        assert_eq!(ed.section, crate::editor::state::Section::Files);
+        assert!(
+            ed.files.filter.text.is_empty(),
+            "the filter no longer hides the path"
+        );
+        assert_eq!(
+            ed.files.model.cursor(),
+            Some("src/staged-00.rs"),
+            "the exact path is selected"
+        );
+        assert!(ed.files.model.is_expanded("src"), "parents expanded");
+        assert!(ed.doc_load.is_none(), "no document read");
+        assert_eq!(ed.tabs.order, order, "no tab opened");
+        assert_eq!(
+            ed.doc.as_ref().unwrap().path,
+            "src/other.rs",
+            "the active draft is kept"
+        );
+        assert_eq!(
+            ed.doc.as_ref().unwrap().code.edit.text,
+            draft,
+            "the active draft text is untouched"
+        );
+        assert!(
+            ed.tabs.parked_doc("src/keep.rs").is_some_and(|d| d.dirty()),
+            "the parked draft is kept"
         );
     }
 

@@ -154,7 +154,7 @@ fn header(s: &State, ink: &Ink, entry: &BotListEntry) -> El {
     let mut details = row()
         .w_full()
         .gap(6.0)
-        .wrap()
+        .flex_wrap()
         .items_center()
         .child(theme::ic(glyph, 12.0, glyph_color).a11y_hidden());
     for (index, part) in parts.iter().enumerate() {
@@ -171,7 +171,7 @@ fn header(s: &State, ink: &Ink, entry: &BotListEntry) -> El {
     let labels: Vec<&str> = entries.iter().map(|(label, _)| *label).collect();
     let tabs = rune_kit::SegmentedControl::new(&labels, selected)
         .label("Bot view")
-        .width(Some(if entries.len() == 4 { 350.0 } else { 240.0 }))
+        .width(Some(if entries.len() == 4 { 400.0 } else { 240.0 }))
         .on_pick(move |s: &mut State, index: usize, _tx: &mut Tx| {
             if let Some((_, tab)) = entries.get(index) {
                 state::set_tab(s, *tab);

@@ -313,6 +313,7 @@ fn answer_create(s: &mut State) -> mpsc::Sender<Result<SessionInfo, app_core::er
         placement,
         workspace_id,
         handoff,
+        show,
         ..
     } = s.pending.remove(index)
     else {
@@ -325,6 +326,7 @@ fn answer_create(s: &mut State) -> mpsc::Sender<Result<SessionInfo, app_core::er
         placement,
         workspace_id,
         handoff,
+        show,
     });
     tx
 }
