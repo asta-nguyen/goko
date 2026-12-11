@@ -1,16 +1,17 @@
 //! The team list and native team-file transfer. Only confirmation writes to the daemon.
 
-use super::state::{self, PendingKind};
+use super::create;
+use super::state::{self, AgentOptionsState, PendingKind};
 use super::team_form;
-use super::team_runs::{self, button, field};
+use super::team_runs::{self, button};
 use app_core::error::BridgeError;
-use protocol::bot::PermissionMode;
+use protocol::bot::{BotChoice, PermissionMode};
 use protocol::message::Request;
 use protocol::team::*;
 use rune::edit::TextEdit;
 use rune::file_dialog::FileDialogOptions;
 use rune::{El, Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState};
+use rune_kit::{Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, TextInput};
 use serde::Deserialize;
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
@@ -18,7 +19,8 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::State;
-use crate::theme::{self, Ink, T11, T12, T12M, T14M};
+use crate::settings::field;
+use crate::theme::{self, Ink, T11, T11M, T12, T12M, T14M};
 
 const MAX_FILE: u64 = 64 * 1024;
 const ROLES: [(TeamRole, &str); 3] = [
@@ -118,9 +120,14 @@ struct ImportForm {
     modes: TeamRoles<PermissionMode>,
     name: TextEdit,
     names: [TextEdit; 3],
-    models: [TextEdit; 3],
-    efforts: [TextEdit; 3],
+    /// `None` is the agent's default, which the pickers name once loaded.
+    models: [Option<String>; 3],
+    efforts: [Option<String>; 3],
     agents: [ComboboxState; 3],
+    model_pickers: [ComboboxState; 3],
+    effort_pickers: [ComboboxState; 3],
+    /// Which members show their purpose and guidance.
+    details: [bool; 3],
     submission: Option<(String, PortableTeam)>,
     /// The built-in starter team: its bots get Full access like a new bot.
     starter: bool,
@@ -298,10 +305,8 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 fn initialize_import(preview: ImportPreview, starter: bool) -> ImportForm {
     let team = preview.team;
     let names = ROLES.map(|(role, _)| TextEdit::new(&team.roles.get(role).name));
-    let models = ROLES
-        .map(|(role, _)| TextEdit::new(team.roles.get(role).model.as_deref().unwrap_or_default()));
-    let efforts = ROLES
-        .map(|(role, _)| TextEdit::new(team.roles.get(role).effort.as_deref().unwrap_or_default()));
+    let models = ROLES.map(|(role, _)| team.roles.get(role).model.clone());
+    let efforts = ROLES.map(|(role, _)| team.roles.get(role).effort.clone());
     ImportForm {
         name: TextEdit::new(&team.name),
         team,
@@ -310,6 +315,9 @@ fn initialize_import(preview: ImportPreview, starter: bool) -> ImportForm {
         models,
         efforts,
         agents: Default::default(),
+        model_pickers: Default::default(),
+        effort_pickers: Default::default(),
+        details: [false; 3],
         submission: None,
         starter,
     }
@@ -326,8 +334,8 @@ fn confirm_import(s: &mut State) {
         .enumerate()
     {
         role.name = form.names[index].text.trim().into();
-        role.model = nonempty(&form.models[index].text);
-        role.effort = nonempty(&form.efforts[index].text);
+        role.model = form.models[index].clone();
+        role.effort = form.efforts[index].clone();
     }
     let key = form
         .submission
@@ -347,9 +355,41 @@ fn confirm_import(s: &mut State) {
     );
 }
 
-fn nonempty(value: &str) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_owned())
+/// Load the models and effort levels of every agent the review shows.
+fn request_import_options(s: &mut State) {
+    let Some(form) = &s.bots.teams.presets.import else {
+        return;
+    };
+    let mut agents: Vec<String> = form
+        .team
+        .roles
+        .iter()
+        .map(|(_, role)| role.agent_id.clone())
+        .collect();
+    agents.dedup();
+    for agent in agents {
+        state::request_options(s, &agent, false);
+    }
+}
+
+fn choose_agent(s: &mut State, role: TeamRole, index: usize, id: &str) {
+    let Some(form) = s.bots.teams.presets.import.as_mut() else {
+        return;
+    };
+    let chosen = match role {
+        TeamRole::Pm => &mut form.team.roles.pm,
+        TeamRole::Dev => &mut form.team.roles.dev,
+        TeamRole::Qa => &mut form.team.roles.qa,
+    };
+    if chosen.agent_id == id {
+        return;
+    }
+    chosen.agent_id = id.into();
+    form.models[index] = None;
+    form.efforts[index] = None;
+    form.model_pickers[index].close();
+    form.effort_pickers[index].close();
+    state::request_options(s, id, false);
 }
 
 pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, BridgeError>) {
@@ -368,6 +408,7 @@ pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, Bridge
             return;
         }
     };
+    let opens_review = matches!(kind, Pending::Preview | Pending::Starter);
     let panel = &mut s.bots.teams.presets;
     let valid = match kind {
         Pending::List(before) => serde_json::from_value::<PresetPage>(value).map(|page| {
@@ -435,6 +476,8 @@ pub(super) fn reply(s: &mut State, kind: Pending, response: Result<Value, Bridge
     };
     if let Err(error) = valid {
         s.bots.teams.error = Some(format!("Invalid team response: {error}"));
+    } else if opens_review {
+        request_import_options(s);
     }
 }
 
@@ -497,11 +540,18 @@ fn export_view(s: &State, ink: &Ink, export: &Export) -> El {
         )
 }
 
+/// A member's role in words, from the slot's default member role.
+fn role_title(role: TeamRole) -> &'static str {
+    let text = role.default_member_role();
+    text.split_once(':').map_or(text, |(title, _)| title)
+}
+
 fn import_view(s: &State, ink: &Ink, import: &ImportForm, layer: &mut Vec<El>) -> El {
+    let kit = &s.editor.kit;
     let (title, note) = if import.starter {
         (
             "Review starter team",
-            "This creates three new bots: a lead who also acts as PM, a developer and QA, each with Full access like a new bot. The lead can run workers from the start. Change any name or agent here; after creating, edit each bot's mode and purpose on its page, and members and roles in the team settings. Setup is not checked; no agent will start.",
+            "Three new bots: a lead who also acts as PM, a developer and QA. Change names, agents and models here; everything stays editable after you create the team. No agent starts until you post in a thread.",
         )
     } else {
         (
@@ -510,116 +560,34 @@ fn import_view(s: &State, ink: &Ink, import: &ImportForm, layer: &mut Vec<El>) -
         )
     };
     let mut content = col()
-        .gap(8.0)
-        .child(theme::txt(title, T14M, ink.text))
-        .child(theme::txt(note, T12, ink.muted).wrap())
-        .child(field(
-            s,
-            "import-team-name",
-            &import.name,
-            "Team name",
-            1,
-            |s| &mut s.bots.teams.presets.import.as_mut().unwrap().name,
-        ));
-    let agents = [
-        ComboboxOption::new("devin", "Devin"),
-        ComboboxOption::new("claude", "Claude"),
-        ComboboxOption::new("opencode", "OpenCode"),
-        ComboboxOption::new("gemini", "Gemini"),
-        ComboboxOption::new("codex", "Codex"),
-    ];
-    for (index, (role, label)) in ROLES.into_iter().enumerate() {
-        let bot = import.team.roles.get(role);
-        let read_only = !import.starter && matches!(role, TeamRole::Pm | TeamRole::Qa);
-        let choices = if read_only { &agents[..4] } else { &agents[..] };
-        // The starter's modes come from the daemon, so an older daemon that
-        // gives the team file's safe modes is shown truthfully.
-        let mode = if import.starter {
-            import.modes.get(role).as_str()
-        } else if read_only {
-            "read-only"
-        } else if bot.agent_id == "devin" {
-            "accept-edits"
-        } else {
-            "ask"
-        };
-        content = content
-            .child(theme::txt(
-                &format!(
-                    "{label} / {}",
-                    if import.submission.is_none() {
-                        mode
-                    } else {
-                        import.modes.get(role).as_str()
-                    }
+        .w_full()
+        .max_w(640.0)
+        .gap(20.0)
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(theme::txt(title, T14M, ink.text))
+                .child(theme::txt(note, T12, ink.muted).wrap()),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(theme::txt("Team name", T12M, ink.text))
+                .child(
+                    TextInput::new(&import.name)
+                        .placeholder("Team name")
+                        .width(None)
+                        .on_edit(|s: &mut State| {
+                            &mut s.bots.teams.presets.import.as_mut().unwrap().name
+                        })
+                        .build(kit)
+                        .key("import-team-name"),
                 ),
-                T12M,
-                ink.text,
-            ))
-            .child(field(
-                s,
-                &format!("import-role-name-{index}"),
-                &import.names[index],
-                "Bot name",
-                1,
-                move |s| &mut s.bots.teams.presets.import.as_mut().unwrap().names[index],
-            ))
-            .child(
-                Combobox::new(
-                    format!("import-role-agent-{index}"),
-                    &import.agents[index],
-                    choices,
-                    move |s: &mut State| {
-                        &mut s.bots.teams.presets.import.as_mut().unwrap().agents[index]
-                    },
-                )
-                .label("Local agent")
-                .current(Some(&bot.agent_id))
-                .width(340.0)
-                .on_choose(move |s: &mut State, id: &str, _: &mut Tx| {
-                    let form = s.bots.teams.presets.import.as_mut().unwrap();
-                    let chosen = match role {
-                        TeamRole::Pm => &mut form.team.roles.pm,
-                        TeamRole::Dev => &mut form.team.roles.dev,
-                        TeamRole::Qa => &mut form.team.roles.qa,
-                    };
-                    if chosen.agent_id != id {
-                        chosen.agent_id = id.into();
-                        form.models[index] = TextEdit::new("");
-                        form.efforts[index] = TextEdit::new("");
-                    }
-                })
-                .build(&s.editor.kit, layer),
-            )
-            .child(theme::txt(
-                "Model ID / effort (empty uses agent default)",
-                T11,
-                ink.muted,
-            ))
-            .child(field(
-                s,
-                &format!("import-role-model-{index}"),
-                &import.models[index],
-                "Model ID",
-                1,
-                move |s| &mut s.bots.teams.presets.import.as_mut().unwrap().models[index],
-            ))
-            .child(field(
-                s,
-                &format!("import-role-effort-{index}"),
-                &import.efforts[index],
-                "Effort",
-                1,
-                move |s| &mut s.bots.teams.presets.import.as_mut().unwrap().efforts[index],
-            ))
-            .child(
-                theme::txt(
-                    &format!("Purpose: {}\nGuidance: {}", bot.purpose, bot.guidance),
-                    T12,
-                    ink.muted,
-                )
-                .wrap_anywhere(),
-            );
+        );
+    for (index, (role, _)) in ROLES.into_iter().enumerate() {
+        content = content.child(member_card(s, ink, import, role, index, layer));
     }
     let busy = s.bots.teams.presets.busy;
     let mut create = Button::new("Create team")
@@ -627,6 +595,7 @@ fn import_view(s: &State, ink: &Ink, import: &ImportForm, layer: &mut Vec<El>) -
         .disabled(busy)
         .on_press(confirm_import);
     let mut cancel = Button::new("Cancel")
+        .variant(ButtonVariant::Outline)
         .disabled(busy)
         .on_press(|s: &mut State| s.bots.teams.presets.import = None);
     if busy {
@@ -637,9 +606,330 @@ fn import_view(s: &State, ink: &Ink, import: &ImportForm, layer: &mut Vec<El>) -
     content.child(
         row()
             .gap(8.0)
-            .child(create.build(&s.editor.kit))
-            .child(cancel.build(&s.editor.kit)),
+            .child(create.build(kit))
+            .child(cancel.build(kit)),
     )
+}
+
+/// One member as a card: who it is, its agent, model and effort, and its
+/// purpose and guidance behind a disclosure.
+fn member_card(
+    s: &State,
+    ink: &Ink,
+    import: &ImportForm,
+    role: TeamRole,
+    index: usize,
+    layer: &mut Vec<El>,
+) -> El {
+    let kit = &s.editor.kit;
+    let bot = import.team.roles.get(role);
+    let read_only = !import.starter && matches!(role, TeamRole::Pm | TeamRole::Qa);
+    // A starter's modes come from the daemon, so an older daemon that gives
+    // the team file's safe modes is shown truthfully.
+    let mode = if import.starter || import.submission.is_some() {
+        *import.modes.get(role)
+    } else if read_only {
+        PermissionMode::ReadOnly
+    } else if bot.agent_id == "devin" {
+        PermissionMode::AcceptEdits
+    } else {
+        PermissionMode::Ask
+    };
+    let (mode_label, _) = create::mode_text(mode);
+    let tone = if mode == PermissionMode::FullAccess {
+        ink.danger
+    } else {
+        ink.muted
+    };
+    let (glyph, glyph_color) = theme::agent_glyph(Some(&bot.agent_id), ink);
+    let name = import.names[index].text.trim();
+    let header = row()
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .child(theme::ic(glyph, 18.0, glyph_color))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    theme::txt(
+                        if name.is_empty() { "Unnamed" } else { name },
+                        T14M,
+                        ink.text,
+                    )
+                    .truncate(),
+                )
+                .child(theme::txt(role_title(role), T12, ink.muted)),
+        )
+        .child(
+            theme::txt(mode_label, T11M, tone)
+                .px(8.0)
+                .py(2.0)
+                .radius(999.0)
+                .border(1.0, tone.alpha(0.5)),
+        );
+
+    let agents = [
+        ("devin", "Devin"),
+        ("claude", "Claude"),
+        ("opencode", "OpenCode"),
+        ("gemini", "Gemini"),
+        ("codex", "Codex"),
+    ];
+    let choices: Vec<ComboboxOption> = agents
+        .iter()
+        .filter(|(id, _)| !read_only || *id != "codex")
+        .map(|(id, label)| {
+            let missing = s
+                .editor
+                .acp
+                .agents
+                .iter()
+                .find(|agent| agent.id == *id)
+                .is_some_and(|agent| !agent.available);
+            let mut option = ComboboxOption::new(*id, *label);
+            if missing {
+                option.detail = "Not installed".into();
+            }
+            option
+        })
+        .collect();
+    let mut body = col()
+        .w_full()
+        .gap(14.0)
+        .child(header)
+        .child(field(
+            "Bot name",
+            "Shown in the sidebar and the team chat.",
+            TextInput::new(&import.names[index])
+                .placeholder("Bot name")
+                .width(None)
+                .on_edit(move |s: &mut State| {
+                    &mut s.bots.teams.presets.import.as_mut().unwrap().names[index]
+                })
+                .build(kit)
+                .key(format!("import-role-name-{index}")),
+            ink,
+        ))
+        .child(field(
+            "Agent",
+            "The local agent this bot runs on.",
+            Combobox::new(
+                format!("import-role-agent-{index}"),
+                &import.agents[index],
+                &choices,
+                move |s: &mut State| {
+                    &mut s.bots.teams.presets.import.as_mut().unwrap().agents[index]
+                },
+            )
+            .label("Agent")
+            .current(Some(&bot.agent_id))
+            .width(360.0)
+            .on_choose(move |s: &mut State, id: &str, _: &mut Tx| {
+                choose_agent(s, role, index, id);
+            })
+            .build(kit, layer),
+            ink,
+        ));
+    body = match s.bots.options.get(&bot.agent_id) {
+        Some(AgentOptionsState::Loading) => body.child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(theme::working_spinner(12.0, ink, kit))
+                .child(theme::txt("Loading models…", T12, ink.muted)),
+        ),
+        Some(AgentOptionsState::Failed(options)) => {
+            let agent_id = bot.agent_id.clone();
+            let mut failed = col().gap(6.0);
+            if let Some(error) = &options.error {
+                failed = failed.child(theme::txt(error, T12, ink.danger).wrap());
+            }
+            if let Some(hint) = &options.hint {
+                failed = failed.child(theme::txt(hint, T12, ink.muted).wrap());
+            }
+            body.child(
+                failed.child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut State| state::request_options(s, &agent_id, true))
+                        .build(kit),
+                ),
+            )
+        }
+        Some(AgentOptionsState::Ready(options)) => {
+            if options.models.is_empty() {
+                body = body.child(theme::txt(
+                    "This agent does not report its models, so it uses its default.",
+                    T12,
+                    ink.muted,
+                ));
+            } else {
+                body = body.child(field(
+                    "Model",
+                    "Agent default uses whatever model the agent picks.",
+                    option_select(
+                        s,
+                        import,
+                        index,
+                        false,
+                        &options.models,
+                        options.current_model.as_deref(),
+                        layer,
+                    ),
+                    ink,
+                ));
+            }
+            if !options.efforts.is_empty() {
+                body = body.child(field(
+                    "Effort",
+                    "How hard the model thinks before it answers.",
+                    option_select(
+                        s,
+                        import,
+                        index,
+                        true,
+                        &options.efforts,
+                        options.current_effort.as_deref(),
+                        layer,
+                    ),
+                    ink,
+                ));
+            }
+            body
+        }
+        None => body.child(
+            theme::txt(
+                "Enable this agent in Settings to choose its model; it uses its default until then.",
+                T12,
+                ink.muted,
+            )
+            .wrap(),
+        ),
+    };
+    let open = import.details[index];
+    let toggle = Button::new(if open {
+        "Hide purpose and guidance"
+    } else {
+        "Show purpose and guidance"
+    })
+    .variant(ButtonVariant::Ghost)
+    .on_press(move |s: &mut State| {
+        if let Some(form) = s.bots.teams.presets.import.as_mut() {
+            form.details[index] = !form.details[index];
+        }
+    })
+    .build(kit);
+    body = body.child(row().child(toggle));
+    if open {
+        let block = |label: &str, text: &str| {
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(theme::txt(label, T12M, ink.text))
+                .child(
+                    theme::txt(if text.is_empty() { "None" } else { text }, T12, ink.muted).wrap(),
+                )
+        };
+        body = body.child(
+            col()
+                .w_full()
+                .gap(12.0)
+                .child(block("Purpose", &bot.purpose))
+                .child(block("Guidance", &bot.guidance)),
+        );
+    }
+    body.w_full()
+        .padding(16.0)
+        .radius(8.0)
+        .border(1.0, ink.border)
+        .fill(ink.panel)
+        .key(format!("import-member-{index}"))
+}
+
+/// Test hook: pick a member's model as its picker would.
+#[cfg(test)]
+pub(crate) fn choose_import_model(s: &mut State, index: usize, model: &str) {
+    if let Some(form) = s.bots.teams.presets.import.as_mut() {
+        form.models[index] = Some(model.to_owned());
+    }
+}
+
+fn option_select(
+    s: &State,
+    import: &ImportForm,
+    index: usize,
+    effort: bool,
+    choices: &[BotChoice],
+    default: Option<&str>,
+    layer: &mut Vec<El>,
+) -> El {
+    let name = |value: &str| {
+        choices
+            .iter()
+            .find(|choice| choice.value == value)
+            .map(|choice| choice.name.as_str())
+    };
+    let default_name = default.and_then(name).map_or_else(
+        || "Agent default".to_owned(),
+        |name| format!("Agent default ({name})"),
+    );
+    let mut options = vec![ComboboxOption::new("", &default_name)];
+    options.extend(choices.iter().map(|choice| {
+        let mut option = ComboboxOption::new(&choice.value, &choice.name);
+        option.detail = choice.description.clone().unwrap_or_default();
+        option
+    }));
+    let (key, label, picker, current) = if effort {
+        (
+            format!("import-role-effort-{index}"),
+            "Effort",
+            &import.effort_pickers[index],
+            import.efforts[index].as_deref(),
+        )
+    } else {
+        (
+            format!("import-role-model-{index}"),
+            "Model",
+            &import.model_pickers[index],
+            import.models[index].as_deref(),
+        )
+    };
+    let help = current
+        .map(|value| name(value).unwrap_or(value))
+        .unwrap_or(&default_name);
+    Combobox::new(key, picker, &options, move |s: &mut State| {
+        let form = s.bots.teams.presets.import.as_mut().unwrap();
+        if effort {
+            &mut form.effort_pickers[index]
+        } else {
+            &mut form.model_pickers[index]
+        }
+    })
+    .current(Some(current.unwrap_or("")))
+    .placeholder(current.unwrap_or(&default_name))
+    .label(label)
+    .help(help)
+    .search_placeholder(if effort {
+        "Search effort levels"
+    } else {
+        "Search models"
+    })
+    .width(360.0)
+    .popover_width(crate::picker::list_width(360.0))
+    .on_choose(move |s: &mut State, id: &str, _: &mut Tx| {
+        if let Some(form) = s.bots.teams.presets.import.as_mut() {
+            let value = (!id.is_empty()).then(|| id.to_owned());
+            if effort {
+                form.efforts[index] = value;
+            } else {
+                form.models[index] = value;
+            }
+        }
+    })
+    .build(&s.editor.kit, layer)
 }
 
 #[cfg(test)]

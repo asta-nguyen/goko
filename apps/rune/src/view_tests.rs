@@ -10641,7 +10641,7 @@ fn bots_starter_team_is_reviewed_then_created_with_full_access() {
     let mut s = bots_scene();
     s.daemon.set_version("0.6.0");
     feed_team_list(&mut s, Vec::new());
-    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    let mut rt = Runtime::new(s, view, (1400.0, 2600.0), Env::new(true, 2.0));
     rt.frame(0.0);
     click_label(&mut rt, "New team");
     settle(&mut rt);
@@ -10671,12 +10671,46 @@ fn bots_starter_team_is_reviewed_then_created_with_full_access() {
             "modes": {"pm":"full-access","dev":"full-access","qa":"full-access"}
         }),
     );
+    assert!(
+        matches!(
+            rt.state.bots.sent.last(),
+            Some(protocol::message::Request::BotAgentOptions { agent, .. }) if agent.id == "opencode"
+        ),
+        "the review loads the agent's models and efforts"
+    );
     rt.invalidate();
     settle(&mut rt);
     assert!(bot_has(&rt, "Review starter team"));
-    for label in ["PM / full-access", "Dev / full-access", "QA / full-access"] {
-        assert!(bot_has(&rt, label), "{label}");
+    assert!(bot_has(&rt, "Loading models…"));
+    for title in ["Lead and PM", "Developer", "QA"] {
+        assert!(bot_has(&rt, title), "{title}");
     }
+    let badges = els(&rt)
+        .into_iter()
+        .filter(|element| element.text.as_deref() == Some("Full access"))
+        .count();
+    assert_eq!(badges, 3, "each member shows its mode");
+    assert!(
+        !bot_has(&rt, "Purpose"),
+        "purpose and guidance start folded"
+    );
+
+    rt.state.bots.options.insert(
+        "opencode".into(),
+        bots::state::AgentOptionsState::Ready(bot_agent_options("opencode")),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Agent default (Fast Model)"),
+        "the model picker names the agent's default"
+    );
+    assert!(bot_has(&rt, "Agent default (High Effort)"));
+    click_label(&mut rt, "Show purpose and guidance");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Purpose"));
+    assert!(bot_has(&rt, &team.roles.pm.purpose));
+    bots::team_presets::choose_import_model(&mut rt.state, 1, "accurate");
     click_label(&mut rt, "Create team");
     match rt.state.bots.sent.last() {
         Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
@@ -10685,6 +10719,8 @@ fn bots_starter_team_is_reviewed_then_created_with_full_access() {
                     assert!(starter);
                     assert_eq!(team.name, "Starter team");
                     assert_eq!(team.roles.pm.name, "Lead");
+                    assert_eq!(team.roles.pm.model, None, "agent default stays unset");
+                    assert_eq!(team.roles.dev.model.as_deref(), Some("accurate"));
                 }
                 other => panic!("expected a starter confirm, got {other:?}"),
             }
