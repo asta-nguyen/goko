@@ -252,18 +252,37 @@ fn settle_once(
             .ok_or_else(|| BotError::internal("the dispatch's worker is missing"))?;
         (current, worker)
     };
-    let facts = observe(Path::new(&worker.path), &worker.branch, &worker.base_sha);
-    {
+    // The settlement is committed: a failed note or read below must not make
+    // the caller treat it as unsettled, or the completion credit and the
+    // lead's wake would be lost while a retry only sees a terminal dispatch.
+    let noted = (|| -> Result<TeamDispatch, BotError> {
+        let facts = observe(Path::new(&worker.path), &worker.branch, &worker.base_sha);
+        {
+            let conn = store.lock()?;
+            conn.execute(
+                "UPDATE bot_team_dispatches SET facts=?3 WHERE thread_id=?1 AND id=?2",
+                params![thread_id, dispatch.id, facts.to_string()],
+            )?;
+        }
+        let text = format!("Worker {outcome}.\n\n{summary}\n\n{}", describe(&facts));
+        post(store, thread_id, &worker.id, &text)?;
         let conn = store.lock()?;
-        conn.execute(
-            "UPDATE bot_team_dispatches SET facts=?3 WHERE thread_id=?1 AND id=?2",
-            params![thread_id, dispatch.id, facts.to_string()],
-        )?;
-    }
-    let text = format!("Worker {outcome}.\n\n{summary}\n\n{}", describe(&facts));
-    post(store, thread_id, &worker.id, &text)?;
-    let conn = store.lock()?;
-    Ok((find_dispatch(&conn, thread_id, &dispatch.id)?, true))
+        find_dispatch(&conn, thread_id, &dispatch.id)
+    })();
+    let settled = noted.unwrap_or_else(|_| TeamDispatch {
+        status: if status == "succeeded" {
+            TeamDispatchStatus::Succeeded
+        } else if status == "failed" {
+            TeamDispatchStatus::Failed
+        } else {
+            TeamDispatchStatus::Ended
+        },
+        outcome: Some(outcome.to_owned()),
+        summary: Some(summary.to_owned()),
+        updated_at: now,
+        ..dispatch
+    });
+    Ok((settled, true))
 }
 
 /// What the worktree shows once the dispatch has settled. Observed only: it

@@ -3427,6 +3427,55 @@ mod tests {
             .any(|message| message.body["text"] == "wrote the docs"));
     }
 
+    #[tokio::test]
+    async fn a_report_whose_note_fails_after_commit_still_counts_as_settled() {
+        let l = live("worker-report-note-fails");
+        let (pm, dev) = (bot(&l.service, "Lead"), bot(&l.service, "Dev"));
+        put_preset(&l.service, true, &pm, &dev);
+        let task =
+            team_tasks::create(&l.service.store, "thread", "Docs", "Write docs", &[]).unwrap();
+        let s = start(
+            WorkerWho::Agent {
+                id: "devin".into(),
+                model: None,
+                effort: None,
+            },
+            WorkerWhat::Task(task.id.clone()),
+        );
+        let planned = plan(&l.service, &s, Some(&options(&[], &[]))).unwrap();
+        let receipt = create(&l.service, &s, planned).unwrap();
+        let store = &l.service.store;
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER no_posts BEFORE INSERT ON bot_team_posts
+                 BEGIN SELECT RAISE(ABORT, 'posts are down'); END;",
+            )
+            .unwrap();
+        let (dispatch, settled) = team_dispatch::report_done(
+            store,
+            "thread",
+            &receipt.dispatch.id,
+            DispatchOutcome::Succeeded,
+            "shipped",
+        )
+        .unwrap();
+        assert!(settled, "the committed settlement is reported once");
+        assert_eq!(dispatch.status, TeamDispatchStatus::Succeeded);
+        assert_eq!(dispatch.summary.as_deref(), Some("shipped"));
+        assert_eq!(worker_field(store, &receipt.worker.id, "status"), "done");
+        let (_, again) = team_dispatch::report_done(
+            store,
+            "thread",
+            &receipt.dispatch.id,
+            DispatchOutcome::Succeeded,
+            "shipped",
+        )
+        .unwrap();
+        assert!(!again, "a repeated report is not settled twice");
+    }
+
     async fn wait_for_gone(path: &Path) {
         for _ in 0..200 {
             if !path.exists() {
