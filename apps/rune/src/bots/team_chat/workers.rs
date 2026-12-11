@@ -455,6 +455,76 @@ pub(super) fn context(
     )
 }
 
+/// One line above the composer: who is replying, which worker is on which
+/// task, and who is queued for a turn. Built from the thread's live detail.
+pub(super) fn activity(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    detail: &TeamThreadDetail,
+) -> Option<El> {
+    let mut parts: Vec<(String, rune::Color)> = Vec::new();
+    let mut replying: Vec<&str> = Vec::new();
+    for post in detail.posts.iter().filter(|post| {
+        post.status == protocol::team::TeamPostStatus::Running
+            && post.kind != protocol::team::TeamPostKind::Owner
+            && post.worker_id.is_none()
+    }) {
+        if !replying.contains(&post.name.as_str()) {
+            replying.push(&post.name);
+        }
+    }
+    if !replying.is_empty() {
+        let verb = if replying.len() == 1 { "is" } else { "are" };
+        parts.push((
+            format!("{} {verb} replying", replying.join(", ")),
+            ink.accent,
+        ));
+    }
+    for worker in detail.workers.iter().filter(|worker| active(worker.status)) {
+        let name = worker_name(s, worker, preset);
+        let task = detail
+            .tasks
+            .iter()
+            .find(|task| task.id == worker.task_id)
+            .map_or(String::new(), |task| format!(": {}", task.title));
+        let mut text = format!("{name} on {}{task}", worker.task_id);
+        let color = match worker.status {
+            TeamWorkerStatus::Running => ink.text,
+            TeamWorkerStatus::WaitingForYou => ink.warning,
+            _ => ink.muted,
+        };
+        if worker.status != TeamWorkerStatus::Running {
+            text.push_str(&format!(" ({})", status(worker.status).to_lowercase()));
+        }
+        parts.push((text, color));
+    }
+    if !detail.waiting.is_empty() {
+        parts.push((format!("Waiting: {}", detail.waiting.join(", ")), ink.muted));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut line = row()
+        .key("team-activity")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .items_center()
+        .flex_wrap()
+        .py(2.0);
+    for (text, color) in parts {
+        line = line.child(
+            theme::txt(&text, T11, color)
+                .min_w(0.0)
+                .max_w(320.0)
+                .truncate()
+                .help(&text),
+        );
+    }
+    Some(line)
+}
+
 pub(super) fn tray(
     s: &State,
     ink: &Ink,

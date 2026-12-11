@@ -1817,13 +1817,6 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
     for post in &detail.posts {
         thread = thread.child(post_view(s, ink, preset, &members, post));
     }
-    if !detail.waiting.is_empty() {
-        thread = thread.child(theme::txt(
-            &format!("Waiting: {}", detail.waiting.join(", ")),
-            T11,
-            ink.muted,
-        ));
-    }
     let messages = col()
         .key("team-messages")
         .grow(1.0)
@@ -1894,6 +1887,11 @@ fn composer_row(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
         && let Some(tray) = workers::tray(s, ink, preset, detail)
     {
         column = column.child(tray.max_w(chat::CHAT_WIDTH).w_full().min_w(0.0));
+    }
+    if let Some(detail) = &s.bots.teams.thread.detail
+        && let Some(line) = workers::activity(s, ink, preset, detail)
+    {
+        column = column.child(line.max_w(chat::CHAT_WIDTH).w_full().min_w(0.0));
     }
     column.child(composer(s, ink, preset))
 }

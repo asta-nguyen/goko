@@ -8646,6 +8646,54 @@ fn bots_team_thread_target_chip_menu_holds_skills_and_a_new_thread_for_the_edito
 }
 
 #[test]
+fn bots_team_chat_activity_line_shows_who_replies_works_and_waits() {
+    let thread = team_thread("th1", "t1", "Ship it", 100);
+    let posts = vec![team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b1"),
+        "Scout",
+        "Thinking…",
+        protocol::team::TeamPostStatus::Running,
+    )];
+    let mut detail = team_detail(thread, posts, Vec::new(), None);
+    detail.waiting = vec!["QA".into()];
+    detail.tasks.push(protocol::team::TeamTask {
+        id: "T1".into(),
+        thread_id: "th1".into(),
+        title: "Fix the cart".into(),
+        spec: "Do it".into(),
+        status: protocol::team::TeamTaskStatus::Dispatched,
+        block_reason: None,
+        depends_on: Vec::new(),
+        created_at: 1,
+        updated_at: 2,
+    });
+    detail.workers.push(worker_entry(
+        "w1",
+        "W1",
+        protocol::team::TeamWorkerStatus::WaitingForYou,
+        false,
+    ));
+    let rt = team_chat_scene(alpha_team(), detail);
+    let line = els(&rt)
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("team-activity"))
+        .expect("the activity line is mounted");
+    let composer = els(&rt)
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("team-composer"))
+        .expect("the composer is mounted")
+        .rect[1];
+    assert!(line.rect[1] < composer, "{line:?}");
+    assert!(bot_has(&rt, "Scout is replying"), "{:?}", texts_on(&rt));
+    assert!(bot_has(&rt, "Dev on T1: Fix the cart (waiting for you)"));
+    assert!(bot_has(&rt, "Waiting: QA"));
+}
+
+#[test]
 fn bots_team_chat_member_chips_wrap_instead_of_clipping() {
     let thread = team_thread("th1", "t1", "Plan", 100);
     let preset = team_preset(
