@@ -529,6 +529,27 @@ impl BotStore {
         Ok((messages, has_more))
     }
 
+    /// The text of the newest assistant message of a chat, if any.
+    pub fn last_assistant_text(&self, chat_id: &str) -> Result<Option<String>, BotError> {
+        let conn = self.lock()?;
+        let body: Option<String> = conn
+            .query_row(
+                "SELECT body FROM bot_messages
+                 WHERE chat_id = ?1 AND kind = 'text' AND role = 'assistant'
+                 ORDER BY seq DESC LIMIT 1",
+                params![chat_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(body.and_then(|body| {
+            serde_json::from_str::<Value>(&body)
+                .ok()?
+                .get("text")?
+                .as_str()
+                .map(str::to_owned)
+        }))
+    }
+
     /// The newest message time for a chat, if it has any.
     pub fn last_message_at(&self, chat_id: &str) -> Result<Option<i64>, BotError> {
         let conn = self.lock()?;
