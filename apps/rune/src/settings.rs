@@ -579,6 +579,15 @@ fn save_button(ink: &Ink) -> El {
         .child(theme::txt("Save", theme::T128, ink.white))
 }
 
+/// The Vim mode hint: the input-source advice names the OS it applies to.
+fn vim_mode_help() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Modal editing in the code editor. In Normal mode, switch the macOS input source to ABC; Vietnamese input works in Insert mode."
+    } else {
+        "Modal editing in the code editor. In Normal mode, switch your keyboard to an English layout; Vietnamese input works in Insert mode."
+    }
+}
+
 fn ghost(label: &str, ink: &Ink) -> El {
     theme::btn_sm(label, None, true, ink)
 }
@@ -680,7 +689,7 @@ fn editor_section(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
         ))
         .child(field(
             "Vim mode",
-            "Modal editing in the code editor. In Normal mode, switch the macOS input source to ABC; Vietnamese input works in Insert mode.",
+            vim_mode_help(),
             rune_kit::Checkbox::new(s.editor.vim_enabled)
                 .label("Enable Vim mode")
                 .on_toggle(|s: &mut State| {
