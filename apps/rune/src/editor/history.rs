@@ -901,6 +901,7 @@ fn enqueue_commit_diff(s: &mut State, id: &str) {
         s.editor.history.path.clone()
     };
     s.editor.history.detail_loading = true;
+    s.editor.history.detail_error = None;
     if !s.editor.enqueue_read(
         checkout,
         key,
@@ -911,9 +912,37 @@ fn enqueue_commit_diff(s: &mut State, id: &str) {
         },
     ) {
         s.editor.history.detail_loading = false;
+        s.editor.history.detail_error =
+            Some((id.to_string(), "Backend queue is full — try again".into()));
     } else {
         s.editor.history.scroll_pending = s.editor.history.path.is_some();
     }
+}
+
+/// The selected commit's patch failed to load: say so with Retry, rather
+/// than falling back to "Select a commit" as if nothing were selected.
+fn detail_error_pane(s: &State, ink: &Ink) -> Option<El> {
+    let h = &s.editor.history;
+    let (id, err) = h.detail_error.as_ref()?;
+    if h.selected.as_deref() != Some(id.as_str()) {
+        return None;
+    }
+    let retry = id.clone();
+    Some(
+        col()
+            .grow(1.0)
+            .items_center()
+            .justify_center()
+            .gap(8.0)
+            .px(24.0)
+            .child(txt("Couldn't load this commit", T12M, ink.text))
+            .child(txt(err, T12, ink.danger).wrap_anywhere().max_w(520.0))
+            .child(
+                btn_sm("Retry", None, true, ink).on_press_tx(
+                    move |st: &mut State, _tx: &mut Tx| enqueue_commit_diff(st, &retry),
+                ),
+            ),
+    )
 }
 
 /// Scroll the installed commit patch to the file scope once, after the diff
@@ -2060,6 +2089,9 @@ fn right_diff_pane(s: &State, ink: &Ink, _k: &Kit) -> El {
     if h.detail_loading {
         return loading_pane("Loading commit…", ink);
     }
+    if let Some(pane) = detail_error_pane(s, ink) {
+        return pane;
+    }
     empty_pane(ink, "Select a commit to see its patch", "")
 }
 
@@ -2109,6 +2141,9 @@ fn bottom_detail_pane(s: &State, ink: &Ink, _k: &Kit) -> El {
     }
     if h.detail_loading {
         return loading_pane("Loading commit…", ink);
+    }
+    if let Some(pane) = detail_error_pane(s, ink) {
+        return pane;
     }
     empty_pane(ink, "Select a commit to see its patch", "")
 }

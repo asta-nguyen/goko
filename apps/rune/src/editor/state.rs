@@ -375,6 +375,9 @@ pub struct HistoryState {
     /// Detail patch for the selected commit.
     pub detail: Option<Patch>,
     pub detail_loading: bool,
+    /// `(commit id, error)` when the selected commit's patch failed to load;
+    /// the detail pane shows it with Retry instead of "Select a commit".
+    pub detail_error: Option<(String, String)>,
     /// Search text filtering commit subjects (desktop match dimming/jump).
     pub filter: TextEdit,
     /// Repo-wide matches for the filter, so the count and Prev/Next cover
@@ -760,6 +763,7 @@ impl EditorState {
                 selected: None,
                 detail: None,
                 detail_loading: false,
+                detail_error: None,
                 filter: TextEdit::new(""),
                 search: HistorySearch::default(),
                 layout: history_layout::HistoryLayout::default(),

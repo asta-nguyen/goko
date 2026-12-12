@@ -420,6 +420,7 @@ impl EditorState {
                 if let Some(commit) = commit {
                     // Commit detail (history pane): only the selected commit.
                     if self.history.selected.as_deref() == Some(commit.as_str()) {
+                        self.history.detail_error = None;
                         let files = rune_kit::diff::parse(&patch.raw);
                         let files = if self.history.show_all_files {
                             files
@@ -445,14 +446,18 @@ impl EditorState {
             }
             (
                 Req::Diff {
-                    commit: Some(_), ..
+                    commit: Some(commit),
+                    ..
                 },
                 Err(e),
             ) => {
                 // Commit-detail diff (history pane): release its spinner and
-                // surface the failure — the changes patch lane is untouched.
+                // show the failure in the detail pane (with Retry) for the
+                // commit it was read for — the changes patch lane is untouched.
                 self.history.detail_loading = false;
-                self.notice = Some(err_notice(&e));
+                if self.history.selected.as_deref() == Some(commit.as_str()) {
+                    self.history.detail_error = Some((commit.clone(), e));
+                }
             }
             (Req::Diff { .. }, Err(e)) => {
                 self.changes.patch_loading = false;
@@ -523,13 +528,17 @@ impl EditorState {
                     self.history.loading_more = false;
                 }
             }
-            (Req::History { .. }, Err(e)) => {
-                self.history.loading = false;
-                self.history.loading_more = false;
-                if self.history.commits.is_empty() {
-                    self.history.error = Some(e);
-                } else {
-                    self.notice = Some(stale_notice(&e));
+            (Req::History { branch, path, .. }, Err(e)) => {
+                // A failure for a branch or file scope the list has moved on
+                // from says nothing about the rows on screen.
+                if self.history.branch == *branch && self.history.path == *path {
+                    self.history.loading = false;
+                    self.history.loading_more = false;
+                    if self.history.commits.is_empty() {
+                        self.history.error = Some(e);
+                    } else {
+                        self.notice = Some(stale_notice(&e));
+                    }
                 }
             }
             (
