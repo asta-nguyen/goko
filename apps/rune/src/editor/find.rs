@@ -21,6 +21,10 @@ pub struct FindState {
     pub active: Option<usize>,
     /// Case-sensitive matching (the panel toggles it).
     pub case_sensitive: bool,
+    /// Whether the replace row shows under the find row.
+    pub replace_open: bool,
+    /// The replacement draft.
+    pub replacement: TextEdit,
 }
 
 impl Default for FindState {
@@ -37,6 +41,8 @@ impl FindState {
             matches: Vec::new(),
             active: None,
             case_sensitive: false,
+            replace_open: false,
+            replacement: TextEdit::new(""),
         }
     }
 
@@ -48,6 +54,7 @@ impl FindState {
     /// Hide the panel; query, matches and the active match survive a reopen.
     pub fn close(&mut self) {
         self.open = false;
+        self.replace_open = false;
     }
 
     /// Replace the query text (seeding from a selection, say) and recompute.
@@ -100,6 +107,22 @@ impl FindState {
                     .unwrap_or(0),
             )
         };
+    }
+
+    /// Make the first match starting at or after `pos` active (wrapping to
+    /// the first match); `None` when there are none.
+    pub fn first_from(&mut self, pos: usize) -> Option<Range<usize>> {
+        if self.matches.is_empty() {
+            self.active = None;
+            return None;
+        }
+        let index = self
+            .matches
+            .iter()
+            .position(|r| r.start >= pos)
+            .unwrap_or(0);
+        self.active = Some(index);
+        self.matches.get(index).cloned()
     }
 
     /// The active match's byte range, if any.

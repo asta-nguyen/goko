@@ -129,6 +129,9 @@ fn mounted_editables(s: &State) -> Vec<&TextEdit> {
                 }
                 if d.code.find.open {
                     v.push(&d.code.find.query);
+                    if d.code.find.replace_open {
+                        v.push(&d.code.find.replacement);
+                    }
                 }
             }
         }
@@ -159,7 +162,12 @@ fn mounted_editables_mut(s: &mut State) -> Vec<&mut TextEdit> {
                     v.push(&mut d.code.edit);
                 }
                 if d.code.find.open {
-                    v.push(&mut d.code.find.query);
+                    let find = &mut d.code.find;
+                    let replace_open = find.replace_open;
+                    v.push(&mut find.query);
+                    if replace_open {
+                        v.push(&mut find.replacement);
+                    }
                 }
             }
         }
