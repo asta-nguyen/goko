@@ -1771,7 +1771,72 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
             // branch tips line up down the column instead of hugging the far
             // edge.
             if c.head || !c.refs.is_empty() {
-                let mut badges = row().items_center().gap(4.0).shrink().clip_soft(0.0);
+                // The pills get at most 40% of the cell, so the subject keeps
+                // the rest. When that is narrow, the first pill stays (its
+                // remote suffix moves into the chip) and the other refs fold
+                // into a "+N" chip that names them all on hover.
+                let desc_w = h.desc_width;
+                let cap = if desc_w > 0.0 {
+                    (desc_w * PILL_SHARE).max(PILL_CAP_FLOOR)
+                } else {
+                    f32::INFINITY
+                };
+                let mut pills = fuse_refs(&c.refs, remote_refs);
+                // Room left for a first pill beside HEAD and the chip; when it
+                // cannot hold a readable name, every ref goes into the chip.
+                let head_w = if c.head { HEAD_PILL_W } else { 0.0 };
+                let natural = head_w + pills.iter().map(pill_width_estimate).sum::<f32>();
+                let room = cap - head_w - FOLD_CHIP_W;
+                let keep = if room >= MIN_PILL_W { 1 } else { 0 };
+                // A lone pill truncates in place: a "+1" chip would say less.
+                let folded: Vec<RefPill> = if natural > cap && pills.len() > 1 {
+                    let mut rest = pills.split_off(keep.min(pills.len()));
+                    if keep == 0 {
+                        // Nothing stays visible: the chip lists each branch,
+                        // then its fused remote-tracking twins.
+                        rest = rest
+                            .into_iter()
+                            .flat_map(|p| {
+                                let twin = (!p.remotes.is_empty()).then(|| RefPill {
+                                    name: p.name.clone(),
+                                    label: p.label.clone(),
+                                    is_tag: false,
+                                    is_remote: true,
+                                    remotes: p.remotes.clone(),
+                                });
+                                std::iter::once(RefPill {
+                                    remotes: Vec::new(),
+                                    ..p
+                                })
+                                .chain(twin)
+                            })
+                            .collect();
+                        rest
+                    } else {
+                        let first = &mut pills[0];
+                        if !first.remotes.is_empty() {
+                            rest.insert(
+                                0,
+                                RefPill {
+                                    name: first.name.clone(),
+                                    label: first.label.clone(),
+                                    is_tag: false,
+                                    is_remote: true,
+                                    remotes: std::mem::take(&mut first.remotes),
+                                },
+                            );
+                        }
+                        rest
+                    }
+                } else {
+                    Vec::new()
+                };
+                let mut badges = row()
+                    .items_center()
+                    .gap(4.0)
+                    .shrink()
+                    .clip_soft(0.0)
+                    .max_w(cap);
                 if c.head {
                     badges = badges.child(
                         el().px(6.0)
@@ -1784,10 +1849,21 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
                             .child(txt("HEAD", T11MN_BADGE, ink.white)),
                     );
                 }
-                for pill in fuse_refs(&c.refs, remote_refs) {
-                    badges = badges.child(ref_badge_el(&pill, paint, ink, color));
+                for pill in &pills {
+                    badges = badges.child(ref_badge_el(pill, paint, ink, color));
+                }
+                if !folded.is_empty() {
+                    badges = badges.child(folded_refs_chip(&folded, paint, color));
                 }
                 content = content.child(badges);
+                // Measure the cell on pill rows only; the cap reads it next frame.
+                content = content.on_layout_tx(|st: &mut State, r: [f32; 4], tx: &mut Tx| {
+                    let h = &mut st.editor.history;
+                    if (r[2] - h.desc_width).abs() > 0.5 {
+                        h.desc_width = r[2];
+                        tx.wake_after(std::time::Duration::from_millis(16));
+                    }
+                });
             }
             content = content.child(
                 txt(
@@ -1977,6 +2053,68 @@ fn ref_badge_el(pill: &RefPill, paint: Color, ink: &Ink, color: impl Fn(Color) -
             });
     }
     badge
+}
+
+/// Share of the description cell the ref pills may take.
+const PILL_SHARE: f32 = 0.4;
+/// Rough widths (gap included) used to decide whether a first pill still
+/// fits beside HEAD and the "+N" chip, and the least a readable name needs.
+const HEAD_PILL_W: f32 = 48.0;
+const FOLD_CHIP_W: f32 = 36.0;
+const MIN_PILL_W: f32 = 70.0;
+/// Narrowest the pill group is capped to, so HEAD and one short pill fit.
+const PILL_CAP_FLOOR: f32 = 72.0;
+/// Advance of one character in the pills' 11pt monospace face.
+const PILL_CHAR_W: f32 = 6.6;
+
+/// A pill's natural width, gap included, from its text: padding and border,
+/// the label (capped like the badge's own 240pt), a tag glyph and each
+/// fused remote suffix. Close enough to decide whether the pills fit.
+fn pill_width_estimate(pill: &RefPill) -> f32 {
+    let chars = |t: &str| t.chars().count() as f32 * PILL_CHAR_W;
+    let mut w = 14.0 + chars(&pill.label).min(240.0) + 4.0;
+    if pill.is_tag {
+        w += 12.0;
+    }
+    for remote in &pill.remotes {
+        w += 11.0 + chars(remote);
+    }
+    w
+}
+
+/// "+N" chip standing in for refs that did not fit; its tooltip and label
+/// name every folded ref.
+fn folded_refs_chip(folded: &[RefPill], paint: Color, color: impl Fn(Color) -> Color) -> El {
+    let names: Vec<String> = folded
+        .iter()
+        .map(|p| {
+            if p.remotes.is_empty() {
+                p.label.clone()
+            } else {
+                // A remote twin of the visible pill: name the tracking refs.
+                p.remotes
+                    .iter()
+                    .map(|r| format!("{r}/{}", p.label))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        })
+        .collect();
+    let all = names.join(", ");
+    row()
+        .px(6.0)
+        .h(20.0)
+        .radius(10.0)
+        .items_center()
+        .justify_center()
+        .border(1.0, color(paint.alpha(0.6)))
+        .label(format!("{} more refs: {all}", folded.len()))
+        .help(all)
+        .child(txt(
+            &format!("+{}", folded.len()),
+            T11MN_BADGE,
+            color(paint),
+        ))
 }
 
 /// One ref pill: a ref name, plus the remotes whose tracking ref of the same
@@ -3232,6 +3370,62 @@ mod tests {
     /// left `history.filter` read-only — typing changed nothing and rows
     /// never filtered. Click the field, type, and the parent `TextEdit` plus
     /// the toolbar match count must follow; backspacing clears it.
+    /// A narrow description cell folds the HEAD row's refs into a "+N" chip
+    /// that names them; a wide one shows every pill.
+    #[test]
+    fn narrow_description_folds_ref_pills_into_a_chip() {
+        use crate::View;
+        use rune::{Env, Runtime};
+
+        let home = app_core::test_support::TempDir::new("history-pill-fold");
+        let _guard = HomeGuard::set(home.path());
+        let build = |w: f32| {
+            let mut s = State::new(crate::test_handle());
+            s.view = View::Editor;
+            s.editor.project_id = Some("p1".into());
+            let co = PathBuf::from("/tmp/goko-qa-checkout");
+            s.editor.checkout_key = Some(checkout_key("p1", &co));
+            s.editor.checkout = Some(co);
+            s.editor.section = Section::History;
+            let mut c = commit("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &[], true);
+            c.subject = "Take a bot's compaction from the agent when it says so".into();
+            c.refs = vec![
+                "feature/long-branch-name".into(),
+                "v1.2".into(),
+                "spare".into(),
+            ];
+            s.editor.history.commits = vec![c];
+            Runtime::new(s, crate::view, (w, 700.0), Env::new(true, 2.0))
+        };
+        let labels = |rt: &Runtime<State>| -> Vec<String> {
+            rt.elements().into_iter().filter_map(|e| e.label).collect()
+        };
+
+        let mut rt = build(760.0);
+        for i in 0..4 {
+            rt.frame(i as f64 / 60.0);
+        }
+        assert!(rt.state.editor.history.desc_width > 0.0, "cell measured");
+        let ls = labels(&rt);
+        assert!(
+            ls.iter()
+                .any(|l| l.starts_with("3 more refs: feature/long-branch-name")),
+            "narrow cell folds every ref: {ls:?}"
+        );
+
+        let mut rt = build(2400.0);
+        for i in 0..4 {
+            rt.frame(i as f64 / 60.0);
+        }
+        let ls = labels(&rt);
+        assert!(!ls.iter().any(|l| l.contains("more refs")), "{ls:?}");
+        assert!(
+            ls.iter()
+                .any(|l| l == "Copy branch feature/long-branch-name"),
+            "wide cell shows the pills: {ls:?}"
+        );
+    }
+
     #[test]
     fn filter_input_types_and_filters_commit_rows() {
         use crate::View;
@@ -4226,7 +4420,8 @@ mod tests {
         use rune::{Env, Runtime};
 
         let s = pill_scene();
-        let mut rt = Runtime::new(s, crate::view, (1200.0, 800.0), Env::new(true, 2.0));
+        // Wide enough that the Description cell shows every pill unfolded.
+        let mut rt = Runtime::new(s, crate::view, (2400.0, 800.0), Env::new(true, 2.0));
         let clip = rune::clipboard::memory();
         rt.use_clipboard(&clip);
         rt.frame(0.0);
@@ -4407,7 +4602,16 @@ mod tests {
             );
         };
         check_row("Head commit", &[name]);
-        check_row("Dev commit", &[other, "release/second"]);
+        // Two long pills cannot share this 200pt cell with the subject: they
+        // fold into one chip that still names both.
+        check_row("Dev commit", &[]);
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.label.as_deref()
+                    == Some(&*format!("2 more refs: {other}, release/second"))),
+            "the folded refs are named on the chip"
+        );
 
         // The middle-ellipsized pill is still a real target: a press at this
         // width copies the exact name the tooltip shows.
