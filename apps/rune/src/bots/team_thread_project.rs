@@ -4,10 +4,11 @@ use app_core::error::BridgeError;
 use app_core::projects::ProjectView;
 use protocol::bot::{BotSkillAvailability, BotSkillProject};
 use protocol::message::Request;
-use protocol::team::TeamThread;
+use protocol::team::{TeamPreset, TeamThread, TeamThreadDetail};
 use rune::{El, ScrollSpec, col, el, row};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, Combobox, ComboboxOption, ComboboxState, ControlSize,
+    Button, ButtonVariant, Checkbox, Combobox, ComboboxOption, ComboboxState, ControlSize, Menu,
+    MenuItem, Placement,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -40,6 +41,8 @@ pub(crate) struct ProjectControls {
     choosing: bool,
     picker: ComboboxState,
     preview: Option<Preview>,
+    /// The target chip's menu is open.
+    menu: bool,
 }
 
 struct Preview {
@@ -62,8 +65,11 @@ pub(crate) fn preview_request(s: &State) -> Uuid {
         .request
 }
 
+/// The project a thread most likely means: the editor's project, else the
+/// project open in Terminal.
 pub(super) fn active_project(s: &State) -> Option<&ProjectView> {
-    project(s, s.active_project_in_view()?).filter(|project| !project.missing)
+    let id = editor_guess(s)?.project;
+    project(s, &id)
 }
 
 /// The draft default: the editor's registered project when it is available.
@@ -71,6 +77,127 @@ pub(super) fn initial_choice(s: &State) -> Choice {
     active_project(s).map_or(Choice::Unchosen, |view| {
         Choice::Project(view.project.id.clone())
     })
+}
+
+/// A draft follows the editor until the owner picks a project for it.
+pub(super) fn draft_choice(s: &State) -> Choice {
+    let chat = &s.bots.teams.thread;
+    if chat.choice_auto {
+        initial_choice(s)
+    } else {
+        chat.choice.clone()
+    }
+}
+
+/// The project a new thread is sent with: a project that a path in the
+/// message points into, else the draft's choice.
+pub(super) fn send_choice(s: &State, text: &str) -> Choice {
+    if s.bots.teams.thread.choice_auto
+        && let Some(guess) = text_guess(s, text)
+    {
+        return Choice::Project(guess.project);
+    }
+    draft_choice(s)
+}
+
+/// Where a thread's code most likely lives: a registered project and the
+/// folder in it (its root or a linked worktree) whose branch work starts from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TargetGuess {
+    pub(crate) project: String,
+    pub(crate) folder: Option<String>,
+}
+
+fn usable(s: &State, id: &str) -> bool {
+    s.editor.projects.iter().any(|view| {
+        view.project.id == id && !view.missing && view.project.workspace_id == s.workspace_id()
+    })
+}
+
+/// The editor's project and its open checkout, else the project open in
+/// Terminal at its root.
+pub(crate) fn editor_guess(s: &State) -> Option<TargetGuess> {
+    if let Some(id) = s.editor.project_id.as_deref().filter(|id| usable(s, id)) {
+        return Some(TargetGuess {
+            project: id.to_owned(),
+            folder: s
+                .editor
+                .checkout
+                .as_ref()
+                .map(|path| path.display().to_string()),
+        });
+    }
+    let id = s.active_project_in_view().filter(|id| usable(s, id))?;
+    Some(TargetGuess {
+        project: id.to_owned(),
+        folder: None,
+    })
+}
+
+/// The registered project, or one of its worktrees, that an absolute path in
+/// the text points into. The deepest folder wins, then a project's own root.
+pub(crate) fn text_guess(s: &State, text: &str) -> Option<TargetGuess> {
+    let paths = absolute_paths(text);
+    if paths.is_empty() {
+        return None;
+    }
+    let mut best: Option<((usize, bool), TargetGuess)> = None;
+    for view in &s.editor.projects {
+        if !usable(s, &view.project.id) {
+            continue;
+        }
+        let mut folders = vec![view.project.root.clone()];
+        if let Some(list) = s
+            .editor
+            .sidebar_worktrees
+            .get(&view.project.id)
+            .and_then(|worktrees| worktrees.list.as_ref())
+        {
+            folders.extend(
+                list.worktrees
+                    .iter()
+                    .filter(|worktree| !worktree.missing)
+                    .map(|worktree| worktree.path.clone()),
+            );
+        }
+        for folder in folders {
+            let base = std::path::Path::new(&folder);
+            if !paths.iter().any(|path| path.starts_with(base)) {
+                continue;
+            }
+            let rank = (base.components().count(), folder == view.project.root);
+            if best.as_ref().is_none_or(|(known, _)| rank > *known) {
+                best = Some((
+                    rank,
+                    TargetGuess {
+                        project: view.project.id.clone(),
+                        folder: Some(folder.clone()),
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, guess)| guess)
+}
+
+fn absolute_paths(text: &str) -> Vec<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    text.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '`' | '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']' | ','
+            )
+    })
+    .filter_map(|word| {
+        let word = word.trim_end_matches(['.', ':', ';', '!', '?']);
+        if let Some(rest) = word.strip_prefix("~/") {
+            return home.as_ref().map(|home| home.join(rest));
+        }
+        let path = std::path::Path::new(word);
+        path.is_absolute().then(|| path.to_path_buf())
+    })
+    .collect()
 }
 
 pub(super) fn project<'a>(s: &'a State, id: &str) -> Option<&'a ProjectView> {
@@ -99,7 +226,7 @@ pub(super) fn can_send(s: &State) -> Option<&'static str> {
             .is_none()
             .then_some("Wait for this thread to open.");
     }
-    match &chat.choice {
+    match &draft_choice(s) {
         Choice::Unchosen => Some("Choose a project or General chat to send."),
         Choice::Project(id) if project(s, id).is_none_or(|view| view.missing) => {
             Some("This project is unavailable. Choose another project or General chat.")
@@ -118,17 +245,20 @@ pub(super) fn code_project_unavailable(s: &State) -> bool {
         .is_some_and(|id| project(s, id).is_none_or(|view| view.missing))
 }
 
-fn selected(s: &State) -> (Option<&str>, bool) {
+fn selected(s: &State) -> (Option<String>, bool) {
     let chat = &s.bots.teams.thread;
     if chat.selected_thread.is_some() {
         chat.detail.as_ref().map_or((None, false), |detail| {
             (
-                detail.thread.project_id.as_deref(),
+                detail.thread.project_id.clone(),
                 detail.thread.project_skills_disabled,
             )
         })
     } else {
-        (chat.choice.project(), chat.draft_skills_disabled)
+        (
+            draft_choice(s).project().map(str::to_owned),
+            chat.draft_skills_disabled,
+        )
     }
 }
 
@@ -142,6 +272,7 @@ fn choose(s: &mut State, id: &str) {
         chat.draft_skills_disabled = false;
     }
     chat.choice = new.map_or(Choice::General, |id| Choice::Project(id.into()));
+    chat.choice_auto = false;
     chat.new_thread = true;
     chat.project_controls = ProjectControls::default();
     chat.error = None;
@@ -152,7 +283,7 @@ fn close_preview(s: &mut State) {
 }
 
 fn open_preview(s: &mut State) {
-    let Some(project_id) = selected(s).0.map(str::to_owned) else {
+    let Some(project_id) = selected(s).0 else {
         return;
     };
     let request = Uuid::new_v4();
@@ -262,9 +393,10 @@ pub(super) fn context(s: &State, ink: &Ink, layers: &mut Vec<El>) -> El {
     }
     let controls = &chat.project_controls;
     let (id, skills_disabled) = selected(s);
+    let id = id.as_deref();
     let unavailable = id.is_some_and(|id| project(s, id).is_none_or(|view| view.missing));
     let draft = chat.selected_thread.is_none();
-    let unchosen = draft && matches!(chat.choice, Choice::Unchosen);
+    let unchosen = draft && matches!(draft_choice(s), Choice::Unchosen);
     let chat_label = if unchosen {
         "No project selected".into()
     } else {
@@ -460,6 +592,184 @@ pub(super) fn context(s: &State, ink: &Ink, layers: &mut Vec<El>) -> El {
         preview_layers(s, ink, preview, skills_disabled, layers);
     }
     body
+}
+
+fn close_menu(s: &mut State) {
+    s.bots.teams.thread.project_controls.menu = false;
+}
+
+/// The thread's project and target as one chip in its top bar: "project ·
+/// branch" when a target is set, a warning when the lead needs one. A press
+/// opens the Set target sheet; its menu holds Skills and the new-thread moves.
+pub(super) fn target_chip(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    detail: &TeamThreadDetail,
+    layers: &mut Vec<El>,
+) -> El {
+    let chat = &s.bots.teams.thread;
+    let controls = &chat.project_controls;
+    let supports = s.daemon.supports_team_thread_projects();
+    let id = detail.thread.project_id.as_deref();
+    let unavailable = code_project_unavailable(s);
+    let chat_label = label(s, id);
+    let (text, tone) = match &detail.target {
+        Some(target) => {
+            let project = project(s, &target.project_id)
+                .map_or(target.project_id.as_str(), |view| {
+                    view.project.name.as_str()
+                });
+            let branch = target
+                .base_ref
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&target.base_ref);
+            (format!("{project} · {branch}"), ink.muted)
+        }
+        None if unavailable => (chat_label.clone(), ink.warning),
+        None if preset.lead_runs_workers => ("Set project and branch".into(), ink.warning),
+        None => (chat_label.clone(), ink.muted),
+    };
+    let status = if detail.active_run.is_some() {
+        "Code task active"
+    } else if detail.thread.target.is_some() {
+        "Code target set"
+    } else {
+        "Chat only"
+    };
+    let skills = match (id, unavailable, detail.thread.project_skills_disabled) {
+        (_, true, _) => "Skills unavailable".into(),
+        (Some(_), _, true) => "Skills off".into(),
+        (Some(_), _, false) => format!("Skills from {chat_label}"),
+        _ => "No project skills".into(),
+    };
+    let mut help = match &detail.target {
+        Some(target) => format!("Workers start from {}. ", target.base_ref),
+        None if preset.lead_runs_workers && !unavailable => {
+            "Set a project and branch so the lead can run workers. ".into()
+        }
+        None => String::new(),
+    };
+    if unavailable {
+        help.push_str(
+            "This thread's project is unavailable. Start a new thread for another project. ",
+        );
+    }
+    help.push_str(&format!("{skills} · {status}"));
+    let warn = tone == ink.warning;
+    let mut chip = row()
+        .key("team-target-chip")
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center()
+        .px(8.0)
+        .py(3.0)
+        .radius(6.0)
+        .fill(if warn {
+            ink.warning.alpha(0.12)
+        } else {
+            ink.text.alpha(0.06)
+        })
+        .role("button")
+        .label(format!("Set target: {text}"))
+        .help(&help)
+        .child(
+            theme::txt(&text, T11, tone)
+                .min_w(0.0)
+                .max_w(320.0)
+                .truncate(),
+        );
+    if !unavailable {
+        chip = chip
+            .hover(ink.text.alpha(0.10))
+            .press(ink.text.alpha(0.16))
+            .focusable(true)
+            .focus_ring(2.0, 1.0, ink.accent)
+            .on_press(super::team_chat_start::open_target);
+    }
+    let caret = el()
+        .size(22.0, 22.0)
+        .center()
+        .radius(6.0)
+        .hover(ink.text.alpha(0.10))
+        .press(ink.text.alpha(0.16))
+        .role("button")
+        .label("Thread options")
+        .help("Thread options")
+        .focusable(true)
+        .focus_ring(2.0, 1.0, ink.accent)
+        .child(theme::ic(&theme::CHEVRON_DOWN, 12.0, ink.muted))
+        .on_press(|s: &mut State| {
+            let controls = &mut s.bots.teams.thread.project_controls;
+            controls.menu = !controls.menu;
+        });
+    let mut menu = Menu::new("team-target-menu")
+        .trigger(caret)
+        .placement(Placement::BottomStart)
+        .open(controls.menu)
+        .on_close(close_menu)
+        .item(
+            MenuItem::new("Set target")
+                .disabled(unavailable)
+                .on_select(|s: &mut State| {
+                    close_menu(s);
+                    super::team_chat_start::open_target(s);
+                }),
+        );
+    if supports && id.is_some() {
+        menu = menu.item(MenuItem::new("Project skills").on_select(|s: &mut State| {
+            close_menu(s);
+            open_preview(s);
+        }));
+    }
+    if let Some(editor) = active_project(s).filter(|view| Some(view.project.id.as_str()) != id) {
+        let project_id = editor.project.id.clone();
+        menu = menu.separator().item(
+            MenuItem::new(format!("New thread for {}", editor.project.name)).on_select(
+                move |s: &mut State| {
+                    close_menu(s);
+                    team_chat::new_thread_for(s, Some(&project_id));
+                },
+            ),
+        );
+    } else if unavailable {
+        menu = menu
+            .separator()
+            .item(MenuItem::new("New thread").on_select(|s: &mut State| {
+                close_menu(s);
+                team_chat::new_thread(s);
+            }));
+    }
+    let trigger = menu.build(&s.editor.kit, layers);
+    if let Some(preview) = &controls.preview {
+        preview_layers(
+            s,
+            ink,
+            preview,
+            detail.thread.project_skills_disabled,
+            layers,
+        );
+    }
+    let mut bar = row()
+        .key("team-target-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .items_center()
+        .child(chip)
+        .child(trigger);
+    if !supports && s.daemon.supports_bot_skills() {
+        bar = bar.child(
+            theme::txt(
+                "This daemon uses each bot's linked skills. Update Goko for project threads.",
+                T11,
+                ink.muted,
+            )
+            .min_w(0.0)
+            .wrap(),
+        );
+    }
+    bar
 }
 
 fn preview_layers(

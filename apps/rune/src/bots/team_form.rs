@@ -54,6 +54,26 @@ pub(crate) struct DraftMember {
     pub(crate) bot_id: String,
     pub(crate) name: String,
     pub(crate) role: TextEdit,
+    /// This member's own instructions in team chat, prefilled with the
+    /// default for its place in the team.
+    pub(crate) instructions: TextEdit,
+    pub(crate) instructions_open: bool,
+}
+
+impl DraftMember {
+    fn new(bot_id: String, name: String, role: &str, instructions: &str) -> Self {
+        Self {
+            bot_id,
+            name,
+            role: TextEdit::new(role),
+            instructions: TextEdit::new(instructions),
+            instructions_open: false,
+        }
+    }
+
+    fn uses_default(&self, lead: bool) -> bool {
+        self.instructions.text.trim() == default_member_instructions(lead)
+    }
 }
 
 impl TeamDraft {
@@ -92,6 +112,7 @@ impl TeamDraft {
                     bot_id: role.bot_id.clone(),
                     name: role.name.clone(),
                     role: String::new(),
+                    instructions: String::new(),
                 })
                 .collect()
         } else {
@@ -109,15 +130,17 @@ impl TeamDraft {
         let lead = role(&preset.roles.pm);
         let dev = role(&preset.roles.dev);
         let qa = role(&preset.roles.qa);
+        let is_lead = |bot_id: &str| lead.as_deref() == Some(bot_id);
         Self {
             existing: Some(preset.clone()),
             name: TextEdit::new(&preset.name),
             members: members
                 .into_iter()
-                .map(|member| DraftMember {
-                    bot_id: member.bot_id,
-                    name: member.name,
-                    role: TextEdit::new(&member.role),
+                .map(|member| {
+                    let text = member
+                        .instructions_or_default(is_lead(&member.bot_id))
+                        .to_owned();
+                    DraftMember::new(member.bot_id, member.name, &member.role, &text)
                 })
                 .collect(),
             lead,
@@ -181,24 +204,41 @@ impl TeamDraft {
         {
             return true;
         }
-        let known_members: Vec<(&str, &str)> = if preset.members.is_empty() {
+        let lead = |bot_id: &str| bot_id == preset.roles.pm.bot_id;
+        let known_members: Vec<(&str, &str, &str)> = if preset.members.is_empty() {
             preset
                 .roles
                 .iter()
                 .filter(|(_, role)| !role.bot_id.is_empty())
-                .map(|(_, role)| (role.bot_id.as_str(), ""))
+                .map(|(_, role)| {
+                    let id = role.bot_id.as_str();
+                    (id, "", default_member_instructions(lead(id)))
+                })
                 .collect()
         } else {
             preset
                 .members
                 .iter()
-                .map(|member| (member.bot_id.as_str(), member.role.as_str()))
+                .map(|member| {
+                    let id = member.bot_id.as_str();
+                    (
+                        id,
+                        member.role.as_str(),
+                        member.instructions_or_default(lead(id)),
+                    )
+                })
                 .collect()
         };
-        let current: Vec<(&str, &str)> = self
+        let current: Vec<(&str, &str, &str)> = self
             .members
             .iter()
-            .map(|member| (member.bot_id.as_str(), member.role.text.as_str()))
+            .map(|member| {
+                (
+                    member.bot_id.as_str(),
+                    member.role.text.as_str(),
+                    member.instructions.text.trim(),
+                )
+            })
             .collect();
         if known_members != current {
             return true;
@@ -206,6 +246,20 @@ impl TeamDraft {
         self.snapshot(&self.lead).bot_id != preset.roles.pm.bot_id
             || self.snapshot(&self.dev).bot_id != preset.roles.dev.bot_id
             || self.snapshot(&self.qa).bot_id != preset.roles.qa.bot_id
+    }
+
+    /// Point the team at a new lead. A member whose instructions are still
+    /// the default for its old place gets the default for its new one.
+    fn set_lead(&mut self, lead: Option<String>) {
+        let old = self.lead.take();
+        for member in &mut self.members {
+            let was = old.as_deref() == Some(member.bot_id.as_str());
+            let is = lead.as_deref() == Some(member.bot_id.as_str());
+            if was != is && member.uses_default(was) {
+                member.instructions = TextEdit::new(default_member_instructions(is));
+            }
+        }
+        self.lead = lead;
     }
 
     fn disabled_reason(&self, busy: bool) -> Option<&'static str> {
@@ -231,6 +285,13 @@ impl TeamDraft {
         }
         if self.instructions.text.len() > INSTRUCTIONS_CAP {
             return Some("Team instructions are over 2048 bytes");
+        }
+        if self
+            .members
+            .iter()
+            .any(|member| member.instructions.text.trim().len() > MEMBER_INSTRUCTIONS_CAP)
+        {
+            return Some("A member's instructions are over 4096 bytes");
         }
         if self.existing.is_some() && !self.changed() {
             return Some("Change something to save");
@@ -295,11 +356,12 @@ pub(super) fn take_created_bot(s: &mut State, bot: &BotInfo) -> bool {
     }
     form.pending_member = false;
     if !form.members.iter().any(|member| member.bot_id == bot.id) {
-        form.members.push(DraftMember {
-            bot_id: bot.id.clone(),
-            name: bot.name.clone(),
-            role: TextEdit::new(""),
-        });
+        form.members.push(DraftMember::new(
+            bot.id.clone(),
+            bot.name.clone(),
+            "",
+            DEFAULT_MEMBER_INSTRUCTIONS,
+        ));
     }
     s.bots.dialog = None;
     s.bots.dialog_error = None;
@@ -318,13 +380,14 @@ pub(crate) fn add_member(s: &mut State, bot_id: &str) {
         return;
     }
     let first = form.members.is_empty();
-    form.members.push(DraftMember {
-        bot_id: bot_id.to_owned(),
+    form.members.push(DraftMember::new(
+        bot_id.to_owned(),
         name,
-        role: TextEdit::new(""),
-    });
+        "",
+        DEFAULT_MEMBER_INSTRUCTIONS,
+    ));
     if first && form.existing.is_none() && form.lead.is_none() {
-        form.lead = Some(bot_id.to_owned());
+        form.set_lead(Some(bot_id.to_owned()));
     }
 }
 
@@ -333,10 +396,36 @@ fn remove_member(s: &mut State, bot_id: &str) {
         return;
     };
     form.members.retain(|member| member.bot_id != bot_id);
-    for role in [&mut form.lead, &mut form.dev, &mut form.qa] {
+    for role in [&mut form.dev, &mut form.qa] {
         if role.as_deref() == Some(bot_id) {
             *role = None;
         }
+    }
+    if form.lead.as_deref() == Some(bot_id) {
+        form.lead = None;
+    }
+}
+
+fn reset_instructions(s: &mut State, index: usize) {
+    let Some(form) = &mut s.bots.teams.form else {
+        return;
+    };
+    let lead = form.lead.clone();
+    if let Some(member) = form.members.get_mut(index) {
+        let is_lead = lead.as_deref() == Some(member.bot_id.as_str());
+        member.instructions = TextEdit::new(default_member_instructions(is_lead));
+    }
+}
+
+fn toggle_instructions(s: &mut State, index: usize) {
+    if let Some(member) = s
+        .bots
+        .teams
+        .form
+        .as_mut()
+        .and_then(|form| form.members.get_mut(index))
+    {
+        member.instructions_open = !member.instructions_open;
     }
 }
 
@@ -344,12 +433,12 @@ pub(crate) fn set_role(s: &mut State, role: TeamRole, bot_id: Option<&str>) {
     let Some(form) = &mut s.bots.teams.form else {
         return;
     };
-    let slot = match role {
-        TeamRole::Pm => &mut form.lead,
-        TeamRole::Dev => &mut form.dev,
-        TeamRole::Qa => &mut form.qa,
-    };
-    *slot = bot_id.map(str::to_owned);
+    let bot_id = bot_id.map(str::to_owned);
+    match role {
+        TeamRole::Pm => form.set_lead(bot_id),
+        TeamRole::Dev => form.dev = bot_id,
+        TeamRole::Qa => form.qa = bot_id,
+    }
 }
 
 pub(crate) fn save(s: &mut State) {
@@ -373,6 +462,7 @@ pub(crate) fn save(s: &mut State) {
                     bot_id: member.bot_id.clone(),
                     name: member.name.clone(),
                     role: member.role.text.trim().to_owned(),
+                    instructions: member.instructions.text.trim().to_owned(),
                 })
                 .collect(),
             instructions: form.instructions.text.clone(),
@@ -891,32 +981,37 @@ fn members_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) -> 
     for (index, member) in form.members.iter().enumerate() {
         let bot_id = member.bot_id.clone();
         let name = member.name.clone();
+        let head = row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(super::avatar(ink, Some(&member.bot_id), &member.name, 22.0))
+            .child(theme::txt(&member.name, T12M, ink.text).w(150.0).truncate())
+            .child(
+                TextArea::new(&member.role)
+                    .placeholder("Role in this team (optional)")
+                    .width(None)
+                    .auto_grow(1, 1)
+                    .on_edit(move |s: &mut State| {
+                        &mut s.bots.teams.form.as_mut().unwrap().members[index].role
+                    })
+                    .build(kit)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                IconButton::new(&theme::X)
+                    .variant(IconButtonVariant::Ghost)
+                    .label(format!("Remove {name}"))
+                    .on_press(move |s: &mut State| remove_member(s, &bot_id))
+                    .build(kit),
+            );
         members = members.child(
-            row()
+            col()
                 .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(super::avatar(ink, Some(&member.bot_id), &member.name, 22.0))
-                .child(theme::txt(&member.name, T12M, ink.text).w(150.0).truncate())
-                .child(
-                    TextArea::new(&member.role)
-                        .placeholder("Role in this team (optional)")
-                        .width(None)
-                        .auto_grow(1, 1)
-                        .on_edit(move |s: &mut State| {
-                            &mut s.bots.teams.form.as_mut().unwrap().members[index].role
-                        })
-                        .build(kit)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    IconButton::new(&theme::X)
-                        .variant(IconButtonVariant::Ghost)
-                        .label(format!("Remove {name}"))
-                        .on_press(move |s: &mut State| remove_member(s, &bot_id))
-                        .build(kit),
-                ),
+                .gap(6.0)
+                .child(head)
+                .child(member_instructions_view(s, ink, form, index, member)),
         );
     }
     let choices: Vec<ComboboxOption> = s
@@ -979,6 +1074,80 @@ fn members_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) -> 
         ),
     );
     members
+}
+
+/// A member's own instructions behind a disclosure, with a way back to the
+/// default for its place in the team.
+fn member_instructions_view(
+    s: &State,
+    ink: &Ink,
+    form: &TeamDraft,
+    index: usize,
+    member: &DraftMember,
+) -> El {
+    let kit = &s.editor.kit;
+    let lead = form.lead.as_deref() == Some(member.bot_id.as_str());
+    let default = member.uses_default(lead);
+    let label = match (member.instructions_open, default) {
+        (true, _) => "Hide instructions",
+        (false, true) => "Instructions (default)",
+        (false, false) => "Instructions (edited)",
+    };
+    let toggle = Button::new(label)
+        .variant(ButtonVariant::GhostMuted)
+        .on_press(move |s: &mut State| toggle_instructions(s, index))
+        .build(kit);
+    let mut body = col().w_full().gap(6.0).pl(30.0).child(row().child(toggle));
+    if !member.instructions_open {
+        return body;
+    }
+    let count = member.instructions.text.trim().len();
+    let over = count > MEMBER_INSTRUCTIONS_CAP;
+    body = body
+        .child(
+            TextArea::new(&member.instructions)
+                .placeholder("How this member replies in team chat")
+                .width(None)
+                .auto_grow(3, 12)
+                .invalid(over)
+                .on_edit(move |s: &mut State| {
+                    &mut s.bots.teams.form.as_mut().unwrap().members[index].instructions
+                })
+                .build(kit),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    theme::txt(
+                        if lead {
+                            "Only this member sees these. The team list, the thread and the lead's worker commands are added for it."
+                        } else {
+                            "Only this member sees these. The team list and the thread are added for it."
+                        },
+                        T11,
+                        ink.muted,
+                    )
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(theme::txt(
+                    &format!("{count}/{MEMBER_INSTRUCTIONS_CAP}"),
+                    T11,
+                    if over { ink.danger } else { ink.muted },
+                ))
+                .child(
+                    Button::new("Reset to default")
+                        .variant(ButtonVariant::Outline)
+                        .disabled(default)
+                        .on_press(move |s: &mut State| reset_instructions(s, index))
+                        .build(kit),
+                ),
+        );
+    body
 }
 
 fn roles_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>, full: bool) -> El {

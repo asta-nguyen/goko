@@ -180,8 +180,9 @@ struct ChatSlot {
     restart: bool,
     shutting_down: bool,
     usage: Option<BotUsage>,
-    /// The agent's context shrank since the skills index was last sent, as it
-    /// does when the agent compacts its history; the index is sent again.
+    /// The agent compacted its history since the last turn: it said so, or,
+    /// for an agent that does not say, its context shrank. The next turn sends
+    /// the full context and the skills index again.
     compacted: bool,
     /// A kept team member agent: the slot goes away with its idle close.
     team_member: bool,
@@ -347,13 +348,21 @@ impl ChatManager {
     pub(crate) fn open_chat_at(&self, bot: &BotRecord, chat_id: &str) -> Result<BotChat, BotError> {
         let chat = self.chat_of(bot, chat_id)?;
         let (messages, _) = self.store.messages(&chat.id, None, HISTORY_LIMIT)?;
+        let stored = self.store.chat_context(&chat.id)?;
         let slots = self.chats.lock().unwrap();
         let slot = slots.get(&chat.id);
         Ok(BotChat {
             chat,
             messages,
             turn: slot.and_then(|slot| slot.turn.as_ref().map(|running| running.turn.clone())),
-            usage: slot.and_then(|slot| slot.usage.clone()),
+            usage: match slot.and_then(|slot| slot.usage.clone()) {
+                Some(usage) => Some(usage),
+                None => stored.map(|(used, size)| BotUsage {
+                    used,
+                    size,
+                    cost: None,
+                }),
+            },
         })
     }
 
@@ -1486,7 +1495,10 @@ async fn execute_turn(
     assistant: &mut Option<(String, String)>,
 ) -> Result<(), TurnFailure> {
     // The earlier conversation, read before this turn's user message lands.
-    let recent = recent_texts(&job.store, &job.chat_id, CONTEXT_MESSAGES);
+    let recent = job
+        .store
+        .recent_texts(&job.chat_id, CONTEXT_MESSAGES)
+        .unwrap_or_default();
     let (user_message, block) = match &job.origin {
         TurnOrigin::Owner => (Some(json!({ "text": job.text })), None),
         TurnOrigin::Project(_) => (None, None),
@@ -1689,8 +1701,19 @@ async fn execute_turn(
         };
         job.store
             .set_chat_session(&job.chat_id, Some(started.session.session_id()))?;
+        let reload_failed = started.reload_failed.clone();
         *live = Some(started);
         fresh = is_fresh;
+        if let Some(error) = reload_failed {
+            job.persist(
+                MessageRole::System,
+                MessageKind::Error,
+                json!({ "text": format!(
+                    "The agent could not reopen its earlier session ({error}), so this turn \
+                     starts a new one with the bot's context and recent conversation."
+                ) }),
+            )?;
+        }
     }
     let compacted = job
         .chats
@@ -1742,7 +1765,9 @@ async fn execute_turn(
         .unwrap_or(&job.text);
     let prompt = if let Some(team) = team_worker {
         match &team.resume {
-            Some(resume) if reused => resume.clone(),
+            // After the agent compacted, its own copy of the thread is gone,
+            // so it gets the full prompt again.
+            Some(resume) if reused && !compacted => resume.clone(),
             _ => body.to_owned(),
         }
     } else if project_worker.is_some() {
@@ -1760,7 +1785,9 @@ async fn execute_turn(
         format!("{context}\n\n{skills}\n\n{body}")
     } else {
         let skills = skills_index;
-        if fresh {
+        // After the agent compacted, its summary may have lost the soul, the
+        // memory and the recent talk, so they go again with the skills index.
+        if fresh || compacted {
             let soul = home.read_soul()?;
             let memory = home.read_memory()?;
             let context = preamble::compose_context(&soul, &memory, &recent);
@@ -1807,9 +1834,10 @@ async fn execute_turn(
               }
               match item {
                 TurnItem::Update(update) => {
-                    match acp_driver::translate(&update) {
+                    match acp_driver::translate(&job.bot.agent_id, &update) {
                         Update::Config => turn.track_config_update(&update),
                         Update::Usage(usage) => publish_usage(job, usage),
+                        Update::Compacted => mark_compacted(job),
                         Update::Text(_) if reply_cut => {}
                         Update::Text(chunk) => {
                             let chunk = match team_worker {
@@ -1883,14 +1911,27 @@ fn cap_team_reply(text: &str, chunk: String, cut: &mut bool) -> String {
     format!("{kept}{TEAM_REPLY_CUT}")
 }
 
+/// The agent said it compacted, so the next turn sends the full context again.
+fn mark_compacted(job: &TurnJob) {
+    if let Some(slot) = job.chats.lock().unwrap().get_mut(&job.chat_id) {
+        slot.compacted = true;
+    }
+}
+
 fn publish_usage(job: &TurnJob, usage: BotUsage) {
+    // An agent that does not say when it compacts is taken to have compacted
+    // when its context shrinks.
+    let guess = !acp_driver::reports_compaction(&job.bot.agent_id);
     let mut chats = job.chats.lock().unwrap();
     if let Some(slot) = chats.get_mut(&job.chat_id) {
         if slot.usage.as_ref() != Some(&usage) {
-            if slot.usage.as_ref().is_some_and(|old| usage.used < old.used) {
+            if guess && slot.usage.as_ref().is_some_and(|old| usage.used < old.used) {
                 slot.compacted = true;
             }
             slot.usage = Some(usage.clone());
+            let _ = job
+                .store
+                .set_chat_context(&job.chat_id, usage.used, usage.size);
             job.emit(Event::BotChatUsage {
                 chat_id: job.chat_id.clone(),
                 usage,
@@ -2076,26 +2117,6 @@ fn request_id_text(id: &Value) -> String {
         Value::String(text) => text.clone(),
         other => other.to_string(),
     }
-}
-
-fn recent_texts(store: &BotStore, chat_id: &str, limit: u32) -> Vec<String> {
-    let Ok((messages, _)) = store.messages(chat_id, None, limit) else {
-        return Vec::new();
-    };
-    messages
-        .into_iter()
-        .filter(|message| {
-            message.kind == MessageKind::Text
-                && matches!(message.role, MessageRole::User | MessageRole::Assistant)
-        })
-        .filter_map(|message| {
-            message
-                .body
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .collect()
 }
 
 async fn finish_turn(
@@ -2677,6 +2698,11 @@ mod tests {
         assert_eq!(reported.len(), 2, "duplicate updates are not emitted");
         assert!(reported[0].cost.is_none());
         assert_eq!(reported[1], usage);
+        // The size is kept in bot.db, so it outlives the agent and a restart.
+        assert_eq!(
+            h.manager.store.chat_context(&h.chat()).unwrap(),
+            Some((15022, 200000))
+        );
     }
 
     #[tokio::test]
@@ -3407,6 +3433,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_reload_says_so_and_rehydrates_the_context() {
+        let h = Harness::new(
+            "load FAKE_ACP_LOAD_FAIL=1",
+            PermissionMode::Ask,
+            Duration::from_millis(100),
+            Duration::from_secs(60),
+        );
+        let first = h.send("one");
+        assert_eq!(
+            wait_status(&h.store, &h.chat(), &first).await,
+            TurnStatus::Done
+        );
+        wait_log(&h.log, "session_close").await;
+        let second = h.send("two");
+        assert_eq!(
+            wait_status(&h.store, &h.chat(), &second).await,
+            TurnStatus::Done
+        );
+        let events = log_events(&h.log);
+        assert!(events
+            .iter()
+            .any(|entry| entry["event"].as_str() == Some("session_load")));
+        let prompts: Vec<String> = events
+            .iter()
+            .filter(|entry| entry["event"].as_str() == Some("prompt"))
+            .map(|entry| entry["text"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert!(prompts[1].contains("<bot-context>"), "{}", prompts[1]);
+        assert!(prompts[1].contains("one"), "{}", prompts[1]);
+        let (messages, _) = h.store.messages(&h.chat(), None, 50).unwrap();
+        assert!(messages.iter().any(|message| {
+            message.kind == MessageKind::Error
+                && message.body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("could not reopen its earlier session"))
+        }));
+        h.manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_load_capable_agent_resumes_instead_of_rehydrating() {
         let h = Harness::new(
             "load",
@@ -3446,7 +3512,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_live_session_gets_the_skills_index_again_only_after_it_compacts() {
+    async fn a_live_session_gets_its_context_again_only_after_it_compacts() {
         let h = Harness::new(
             "ok FAKE_ACP_USED=900,1000,400,500",
             PermissionMode::Ask,
@@ -3463,10 +3529,86 @@ mod tests {
         // The same session already holds the index.
         assert_eq!(prompts[1], "two");
         assert_eq!(prompts[2], "three");
-        // Its context shrank during the third turn, so the fourth resends it.
+        // Its context shrank during the third turn, so the fourth resends the
+        // index, the soul, the memory and the recent talk.
         assert!(prompts[3].contains(index), "{}", prompts[3]);
+        assert!(prompts[3].contains("<bot-context>"), "{}", prompts[3]);
+        assert!(prompts[3].contains("three"), "{}", prompts[3]);
+        assert!(prompts[3].contains("feat: demo"), "{}", prompts[3]);
         assert!(prompts[3].ends_with("\n\nfour"), "{}", prompts[3]);
         h.manager.shutdown().await;
+    }
+
+    /// The four prompts of a bot on `agent` that says, during its third turn,
+    /// that it compacted; `case` sets the fake agent's report and usage.
+    async fn compaction_prompts(agent: &str, case: &str) -> (Vec<String>, Vec<String>) {
+        let mut h = Harness::new(
+            case,
+            PermissionMode::FullAccess,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        h.apply(BotChanges {
+            agent_id: Some(agent.into()),
+            ..Default::default()
+        });
+        for text in ["one", "two", "three", "four"] {
+            assert_eq!(h.turn(text).await, TurnStatus::Done);
+        }
+        let replies = messages(&h.store, &h.chat())
+            .into_iter()
+            .filter(|m| m.role == MessageRole::Assistant && m.kind == MessageKind::Text)
+            .map(|m| m.body["text"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        let prompts = prompts(&h.log);
+        h.manager.shutdown().await;
+        (prompts, replies)
+    }
+
+    fn resends_everything(prompt: &str) -> bool {
+        prompt.contains("No available project skills.")
+            && prompt.contains("<bot-context>")
+            && prompt.contains("three")
+            && prompt.ends_with("\n\nfour")
+    }
+
+    #[tokio::test]
+    async fn claude_saying_it_compacted_sends_the_full_context_again() {
+        let (prompts, replies) = compaction_prompts("claude", "ok FAKE_ACP_COMPACT=3").await;
+        assert_eq!(prompts.len(), 4, "{prompts:?}");
+        assert_eq!(prompts[2], "three");
+        assert!(resends_everything(&prompts[3]), "{}", prompts[3]);
+        // The adapter's notes about compacting are not part of the reply.
+        assert!(
+            replies.iter().all(|reply| !reply.contains("Compacting")),
+            "{replies:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_whose_context_only_shrinks_has_not_compacted() {
+        // Claude says when it compacts, so a smaller context alone (a
+        // subagent's usage, say) does not resend everything.
+        let (prompts, _) = compaction_prompts("claude", "ok FAKE_ACP_USED=900,1000,400,500").await;
+        assert_eq!(prompts.len(), 4, "{prompts:?}");
+        assert_eq!(prompts[3], "four");
+    }
+
+    #[tokio::test]
+    async fn codex_saying_it_compacted_sends_the_full_context_again() {
+        let (prompts, replies) = compaction_prompts(
+            "codex",
+            "ok FAKE_ACP_COMPACT=3 FAKE_ACP_COMPACT_STYLE=codex",
+        )
+        .await;
+        assert_eq!(prompts.len(), 4, "{prompts:?}");
+        assert!(resends_everything(&prompts[3]), "{}", prompts[3]);
+        assert!(
+            replies
+                .iter()
+                .all(|reply| !reply.contains("Context compacted")),
+            "{replies:?}"
+        );
     }
 
     #[tokio::test]

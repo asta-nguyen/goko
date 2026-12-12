@@ -51,6 +51,28 @@ fn member_role(value: &str) -> Result<(), BotError> {
     Ok(())
 }
 
+fn member_instructions(value: &str) -> Result<(), BotError> {
+    if value.len() > MEMBER_INSTRUCTIONS_CAP
+        || value.chars().any(|ch| ch.is_control() && ch != '\n')
+    {
+        return Err(BotError::invalid(
+            "member instructions must be at most 4 KiB without control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// A member's instructions as saved: trimmed, and empty when they match the
+/// app's default, so a team keeps following the default as it changes.
+fn saved_member_instructions(member: &TeamMember, lead: bool) -> String {
+    let text = member.instructions.trim();
+    if text == default_member_instructions(lead) {
+        String::new()
+    } else {
+        text.to_owned()
+    }
+}
+
 fn instructions(value: &str) -> Result<(), BotError> {
     if value.len() > 2048 || value.chars().any(|ch| ch.is_control() && ch != '\n') {
         return Err(BotError::invalid(
@@ -68,20 +90,29 @@ fn members_from_roles(roles: &TeamRoles<TeamRoleSnapshot>) -> Vec<TeamMember> {
             bot_id: member.bot_id.clone(),
             name: member.name.clone(),
             role: String::new(),
+            instructions: String::new(),
         })
         .collect()
 }
 
 /// An imported team's members, each with its slot's default role so the team
 /// chat does not show them as having no role.
-fn members_with_default_roles(roles: &TeamRoles<TeamRoleSnapshot>) -> Vec<TeamMember> {
+fn members_with_default_roles(
+    roles: &TeamRoles<TeamRoleSnapshot>,
+    team: &PortableTeam,
+) -> Vec<TeamMember> {
     roles
         .iter()
         .filter(|(_, member)| !member.bot_id.is_empty())
-        .map(|(slot, member)| TeamMember {
-            bot_id: member.bot_id.clone(),
-            name: member.name.clone(),
-            role: slot.default_member_role().into(),
+        .map(|(slot, member)| {
+            let mut member = TeamMember {
+                bot_id: member.bot_id.clone(),
+                name: member.name.clone(),
+                role: slot.default_member_role().into(),
+                instructions: team.roles.get(slot).instructions.clone(),
+            };
+            member.instructions = saved_member_instructions(&member, slot == TeamRole::Pm);
+            member
         })
         .collect()
 }
@@ -157,6 +188,7 @@ fn check(team: &PortableTeam) -> Result<(), BotError> {
             return Err(BotError::invalid("bot purpose must be at most 2 KiB"));
         }
         guidance(&role.guidance)?;
+        member_instructions(&role.instructions)?;
         validate_option("model", role.model.as_deref())?;
         validate_option("effort", role.effort.as_deref())?;
     }
@@ -245,6 +277,7 @@ impl TeamPresets {
                         bot_id: member.bot_id.clone(),
                         name: bot.name,
                         role: member.role.clone(),
+                        instructions: member.instructions.clone(),
                     });
                 }
             }
@@ -302,6 +335,9 @@ impl TeamPresets {
                         return Err(BotError::invalid("each team member can appear only once"));
                     }
                     member_role(&member.role)?;
+                    member_instructions(&member.instructions)?;
+                    member.instructions =
+                        saved_member_instructions(member, member.bot_id == roles.pm.bot_id);
                     member.name = service.bot(&member.bot_id)?.name;
                 }
                 let snapshot = |slot: TeamRole| -> Result<TeamRoleSnapshot, BotError> {
@@ -446,6 +482,12 @@ impl TeamPresets {
                         model: bot.model,
                         effort: bot.effort,
                         guidance: member.guidance.clone(),
+                        instructions: preset
+                            .members
+                            .iter()
+                            .find(|other| other.bot_id == member.bot_id)
+                            .map(|other| other.instructions.clone())
+                            .unwrap_or_default(),
                     })
                 };
                 let team = PortableTeam {
@@ -590,8 +632,8 @@ fn import(
         let preset = TeamPreset {
             id: uuid::Uuid::new_v4().to_string(),
             revision: 1,
+            members: members_with_default_roles(&roles, &team),
             name: team.name,
-            members: members_with_default_roles(&roles),
             roles,
             instructions: String::new(),
             // The starter team is ready for work: its lead can start Dev and QA
@@ -660,6 +702,7 @@ mod tests {
             agent_id: "devin".into(),
             model: None,
             effort: None,
+            instructions: String::new(),
         };
         let team = PortableTeam {
             format: "goko-team".into(),
@@ -709,13 +752,22 @@ mod tests {
     }
 
     fn confirm(service: &BotService, request: &str, preview: &Value) -> TeamPreset {
+        confirm_with(service, request, preview, true)
+    }
+
+    fn confirm_with(
+        service: &BotService,
+        request: &str,
+        preview: &Value,
+        starter: bool,
+    ) -> TeamPreset {
         let team: PortableTeam = serde_json::from_value(preview["team"].clone()).unwrap();
         let preset = TeamPresets::act(
             service,
             TeamPresetAction::ConfirmImport {
                 request_id: request.into(),
                 team: Box::new(team),
-                starter: true,
+                starter,
             },
         )
         .unwrap();
@@ -823,5 +875,122 @@ mod tests {
         let lead = service.bot(&second.roles.pm.bot_id).unwrap();
         assert_eq!(lead.agent_id, "codex");
         assert_eq!(lead.permission_mode, PermissionMode::FullAccess);
+    }
+
+    #[test]
+    fn member_instructions_are_saved_only_when_they_differ_from_the_default() {
+        let dir = TempDir::new("team-member-instructions");
+        let service = BotService::open(dir.path()).unwrap();
+        let first = preview(&service, "claude");
+        let preset = confirm(&service, "7c1f2a3b-4d5e-4f60-8a71-92b3c4d5e6f7", &first);
+        let save = |preset: &TeamPreset, members: Vec<TeamMember>| {
+            TeamPresets::act(
+                &service,
+                TeamPresetAction::Save {
+                    preset_id: Some(preset.id.clone()),
+                    revision: Some(preset.revision),
+                    name: preset.name.clone(),
+                    roles: Box::new(preset.roles.clone()),
+                    members,
+                    instructions: String::new(),
+                    lead_runs_workers: true,
+                    lead_answers_prompts: false,
+                    worker_agent_id: String::new(),
+                    worker_model: None,
+                    worker_effort: None,
+                    worker_permission: None,
+                },
+            )
+            .map(|saved| serde_json::from_value::<TeamPreset>(saved).unwrap())
+        };
+        let mut members = preset.members.clone();
+        // The lead's box still shows the lead default; the dev's was edited.
+        members[0].instructions = format!("{DEFAULT_LEAD_INSTRUCTIONS}\n");
+        members[1].instructions = "  Only answer about tests.  ".into();
+        members[2].instructions = DEFAULT_MEMBER_INSTRUCTIONS.into();
+        let saved = save(&preset, members.clone()).unwrap();
+        let texts: Vec<_> = saved
+            .members
+            .iter()
+            .map(|member| member.instructions.as_str())
+            .collect();
+        assert_eq!(texts, ["", "Only answer about tests.", ""]);
+        let stored = TeamPresets::load(&service.store, &saved.id).unwrap();
+        assert_eq!(stored.members[1].instructions, "Only answer about tests.");
+        assert_eq!(
+            stored.members[0].instructions_or_default(true),
+            DEFAULT_LEAD_INSTRUCTIONS
+        );
+        // The team file carries them, and an import gives them back; the
+        // defaults stay out of the file.
+        let export = TeamPresets::act(
+            &service,
+            TeamPresetAction::Export {
+                preset_id: saved.id.clone(),
+                revision: saved.revision,
+            },
+        )
+        .unwrap();
+        let file: PortableTeam = serde_json::from_str(export["text"].as_str().unwrap()).unwrap();
+        assert_eq!(file.roles.pm.instructions, "");
+        assert_eq!(file.roles.dev.instructions, "Only answer about tests.");
+        assert_eq!(file.roles.qa.instructions, "");
+        let mut copy = file.clone();
+        copy.name = "Copy".into();
+        for role in [&mut copy.roles.pm, &mut copy.roles.dev, &mut copy.roles.qa] {
+            role.name = format!("{} copy", role.name);
+        }
+        let preview = TeamPresets::act(
+            &service,
+            TeamPresetAction::PreviewImport {
+                text: serde_json::to_string(&copy).unwrap(),
+                starter: false,
+            },
+        )
+        .unwrap();
+        let imported = confirm_with(
+            &service,
+            "2a3b4c5d-6e7f-4a81-9b2c-3d4e5f6a7b8c",
+            &preview,
+            false,
+        );
+        let texts: Vec<_> = imported
+            .members
+            .iter()
+            .map(|member| member.instructions.as_str())
+            .collect();
+        assert_eq!(texts, ["", "Only answer about tests.", ""]);
+        // An older file has no instructions at all and still imports.
+        let mut old: serde_json::Value = serde_json::to_value(&file).unwrap();
+        old["name"] = json!("Old");
+        for slot in ["pm", "dev", "qa"] {
+            old["roles"][slot]["name"] = json!(format!("{slot} old"));
+            old["roles"][slot]
+                .as_object_mut()
+                .unwrap()
+                .remove("instructions");
+        }
+        let preview = TeamPresets::act(
+            &service,
+            TeamPresetAction::PreviewImport {
+                text: old.to_string(),
+                starter: false,
+            },
+        )
+        .unwrap();
+        let imported = confirm_with(
+            &service,
+            "3b4c5d6e-7f80-4a92-8c3d-4e5f6a7b8c9d",
+            &preview,
+            false,
+        );
+        assert!(imported
+            .members
+            .iter()
+            .all(|member| member.instructions.is_empty()));
+
+        members[1].instructions = "x".repeat(MEMBER_INSTRUCTIONS_CAP + 1);
+        let err = save(&saved, members).unwrap_err();
+        assert!(err.to_string().contains("member instructions"), "{err}");
     }
 }

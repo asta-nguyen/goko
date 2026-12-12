@@ -356,6 +356,8 @@ impl BotService {
             bots_home.remove()?;
         }
         self.store.delete_bot(bot_id)?;
+        // The empty folder its team chat agent ran in.
+        let _ = std::fs::remove_dir_all(self.home.join("bot-team-members").join(bot_id));
         Ok(())
     }
 

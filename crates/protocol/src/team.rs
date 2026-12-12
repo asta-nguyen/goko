@@ -228,6 +228,51 @@ pub struct TeamMember {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub role: String,
+    /// This member's own instructions in team chat. Empty means the app's
+    /// default for the member's place in the team (see
+    /// [`default_member_instructions`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
+}
+
+/// Largest saved per-member instructions, in bytes.
+pub const MEMBER_INSTRUCTIONS_CAP: usize = 4 * 1024;
+
+/// What every team member is told by default about how to reply.
+pub const DEFAULT_MEMBER_INSTRUCTIONS: &str = "\
+Write @Name only when you need that member to do something or answer a question now.
+Never @mention a member to acknowledge, thank, agree, confirm, or say you are standing by. If no one else needs to act, reply without any @mention.
+Keep replies short and address the owner when the discussion reaches a conclusion.
+Reply to the latest post that addresses you.";
+
+/// The lead's default: the member default plus how it plans and hands out
+/// code work.
+pub const DEFAULT_LEAD_INSTRUCTIONS: &str = "\
+Write @Name only when you need that member to do something or answer a question now.
+Never @mention a member to acknowledge, thank, agree, confirm, or say you are standing by. If no one else needs to act, reply without any @mention.
+Keep replies short and address the owner when the discussion reaches a conclusion.
+Reply to the latest post that addresses you.
+When the request needs code changes, plan it, then create tasks and start workers with the commands in the lead-workers section. \
+If that section says workers are unavailable, ask the owner to press Set target in this thread's top bar and pick the project and branch.";
+
+/// The default instructions for a member, by whether it leads the team.
+pub fn default_member_instructions(lead: bool) -> &'static str {
+    if lead {
+        DEFAULT_LEAD_INSTRUCTIONS
+    } else {
+        DEFAULT_MEMBER_INSTRUCTIONS
+    }
+}
+
+impl TeamMember {
+    /// The instructions this member gets: its own text, or the default.
+    pub fn instructions_or_default(&self, lead: bool) -> &str {
+        if self.instructions.trim().is_empty() {
+            default_member_instructions(lead)
+        } else {
+            self.instructions.trim()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -275,6 +320,10 @@ pub struct PortableRole {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub guidance: String,
+    /// The member's own instructions in team chat. Empty, or missing from an
+    /// older file, means the app's default for the slot.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
 }
 
 impl TeamRole {
@@ -301,6 +350,7 @@ pub fn starter_team(agent: &str) -> PortableTeam {
         model: None,
         effort: None,
         guidance: guidance.into(),
+        instructions: String::new(),
     };
     PortableTeam {
         format: "goko-team".into(),
@@ -441,6 +491,17 @@ pub struct TeamPost {
     /// The worker whose reply or report this post carries, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
+    /// How full the member's context was when this reply finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
+}
+
+/// How much of an agent's context window a chat uses, as the agent last
+/// reported it. Size is the whole window, in tokens.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ContextUsage {
+    pub used: u64,
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -554,6 +615,9 @@ pub struct TeamWorker {
     pub accepted_sha: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// How full the worker's context was when its agent last reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
 }
 
 /// What an owner does to a worker from its card. `Verify` and `Accept` are

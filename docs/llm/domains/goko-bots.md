@@ -58,9 +58,16 @@ built-in Claude adapter also receives a Goko-managed skill-only root through
 `_meta.additionalRoots`; other adapters read the bounded index on demand.
 
 With `gokod` 0.8.0 or newer, a team thread pins one registered project or
-General at its first post. The project is fixed, while the owner can turn the
+General at its first post. A draft follows the editor's project (not
+Terminal's) until the owner picks one, and a registered project or worktree
+that a path in the first message points into wins. The owner can turn the
 thread's project skills off and on; Team Chat never falls back to a bot's
-personal links. A code target or team run must name the thread's project.
+personal links. Set target needs only a project and a branch: it is prefilled
+from a path in the owner's latest message, else the editor's project, and the
+branch checked out in that exact folder or worktree. Checks are optional and
+need the trust confirmation only when given. Until a worker has run, a target
+may move the thread to another project; after that, and for a team run, the
+target must name the thread's project.
 
 ## Requirements
 
@@ -354,7 +361,19 @@ The system SHALL let the owner preview and link registered projects for Home Cha
 
 - GIVEN the owner is chatting in a thread pinned to Project A
 - WHEN the editor moves to Project B and the owner starts a separate thread for B
-- THEN the original thread keeps A's identity and history, the new thread gets B's skills only, and a linked code task or target for B cannot be set on the original thread
+- THEN the original thread keeps A's identity and history, the new thread gets B's skills only, and a linked code task for B cannot be set on the original thread
+
+#### Scenario: Set target picks the folder the owner means
+
+- GIVEN a thread whose owner message names a path inside a linked worktree of Project A, while the editor shows Project B
+- WHEN the owner presses Set target
+- THEN the sheet shows Project A and the branch checked out in that worktree, warns when that worktree has uncommitted changes that workers will not get, and saves with no checks and no trust confirmation
+
+#### Scenario: A target moves a thread only before workers ran
+
+- GIVEN a thread pinned to Project A
+- WHEN the owner sets a target in Project B before any worker ran, and later tries to move it back after a worker ran
+- THEN the first target moves the thread to B, and the second is refused
 
 #### Scenario: Project skills are disabled or the source goes away
 
@@ -499,6 +518,18 @@ The system SHALL let the owner create teams with any number of member bots, a le
 - GIVEN a team whose Lead can run workers setting is off, or a thread with no bound project
 - WHEN the lead replies to a request for a code change
 - THEN the lead has no capability, and no worktree, worker or check process is created
+
+#### Scenario: A member's context fills up
+
+- GIVEN a member or worker agent reports how much of its context it uses
+- WHEN the owner reads the thread or a worker card, even after the agent closed or the daemon restarted
+- THEN each member reply shows the percentage its context had when that reply finished and each worker card shows its latest one, both in the warning color with "compacting soon" from 80% of the point where the agent compacts on its own (the smaller of its window and about 367K tokens, Claude Code's default on 1M-token models), with no cost; and when a kept member's reported context drops because the agent compacted, its next turn gets the full prompt instead of only the new posts
+
+#### Scenario: A member has its own instructions
+
+- GIVEN the owner opens the team settings, where each member's Instructions box starts with the app's default for that member (the lead's default for the lead)
+- WHEN the owner edits one member's instructions and saves
+- THEN only that member's prompt carries the edited text in place of the default, the member list, thread framing, [owner] rule and lead worker facts stay fixed, text equal to the default is saved empty so it keeps following the default, Reset to default brings the default back, the text is capped at 4 KiB, and a team file carries any edited text per role, so an import or the starter team review (where it starts folded on the default) keeps it while older files without it import with the defaults
 
 #### Scenario: A request needs code changes
 

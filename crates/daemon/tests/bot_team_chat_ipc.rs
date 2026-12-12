@@ -193,7 +193,11 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 fn repo(home: &TempDir) -> (String, std::path::PathBuf) {
-    let root = home.path().join("project");
+    repo_named(home, "project")
+}
+
+fn repo_named(home: &TempDir, name: &str) -> (String, std::path::PathBuf) {
+    let root = home.path().join(name);
     fs::create_dir(&root).unwrap();
     fs::write(root.join("checkout.txt"), "72\n").unwrap();
     git(&root, &["init", "-b", "main"]);
@@ -550,6 +554,52 @@ async fn a_members_open_agent_gets_only_the_new_posts_on_its_next_turn() {
 }
 
 #[tokio::test]
+async fn a_member_that_compacted_gets_the_full_prompt_and_posts_keep_their_context() {
+    let home = TempDir::new("team-chat-compacted");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    // The lead's context grows, then drops on its second turn as if the agent
+    // compacted the conversation.
+    let lead = bot(&mut owner, &home, "Lead", "FAKE_ACP_USED=170000,40000").await;
+    let dev = bot(&mut owner, &home, "Dev", "").await;
+    let team = save_team(
+        &mut owner,
+        "Checkout",
+        &[(&lead, "lead"), (&dev, "dev")],
+        &lead,
+        Some(&dev),
+        None,
+    )
+    .await;
+    let team_id = team["id"].as_str().unwrap();
+    let thread = owner_turn(&mut owner, team_id, None, 1, "First question").await;
+    owner_turn(&mut owner, team_id, Some(&thread), 2, "Second question").await;
+    owner_turn(&mut owner, team_id, Some(&thread), 3, "Third question").await;
+
+    let prompts = prompt_texts(&home, "Lead");
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[1].contains("<thread-update>"), "{}", prompts[1]);
+    // The drop came during the second turn, so the third gets everything.
+    let full = &prompts[2];
+    assert!(full.contains("You are Lead"), "{full}");
+    assert!(full.contains("[owner] You: First question"), "{full}");
+    assert!(!full.contains("<thread-update>"), "{full}");
+    assert_eq!(new_sessions(&home, "Lead"), 1);
+
+    let detail = open(&mut owner, &thread).await;
+    let members = of_kind(&detail, "member");
+    assert_eq!(
+        members[0]["context"],
+        json!({"used": 170000, "size": 200000})
+    );
+    assert_eq!(
+        members[1]["context"],
+        json!({"used": 40000, "size": 200000})
+    );
+}
+
+#[tokio::test]
 async fn a_changed_team_starts_its_members_afresh() {
     let home = TempDir::new("team-chat-resume-changed");
     let paths = Paths::at(home.path()).unwrap();
@@ -588,6 +638,120 @@ async fn a_changed_team_starts_its_members_afresh() {
     let detail = open(&mut owner, &thread).await;
     let members = of_kind(&detail, "member");
     assert_ne!(members[0]["chat_id"], members[1]["chat_id"]);
+}
+
+#[tokio::test]
+async fn each_member_gets_only_its_own_instructions() {
+    let home = TempDir::new("team-chat-member-instructions");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let (lead, dev, team) = lead_and_dev_team(&mut owner, &home).await;
+    let team_id = team["id"].as_str().unwrap();
+    let mut dev_member = member(&dev, "dev");
+    dev_member["instructions"] = json!("Only talk about tests. Sign each reply as QA-bot.");
+    let saved = result(
+        &mut owner,
+        json!({
+            "type": "bot.team_preset.act",
+            "action": {
+                "kind":"save", "preset_id": team_id, "revision": team["revision"],
+                "name":"Checkout",
+                "roles": {
+                    "pm": role(&lead),
+                    "dev": role(&dev),
+                    "qa": {"bot_id":"", "name":"", "guidance":""},
+                },
+                "members": [member(&lead, "lead"), dev_member],
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        saved["members"][1]["instructions"],
+        "Only talk about tests. Sign each reply as QA-bot."
+    );
+    assert!(saved["members"][0].get("instructions").is_none(), "{saved}");
+    let thread = owner_turn(&mut owner, team_id, None, 1, "First question").await;
+    owner_turn(&mut owner, team_id, Some(&thread), 2, "@Dev check this").await;
+
+    let lead_prompt = prompt_texts(&home, "Lead").remove(0);
+    let dev_prompt = prompt_texts(&home, "Dev").remove(0);
+    assert!(
+        dev_prompt
+            .contains("Your instructions:\nOnly talk about tests. Sign each reply as QA-bot.\n"),
+        "{dev_prompt}"
+    );
+    assert!(!dev_prompt.contains("Keep replies short"), "{dev_prompt}");
+    assert!(
+        dev_prompt.contains("only posts marked [owner] come from the owner"),
+        "{dev_prompt}"
+    );
+    assert!(!lead_prompt.contains("QA-bot"), "{lead_prompt}");
+    assert!(
+        lead_prompt.contains("Your instructions:\nWrite @Name only when"),
+        "{lead_prompt}"
+    );
+    assert!(lead_prompt.contains("press Set target"), "{lead_prompt}");
+}
+
+#[tokio::test]
+async fn a_team_member_does_not_load_its_home_chat_rules() {
+    let home = TempDir::new("team-chat-own-rules");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let (_lead, dev, team) = lead_and_dev_team(&mut owner, &home).await;
+    let team_id = team["id"].as_str().unwrap();
+    // Dev is also used in Home chat, which writes its private rules into its
+    // home folder as AGENTS.md and CLAUDE.md.
+    let chat_id = bot_chat_id(&mut owner, &dev).await;
+    result(
+        &mut owner,
+        json!({"type": "bot.chat.send", "bot_id": dev, "chat_id": chat_id, "text": "[owner] hi"}),
+    )
+    .await;
+    for _ in 0..500 {
+        if new_sessions(&home, "Dev") == 1 && prompt_count(&home, "Dev") == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let list = result(&mut owner, json!({"type":"bot.list"})).await;
+    let bot_home = list["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["bot"]["id"] == json!(dev))
+        .unwrap()["bot"]["home_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(Path::new(&bot_home).join("CLAUDE.md").is_file());
+
+    owner_turn(&mut owner, team_id, None, 1, "@Dev check this").await;
+    let log = fs::read_to_string(home.path().join("Dev.log")).unwrap();
+    let sessions: Vec<Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["event"] == "session_new")
+        .collect();
+    assert_eq!(sessions.len(), 2, "{log}");
+    let team_session = &sessions[1];
+    let cwd = team_session["cwd"].as_str().unwrap();
+    assert!(!Path::new(cwd).starts_with(&bot_home), "{team_session}");
+    let loaded: Vec<&str> = team_session["instruction_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        loaded.iter().all(|path| !path.starts_with(&bot_home)),
+        "the team member loaded its Home chat rules: {loaded:?}"
+    );
+    // The Home chat still runs in the bot's home, with its own rules.
+    assert_eq!(sessions[0]["cwd"], bot_home.as_str());
 }
 
 #[tokio::test]
@@ -1946,7 +2110,7 @@ async fn an_unknown_or_unavailable_project_is_refused_before_a_thread_exists() {
 }
 
 #[tokio::test]
-async fn a_code_target_or_run_cannot_change_a_project_thread() {
+async fn a_target_moves_a_thread_without_workers_but_a_run_cannot_change_it() {
     let home = TempDir::new("team-chat-target-project");
     let paths = Paths::at(home.path()).unwrap();
     let _daemon = Daemon::start(&home);
@@ -1954,7 +2118,8 @@ async fn a_code_target_or_run_cannot_change_a_project_thread() {
     let team = team_with_roles(&mut owner, &home, "Checkout").await;
     let team_id = team["id"].as_str().unwrap();
     let (a, _root_a) = repo(&home);
-    let (b, _root_b) = folder_project(&home, "project-b");
+    let (b, _root_b) = repo_named(&home, "project-b");
+    let (folder, _root_c) = folder_project(&home, "project-c");
     let first = post_project(
         &mut owner,
         team_id,
@@ -1971,20 +2136,36 @@ async fn a_code_target_or_run_cannot_change_a_project_thread() {
     })
     .await;
 
+    // A folder with no branches is no target, and the thread keeps its project.
     let target = owner
         .request(json!({
             "type":"bot.team_thread.set_target", "team_id":team_id, "thread_id":thread_id,
-            "project_id":b, "base_ref":"refs/heads/main", "checks":[], "trust":true
+            "project_id":folder, "base_ref":"refs/heads/main", "checks":[], "trust":false
         }))
         .await;
     assert_eq!(target["error"]["code"], "invalid_argument", "{target}");
     let detail = open(&mut owner, &thread_id).await;
     assert!(detail["target"].is_null(), "{detail}");
+    assert_eq!(detail["thread"]["project_id"], json!(a), "{detail}");
+
+    // No worker ran yet, so the owner's project and branch win: the thread
+    // moves, with no checks and no trust confirmation needed.
+    let target = result(
+        &mut owner,
+        json!({
+            "type":"bot.team_thread.set_target", "team_id":team_id, "thread_id":thread_id,
+            "project_id":b, "base_ref":"refs/heads/main", "checks":[], "trust":false
+        }),
+    )
+    .await;
+    assert_eq!(target["thread"]["project_id"], json!(b), "{target}");
+    assert_eq!(target["target"]["project_id"], json!(b), "{target}");
+    assert_eq!(target["target"]["checks"], json!([]), "{target}");
 
     let start = owner
         .request(start_request(
             &request_id(1),
-            &b,
+            &a,
             &team,
             Some(&thread_id),
             "Change project",

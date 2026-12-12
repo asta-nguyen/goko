@@ -112,7 +112,11 @@ fn git(root: &Path, args: &[&str]) -> String {
 
 /// A registered project checkout with one commit on `main`.
 fn repo(home: &TempDir) -> (String, PathBuf) {
-    let root = home.path().join("project");
+    repo_named(home, "project")
+}
+
+fn repo_named(home: &TempDir, name: &str) -> (String, PathBuf) {
+    let root = home.path().join(name);
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("checkout.txt"), "72\n").unwrap();
     git(&root, &["init", "-b", "main"]);
@@ -547,6 +551,7 @@ async fn worker_start_validates_its_arguments_before_any_launch() {
 async fn the_owner_stops_clears_and_opens_a_worker_while_the_lead_cannot() {
     let home = TempDir::new("workers-owner-stop");
     let (project, root) = repo(&home);
+    let (other, _other_root) = repo_named(&home, "project-b");
     let home_path = home.path().to_path_buf();
     let server = TestServer::start_with_bots_in(home);
     let mut owner = server.authenticated().await;
@@ -577,6 +582,22 @@ async fn the_owner_stops_clears_and_opens_a_worker_while_the_lead_cannot() {
     assert_eq!(
         worker_status(&mut owner, &thread_id, &worker_id).await,
         "running"
+    );
+
+    // Once a worker ran, the thread stays in its project.
+    let moved = owner
+        .request(json!({
+            "type":"bot.team_thread.set_target", "team_id":team_id, "thread_id":thread_id,
+            "project_id":other, "base_ref":"refs/heads/main", "checks":[], "trust":false
+        }))
+        .await;
+    assert_eq!(moved["error"]["code"], "invalid_argument", "{moved}");
+    assert!(
+        moved["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already ran workers"),
+        "{moved}"
     );
 
     // The owner opens the card: transcript and diff are available, and the base
@@ -1058,8 +1079,16 @@ async fn a_lead_start_and_a_worker_done_settle_over_the_wire() {
     let home_path = home.path().to_path_buf();
     let server = TestServer::start_with_bots_in(home);
     let mut owner = server.authenticated().await;
-    let (team, lead, _dev) =
-        team_with_member_case(&mut owner, &home_path, "team_worker_done").await;
+    let (team, lead, dev) = team_with_member_case(
+        &mut owner,
+        &home_path,
+        "team_worker_done FAKE_ACP_USED=5000",
+    )
+    .await;
+    // Dev's Home chat rules, as its Home chat writes them.
+    let dev_home = dev["home_path"].as_str().unwrap().to_owned();
+    std::fs::write(Path::new(&dev_home).join("CLAUDE.md"), "Home chat rules").unwrap();
+    std::fs::write(Path::new(&dev_home).join("AGENTS.md"), "Home chat rules").unwrap();
     let team_id = team["id"].as_str().unwrap();
     let thread_id = new_thread(&mut owner, team_id, 1).await;
     set_target(&mut owner, team_id, &thread_id, &project).await;
@@ -1092,6 +1121,8 @@ async fn a_lead_start_and_a_worker_done_settle_over_the_wire() {
         .find(|worker| worker["id"] == worker_id)
         .unwrap();
     assert_eq!(worker["status"], "done");
+    // The card shows how full the worker's context got.
+    assert_eq!(worker["context"], json!({"used": 5000, "size": 200000}));
     let dispatch = detail["dispatches"]
         .as_array()
         .unwrap()
@@ -1120,6 +1151,22 @@ async fn a_lead_start_and_a_worker_done_settle_over_the_wire() {
     assert_eq!(git(&root, &["status", "--porcelain"]), "");
     let log = std::fs::read_to_string(home_path.join("Dev.log")).unwrap();
     assert!(log.contains("\"code\": 0"), "{log}");
+    // The worker runs in its worktree and loads none of Dev's Home chat rules.
+    let session = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry["event"] == "session_new")
+        .expect("the worker opened a session");
+    assert_eq!(session["cwd"], worker["path"], "{session}");
+    assert!(
+        session["instruction_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .all(|path| !path.starts_with(&dev_home)),
+        "{session}"
+    );
     bots.revoke_capability(&lead_token);
 }
 

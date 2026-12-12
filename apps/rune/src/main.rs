@@ -1061,6 +1061,12 @@ impl State {
                 }
                 return;
             }
+            backend::Req::GetSetting { key } if key == bots::team_chat::PANEL_KEY => {
+                if let Ok(backend::ReplyData::Setting(Some(raw))) = &reply.result {
+                    self.bots.teams.thread.panel_open = raw != "closed";
+                }
+                return;
+            }
             backend::Req::GetSetting { key } if key == bots::state::SELECTED_KEY => {
                 if let Ok(backend::ReplyData::Setting(Some(raw))) = &reply.result {
                     self.bots.restore_selection(raw);
@@ -1614,6 +1620,13 @@ fn setup(s: &mut State, waker: rune::Waker) {
         &mut s.editor.backend,
         backend::Job::project(backend::Req::GetSetting {
             key: editor::vim::VIM_KEY.to_string(),
+        }),
+    );
+    // The team chat's task panel restores on the same lane.
+    let _ = backend::enqueue(
+        &mut s.editor.backend,
+        backend::Job::project(backend::Req::GetSetting {
+            key: bots::team_chat::PANEL_KEY.to_string(),
         }),
     );
     // The Bots view's selected bot restores on the same lane.

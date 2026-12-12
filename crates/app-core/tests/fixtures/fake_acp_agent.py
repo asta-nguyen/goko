@@ -44,6 +44,7 @@ if CASE == "with_grandchild" and CHILD_PIDFILE:
 _sessions = 0
 _prompts = 0
 _usage_prompts = 0
+_compact_prompts = 0
 _configs = {}
 CONFIG_CASES = ("config", "config_noload")
 OPTION_CASES = CONFIG_CASES + ("perm_options", "perm_kinds", "perm_repeat", "team_pm", "team_dev", "team_qa", "team_chat")
@@ -168,13 +169,28 @@ def new_session(request_id, params):
     _sessions += 1
     session_id = "sess-%d" % _sessions
     log({"event": "session_new", "sessionId": session_id, "cwd": params.get("cwd"),
-         "meta": params.get("_meta")})
+         "meta": params.get("_meta"), "instruction_files": instruction_files(params.get("cwd"))})
     if CASE == "hang_new":
         return
     result = {"sessionId": session_id}
     if CASE in OPTION_CASES:
         result.update(config_result(session_id))
     send({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+
+def instruction_files(cwd):
+    """The AGENTS.md and CLAUDE.md files a real agent would load: in the
+    working folder and each folder above it, as Claude Code and Codex do."""
+    found = []
+    folder = os.path.abspath(cwd) if cwd else None
+    while folder:
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            path = os.path.join(folder, name)
+            if os.path.isfile(path):
+                found.append(path)
+        parent = os.path.dirname(folder)
+        folder = parent if parent != folder else None
+    return found
 
 
 def load_session(request_id, params):
@@ -186,6 +202,10 @@ def load_session(request_id, params):
             "meta": params.get("_meta"),
         }
     )
+    if os.environ.get("FAKE_ACP_LOAD_FAIL"):
+        send({"jsonrpc": "2.0", "id": request_id,
+              "error": {"code": -32002, "message": "session not found"}})
+        return
     result = config_result(params.get("sessionId")) if CASE == "config" else {}
     send({"jsonrpc": "2.0", "id": request_id, "result": result})
 
@@ -337,6 +357,20 @@ def prompt(request_id, params):
         value = int(values[min(_usage_prompts, len(values) - 1)])
         _usage_prompts += 1
         session_update(session_id, {"sessionUpdate": "usage_update", "used": value, "size": 200000})
+    # FAKE_ACP_COMPACT="3" names the prompts (counted from 1) during which the
+    # agent compacts and says so the way its ACP adapter does: Claude's by
+    # default, Codex's with FAKE_ACP_COMPACT_STYLE=codex.
+    compact = os.environ.get("FAKE_ACP_COMPACT")
+    if compact:
+        global _compact_prompts
+        _compact_prompts += 1
+        if str(_compact_prompts) in compact.split(","):
+            if os.environ.get("FAKE_ACP_COMPACT_STYLE") == "codex":
+                notes = ["Context compacted\n"]
+            else:
+                notes = ["Compacting...", "\n\nCompacting completed."]
+            for note in notes:
+                update(session_id, note)
     if CASE in ("team_pm", "team_dev", "team_qa"):
         import subprocess
         if CASE == "team_pm":

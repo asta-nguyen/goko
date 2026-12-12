@@ -110,6 +110,9 @@ struct Worker {
     loaded: bool,
 }
 
+/// The setting that remembers whether the task and worker panel is open.
+pub const PANEL_KEY: &str = "goko.bots.team_panel";
+
 pub(crate) struct TeamChatState {
     pub(crate) team_id: Option<String>,
     pub(crate) threads: Vec<TeamThread>,
@@ -123,6 +126,8 @@ pub(crate) struct TeamChatState {
     pub(crate) new_thread: bool,
     /// The project a draft will pin, or General.
     pub(crate) choice: super::team_thread_project::Choice,
+    /// The draft follows the editor's project until the owner picks one.
+    pub(crate) choice_auto: bool,
     pub(crate) draft_skills_disabled: bool,
     pub(crate) project_controls: super::team_thread_project::ProjectControls,
     pub(crate) draft: TextEdit,
@@ -151,6 +156,20 @@ pub(crate) struct TeamChatState {
     permission_pending: HashSet<String>,
     pub(crate) worker_diff: Option<WorkerDiff>,
     pub(crate) clearing: usize,
+    /// The task and worker side panel is open; remembered across restarts.
+    pub(crate) panel_open: bool,
+    /// Who a message without @mentions goes to; the lead by default.
+    pub(crate) recipient: Recipient,
+    recipient_menu: bool,
+}
+
+/// The composer's recipient when the message names nobody itself.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Recipient {
+    #[default]
+    Lead,
+    Member(String),
+    Everyone,
 }
 
 impl Default for TeamChatState {
@@ -167,6 +186,7 @@ impl Default for TeamChatState {
             dirty: false,
             new_thread: false,
             choice: super::team_thread_project::Choice::Unchosen,
+            choice_auto: false,
             draft_skills_disabled: false,
             project_controls: Default::default(),
             draft: TextEdit::new(""),
@@ -190,6 +210,9 @@ impl Default for TeamChatState {
             permission_pending: HashSet::new(),
             worker_diff: None,
             clearing: 0,
+            panel_open: true,
+            recipient: Recipient::Lead,
+            recipient_menu: false,
         }
     }
 }
@@ -351,6 +374,7 @@ pub(crate) fn new_thread(s: &mut State) {
     chat.dirty = false;
     chat.new_thread = true;
     chat.choice = choice;
+    chat.choice_auto = true;
     chat.draft_skills_disabled = false;
     chat.project_controls = Default::default();
     chat.restore_draft();
@@ -370,6 +394,7 @@ pub(crate) fn new_thread_for(s: &mut State, project: Option<&str>) {
         let chat = &mut s.bots.teams.thread;
         chat.stash_draft();
         chat.choice = super::team_thread_project::Choice::Project(project.to_owned());
+        chat.choice_auto = false;
         chat.restore_draft();
         chat.draft.focused = true;
     }
@@ -586,10 +611,19 @@ pub(crate) fn send(s: &mut State) {
         answer(s, &run_id, revision, &question_id, &text);
         return;
     }
+    if s.bots.teams.thread.selected_thread.is_none() && !s.bots.teams.thread.posting {
+        // The project a new thread pins is fixed now: a path in the message,
+        // else the editor's project when the owner never picked one.
+        let choice = super::team_thread_project::send_choice(s, &text);
+        let chat = &mut s.bots.teams.thread;
+        chat.choice = choice;
+        chat.choice_auto = false;
+    }
     if let Some(reason) = super::team_thread_project::can_send(s) {
         s.bots.teams.thread.error = Some(reason.into());
         return;
     }
+    let text = addressed(s, text);
     let chat = &mut s.bots.teams.thread;
     if chat.posting {
         return;
@@ -687,6 +721,26 @@ pub(crate) fn composer_key(s: &mut State, key: &rune::KeyEvent) -> bool {
         send(s);
     }
     true
+}
+
+/// The recipient picked in the composer, as the mention the daemon routes
+/// by. A message that names anyone itself goes as written.
+fn addressed(s: &State, text: String) -> String {
+    let Some(preset) = selected_preset(s) else {
+        return text;
+    };
+    let members = members_of(preset);
+    if parse_mentions(&text, &members).attempted {
+        return text;
+    }
+    match &s.bots.teams.thread.recipient {
+        Recipient::Lead => text,
+        Recipient::Everyone => format!("@all {text}"),
+        Recipient::Member(bot_id) => match member_name(preset, bot_id) {
+            Some(name) if bot_id != &preset.roles.pm.bot_id => format!("@{name} {text}"),
+            _ => text,
+        },
+    }
 }
 
 fn insert_mention(s: &mut State, name: &str) {
@@ -1504,6 +1558,31 @@ fn member_role<'a>(members: &'a [TeamMember], bot_id: &str) -> &'a str {
         .map_or("", |member| member.role.as_str())
 }
 
+/// A member's place in the team in one word, for the chip beside its name.
+pub(super) fn role_label(preset: Option<&TeamPreset>, bot_id: &str) -> &'static str {
+    let Some(preset) = preset.filter(|_| !bot_id.is_empty()) else {
+        return "Member";
+    };
+    if preset.roles.pm.bot_id == bot_id {
+        "Lead"
+    } else if preset.roles.dev.bot_id == bot_id {
+        "Dev"
+    } else if preset.roles.qa.bot_id == bot_id {
+        "QA"
+    } else {
+        "Member"
+    }
+}
+
+/// A small muted chip, used for a member's role label.
+pub(super) fn chip(ink: &Ink, text: &str) -> El {
+    el().px(6.0)
+        .py(1.0)
+        .radius(6.0)
+        .fill(ink.text.alpha(0.06))
+        .child(theme::txt(text, T11, ink.muted))
+}
+
 fn active_run(s: &State) -> Option<&BotTeamRun> {
     let detail = s.bots.teams.thread.detail.as_ref()?;
     let id = detail.active_run.as_deref()?;
@@ -1756,7 +1835,7 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
         return column
             .child(body.grow(1.0).min_h(0.0))
             .child(project_context_row(s, ink, layer))
-            .child(composer_row(s, ink, preset));
+            .child(composer_row(s, ink, preset, layer));
     };
     let mut thread = col().w_full().max_w(chat::CHAT_WIDTH).gap(14.0);
     if detail.has_more {
@@ -1779,17 +1858,10 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
     for post in &detail.posts {
         thread = thread.child(post_view(s, ink, preset, &members, post));
     }
-    if !detail.waiting.is_empty() {
-        thread = thread.child(theme::txt(
-            &format!("Waiting: {}", detail.waiting.join(", ")),
-            T11,
-            ink.muted,
-        ));
-    }
     let messages = col()
         .key("team-messages")
         .grow(1.0)
-        .w_full()
+        .min_w(0.0)
         .min_h(0.0)
         .px(20.0)
         .py(16.0)
@@ -1803,73 +1875,91 @@ fn chat_column(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
             .scroll(ScrollSpec { stick_bottom: true })
             .child(thread)
     };
-    column = column.child(target_bar(s, ink, preset, detail));
-    if let Some(tasks) = workers::tasks(ink, detail) {
+    column = column.child(target_bar(s, ink, preset, detail, layer));
+    let panel = workers::panel(s, ink, preset, detail).filter(|_| chat.panel_open);
+    if panel.is_none()
+        && let Some(tasks) = workers::tasks(ink, detail)
+    {
         column = column.child(tasks);
     }
     if let Some(context) = workers::context(s, ink, preset, detail) {
         column = column.child(context);
     }
-    column = column.child(messages);
-    column = column.child(project_context_row(s, ink, layer));
+    column = match panel {
+        Some(panel) => column.child(
+            row()
+                .key("team-chat-main")
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .child(messages)
+                .child(panel.mr(12.0).my(8.0).radius(8.0)),
+        ),
+        None => column.child(messages.w_full()),
+    };
     if let Some(error) = &chat.error {
         column = column.child(error_row(s, ink, error));
     }
-    column.child(composer_row(s, ink, preset))
+    column.child(composer_row(s, ink, preset, layer))
 }
 
-/// The thread's target chip, or the warning that a lead who runs workers needs one.
-fn target_bar(s: &State, ink: &Ink, preset: &TeamPreset, detail: &TeamThreadDetail) -> El {
+/// The thread's project and target, as one chip in its top bar.
+fn target_bar(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    detail: &TeamThreadDetail,
+    layer: &mut Vec<El>,
+) -> El {
     let mut bar = row()
         .w_full()
+        .min_w(0.0)
         .gap(8.0)
         .items_center()
-        .flex_wrap()
         .px(20.0)
-        .pt(8.0);
-    match &detail.target {
-        Some(target) => {
-            let project = s
-                .editor
-                .projects
-                .iter()
-                .find(|view| view.project.id == target.project_id)
-                .map_or(target.project_id.as_str(), |view| {
-                    view.project.name.as_str()
-                });
-            bar = bar.child(
-                theme::txt(&format!("{project} · {}", target.base_ref), T11, ink.muted)
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(6.0)
-                    .fill(ink.text.alpha(0.06)),
-            );
-        }
-        None if preset.lead_runs_workers => {
-            bar = bar.child(
-                theme::txt(
-                    "Set a project to let the lead run workers",
-                    T11,
-                    ink.warning,
-                )
-                .px(8.0)
-                .py(3.0)
-                .radius(6.0)
-                .fill(ink.warning.alpha(0.12)),
-            );
-        }
-        None => {}
+        .pt(8.0)
+        .child(
+            super::team_thread_project::target_chip(s, ink, preset, detail, layer)
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if !detail.tasks.is_empty() || !detail.workers.is_empty() {
+        let open = s.bots.teams.thread.panel_open;
+        let label = if open {
+            "Hide tasks and workers"
+        } else {
+            "Show tasks and workers"
+        };
+        bar = bar.child(
+            Button::new("Tasks")
+                .variant(if open {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .control_size(rune_kit::ControlSize::Small)
+                .expanded(open)
+                .help(label)
+                .on_press(toggle_panel)
+                .build(&s.editor.kit)
+                .key("team-panel-toggle"),
+        );
     }
-    let unavailable = super::team_thread_project::code_project_unavailable(s);
-    let mut target = Button::new("Set target")
-        .variant(ButtonVariant::Outline)
-        .on_press(super::team_chat_start::open_target);
-    if unavailable {
-        target = target
-            .disabled(true)
-            .help("This thread's project is unavailable. Start a new thread for another project.");
-    }
-    bar.child(target.build(&s.editor.kit))
+    bar
+}
+
+/// Open or close the task and worker panel, and remember the choice.
+pub(crate) fn toggle_panel(s: &mut State) {
+    let open = !s.bots.teams.thread.panel_open;
+    s.bots.teams.thread.panel_open = open;
+    let _ = crate::editor::backend::enqueue(
+        &mut s.editor.backend,
+        crate::editor::backend::Job::project(crate::editor::backend::Req::SetSetting {
+            key: PANEL_KEY.to_string(),
+            value: if open { "open" } else { "closed" }.to_string(),
+        }),
+    );
 }
 
 /// The composer sits at the bottom, centred on the chat column.
@@ -1884,7 +1974,7 @@ fn project_context_row(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
     )
 }
 
-fn composer_row(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
+fn composer_row(s: &State, ink: &Ink, preset: &TeamPreset, layer: &mut Vec<El>) -> El {
     let mut column = col().w_full().px(20.0).pt(8.0).pb(14.0).items_center();
     if let Some(pinned) = pinned_permissions(s, ink) {
         column = column.child(pinned.max_w(chat::CHAT_WIDTH).w_full().min_w(0.0));
@@ -1894,7 +1984,12 @@ fn composer_row(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
     {
         column = column.child(tray.max_w(chat::CHAT_WIDTH).w_full().min_w(0.0));
     }
-    column.child(composer(s, ink, preset))
+    if let Some(detail) = &s.bots.teams.thread.detail
+        && let Some(line) = workers::activity(s, ink, preset, detail)
+    {
+        column = column.child(line.max_w(chat::CHAT_WIDTH).w_full().min_w(0.0));
+    }
+    column.child(composer(s, ink, preset, layer))
 }
 
 /// The pending permission cards of the active workers, pinned above the composer.
@@ -2095,20 +2190,95 @@ fn system_line(ink: &Ink, text: &str) -> El {
     )
 }
 
+/// Where agents compact their context on their own, in tokens. Claude Code on
+/// a 1M-token model compacts at about 367K by default, far below the window it
+/// reports, so a share of the window alone would warn only after it compacted.
+pub(super) const AUTO_COMPACT_TOKENS: u64 = 367_000;
+
+/// The share of the compaction point (the smaller of the reported window and
+/// [`AUTO_COMPACT_TOKENS`]) from which a context label turns to warning.
+pub(super) const CONTEXT_WARN_SHARE: f64 = 0.8;
+
+/// How full an agent's context is, as a short label: the live size its agent
+/// reports when `live`, else the size kept with the post or worker. Near the
+/// point where the agent compacts on its own it is shown in the warning color.
+pub(super) fn context_label(
+    s: &State,
+    ink: &Ink,
+    chat_id: Option<&str>,
+    live: bool,
+    kept: Option<ContextUsage>,
+) -> Option<El> {
+    let current = chat_id
+        .filter(|_| live)
+        .and_then(|chat_id| s.bots.usage.get(chat_id))
+        .map(|usage| (usage.used, usage.size))
+        .or(kept.map(|usage| (usage.used, usage.size)))?;
+    let (used, size) = current;
+    if size == 0 {
+        return None;
+    }
+    let pct = (used.min(size) as f64 * 100.0 / size as f64).round();
+    let compacts_at = size.min(AUTO_COMPACT_TOKENS);
+    let full = used as f64 >= compacts_at as f64 * CONTEXT_WARN_SHARE;
+    let text = if full {
+        format!("{pct:.0}% context, compacting soon")
+    } else {
+        format!("{pct:.0}% context")
+    };
+    let tokens = |n: u64| {
+        if n < 1000 {
+            n.to_string()
+        } else {
+            format!("{}k", (n + 500) / 1000)
+        }
+    };
+    Some(
+        theme::txt(&text, T11, if full { ink.warning } else { ink.muted }).help(format!(
+            "{} of {} tokens; the agent compacts on its own near {}",
+            tokens(used),
+            tokens(size),
+            tokens(compacts_at)
+        )),
+    )
+}
+
 fn member_post(s: &State, ink: &Ink, members: &[TeamMember], post: &TeamPost) -> El {
     let kit = &s.editor.kit;
     let bot_id = post.bot_id.as_deref();
     let role = bot_id.map_or("", |id| member_role(members, id));
+    let label = role_label(selected_preset(s), bot_id.unwrap_or_default());
+    // The name keeps room for a few letters; the role chip and context
+    // label give way first on a narrow pane.
+    let mut name = theme::txt(&post.name, T11M, ink.text)
+        .min_w(56.0)
+        .truncate();
+    if !role.is_empty() {
+        name = name.help(role.to_owned());
+    }
     let mut author = row()
         .w_full()
         .gap(6.0)
         .items_center()
         .child(super::avatar(ink, bot_id, &post.name, 22.0))
-        .child(theme::txt(&post.name, T11M, ink.text).min_w(0.0).truncate());
-    if !role.is_empty() {
+        .child(name);
+    if !label.eq_ignore_ascii_case(post.name.trim()) {
+        let mut tag = chip(ink, label).key(format!("post-role:{}", post.id));
+        if !role.is_empty() {
+            tag = tag.help(role.to_owned());
+        }
+        author = author.child(tag);
+    }
+    if let Some(context) = context_label(
+        s,
+        ink,
+        post.chat_id.as_deref(),
+        post.status == TeamPostStatus::Running,
+        post.context,
+    ) {
         author = author
             .child(theme::txt("·", T11, ink.muted))
-            .child(theme::txt(role, T11, ink.muted).min_w(0.0).truncate());
+            .child(context.min_w(0.0).truncate());
     }
     if post.status == TeamPostStatus::Done && !post.text.trim().is_empty() {
         author = super::copy::header_with_copy(author, &post.text, ink);
@@ -2445,7 +2615,7 @@ fn review_actions(s: &State, run: &BotTeamRun) -> El {
     actions
 }
 
-fn composer(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
+fn composer(s: &State, ink: &Ink, preset: &TeamPreset, layer: &mut Vec<El>) -> El {
     let kit = &s.editor.kit;
     let chat = &s.bots.teams.thread;
     let draft = &chat.draft;
@@ -2491,11 +2661,12 @@ fn composer(s: &State, ink: &Ink, preset: &TeamPreset) -> El {
             .any(|post| post.status == TeamPostStatus::Running)
             || !detail.waiting.is_empty()
     });
-    let mut actions = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(audience_line(s, ink, preset, &members).grow(1.0).min_w(0.0));
+    let mut actions = row().w_full().gap(8.0).items_center().child(
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(audience_line(s, ink, preset, &members, layer)),
+    );
     if running {
         let mut stop = Button::new("Stop")
             .variant(ButtonVariant::Outline)
@@ -2563,7 +2734,13 @@ fn member_chips(ink: &Ink, members: &[TeamMember]) -> El {
     chips
 }
 
-fn audience_line(s: &State, ink: &Ink, preset: &TeamPreset, members: &[TeamMember]) -> El {
+fn audience_line(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    members: &[TeamMember],
+    layer: &mut Vec<El>,
+) -> El {
     let mentions = parse_mentions(&s.bots.teams.thread.draft.text, members);
     if let Some(name) = mentions.unresolved.first() {
         return theme::txt(&format!("@{name} isn't in this team"), T11, ink.danger).truncate();
@@ -2580,10 +2757,114 @@ fn audience_line(s: &State, ink: &Ink, preset: &TeamPreset, members: &[TeamMembe
             .collect();
         return theme::txt(&format!("To {}", names.join(", ")), T11, ink.muted).truncate();
     }
+    if pending_question(s).is_some() {
+        let lead = member_name(preset, &preset.roles.pm.bot_id).unwrap_or("the lead");
+        return theme::txt(&format!("Answering {lead}"), T11, ink.muted).truncate();
+    }
+    recipient_chip(s, ink, preset, members, layer)
+}
+
+/// Who a message goes to when it names nobody: the lead unless the owner
+/// picks another member, or everyone.
+fn recipient_chip(
+    s: &State,
+    ink: &Ink,
+    preset: &TeamPreset,
+    members: &[TeamMember],
+    layer: &mut Vec<El>,
+) -> El {
     let lead = member_name(preset, &preset.roles.pm.bot_id);
+    let (text, color) = match &s.bots.teams.thread.recipient {
+        Recipient::Everyone => ("To everyone".to_owned(), ink.text),
+        Recipient::Member(bot_id) if Some(bot_id) != Some(&preset.roles.pm.bot_id) => {
+            match member_name(preset, bot_id) {
+                Some(name) => (format!("To {name}"), ink.text),
+                None => lead_text(lead, ink),
+            }
+        }
+        _ => lead_text(lead, ink),
+    };
+    let chip = row()
+        .key("team-recipient")
+        .min_w(0.0)
+        .h(22.0)
+        .px(6.0)
+        .gap(4.0)
+        .items_center()
+        .radius(6.0)
+        .fill(ink.text.alpha(0.06))
+        .hover(ink.text.alpha(0.10))
+        .press(ink.text.alpha(0.16))
+        .role("button")
+        .label(format!("Recipient: {text}"))
+        .help("Who gets a message that mentions nobody. An @mention in the message wins.")
+        .focusable(true)
+        .focus_ring(2.0, 1.0, ink.accent)
+        .on_press(|s: &mut State| {
+            let chat = &mut s.bots.teams.thread;
+            chat.recipient_menu = !chat.recipient_menu;
+        })
+        .child(theme::txt(&text, T11, color).min_w(0.0).truncate())
+        .child(theme::ic(&theme::CHEVRON_DOWN, 11.0, ink.muted));
+    let close = |s: &mut State| s.bots.teams.thread.recipient_menu = false;
+    let mut menu = rune_kit::Menu::new("team-recipient-menu")
+        .trigger(chip)
+        .placement(rune_kit::Placement::TopStart)
+        .open(s.bots.teams.thread.recipient_menu)
+        .on_close(close);
+    let picked = &s.bots.teams.thread.recipient;
+    for member in members {
+        let is_lead = member.bot_id == preset.roles.pm.bot_id;
+        let name = if member.name.is_empty() {
+            "Bot".to_owned()
+        } else {
+            member.name.clone()
+        };
+        let checked = if is_lead {
+            matches!(picked, Recipient::Lead)
+                || matches!(picked, Recipient::Member(id) if member_name(preset, id).is_none())
+        } else {
+            matches!(picked, Recipient::Member(id) if id == &member.bot_id)
+        };
+        let choice = if is_lead {
+            Recipient::Lead
+        } else {
+            Recipient::Member(member.bot_id.clone())
+        };
+        let title = if is_lead {
+            format!("{name} (lead)")
+        } else {
+            name
+        };
+        menu = menu.item(rune_kit::MenuItem::new(title).checked(checked).on_select(
+            move |s: &mut State| {
+                let chat = &mut s.bots.teams.thread;
+                chat.recipient = choice.clone();
+                chat.recipient_menu = false;
+                chat.draft.focused = true;
+            },
+        ));
+    }
+    menu = menu.separator().item(
+        rune_kit::MenuItem::new("Everyone")
+            .checked(matches!(picked, Recipient::Everyone))
+            .on_select(|s: &mut State| {
+                let chat = &mut s.bots.teams.thread;
+                chat.recipient = Recipient::Everyone;
+                chat.recipient_menu = false;
+                chat.draft.focused = true;
+            }),
+    );
+    menu.build(&s.editor.kit, layer)
+}
+
+fn lead_text(lead: Option<&str>, ink: &Ink) -> (String, rune::Color) {
     match lead {
-        Some(lead) => theme::txt(&format!("To {lead} (lead)"), T11, ink.muted).truncate(),
-        None => theme::txt("No lead. Choose one in Team settings.", T11, ink.danger).truncate(),
+        Some(lead) => (format!("To {lead} (lead)"), ink.text),
+        None => (
+            "No lead. Choose one in Team settings.".to_owned(),
+            ink.danger,
+        ),
     }
 }
 
