@@ -1788,7 +1788,10 @@ fn editor_pane(s: &State, ink: &Ink, k: &Kit) -> El {
         pane.child(crate::editor::media::view(media, ink))
     } else if is_md && doc.markdown_preview {
         pane.child(markdown_surface(s, k).grow(1.0).min_h(0.0))
-    } else if doc.editable() {
+    } else if doc.kind == DocKind::Text {
+        // A truncated text file is read-only, but it is still code: the code
+        // surface draws it in the monospace face with line numbers and its
+        // own find bar (`code.read_only` keeps every edit path off).
         pane.child(editor_surface(s, ink, k).grow(1.0).min_h(0.0))
     } else {
         pane.child(read_only_surface(s, ink, k).grow(1.0).min_h(0.0))
@@ -3620,6 +3623,36 @@ mod tests {
         assert!(
             rt.state.editor.doc.as_ref().unwrap().markdown_preview,
             "read-only markdown previews"
+        );
+    }
+
+    /// A truncated text file uses the code surface: the monospace code text
+    /// with the line-number gutter, not the proportional read-only text.
+    #[test]
+    fn truncated_text_uses_the_code_surface() {
+        let mut s = scene();
+        let file = app_core::git_view::GitViewFile {
+            path: "big.log".into(),
+            kind: "text",
+            text: Some("one\ntwo\nthree\n".into()),
+            truncated: true,
+            size: 2 * 1024 * 1024,
+        };
+        s.editor.doc = Some(crate::editor::draft::OpenDoc::new("big.log", &file));
+        let mut rt = Runtime::new(s, files_only, (900.0, 700.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let keys: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.key.clone())
+            .collect();
+        assert!(
+            keys.iter().any(|k| k == crate::editor::code::TEXT_KEY),
+            "read-only code text mounted: {keys:?}"
+        );
+        assert!(
+            !keys.iter().any(|k| k == crate::editor::code::FIELD_KEY),
+            "no editable field for a truncated file"
         );
     }
 

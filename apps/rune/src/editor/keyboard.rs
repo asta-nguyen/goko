@@ -16,6 +16,7 @@ use rune::edit::TextEdit;
 use rune::{Key, KeyEvent, Tx};
 
 use crate::editor::changes::{self};
+use crate::editor::draft::DocKind;
 use crate::editor::files;
 use crate::editor::history::{self, UNCOMMITTED_ID};
 use crate::editor::navigation::{self, PendingNav};
@@ -122,8 +123,10 @@ fn mounted_editables(s: &State) -> Vec<&TextEdit> {
         Section::Files => {
             v.push(&e.files.filter);
             v.push(&e.files.search_edit);
-            if let Some(d) = e.doc.as_ref().filter(|d| d.editable()) {
-                v.push(&d.code.edit);
+            if let Some(d) = e.doc.as_ref().filter(|d| d.kind == DocKind::Text) {
+                if d.editable() {
+                    v.push(&d.code.edit);
+                }
                 if d.code.find.open {
                     v.push(&d.code.find.query);
                 }
@@ -150,8 +153,11 @@ fn mounted_editables_mut(s: &mut State) -> Vec<&mut TextEdit> {
         Section::Files => {
             v.push(&mut e.files.filter);
             v.push(&mut e.files.search_edit);
-            if let Some(d) = e.doc.as_mut().filter(|d| d.editable()) {
-                v.push(&mut d.code.edit);
+            if let Some(d) = e.doc.as_mut().filter(|d| d.kind == DocKind::Text) {
+                let editable = d.editable();
+                if editable {
+                    v.push(&mut d.code.edit);
+                }
                 if d.code.find.open {
                     v.push(&mut d.code.find.query);
                 }
@@ -272,27 +278,49 @@ fn step_chord(ev: &KeyEvent) -> Option<i32> {
 /// field is focused (element handlers run before `on_key`); anywhere else
 /// focus the current section's filter. In-file find open with its bar
 /// focused keeps the user in the code context.
-fn find(s: &mut State, _tx: &mut Tx) -> bool {
+fn find(s: &mut State, tx: &mut Tx) -> bool {
     if !ready(s) {
         return false;
     }
     if s.editor.section == Section::Files
-        && let Some(d) = s.editor.doc.as_ref().filter(|d| d.editable())
+        && let Some(d) = s.editor.doc.as_ref().filter(|d| d.kind == DocKind::Text)
     {
-        if d.code.find.open && d.code.find.query.focused {
+        if !d.editable() {
+            // A read-only (truncated) file has no focusable field, so ⌘F
+            // would always land in the tree filter. Search the document
+            // instead, unless the tree or its boxes hold the focus.
+            if !in_files_sidebar(s, tx) {
+                if let Some(d) = s.editor.doc.as_mut() {
+                    d.code.open_find(tx);
+                }
+                return true;
+            }
+        } else if d.code.find.open && d.code.find.query.focused {
             if let Some(d) = s.editor.doc.as_mut() {
                 d.code.find.query.focused = false;
                 focus_text(&mut d.code.edit);
             }
             return true;
-        }
-        if d.code.edit.focused {
+        } else if d.code.edit.focused {
             // The field's own handler owns ⌘F; if it declined, do nothing.
             return false;
         }
     }
     focus_section_filter(s);
     true
+}
+
+/// True while the Files sidebar has the keyboard: its filter or search box
+/// is focused, or a tree row is the keyboard-nav target.
+fn in_files_sidebar(s: &State, tx: &Tx) -> bool {
+    let f = &s.editor.files;
+    if f.filter.focused || f.search_edit.focused {
+        return true;
+    }
+    let Some(focused) = tx.focused() else {
+        return false;
+    };
+    nav_items(s).iter().any(|i| i.key() == focused)
 }
 
 /// ⇧⌘F: focus the Files search box (always visible) in Text mode with its text
@@ -740,6 +768,53 @@ mod tests {
         rt.frame(0.0);
         rt.frame(0.0);
         assert!(rt.state.editor.files.filter.focused, "files filter focused");
+    }
+
+    fn open_truncated_log(rt: &mut Runtime<State>) {
+        let file = app_core::git_view::GitViewFile {
+            path: "big.log".into(),
+            kind: "text",
+            text: Some("alpha\nbeta needle\ngamma\n".into()),
+            truncated: true,
+            size: 2 * 1024 * 1024,
+        };
+        rt.state.editor.doc = Some(crate::editor::draft::OpenDoc::new("big.log", &file));
+        rt.invalidate();
+    }
+
+    /// A truncated file has no focusable field, so ⌘F searches the document
+    /// rather than jumping to the tree filter.
+    #[test]
+    fn cmd_f_on_a_read_only_file_opens_its_find_bar() {
+        let mut rt = runtime();
+        open_truncated_log(&mut rt);
+        rt.frame(0.0);
+        rt.key(cmd('f'));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let doc = rt.state.editor.doc.as_ref().unwrap();
+        assert!(!doc.editable());
+        assert!(doc.code.find.open, "find bar opens on the document");
+        assert!(doc.code.find.query.focused, "query box has the focus");
+        assert!(
+            !rt.state.editor.files.filter.focused,
+            "tree filter untouched"
+        );
+        assert_eq!(doc.code.edit.text, "alpha\nbeta needle\ngamma\n");
+    }
+
+    /// With the tree filter focused, ⌘F still belongs to the filter.
+    #[test]
+    fn cmd_f_in_the_tree_filter_stays_there_with_a_read_only_file() {
+        let mut rt = runtime();
+        open_truncated_log(&mut rt);
+        rt.state.editor.files.filter.focused = true;
+        rt.frame(0.0);
+        rt.key(cmd('f'));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(rt.state.editor.files.filter.focused);
+        assert!(!rt.state.editor.doc.as_ref().unwrap().code.find.open);
     }
 
     #[test]

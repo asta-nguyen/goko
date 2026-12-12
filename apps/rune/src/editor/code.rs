@@ -1368,7 +1368,10 @@ impl<S: 'static> Code<S> {
     /// identical text metrics inside the same scroll container, so its shaped
     /// glyph boxes line up exactly with the field below.
     fn go_to_overlay(&self, code: &CodeState, ink: &Ink) -> Option<El> {
-        if !code.go_to_mod {
+        // A read-only document is a binary placeholder or a file cut at the
+        // 1 MiB cap: there is nothing to jump from, and a link per token over
+        // a megabyte of text stalls every frame while the modifier is held.
+        if !code.go_to_mod || code.read_only {
             return None;
         }
         let links = self.go_to_links(code, ink);
@@ -2621,6 +2624,28 @@ mod tests {
             rt.frame(0.0);
             assert_eq!(rt.state.code.edit.text, original);
         }
+    }
+
+    /// A read-only (truncated) document mounts no go-to links, even with
+    /// the modifier held: a link per token over a megabyte stalls frames.
+    #[test]
+    fn read_only_document_mounts_no_go_to_overlay() {
+        let text = "import { greet } from './greet'\nconst x = greet(1)\n";
+        let mut code = CodeState::new("a.js", text);
+        code.read_only = true;
+        code.go_to_mod = true;
+        let mut rt = Runtime::new(
+            OverlayS {
+                code,
+                hits: Vec::new(),
+            },
+            overlay_view,
+            (700.0, 500.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(link_elements(&rt).is_empty());
     }
 
     #[test]
