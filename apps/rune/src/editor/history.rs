@@ -1589,15 +1589,16 @@ fn table_view(s: &State, ink: &Ink, k: &Kit) -> El {
     );
 
     // Desktop `HistoryTable` chrome: h-7 header/rows, px-2 cells, 11px
-    // semibold muted uppercase titles, `bg-secondary/70` selection
-    // (`--secondary` is `ink.panel`). "Graph" stays title-case: uppercase
+    // semibold muted uppercase titles. The selection uses an accent wash
+    // (as the sidebar does) instead of `bg-secondary/70`, which sat too
+    // close to the background to find the selected commit. "Graph" stays title-case: uppercase
     // "GRAPH" cannot fit the 48pt layout-contract minimum at 11px, while
     // "Graph" renders fully — the compact treatment the narrow column needs.
     let mut style = TableStyle::from_kit(k);
     style.header_height = ROW_H;
     style.cell_pad = CELL_PAD;
     style.header_font = k.ty.small_medium;
-    style.selected = ink.panel.alpha(0.7);
+    style.selected = ink.accent.alpha(0.16);
     style.rule = ink.border;
 
     let cell_font = style.font;
@@ -1962,8 +1963,13 @@ fn author_badge(name: &str) -> (String, Color) {
         hash ^= u32::from(byte);
         hash = hash.wrapping_mul(16777619);
     }
-    let colors = crate::editor::history_graph::GRAPH_PALETTE.len();
-    (initials, palette(hash as usize % colors))
+    // Avatars keep the colours they had before the lane palette was
+    // reordered (lane 0 moved off red): the same name, the same colour.
+    const AVATAR_ORDER: [usize; 8] = [7, 4, 6, 2, 1, 0, 3, 5];
+    (
+        initials,
+        palette(AVATAR_ORDER[hash as usize % AVATAR_ORDER.len()]),
+    )
 }
 
 /// Table ref badge: desktop colours every badge's text and border with the
@@ -3103,7 +3109,7 @@ mod tests {
 
     #[test]
     fn palette_converts_srgb_to_linear() {
-        let c = palette(0); // #e23636
+        let c = palette(7); // #e23636
         assert!(c.r > 0.7 && c.r < 0.85, "{:?}", c.r);
     }
 
