@@ -283,6 +283,10 @@ pub enum Req {
     },
     History {
         skip: u64,
+        /// Rows to read from `skip`; `0` means one page. A refresh asks for
+        /// every row already listed so reloading page one keeps the pages
+        /// "Load more" added (and the selection inside them).
+        count: u64,
         branch: Option<String>,
         /// Checkout-relative file scope; `Some` follows renames from one tip.
         path: Option<String>,
@@ -1829,11 +1833,14 @@ fn run_checkout(
                 .map(ReplyData::File)
                 .map_err(|e| e.to_string())
         }
-        Req::History { skip, branch, path } => {
-            git_view::history(checkout, *skip, branch.as_deref(), path.as_deref())
-                .map(ReplyData::History)
-                .map_err(|e| e.to_string())
-        }
+        Req::History {
+            skip,
+            count,
+            branch,
+            path,
+        } => git_view::history_window(checkout, *skip, *count, branch.as_deref(), path.as_deref())
+            .map(ReplyData::History)
+            .map_err(|e| e.to_string()),
         Req::Branches => git_view::branches(checkout)
             .map(ReplyData::Branches)
             .map_err(|e| e.to_string()),
@@ -2507,8 +2514,10 @@ impl EditorState {
         }
     }
 
-    /// Reload History's first page for the current checkout and branch
-    /// filter, keeping the cached rows visible while the read flies. Every
+    /// Reload History for the current checkout and branch filter, keeping
+    /// the cached rows visible while the read flies. The read covers every
+    /// row already listed (at least one page), so a focus-regain refresh no
+    /// longer collapses "Load more" pages back to page one. Every
     /// entry, Refresh/Retry and push re-reads through here, so a commit made
     /// outside Goko (or a rebase) can no longer leave the graph stale. A
     /// pending "load more" is dropped: its skip offset describes the list
@@ -2525,6 +2534,7 @@ impl EditorState {
             key.clone(),
             Req::History {
                 skip: 0,
+                count: self.history.commits.len() as u64,
                 branch: self.history.branch.clone(),
                 path: self.history.path.clone(),
             },

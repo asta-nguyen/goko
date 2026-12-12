@@ -458,7 +458,12 @@ impl EditorState {
                 self.changes.patch_loading = false;
                 self.changes.error = Some(e);
             }
-            (Req::History { skip, branch, path }, Ok(ReplyData::History(page))) => {
+            (
+                Req::History {
+                    skip, branch, path, ..
+                },
+                Ok(ReplyData::History(page)),
+            ) => {
                 let matches_filter = self.history.branch == *branch && self.history.path == *path;
                 if matches_filter {
                     // A page applies only at the offset it was read from: a
@@ -482,6 +487,26 @@ impl EditorState {
                     if applied {
                         if *skip == 0 {
                             self.history.empty_repo = page.empty_repo;
+                            // A reload that no longer lists the selected
+                            // commit would leave the pane on "Select a
+                            // commit". With more history to read, page on
+                            // until it turns up (new commits pushed it past
+                            // the window); with none, it was rewritten
+                            // (rebase, amend, reset), so drop the stale pick
+                            // and let `auto_select` land on HEAD.
+                            let missing = self.history.selected.clone().filter(|id| {
+                                id != crate::editor::history::UNCOMMITTED_ID
+                                    && !self.history.commits.iter().any(|c| &c.id == id)
+                            });
+                            if let Some(id) = missing {
+                                if page.next_skip.is_some() {
+                                    self.history.jump_to.get_or_insert(id);
+                                } else {
+                                    self.history.selected = None;
+                                    self.history.detail = None;
+                                    self.history.detail_loading = false;
+                                }
+                            }
                         }
                         self.history.graph = if self.history.path.is_some() {
                             None

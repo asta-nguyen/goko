@@ -917,10 +917,16 @@ fn load_more(s: &mut State) {
     let branch = h.branch.clone();
     let path = h.path.clone();
     s.editor.history.loading_more = true;
-    if !s
-        .editor
-        .enqueue_read(checkout, key, Req::History { skip, branch, path })
-    {
+    if !s.editor.enqueue_read(
+        checkout,
+        key,
+        Req::History {
+            skip,
+            count: 0,
+            branch,
+            path,
+        },
+    ) {
         s.editor.history.loading_more = false;
     }
 }
@@ -1074,6 +1080,7 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
                 key,
                 Req::History {
                     skip: 0,
+                    count: 0,
                     branch,
                     path,
                 },

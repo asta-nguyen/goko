@@ -672,6 +672,21 @@ pub fn history(
     branch: Option<&str>,
     path: Option<&str>,
 ) -> Result<GitViewHistory, BridgeError> {
+    history_window(checkout, skip, HISTORY_PAGE, branch, path)
+}
+
+/// [`history`] with the page size chosen by the caller: a refresh re-reads
+/// every row the list already shows (`count` = rows loaded, rounded up to
+/// whole pages) so reloading page one never drops the pages loaded after it.
+/// `count` is clamped to at least one page.
+pub fn history_window(
+    checkout: &Path,
+    skip: u64,
+    count: u64,
+    branch: Option<&str>,
+    path: Option<&str>,
+) -> Result<GitViewHistory, BridgeError> {
+    let count = count.max(HISTORY_PAGE);
     let path = path.map(validate_history_path).transpose()?;
     let head_oid = head_oid(checkout)?;
     if path.is_some() && head_oid.is_empty() {
@@ -691,7 +706,7 @@ pub fn history(
                     empty_repo: false,
                 });
             }
-            let max_arg = format!("--max-count={}", skip.saturating_add(HISTORY_PAGE + 1));
+            let max_arg = format!("--max-count={}", skip.saturating_add(count + 1));
             // `--literal-pathspecs` makes the path a literal, not a glob or
             // magic pathspec. `--follow` is only valid with one path.
             let mut args = vec![
@@ -713,7 +728,7 @@ pub fn history(
         }
         None => {
             let skip_arg = format!("--skip={skip}");
-            let max_arg = format!("--max-count={}", HISTORY_PAGE + 1);
+            let max_arg = format!("--max-count={}", count + 1);
             // `--topo-order` keeps every parent after its children before
             // `--skip` and `--max-count` page the ordered walk; date order can
             // emit a parent first.
@@ -744,9 +759,9 @@ pub fn history(
         let start = start.min(commits.len());
         commits.drain(..start);
     }
-    let next_skip = if commits.len() as u64 > HISTORY_PAGE {
-        commits.truncate(HISTORY_PAGE as usize);
-        Some(skip + HISTORY_PAGE)
+    let next_skip = if commits.len() as u64 > count {
+        commits.truncate(count as usize);
+        Some(skip + count)
     } else {
         None
     };
@@ -2660,6 +2675,16 @@ mod tests {
         // 105 new commits plus the init commit on the second page.
         assert_eq!(page1.commits.len(), 6);
         assert_eq!(page1.next_skip, None);
+
+        // A refresh re-reads every listed row in one window; the next page
+        // continues after it.
+        let window = history_window(&root, 0, 103, None, None).unwrap();
+        assert_eq!(window.commits.len(), 103);
+        assert_eq!(window.next_skip, Some(103));
+        assert_eq!(window.commits[..100], page0.commits[..]);
+        let rest = history_window(&root, 103, 0, None, None).unwrap();
+        assert_eq!(rest.commits.len(), 3);
+        assert_eq!(rest.next_skip, None);
 
         let dir = TempDir::new("empty-history");
         let empty = dir.path().canonicalize().unwrap();
