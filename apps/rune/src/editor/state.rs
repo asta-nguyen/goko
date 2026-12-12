@@ -176,6 +176,9 @@ pub struct FilesState {
     pub delete_prompt: Option<String>,
     /// The path awaiting the "stage with conflict markers" confirmation.
     pub stage_prompt: Option<String>,
+    /// The open doc's path while "Reload from disk" asks before replacing
+    /// unsaved edits.
+    pub reload_prompt: Option<String>,
     /// The row context menu: the entry it was opened on and where.
     pub menu: Option<FileMenu>,
     pub actions_open: bool,
@@ -710,6 +713,7 @@ impl EditorState {
                 ignored_open: Default::default(),
                 delete_prompt: None,
                 stage_prompt: None,
+                reload_prompt: None,
                 empty_dirs: Default::default(),
                 reveal: None,
                 scroll_to: None,

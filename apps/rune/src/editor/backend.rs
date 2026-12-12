@@ -2356,12 +2356,17 @@ impl EditorState {
             });
             return;
         }
-        let mut doc = crate::editor::draft::OpenDoc::new(path.to_string(), &file);
-        doc.code.set_indent_choice(self.indent_choice);
-        doc.code.vim.set_enabled(self.vim_enabled);
-        doc.reveal_line = self.doc.as_ref().and_then(|d| d.reveal_line);
-        doc.highlight_dirty_at = Some(std::time::Instant::now());
-        self.doc = Some(doc);
+        // In place first, so the replaced edits stay one Undo away; a doc that
+        // cannot take the text in place (read-only, truncated) is rebuilt.
+        let in_place = self.doc.as_mut().is_some_and(|d| d.reload_in_place(&file));
+        if !in_place {
+            let mut doc = crate::editor::draft::OpenDoc::new(path.to_string(), &file);
+            doc.code.set_indent_choice(self.indent_choice);
+            doc.code.vim.set_enabled(self.vim_enabled);
+            doc.reveal_line = self.doc.as_ref().and_then(|d| d.reveal_line);
+            doc.highlight_dirty_at = Some(std::time::Instant::now());
+            self.doc = Some(doc);
+        }
         self.sync_quit_dirty();
         // The reloaded file changed on disk: its blame must be re-read.
         crate::editor::blame::sync_visibility(self);
