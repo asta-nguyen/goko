@@ -1002,6 +1002,7 @@ fn history_refresh_error_keeps_cached_rows_and_reports_stale() {
     e.apply_reply(reply(
         Req::History {
             skip: 0,
+            count: 0,
             branch: None,
             path: None,
         },
@@ -1035,6 +1036,7 @@ fn history_page_at_an_obsolete_offset_is_not_appended() {
     e.apply_reply(reply(
         Req::History {
             skip: 100,
+            count: 0,
             branch: None,
             path: None,
         },
@@ -1064,6 +1066,7 @@ fn history_page_for_an_old_file_scope_is_not_applied() {
     e.apply_reply(reply(
         Req::History {
             skip: 0,
+            count: 0,
             branch: None,
             path: Some("old.rs".into()),
         },
@@ -1094,6 +1097,7 @@ fn history_page_drops_ids_already_listed() {
     e.apply_reply(reply(
         Req::History {
             skip: 2,
+            count: 0,
             branch: None,
             path: None,
         },
@@ -1115,8 +1119,10 @@ fn history_page_drops_ids_already_listed() {
     );
 }
 
-/// A page-one reload may omit the selected commit (it sits beyond the first
-/// page, or was rewritten): the detail stays readable instead of vanishing.
+/// A reload may omit the selected commit while more history remains (new
+/// commits pushed it past the window): the pick stays and History pages on
+/// until it is listed, instead of the detail pane falling back to "Select a
+/// commit".
 #[test]
 fn history_reload_keeps_a_selection_beyond_page_one() {
     let (mut e, _jobs) = editor_with_jobs();
@@ -1130,6 +1136,7 @@ fn history_reload_keeps_a_selection_beyond_page_one() {
     e.apply_reply(reply(
         Req::History {
             skip: 0,
+            count: 0,
             branch: None,
             path: None,
         },
@@ -1142,6 +1149,11 @@ fn history_reload_keeps_a_selection_beyond_page_one() {
         })),
     ));
     assert_eq!(e.history.selected.as_deref(), Some("old"));
+    assert_eq!(
+        e.history.jump_to.as_deref(),
+        Some("old"),
+        "pages on until the selected commit is listed again"
+    );
 }
 
 #[test]
@@ -3625,4 +3637,161 @@ fn handoff_backend_refuses_unknown_accounts_and_foreign_forks() {
         }),
     );
     assert!(reply.result.is_err(), "an unregistered project is refused");
+}
+
+/// A refresh (focus regain, Refresh, push) re-reads every row "Load more"
+/// already listed, so the pages and the selection inside them survive.
+#[test]
+fn history_refresh_rereads_every_loaded_row() {
+    let (mut e, jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = (0..250).map(|i| history_commit(&format!("c{i}"))).collect();
+    e.history.selected = Some("c180".into());
+    e.refresh_history();
+    let page = jobs.try_recv().unwrap();
+    assert!(
+        matches!(
+            page.req,
+            Req::History {
+                skip: 0,
+                count: 250,
+                ..
+            }
+        ),
+        "refresh covers the loaded rows: {:?}",
+        page.req
+    );
+}
+
+/// A reload that no longer lists the selected commit (rebase, amend) drops
+/// the stale pick so `auto_select` lands on HEAD instead of leaving the
+/// detail pane on "Select a commit".
+#[test]
+fn history_reload_without_the_selected_commit_clears_the_selection() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("old")];
+    e.history.selected = Some("old".into());
+    e.refresh_history();
+    let key = e.checkout_key.clone();
+    let generation = e.req_gens["history"];
+    e.apply_reply(reply(
+        Req::History {
+            skip: 0,
+            count: 1,
+            branch: None,
+            path: None,
+        },
+        generation,
+        key,
+        Ok(ReplyData::History(app_core::git_view::GitViewHistory {
+            commits: vec![history_commit("new")],
+            next_skip: None,
+            empty_repo: false,
+        })),
+    ));
+    assert!(e.history.selected.is_none());
+    assert!(e.history.detail.is_none());
+}
+
+/// A reload that still lists the selected commit keeps it.
+#[test]
+fn history_reload_keeps_a_selection_that_is_still_listed() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("a"), history_commit("b")];
+    e.history.selected = Some("b".into());
+    e.refresh_history();
+    let key = e.checkout_key.clone();
+    let generation = e.req_gens["history"];
+    e.apply_reply(reply(
+        Req::History {
+            skip: 0,
+            count: 2,
+            branch: None,
+            path: None,
+        },
+        generation,
+        key,
+        Ok(ReplyData::History(app_core::git_view::GitViewHistory {
+            commits: vec![
+                history_commit("n"),
+                history_commit("a"),
+                history_commit("b"),
+            ],
+            next_skip: None,
+            empty_repo: false,
+        })),
+    ));
+    assert_eq!(e.history.selected.as_deref(), Some("b"));
+    assert_eq!(e.history.commits.len(), 3);
+}
+
+/// A commit patch that fails to load is kept for the selected commit, so the
+/// detail pane can say so with Retry instead of "Select a commit".
+#[test]
+fn commit_diff_error_is_kept_for_the_selected_commit() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("a"), history_commit("b")];
+    e.history.selected = Some("a".into());
+    let req = || Req::Diff {
+        layer: "commit".into(),
+        path: None,
+        commit: Some("a".into()),
+    };
+    let (checkout, key) = (e.checkout.clone().unwrap(), e.checkout_key.clone());
+    assert!(e.enqueue_read(checkout, key.clone().unwrap(), req()));
+    e.history.detail_loading = true;
+    let generation = e.req_gens["commitdiff"];
+    e.apply_reply(reply(
+        req(),
+        generation,
+        key.clone(),
+        Err("bad object".into()),
+    ));
+    assert!(!e.history.detail_loading);
+    assert_eq!(
+        e.history.detail_error,
+        Some(("a".to_string(), "bad object".to_string()))
+    );
+
+    // A failure for a commit the user has moved away from is not shown.
+    e.history.detail_error = None;
+    e.history.selected = Some("b".into());
+    e.apply_reply(reply(req(), generation, key, Err("bad object".into())));
+    assert!(e.history.detail_error.is_none());
+}
+
+/// A History read that fails for a branch the list has moved on from
+/// neither paints an error over the rows nor clears the newer read's spinner.
+#[test]
+fn history_error_for_an_old_branch_is_ignored() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.branch = Some("refs/heads/new".into());
+    e.refresh_history();
+    let key = e.checkout_key.clone();
+    let generation = e.req_gens["history"];
+    e.apply_reply(reply(
+        Req::History {
+            skip: 0,
+            count: 0,
+            branch: Some("refs/heads/old".into()),
+            path: None,
+        },
+        generation,
+        key,
+        Err("unknown revision".into()),
+    ));
+    assert!(e.history.error.is_none());
+    assert!(
+        e.history.loading,
+        "the read for the new branch is still in flight"
+    );
 }

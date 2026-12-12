@@ -283,8 +283,19 @@ pub enum Req {
     },
     History {
         skip: u64,
+        /// Rows to read from `skip`; `0` means one page. A refresh asks for
+        /// every row already listed so reloading page one keeps the pages
+        /// "Load more" added (and the selection inside them).
+        count: u64,
         branch: Option<String>,
         /// Checkout-relative file scope; `Some` follows renames from one tip.
+        path: Option<String>,
+    },
+    /// Repo-wide history filter: every commit the list would show whose id,
+    /// subject or author matches `query`, loaded or not.
+    HistorySearch {
+        query: String,
+        branch: Option<String>,
         path: Option<String>,
     },
     Branches,
@@ -525,6 +536,7 @@ pub enum ReplyData {
     CurrentBranch(crate::editor::branch::Branch),
     Diff(GitViewDiff),
     History(GitViewHistory),
+    HistorySearch(app_core::git_view::GitViewHistorySearch),
     Branches(Vec<GitViewBranch>),
     /// Tracked + non-ignored paths, then Git's ignored entries (`dir/` collapsed),
     /// then whether a folder list hit its cap.
@@ -1767,6 +1779,7 @@ fn is_git_request(req: &Req) -> bool {
             | Req::ChangesPoll
             | Req::Diff { .. }
             | Req::History { .. }
+            | Req::HistorySearch { .. }
             | Req::Branches
             | Req::Search { .. }
             | Req::GoToSearch { .. }
@@ -1829,11 +1842,21 @@ fn run_checkout(
                 .map(ReplyData::File)
                 .map_err(|e| e.to_string())
         }
-        Req::History { skip, branch, path } => {
-            git_view::history(checkout, *skip, branch.as_deref(), path.as_deref())
-                .map(ReplyData::History)
-                .map_err(|e| e.to_string())
-        }
+        Req::History {
+            skip,
+            count,
+            branch,
+            path,
+        } => git_view::history_window(checkout, *skip, *count, branch.as_deref(), path.as_deref())
+            .map(ReplyData::History)
+            .map_err(|e| e.to_string()),
+        Req::HistorySearch {
+            query,
+            branch,
+            path,
+        } => git_view::history_search(checkout, query, branch.as_deref(), path.as_deref())
+            .map(ReplyData::HistorySearch)
+            .map_err(|e| e.to_string()),
         Req::Branches => git_view::branches(checkout)
             .map(ReplyData::Branches)
             .map_err(|e| e.to_string()),
@@ -2333,12 +2356,17 @@ impl EditorState {
             });
             return;
         }
-        let mut doc = crate::editor::draft::OpenDoc::new(path.to_string(), &file);
-        doc.code.set_indent_choice(self.indent_choice);
-        doc.code.vim.set_enabled(self.vim_enabled);
-        doc.reveal_line = self.doc.as_ref().and_then(|d| d.reveal_line);
-        doc.highlight_dirty_at = Some(std::time::Instant::now());
-        self.doc = Some(doc);
+        // In place first, so the replaced edits stay one Undo away; a doc that
+        // cannot take the text in place (read-only, truncated) is rebuilt.
+        let in_place = self.doc.as_mut().is_some_and(|d| d.reload_in_place(&file));
+        if !in_place {
+            let mut doc = crate::editor::draft::OpenDoc::new(path.to_string(), &file);
+            doc.code.set_indent_choice(self.indent_choice);
+            doc.code.vim.set_enabled(self.vim_enabled);
+            doc.reveal_line = self.doc.as_ref().and_then(|d| d.reveal_line);
+            doc.highlight_dirty_at = Some(std::time::Instant::now());
+            self.doc = Some(doc);
+        }
         self.sync_quit_dirty();
         // The reloaded file changed on disk: its blame must be re-read.
         crate::editor::blame::sync_visibility(self);
@@ -2507,8 +2535,10 @@ impl EditorState {
         }
     }
 
-    /// Reload History's first page for the current checkout and branch
-    /// filter, keeping the cached rows visible while the read flies. Every
+    /// Reload History for the current checkout and branch filter, keeping
+    /// the cached rows visible while the read flies. The read covers every
+    /// row already listed (at least one page), so a focus-regain refresh no
+    /// longer collapses "Load more" pages back to page one. Every
     /// entry, Refresh/Retry and push re-reads through here, so a commit made
     /// outside Goko (or a rebase) can no longer leave the graph stale. A
     /// pending "load more" is dropped: its skip offset describes the list
@@ -2525,6 +2555,7 @@ impl EditorState {
             key.clone(),
             Req::History {
                 skip: 0,
+                count: self.history.commits.len() as u64,
                 branch: self.history.branch.clone(),
                 path: self.history.path.clone(),
             },
@@ -2742,6 +2773,7 @@ fn kind_key(req: &Req) -> &'static str {
         } => "commitdiff",
         Req::Diff { .. } => "diff",
         Req::History { .. } => "history",
+        Req::HistorySearch { .. } => "historysearch",
         Req::Branches => "branches",
         Req::FileList => "filelist",
         Req::Search { .. } => "search",

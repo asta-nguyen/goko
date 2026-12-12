@@ -895,15 +895,10 @@ impl Terminal {
     }
 }
 
-/// The 16 ANSI colours exactly as xterm.js ships them. Goko's TerminalController
-/// only overrides background/foreground/cursor, so the real terminal renders
-/// this Tango palette on #1e1e1e — using it here is the fidelity-correct choice.
-fn ansi16(i: u8) -> Color {
-    const T: [u32; 16] = [
-        0x2e3436, 0xcc0000, 0x4e9a06, 0xc4a000, 0x3465a4, 0x75507b, 0x06989a, 0xd3d7cf, 0x555753,
-        0xef2929, 0x8ae234, 0xfce94f, 0x729fcf, 0xad7fa8, 0x34e2e2, 0xeeeeec,
-    ];
-    let v = T[(i & 15) as usize];
+/// ANSI colour `i` in `theme`'s terminal palette (`Theme::ansi16`). Dark+
+/// keeps the Tango set xterm.js ships, which the desktop renders on #1e1e1e.
+fn ansi16(theme: crate::theme::Theme, i: u8) -> Color {
+    let v = theme.ansi16()[(i & 15) as usize];
     Color {
         r: rune::color::srgb_decode(((v >> 16) & 0xff) as f32 / 255.0),
         g: rune::color::srgb_decode(((v >> 8) & 0xff) as f32 / 255.0),
@@ -928,7 +923,7 @@ fn ink_rgb(c: Color) -> vt::Rgb {
     vt::Rgb(v(c.r), v(c.g), v(c.b))
 }
 
-/// The engine's theme for an ink: the Tango ansi16 set `ansi16` draws
+/// The engine's theme for an ink: the theme's ansi16 set `ansi16` draws
 /// with, the pane's default text and background, the cursor in the text
 /// colour, and the wash the renderer paints under selected cells.
 fn vt_theme(ink: &Ink) -> vt::Theme {
@@ -937,7 +932,7 @@ fn vt_theme(ink: &Ink) -> vt::Theme {
         bg: ink_rgb(ink.bg),
         cursor: ink_rgb(ink.text),
         selection_bg: ink_rgb(ink.bg.mix(ink.accent, 0.35)),
-        palette16: std::array::from_fn(|i| ink_rgb(ansi16(i as u8))),
+        palette16: std::array::from_fn(|i| ink_rgb(ansi16(ink.theme, i as u8))),
     }
 }
 
@@ -2045,7 +2040,6 @@ mod tests {
         assert_eq!(ids[0][0].1, format!("u\t{url}"), "the whole URL, not a cut");
         assert!(ids[2].is_empty());
     }
-
     #[test]
     fn a_file_uri_the_terminal_wrapped_keeps_the_full_destination() {
         let (mut term, tx) = terminal();
@@ -3022,9 +3016,9 @@ mod tests {
         let backs = &lines[0].backs;
         assert_eq!(backs.len(), 2, "one span per colour run: {backs:?}");
         assert_eq!((backs[0].start, backs[0].end), (0, 3));
-        assert_eq!(backs[0].color, ansi16(1));
+        assert_eq!(backs[0].color, ansi16(crate::theme::Theme::Dark, 1));
         assert_eq!((backs[1].start, backs[1].end), (3, 6));
-        assert_eq!(backs[1].color, ansi16(2));
+        assert_eq!(backs[1].color, ansi16(crate::theme::Theme::Dark, 2));
         // " plain" has the default background: no span covers it.
         assert!(backs.iter().all(|b| b.end <= 6));
     }
@@ -3143,9 +3137,12 @@ mod tests {
         term.refresh_theme();
         let after = settled_lines(&mut term, &light);
         assert_eq!(after[0].text(), before[0].text(), "same grid, new ink");
-        // The resolved fg followed the palette; the ANSI bg did not.
+        // The resolved fg and the ANSI bg both followed the palette.
         assert_eq!(after[0].runs[0].color, light.text);
-        assert_eq!(after[0].backs[0].color, ansi16(1));
+        assert_eq!(
+            after[0].backs[0].color,
+            ansi16(crate::theme::Theme::Light, 1)
+        );
         // The stream offsets and the parser did not move.
         assert_eq!(term.next_seq, 12);
     }

@@ -66,6 +66,7 @@ mod stream;
 mod style;
 mod table;
 
+pub use autolink::file_uris;
 pub use find::{Case, find};
 pub use image::ImageFrame;
 #[cfg(feature = "mermaid")]

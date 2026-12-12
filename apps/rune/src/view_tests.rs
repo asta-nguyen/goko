@@ -24,6 +24,33 @@ fn project(id: &str, name: &str, root: &str) -> ProjectView {
     }
 }
 
+fn skill_project(id: &str, name: &str, skills: &[(&str, &str)]) -> protocol::bot::BotSkillProject {
+    protocol::bot::BotSkillProject {
+        project_id: id.into(),
+        name: name.into(),
+        availability: protocol::bot::BotSkillAvailability::Available,
+        truncated: false,
+        skills: skills
+            .iter()
+            .map(|(name, description)| protocol::bot::BotProjectSkill {
+                name: (*name).into(),
+                description: (*description).into(),
+            })
+            .collect(),
+    }
+}
+
+fn skill_view(
+    linked: Vec<protocol::bot::BotSkillProject>,
+    preview: Option<protocol::bot::BotSkillProject>,
+) -> protocol::bot::BotSkillProjectsView {
+    protocol::bot::BotSkillProjectsView {
+        linked,
+        preview,
+        delivery: protocol::bot::BotSkillDelivery::ReadOnDemand,
+    }
+}
+
 fn wt(name: &str, path: &str, is_root: bool) -> WorktreeInfo {
     WorktreeInfo {
         name: name.into(),
@@ -3302,6 +3329,68 @@ fn new_tab_still_starts_one_shell() {
 
 // -- Task 6: app shortcuts ----------------------------------------------
 
+/// Off macOS Rune sets `cmd` with every Ctrl, so the app's chords are
+/// Ctrl+Shift there; Ctrl alone stays the shell's, and macOS keeps ⌘.
+#[test]
+fn app_chords_are_ctrl_shift_off_macos_and_cmd_on_it() {
+    let chord = |c: char, mods: Mods| KeyEvent {
+        key: Key::Command(c),
+        mods,
+    };
+    let ctrl = Mods {
+        cmd: true,
+        ctrl: true,
+        ..Mods::default()
+    };
+    let ctrl_shift = Mods {
+        shift: true,
+        ..ctrl
+    };
+    let cmd = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    // Linux and Windows.
+    assert_eq!(
+        app_chord(&chord('t', ctrl_shift), Some('t'), false),
+        Some('t')
+    );
+    assert_eq!(
+        app_chord(&chord('<', ctrl_shift), Some(','), false),
+        Some(',')
+    );
+    assert_eq!(
+        app_chord(&chord('!', ctrl_shift), Some('1'), false),
+        Some('1')
+    );
+    assert_eq!(
+        app_chord(&chord('t', ctrl), Some('t'), false),
+        None,
+        "Ctrl+T is the shell's"
+    );
+    // macOS: ⌘ alone; ⌃⇧ is not an app chord there.
+    assert_eq!(app_chord(&chord('t', cmd), Some('t'), true), Some('t'));
+    assert_eq!(app_chord(&chord('t', ctrl_shift), Some('t'), true), None);
+    let cmd_shift = Mods { shift: true, ..cmd };
+    assert_eq!(
+        app_chord(&chord('t', cmd_shift), Some('t'), true),
+        None,
+        "⇧⌘T is not ⌘T"
+    );
+}
+
+/// The tooltips name the chord the platform takes.
+#[test]
+fn chord_labels_follow_the_platform() {
+    let label = crate::theme::app_chord_label("T");
+    if cfg!(target_os = "macos") {
+        assert_eq!(label, "⌘T");
+    } else {
+        assert_eq!(label, "Ctrl+Shift+T");
+        assert_eq!(crate::theme::primary_chord_label("C", false), "Ctrl+C");
+    }
+}
+
 fn cmd_key(c: char) -> KeyEvent {
     KeyEvent {
         key: Key::Command(c),
@@ -3391,7 +3480,19 @@ fn cmd_comma_opens_then_closes_settings() {
     press_cmd(&mut rt, ',');
     assert_eq!(rt.state.view, View::Settings);
     press_cmd(&mut rt, ',');
-    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(rt.state.view, View::Editor, "back where it was opened");
+}
+
+#[test]
+fn closing_settings_goes_back_to_the_view_it_was_opened_from() {
+    for start in [View::Bots, View::Editor, View::Terminal] {
+        let mut rt = key_runtime(editor_scene());
+        rt.update(move |s, _| s.view = start);
+        press_cmd(&mut rt, ',');
+        assert_eq!(rt.state.view, View::Settings, "from {start:?}");
+        press_cmd(&mut rt, ',');
+        assert_eq!(rt.state.view, start, "back to {start:?}");
+    }
 }
 
 #[test]
@@ -4470,6 +4571,50 @@ fn theme_parse_and_resolve_follow_the_desktop() {
     assert_eq!(Theme::System.resolve(true), Theme::Dark);
     assert_eq!(Theme::System.resolve(false), Theme::Light);
     assert_eq!(Theme::Dracula.resolve(false), Theme::Dracula);
+    assert_eq!(Theme::parse("github-dark"), Theme::GitHubDark);
+    assert_eq!(Theme::parse("github-light"), Theme::GitHubLight);
+    assert!(Theme::GitHubDark.dark());
+    assert!(
+        !Theme::GitHubLight.dark(),
+        "GitHub Light uses the light kit"
+    );
+}
+
+/// Every theme's secondary text stays readable on its background (WCAG AA,
+/// 4.5:1), and the named themes carry their own kit, code hues and terminal
+/// colours rather than Dark+'s.
+#[test]
+fn every_theme_reads_and_the_named_ones_carry_their_own_colours() {
+    use crate::theme::{Ink, Theme};
+    fn contrast(a: rune::Color, b: rune::Color) -> f32 {
+        let (a, b) = (a.luminance(), b.luminance());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+    let dark_plus = Theme::Dark.kit();
+    for theme in Theme::OPTIONS {
+        let ink = Ink::for_theme(theme);
+        assert!(
+            contrast(ink.muted, ink.bg) >= 4.5,
+            "{}: muted text is {:.2}:1",
+            theme.label(),
+            contrast(ink.muted, ink.bg)
+        );
+        if matches!(theme, Theme::System | Theme::Dark | Theme::Light) {
+            assert!(theme.syntax_hues().is_none());
+            continue;
+        }
+        assert!(theme.syntax_hues().is_some(), "{}", theme.label());
+        assert_ne!(theme.ansi16(), Theme::Dark.ansi16(), "{}", theme.label());
+        assert_ne!(
+            theme.kit().c.bg_base,
+            dark_plus.c.bg_base,
+            "{}: the kit follows the theme",
+            theme.label()
+        );
+    }
+    // Light's terminal white and yellow are dark enough to read on paper.
+    let light = Theme::Light.ansi16();
+    assert_ne!(light[7], Theme::Dark.ansi16()[7]);
 }
 
 /// The Agents dropdown mounts only while it is open, and needs neither an
@@ -5853,6 +5998,7 @@ fn project_terminals_editor_picker_and_background_placement_keep_project_focus()
         placement: panes::Placement::Tab,
         workspace_id: None,
         handoff: None,
+        show: false,
     });
     reply_tx.send(Ok(info)).unwrap();
     assert!(s.drain_pending());
@@ -6140,6 +6286,4660 @@ fn project_map_status_distinguishes_loading_errors_empty_and_no_matches() {
             texts_on(&rt)
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Bots: the list, create/edit/delete, Home items, and Chat.
+// ---------------------------------------------------------------------------
+
+fn bot_info(id: &str, name: &str) -> protocol::bot::BotInfo {
+    protocol::bot::BotInfo {
+        id: id.into(),
+        name: name.into(),
+        slug: name.to_lowercase(),
+        purpose: "Watch the repo".into(),
+        agent_id: "opencode".into(),
+        agent_label: "OpenCode".into(),
+        extra_args: Vec::new(),
+        permission_mode: protocol::bot::PermissionMode::Ask,
+        model: None,
+        effort: None,
+        paused: false,
+        home_path: format!("/tmp/bots/{id}"),
+        chat_id: format!("chat-{id}"),
+        created_at: 1,
+        updated_at: 2,
+    }
+}
+
+fn bot_turn(status: protocol::bot::TurnStatus) -> protocol::bot::BotTurn {
+    protocol::bot::BotTurn {
+        turn_id: "t1".into(),
+        status,
+        message: None,
+        started_at: 1,
+        ended_at: None,
+    }
+}
+
+fn bot_entry(
+    id: &str,
+    name: &str,
+    turn: Option<protocol::bot::BotTurn>,
+    needs_you: u32,
+) -> protocol::bot::BotListEntry {
+    protocol::bot::BotListEntry {
+        bot: bot_info(id, name),
+        turn,
+        needs_you,
+        last_activity_at: 2,
+    }
+}
+
+fn bot_item(number: i64, title: &str, status: protocol::bot::ItemStatus) -> protocol::bot::BotItem {
+    protocol::bot::BotItem {
+        id: format!("item-{number}"),
+        number,
+        title: title.into(),
+        description: String::new(),
+        done_means: String::new(),
+        status,
+        created_at: 1,
+        updated_at: 2,
+        closed_at: None,
+    }
+}
+
+fn bot_message(
+    id: &str,
+    seq: i64,
+    role: protocol::bot::MessageRole,
+    kind: protocol::bot::MessageKind,
+    body: serde_json::Value,
+) -> protocol::bot::BotMessage {
+    protocol::bot::BotMessage {
+        id: id.into(),
+        seq,
+        role,
+        kind,
+        body,
+        created_at: 1,
+    }
+}
+
+fn chat_state(chat_id: &str) -> bots::state::ChatState {
+    bots::state::ChatState {
+        chat_id: chat_id.into(),
+        messages: Vec::new(),
+        turn: None,
+        streaming: None,
+        permissions: Vec::new(),
+        has_more: false,
+        sending: false,
+        queued: false,
+        expanded: std::collections::HashSet::new(),
+        full: std::collections::HashSet::new(),
+    }
+}
+
+fn bots_scene() -> State {
+    let mut s = State::new(test_handle());
+    s.daemon.set_version("0.3.0");
+    s.view = View::Bots;
+    s.bots.loaded = true;
+    s.bots.list = vec![bot_entry("b1", "Scout", None, 0)];
+    s.bots.selected = Some("b1".into());
+    s.editor.acp.agents = vec![app_core::acp::AcpAgent {
+        id: "opencode".into(),
+        label: "OpenCode".into(),
+        enabled: true,
+        command: "opencode acp".into(),
+        prompt: String::new(),
+        available: true,
+        is_default: true,
+    }];
+    s
+}
+
+fn bot_has(rt: &Runtime<State>, wanted: &str) -> bool {
+    els(rt).iter().any(|element| {
+        element.text.as_deref() == Some(wanted) || element.label.as_deref() == Some(wanted)
+    })
+}
+
+fn assert_element_fits(rt: &Runtime<State>, key: &str, width: f32) {
+    let element = els(rt)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no element with key {key}"));
+    assert!(
+        element.rect[0] + element.rect[2] <= width + 0.5,
+        "{key} overflows {width}px: {element:?}"
+    );
+}
+
+fn button_enabled(rt: &Runtime<State>, label: &str) -> bool {
+    els(rt)
+        .into_iter()
+        .find(|element| element.label.as_deref() == Some(label))
+        .is_some_and(|element| element.focusable)
+}
+
+fn team_role(bot_id: &str, name: &str) -> protocol::team::TeamRoleSnapshot {
+    protocol::team::TeamRoleSnapshot {
+        bot_id: bot_id.into(),
+        name: name.into(),
+        guidance: String::new(),
+    }
+}
+
+fn empty_role() -> protocol::team::TeamRoleSnapshot {
+    team_role("", "")
+}
+
+fn team_preset(id: &str, name: &str, members: &[(&str, &str)]) -> protocol::team::TeamPreset {
+    let members: Vec<protocol::team::TeamMember> = members
+        .iter()
+        .map(|(bot_id, name)| protocol::team::TeamMember {
+            bot_id: (*bot_id).into(),
+            name: (*name).into(),
+            role: String::new(),
+            instructions: String::new(),
+        })
+        .collect();
+    let role = |index: usize| {
+        members
+            .get(index)
+            .map_or_else(empty_role, |member| team_role(&member.bot_id, &member.name))
+    };
+    protocol::team::TeamPreset {
+        id: id.into(),
+        revision: 3,
+        name: name.into(),
+        roles: protocol::team::TeamRoles {
+            pm: role(0),
+            dev: role(1),
+            qa: role(2),
+        },
+        members,
+        instructions: String::new(),
+        lead_runs_workers: false,
+        lead_answers_prompts: false,
+        worker_agent_id: String::new(),
+        worker_model: None,
+        worker_effort: None,
+        worker_permission: None,
+    }
+}
+
+fn team_without_dev(id: &str, name: &str, members: &[(&str, &str)]) -> protocol::team::TeamPreset {
+    let mut preset = team_preset(id, name, members);
+    preset.roles.dev = empty_role();
+    preset.roles.qa = preset
+        .members
+        .get(1)
+        .map_or_else(empty_role, |member| team_role(&member.bot_id, &member.name));
+    preset
+}
+
+fn feed_team_list(
+    s: &mut State,
+    rows: Vec<(protocol::team::TeamPreset, Vec<protocol::team::TeamRole>)>,
+) {
+    let presets: Vec<_> = rows
+        .into_iter()
+        .map(|(preset, missing)| serde_json::json!({ "preset": preset, "missing": missing }))
+        .collect();
+    bots::state::feed_teams(
+        s,
+        bots::team_runs::Pending::Preset(bots::team_presets::Pending::List(None)),
+        serde_json::json!({ "presets": presets, "next": null }),
+    );
+}
+
+#[test]
+fn bots_view_switch_shows_three_segments() {
+    let s = State::new(test_handle());
+    s.daemon.set_version("0.3.0");
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let labels: Vec<String> = els(&rt)
+        .into_iter()
+        .filter(|element| element.role == "segment")
+        .filter_map(|element| element.label)
+        .collect();
+    assert!(labels.contains(&"Terminal".to_string()));
+    assert!(labels.contains(&"Editor".to_string()));
+    assert!(labels.contains(&"Bots".to_string()));
+}
+
+#[test]
+fn bots_sidebar_wraps_empty_state_and_long_errors() {
+    const EMPTY: &str = "New bot creates one with a home, a purpose, and a chat.";
+    let error = "Unavailable".repeat(20);
+    let mut s = bots_scene();
+    s.bots.selected = None;
+    s.bots.list.clear();
+    s.bots.error = Some(error.clone());
+    let mut rt = Runtime::new(s, view, (1040.0, 614.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let elements = els(&rt);
+    let panel = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("bots-list"))
+        .unwrap();
+    let title = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some("No bots yet."))
+        .unwrap();
+    for wanted in [EMPTY, error.as_str()] {
+        let text = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some(wanted))
+            .unwrap();
+        assert!(
+            text.rect[0] + text.rect[2] <= panel.rect[0] + panel.rect[2],
+            "{wanted:?} overflows the sidebar: text {:?}, panel {:?}",
+            text.rect,
+            panel.rect
+        );
+        assert!(
+            text.rect[3] > title.rect[3],
+            "{wanted:?} should wrap onto multiple lines"
+        );
+    }
+}
+
+#[test]
+fn bots_view_renders_the_list_with_status_and_needs_you() {
+    let mut s = bots_scene();
+    s.bots.list = vec![bot_entry(
+        "b1",
+        "Scout",
+        Some(bot_turn(protocol::bot::TurnStatus::WaitingPermission)),
+        2,
+    )];
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Scout"));
+    assert!(bot_has(&rt, "OpenCode"));
+    assert!(bot_has(&rt, "2"));
+    assert!(bot_has(&rt, "waiting for you"));
+}
+
+#[test]
+fn bots_create_lists_the_acp_agents_and_sends_bot_create() {
+    let mut s = bots_scene();
+    s.bots.dialog = Some(bots::state::Dialog::Create(bots::state::BotForm::new(
+        Some("opencode".into()),
+    )));
+    let form = s.bots.form_mut().unwrap();
+    form.name = rune::edit::TextEdit::new("Scout");
+    form.purpose = rune::edit::TextEdit::new("Watch the repo");
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "New bot"));
+    assert!(bot_has(&rt, "OpenCode"));
+    bots::state::create_bot(&mut rt.state);
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotCreate { name, agent, .. }) => {
+            assert_eq!(name, "Scout");
+            assert!(agent.command.is_empty());
+        }
+        other => panic!("expected bot.create, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_edit_sends_bot_update() {
+    let mut s = bots_scene();
+    let mut form = bots::state::BotForm::from_bot(&bot_info("b1", "Scout"));
+    form.name = rune::edit::TextEdit::new("Scout Two");
+    form.paused = true;
+    s.bots.dialog = Some(bots::state::Dialog::Edit {
+        bot_id: "b1".into(),
+        form,
+    });
+    bots::state::update_bot(&mut s);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotUpdate {
+            bot_id,
+            name,
+            paused,
+            ..
+        }) => {
+            assert_eq!(bot_id, "b1");
+            assert_eq!(name.as_deref(), Some("Scout Two"));
+            assert_eq!(*paused, Some(true));
+        }
+        other => panic!("expected bot.update, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_saving_a_changed_agent_command_sends_bot_update_for_the_matching_bot() {
+    let mut s = bots_scene();
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "Other", None, 0),
+    ];
+    s.bots.list[1].bot.agent_id = "claude".into();
+    let overrides = vec![app_core::acp::AcpOverride {
+        id: "opencode".into(),
+        enabled: true,
+        command: "opencode acp --new".into(),
+        prompt: String::new(),
+    }];
+    bots::state::follow_agent_changes(&mut s, &overrides);
+    let updates: Vec<_> = s
+        .bots
+        .sent
+        .iter()
+        .filter_map(|request| match request {
+            protocol::message::Request::BotUpdate { bot_id, agent, .. } => {
+                Some((bot_id.clone(), agent.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates.len(), 1, "only the bot on that agent follows it");
+    assert_eq!(updates[0].0, "b1");
+    assert_eq!(
+        updates[0].1.as_ref().map(|agent| agent.command.as_str()),
+        Some("opencode acp --new")
+    );
+}
+
+#[test]
+fn bots_delete_asks_about_the_home_and_sends_bot_delete() {
+    let mut s = bots_scene();
+    s.bots.dialog = Some(bots::state::Dialog::Delete {
+        bot_id: "b1".into(),
+        delete_home: false,
+    });
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Also delete the home folder"));
+    assert!(bot_has(&rt, "Delete bot"));
+    assert!(
+        bot_has(&rt, "Scout"),
+        "the bot list stays beside the confirmation"
+    );
+    bots::state::delete_bot(&mut rt.state, true);
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotDelete {
+            bot_id,
+            delete_home,
+            ..
+        }) => {
+            assert_eq!(bot_id, "b1");
+            assert!(*delete_home);
+        }
+        other => panic!("expected bot.delete, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_gate_on_0_3_0() {
+    let mut s = State::new(test_handle());
+    s.daemon.set_version("0.2.0");
+    s.view = View::Bots;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Bots need a newer daemon"));
+    assert!(bot_has(
+        &rt,
+        "Bots need gokod 0.3.0 or newer. Update Goko, then restart the app. Goko never restarts a daemon that may own sessions."
+    ));
+    rt.state.daemon.set_version("0.3.0");
+    assert!(rt.state.daemon.supports_bots());
+}
+
+#[test]
+fn bots_project_runs_require_a_new_daemon_and_start_with_no_target() {
+    let s = bots_scene();
+    let mut rt = Runtime::new(s, view, (1260.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(!bot_has(&rt, "Project runs"));
+    assert!(bot_has(&rt, "Chat"));
+
+    rt.state.daemon.set_version("0.4.0");
+    rt.invalidate();
+    rt.frame(0.1);
+    click_label(&mut rt, "Project runs");
+    rt.frame(0.2);
+    click_label(&mut rt, "Run on project");
+    rt.frame(0.3);
+    assert!(bot_has(&rt, "Project"));
+    assert!(bot_has(&rt, "Base branch"));
+    assert!(bot_has(&rt, "Done means"));
+    assert!(!rt.state.bots.sent.iter().any(|request| matches!(
+        request,
+        protocol::message::Request::BotProjectRunStart { .. }
+    )));
+}
+
+#[test]
+fn bots_teams_are_gated_on_0_5_0() {
+    let s = bots_scene();
+    s.daemon.set_version("0.4.1");
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(!bot_has(&rt, "Teams"));
+    assert!(!bot_has(&rt, "New team"));
+    assert!(bot_has(&rt, "Bots"));
+    assert!(bot_has(&rt, "New bot"));
+
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(&mut s, Vec::new());
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Teams"));
+    assert!(bot_has(&rt, "New team"));
+}
+
+#[test]
+fn bots_teams_sidebar_lists_each_team_and_its_member_count() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(
+        &mut s,
+        vec![(
+            team_preset(
+                "t1",
+                "Alpha",
+                &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+            ),
+            Vec::new(),
+        )],
+    );
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Teams"));
+    assert!(bot_has(&rt, "New team"));
+    assert!(bot_has(&rt, "Alpha"));
+    assert!(bot_has(&rt, "3 members"));
+}
+
+#[test]
+fn bots_teams_empty_section_offers_the_header_button() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(&mut s, Vec::new());
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(
+        &rt,
+        "No teams yet. Create one to chat with several bots at once."
+    ));
+}
+
+#[test]
+fn bots_selecting_a_team_opens_its_header_and_missing_dev_warns() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(
+        &mut s,
+        vec![
+            (
+                team_preset(
+                    "t1",
+                    "Alpha",
+                    &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+                ),
+                Vec::new(),
+            ),
+            (
+                team_without_dev("t2", "Beta", &[("b1", "Scout"), ("b3", "QA")]),
+                Vec::new(),
+            ),
+        ],
+    );
+    let mut rt = Runtime::new(s, view, (1260.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    rt.frame(0.1);
+    assert!(bot_has(&rt, "Lead: Scout · Dev: Dev · QA: QA · 3 members"));
+    assert!(!bot_has(&rt, "Add Dev and QA to run code tasks"));
+
+    click_label(&mut rt, "Beta");
+    rt.frame(0.1);
+    assert!(
+        bot_has(&rt, "Lead: Scout · QA: QA · 2 members"),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Add Dev and QA to run code tasks"));
+    click_label(&mut rt, "Add Dev and QA to run code tasks");
+    rt.frame(0.1);
+    assert!(bot_has(&rt, "Beta settings"));
+}
+
+#[test]
+fn bots_team_header_says_when_the_lead_is_missing() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    let mut preset = team_preset(
+        "t1",
+        "Alpha",
+        &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+    );
+    preset.roles.pm = empty_role();
+    feed_team_list(&mut s, vec![(preset, Vec::new())]);
+    let mut rt = Runtime::new(s, view, (1260.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    rt.frame(0.1);
+    assert!(
+        bot_has(&rt, "No lead · Dev: Dev · QA: QA · 3 members"),
+        "{:?}",
+        texts_on(&rt)
+    );
+}
+
+#[test]
+fn bots_new_team_requires_name_member_and_lead_then_saves_members_and_roles() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "PM", None, 0),
+        bot_entry("b3", "QA", None, 0),
+    ];
+    feed_team_list(&mut s, Vec::new());
+    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "New team");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Create team"));
+    assert!(!button_enabled(&rt, "Create team"));
+    assert!(bot_has(&rt, "Team settings (optional)"));
+    assert!(!bot_has(&rt, "Team instructions"));
+    rt.state.bots.teams.form.as_mut().unwrap().settings_open = true;
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(bot_has(&rt, "Team instructions"));
+    assert!(bot_has(&rt, "Lead can run workers"));
+
+    rt.state.bots.teams.form.as_mut().unwrap().name = rune::edit::TextEdit::new("Alpha");
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(
+        !button_enabled(&rt, "Create team"),
+        "a name alone is not enough"
+    );
+
+    bots::team_form::add_member(&mut rt.state, "b1");
+    assert_eq!(
+        rt.state.bots.teams.form.as_ref().unwrap().lead.as_deref(),
+        Some("b1"),
+        "the first added bot is suggested as lead"
+    );
+    bots::team_form::add_member(&mut rt.state, "b2");
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Pm, Some("b1"));
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(button_enabled(&rt, "Create team"));
+
+    // Each member's own instructions start as the default for its place, and
+    // follow the lead while nobody has edited them.
+    let texts = |rt: &Runtime<State>| -> Vec<String> {
+        rt.state
+            .bots
+            .teams
+            .form
+            .as_ref()
+            .unwrap()
+            .members
+            .iter()
+            .map(|member| member.instructions.text.clone())
+            .collect()
+    };
+    let (lead_default, member_default) = (
+        protocol::team::DEFAULT_LEAD_INSTRUCTIONS.to_owned(),
+        protocol::team::DEFAULT_MEMBER_INSTRUCTIONS.to_owned(),
+    );
+    assert_eq!(texts(&rt), [lead_default.clone(), member_default.clone()]);
+    assert!(bot_has(&rt, "Instructions (default)"));
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Pm, Some("b2"));
+    assert_eq!(texts(&rt), [member_default.clone(), lead_default.clone()]);
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Pm, Some("b1"));
+    rt.state.bots.teams.form.as_mut().unwrap().members[1].instructions =
+        rune::edit::TextEdit::new("Only answer about tests.");
+    rt.state.bots.teams.form.as_mut().unwrap().members[1].instructions_open = true;
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(bot_has(&rt, "Reset to default"));
+    assert!(button_enabled(&rt, "Reset to default"));
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Pm, Some("b2"));
+    assert_eq!(
+        texts(&rt),
+        [
+            member_default.clone(),
+            "Only answer about tests.".to_owned()
+        ],
+        "an edited text stays when its member becomes the lead"
+    );
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Pm, Some("b1"));
+    rt.invalidate();
+    rt.frame(0.1);
+    click_label(&mut rt, "Reset to default");
+    assert_eq!(texts(&rt), [lead_default.clone(), member_default.clone()]);
+    rt.state.bots.teams.form.as_mut().unwrap().members[1].instructions_open = false;
+
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Dev, Some("b1"));
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(
+        !button_enabled(&rt, "Create team"),
+        "Lead and Dev must be different members"
+    );
+    bots::team_form::set_role(&mut rt.state, protocol::team::TeamRole::Dev, Some("b2"));
+
+    let long = "x".repeat(2049);
+    rt.state.bots.teams.form.as_mut().unwrap().instructions.text = long;
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!button_enabled(&rt, "Create team"));
+    let counter = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("2049/2048"))
+        .expect("the byte counter");
+    assert_eq!(
+        counter.text_color,
+        Some(rt.state.ink.danger),
+        "{counter:?} / danger {:?}",
+        rt.state.ink.danger
+    );
+
+    rt.state.bots.teams.form.as_mut().unwrap().instructions.text = String::new();
+    rt.invalidate();
+    rt.frame(0.1);
+    click_label(&mut rt, "Create team");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::Save {
+                    preset_id,
+                    revision,
+                    name,
+                    roles,
+                    members,
+                    instructions,
+                    ..
+                } => {
+                    assert_eq!(*preset_id, None);
+                    assert_eq!(*revision, None);
+                    assert_eq!(name, "Alpha");
+                    assert_eq!(roles.pm.bot_id, "b1");
+                    assert_eq!(roles.pm.name, "Scout");
+                    assert_eq!(roles.dev.bot_id, "b2");
+                    assert_eq!(roles.dev.name, "PM");
+                    assert_eq!(roles.qa.bot_id, "");
+                    assert_eq!(
+                        members
+                            .iter()
+                            .map(|member| member.bot_id.as_str())
+                            .collect::<Vec<_>>(),
+                        vec!["b1", "b2"]
+                    );
+                    assert!(instructions.is_empty());
+                    assert_eq!(
+                        members
+                            .iter()
+                            .map(|member| member.instructions.as_str())
+                            .collect::<Vec<_>>(),
+                        vec![
+                            protocol::team::DEFAULT_LEAD_INSTRUCTIONS,
+                            protocol::team::DEFAULT_MEMBER_INSTRUCTIONS
+                        ]
+                    );
+                }
+                other => panic!("expected a save action, got {other:?}"),
+            }
+        }
+        other => panic!("expected bot.team_preset.act, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_settings_prefills_fields_and_deletes_with_the_revision() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "Dev", None, 0),
+        bot_entry("b3", "QA", None, 0),
+    ];
+    let mut preset = team_preset(
+        "t1",
+        "Alpha",
+        &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+    );
+    preset.revision = 7;
+    feed_team_list(&mut s, vec![(preset, Vec::new())]);
+    // Room for the tab bar the Bots view now keeps, so the delete prompt stays on screen.
+    let mut rt = Runtime::new(s, view, (1400.0, 1441.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    settle(&mut rt);
+    click_label(&mut rt, "Team settings");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Alpha settings"));
+    {
+        let form = rt.state.bots.teams.form.as_ref().unwrap();
+        assert_eq!(form.name.text, "Alpha");
+        assert_eq!(form.lead.as_deref(), Some("b1"));
+        assert_eq!(form.dev.as_deref(), Some("b2"));
+        assert_eq!(form.qa.as_deref(), Some("b3"));
+        assert_eq!(form.members.len(), 3);
+    }
+    assert!(!button_enabled(&rt, "Save"), "nothing changed yet");
+
+    rt.state.bots.teams.form.as_mut().unwrap().name = rune::edit::TextEdit::new("Alpha 2");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(button_enabled(&rt, "Save"));
+
+    click_label(&mut rt, "Delete team");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Delete Alpha? Bots and their chats are kept."));
+    click_label(&mut rt, "Delete team");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::Remove {
+                    preset_id,
+                    revision,
+                } => {
+                    assert_eq!(preset_id, "t1");
+                    assert_eq!(*revision, 7);
+                }
+                other => panic!("expected a remove action, got {other:?}"),
+            }
+        }
+        other => panic!("expected bot.team_preset.act, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_form_create_bot_returns_to_the_draft_with_the_new_member() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(&mut s, Vec::new());
+    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "New team");
+    settle(&mut rt);
+    click_label(&mut rt, "Create bot");
+    settle(&mut rt);
+    assert!(
+        bot_has(
+            &rt,
+            "Give it a name, a purpose, and an agent. You can change all of it later in Settings."
+        ),
+        "the existing new-bot form opens"
+    );
+
+    let mut ada = bot_info("b9", "Ada");
+    ada.agent_label = "OpenCode".into();
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(serde_json::to_value(ada).unwrap())).unwrap();
+    rt.state
+        .bots
+        .pending
+        .push((bots::state::PendingKind::Create, rx));
+    bots::state::poll(&mut rt.state);
+    rt.invalidate();
+    settle(&mut rt);
+
+    assert!(rt.state.bots.dialog.is_none());
+    let form = rt.state.bots.teams.form.as_ref().expect("the draft stays");
+    assert!(!form.pending_member);
+    assert!(
+        form.members
+            .iter()
+            .any(|member| member.bot_id == "b9" && member.name == "Ada")
+    );
+    assert!(bot_has(&rt, "Ada"));
+    assert!(!bot_has(
+        &rt,
+        "Give it a name, a purpose, and an agent. You can change all of it later in Settings."
+    ));
+}
+
+#[test]
+fn bots_team_export_reports_the_omitted_team_fields() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(
+        &mut s,
+        vec![(
+            team_preset(
+                "t1",
+                "Alpha",
+                &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+            ),
+            Vec::new(),
+        )],
+    );
+    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    settle(&mut rt);
+    click_label(&mut rt, "Team settings");
+    settle(&mut rt);
+    click_label(&mut rt, "Export team file");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. })
+            if matches!(action.as_ref(), protocol::team::TeamPresetAction::Export { .. })
+    ));
+    bots::state::feed_teams(
+        &mut rt.state,
+        bots::team_runs::Pending::Preset(bots::team_presets::Pending::Export),
+        serde_json::json!({
+            "name": "Alpha",
+            "text": "{}",
+            "omitted_launch": false,
+            "omitted_team_fields": true,
+        }),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(
+        &rt,
+        "Extra members, member roles and team instructions are not included in the file."
+    ));
+}
+
+fn team_thread(
+    id: &str,
+    team_id: &str,
+    title: &str,
+    updated_at: i64,
+) -> protocol::team::TeamThread {
+    protocol::team::TeamThread {
+        id: id.into(),
+        team_id: team_id.into(),
+        title: title.into(),
+        created_at: updated_at,
+        updated_at,
+        last_seq: 1,
+        target: None,
+        project_id: None,
+        project_skills_disabled: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn team_post(
+    id: &str,
+    thread_id: &str,
+    seq: i64,
+    kind: protocol::team::TeamPostKind,
+    bot_id: Option<&str>,
+    name: &str,
+    text: &str,
+    status: protocol::team::TeamPostStatus,
+) -> protocol::team::TeamPost {
+    protocol::team::TeamPost {
+        id: id.into(),
+        thread_id: thread_id.into(),
+        seq,
+        kind,
+        bot_id: bot_id.map(str::to_owned),
+        name: name.into(),
+        text: text.into(),
+        chat_id: None,
+        status,
+        created_at: seq,
+        run_id: None,
+        worker_id: None,
+        context: None,
+    }
+}
+
+fn team_run(
+    id: &str,
+    status: protocol::team::TeamRunStatus,
+    thread_id: &str,
+) -> protocol::team::BotTeamRun {
+    protocol::team::BotTeamRun {
+        id: id.into(),
+        revision: 2,
+        status,
+        project_id: "p1".into(),
+        base_ref: "refs/heads/main".into(),
+        base_sha: "abc1234".into(),
+        roles: protocol::team::TeamRoles {
+            pm: team_role("b1", "Scout"),
+            dev: team_role("b2", "Dev"),
+            qa: team_role("b3", "QA"),
+        },
+        preset: Some(protocol::team::TeamPresetSource {
+            id: "t1".into(),
+            name: "Alpha".into(),
+            revision: 3,
+        }),
+        question: None,
+        candidate: None,
+        can_continue: false,
+        note: None,
+        thread_id: Some(thread_id.into()),
+    }
+}
+
+fn team_detail(
+    thread: protocol::team::TeamThread,
+    posts: Vec<protocol::team::TeamPost>,
+    runs: Vec<protocol::team::BotTeamRun>,
+    active_run: Option<&str>,
+) -> protocol::team::TeamThreadDetail {
+    protocol::team::TeamThreadDetail {
+        thread,
+        posts,
+        has_more: false,
+        waiting: Vec::new(),
+        runs,
+        active_run: active_run.map(str::to_owned),
+        tasks: Vec::new(),
+        gates: Vec::new(),
+        workers: Vec::new(),
+        dispatches: Vec::new(),
+        target: None,
+    }
+}
+
+fn feed_thread_list(
+    s: &mut State,
+    team_id: &str,
+    threads: Vec<protocol::team::TeamThread>,
+    next: Option<i64>,
+) {
+    bots::state::feed_chat(
+        s,
+        bots::team_chat::Pending::Threads {
+            team_id: team_id.into(),
+            before: None,
+        },
+        serde_json::json!({ "threads": threads, "next": next }),
+    );
+}
+
+fn feed_thread(s: &mut State, detail: protocol::team::TeamThreadDetail) {
+    let thread_id = detail.thread.id.clone();
+    bots::state::feed_chat(
+        s,
+        bots::team_chat::Pending::Thread {
+            thread_id,
+            before: None,
+        },
+        serde_json::to_value(detail).unwrap(),
+    );
+}
+
+fn team_attempt(
+    id: &str,
+    stage: protocol::team::TeamStage,
+    bot_id: &str,
+    chat_id: Option<&str>,
+    status: protocol::bot::TurnStatus,
+) -> protocol::team::TeamAttempt {
+    protocol::team::TeamAttempt {
+        id: id.into(),
+        stage,
+        bot_id: bot_id.into(),
+        chat_id: chat_id.map(str::to_owned),
+        status,
+        path: "/work/checkout".into(),
+        sha: None,
+        note: None,
+    }
+}
+
+fn team_run_detail(
+    run: protocol::team::BotTeamRun,
+    attempts: Vec<protocol::team::TeamAttempt>,
+) -> protocol::team::BotTeamRunDetail {
+    protocol::team::BotTeamRunDetail {
+        run,
+        brief: "Fix the checkout".into(),
+        checks: Vec::new(),
+        attempts,
+        plan: None,
+        answers: Vec::new(),
+    }
+}
+
+fn feed_run_detail(s: &mut State, detail: protocol::team::BotTeamRunDetail) {
+    let run_id = detail.run.id.clone();
+    let revision = detail.run.revision;
+    bots::state::feed_chat(
+        s,
+        bots::team_chat::Pending::RunDetail { run_id, revision },
+        serde_json::to_value(detail).unwrap(),
+    );
+}
+
+fn team_permission(request_id: &str, chat_id: &str, title: &str) -> protocol::bot::BotPermission {
+    protocol::bot::BotPermission {
+        request_id: request_id.into(),
+        chat_id: chat_id.into(),
+        tool_call: serde_json::json!({ "title": title }),
+        options: vec![protocol::bot::BotPermissionOption {
+            option_id: "allow-once".into(),
+            name: "Allow".into(),
+            kind: "allow_once".into(),
+        }],
+    }
+}
+
+fn feed_run_permissions(
+    s: &mut State,
+    attempt: protocol::team::TeamAttempt,
+    permissions: Vec<protocol::bot::BotPermission>,
+) {
+    let chat_id = attempt.chat_id.clone().unwrap_or_default();
+    let attempt_id = attempt.id.clone();
+    bots::state::feed_chat(
+        s,
+        bots::team_chat::Pending::RunPermissions {
+            chat_id,
+            attempt_id,
+        },
+        serde_json::to_value(protocol::team::TeamAttemptEvidence {
+            attempt,
+            history: None,
+            check: None,
+            more_checks: false,
+            turn: None,
+            permissions,
+        })
+        .unwrap(),
+    );
+}
+
+/// A thread whose run has a running Dev attempt in chat "c1".
+fn running_dev_attempt_scene() -> (Runtime<State>, protocol::team::TeamAttempt) {
+    let thread = team_thread("th1", "t1", "Fix the checkout", 100);
+    let run = team_run("r1", protocol::team::TeamRunStatus::Running, "th1");
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        "Task started: Fix the checkout",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.run_id = Some("r1".into());
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![post], vec![run.clone()], Some("r1")),
+    );
+    let attempt = team_attempt(
+        "a1",
+        protocol::team::TeamStage::Dev,
+        "b2",
+        Some("c1"),
+        protocol::bot::TurnStatus::Running,
+    );
+    feed_run_detail(&mut rt.state, team_run_detail(run, vec![attempt.clone()]));
+    (rt, attempt)
+}
+
+/// A team page with a team, one thread and the thread's detail.
+fn team_chat_scene(
+    preset: protocol::team::TeamPreset,
+    detail: protocol::team::TeamThreadDetail,
+) -> Runtime<State> {
+    team_chat_scene_at(preset, detail, (1400.0, 900.0))
+}
+
+/// The same page at a chosen viewport.
+fn team_chat_scene_at(
+    preset: protocol::team::TeamPreset,
+    detail: protocol::team::TeamThreadDetail,
+    viewport: (f32, f32),
+) -> Runtime<State> {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "Dev", None, 0),
+        bot_entry("b3", "QA", None, 0),
+    ];
+    let team_id = preset.id.clone();
+    feed_team_list(&mut s, vec![(preset, Vec::new())]);
+    let mut rt = Runtime::new(s, view, viewport, Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    rt.frame(0.1);
+    feed_thread_list(&mut rt.state, &team_id, vec![detail.thread.clone()], None);
+    feed_thread(&mut rt.state, detail);
+    rt.invalidate();
+    settle(&mut rt);
+    rt
+}
+
+fn alpha_team() -> protocol::team::TeamPreset {
+    let mut preset = team_preset(
+        "t1",
+        "Alpha",
+        &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+    );
+    preset.members[1].role = "backend".into();
+    preset
+}
+
+#[test]
+fn a_member_post_shows_its_name_and_a_short_role_chip() {
+    let thread = team_thread("th1", "t1", "Plan it", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    for (seq, (name, bot)) in [("Scout", "b1"), ("Dev", "b2")].into_iter().enumerate() {
+        detail.posts.push(team_post(
+            &format!("p{seq}"),
+            "th1",
+            seq as i64 + 1,
+            protocol::team::TeamPostKind::Member,
+            Some(bot),
+            name,
+            "Done.",
+            protocol::team::TeamPostStatus::Done,
+        ));
+    }
+    let mut preset = alpha_team();
+    preset.members[1].role =
+        "Makes the code changes the lead assigns and checks them before handing them on.".into();
+    let rt = team_chat_scene_at(preset, detail, (1100.0, 720.0));
+    let elements = els(&rt);
+    let lead_chip = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("post-role:p0"))
+        .expect("the lead's post has a role chip");
+    assert!(
+        elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Lead") && e.rect[1] >= lead_chip.rect[1] - 1.0)
+    );
+    // Dev's name already says its role, so no chip; the long description stays out of the row.
+    assert!(
+        !elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("post-role:p1"))
+    );
+    assert!(!bot_has(
+        &rt,
+        "Makes the code changes the lead assigns and checks them before handing them on."
+    ));
+    let name = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some("Scout"))
+        .expect("the name is shown");
+    assert!(
+        name.rect[2] > 30.0,
+        "the name is not cut short: {:?}",
+        name.rect
+    );
+}
+
+#[test]
+fn a_member_post_shows_how_full_its_context_was() {
+    let thread = team_thread("th1", "t1", "Plan it", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    for (seq, (name, bot, used)) in [
+        ("Scout", "b1", 40_000),
+        ("Dev", "b2", 170_000),
+        ("QA", "b3", 160_000),
+        ("Big", "b4", 300_000),
+        ("Roomy", "b5", 250_000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The last two run on a 1M-token window.
+        let size = if used >= 250_000 { 1_000_000 } else { 200_000 };
+        let mut post = team_post(
+            &format!("p{seq}"),
+            "th1",
+            seq as i64 + 1,
+            protocol::team::TeamPostKind::Member,
+            Some(bot),
+            name,
+            "Done.",
+            protocol::team::TeamPostStatus::Done,
+        );
+        post.context = Some(protocol::team::ContextUsage { used, size });
+        detail.posts.push(post);
+    }
+    let rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let label = |text: &str| {
+        els(&rt)
+            .into_iter()
+            .find(|element| element.text.as_deref() == Some(text))
+            .unwrap_or_else(|| panic!("{text} is shown"))
+    };
+    assert_eq!(label("20% context").text_color, Some(rt.state.ink.muted));
+    assert_eq!(
+        label("85% context, compacting soon").text_color,
+        Some(rt.state.ink.warning)
+    );
+    // On a 200K window the warning starts at 80%.
+    assert_eq!(
+        label("80% context, compacting soon").text_color,
+        Some(rt.state.ink.warning)
+    );
+    // On a 1M window the agent compacts near 367K, so 30% already warns
+    // and 25% does not.
+    assert_eq!(
+        label("30% context, compacting soon").text_color,
+        Some(rt.state.ink.warning)
+    );
+    assert_eq!(label("25% context").text_color, Some(rt.state.ink.muted));
+    // Each label sits in its member's header line.
+    let post = els(&rt)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("post:p1"))
+        .expect("Dev's post is shown");
+    let context = label("85% context, compacting soon");
+    let middle = context.rect[1] + context.rect[3] / 2.0;
+    assert!(
+        middle > post.rect[1] && middle < post.rect[1] + 30.0,
+        "{post:?} {context:?}"
+    );
+}
+
+#[test]
+fn a_team_member_file_uri_opens_only_within_a_registered_project() {
+    let thread = team_thread("th1", "t1", "Read the plan", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.posts.push(team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b2"),
+        "Dev",
+        "See file:///work/a/web/docs/plan.md",
+        protocol::team::TeamPostStatus::Done,
+    ));
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let link = els(&rt)
+        .into_iter()
+        .find(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("See file:///"))
+        })
+        .expect("the member's file URI is visible");
+    let (x, y) = (link.rect[0] + 75.0, link.rect[1] + 7.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some("File links open only inside an added project.")
+    );
+}
+
+/// A real project directory and a sibling worktree, each with `src/main.rs` and
+/// `docs/plan.md`: a file link is resolved on disk before it previews.
+fn chat_link_dirs(name: &str) -> (String, String) {
+    let base = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("rune-{name}-{}", std::process::id()));
+    let (web, feature) = (base.join("web"), base.join("web-feature"));
+    for dir in [&web, &feature] {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("docs/plan.md"), "# plan\n").unwrap();
+    }
+    (
+        web.to_string_lossy().into_owned(),
+        feature.to_string_lossy().into_owned(),
+    )
+}
+
+#[test]
+fn a_team_member_markdown_file_link_opens_a_read_only_preview() {
+    let (web, _) = chat_link_dirs("team-link");
+    let thread = team_thread("th1", "t1", "Read the plan", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.posts.push(team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b2"),
+        "Dev",
+        &format!("[source](file://{web}/docs/plan.md)"),
+        protocol::team::TeamPostStatus::Done,
+    ));
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    rt.state.editor.projects = vec![project("p1", "web", &web)];
+    let link = els(&rt)
+        .into_iter()
+        .find(|e| e.role == "link" && e.text.as_deref() == Some("source"))
+        .expect("member Markdown file link");
+    let (x, y) = (
+        link.rect[0] + link.rect[2] / 2.0,
+        link.rect[1] + link.rect[3] / 2.0,
+    );
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.view, View::Preview);
+    assert_eq!(
+        rt.state
+            .preview
+            .active_tab()
+            .unwrap()
+            .located
+            .as_ref()
+            .map(|l| l.relative.as_str()),
+        Some("docs/plan.md")
+    );
+    assert!(rt.state.editor.doc.is_none());
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&web).parent().unwrap());
+}
+
+#[test]
+fn a_worker_report_file_uri_stays_inert() {
+    let uri = "file:///work/a/web/src/main.rs";
+    let thread = team_thread("th1", "t1", "Read the plan", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        uri,
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.worker_id = Some("w1".into());
+    detail.posts.push(post);
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    rt.state.editor.projects = vec![project("p1", "web", "/work/a/web")];
+    let text = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(uri))
+        .expect("the worker report is visible");
+    let (x, y) = (text.rect[0] + 50.0, text.rect[1] + 7.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.view, View::Bots);
+    assert!(rt.state.notice.is_none());
+}
+
+#[test]
+fn a_team_owner_file_uri_is_clickable_without_markdown_formatting() {
+    let uri = "file:///work/a/web/docs/plan.md";
+    let thread = team_thread("th1", "t1", "Read the plan", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.posts.push(team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Owner,
+        None,
+        "You",
+        uri,
+        protocol::team::TeamPostStatus::Done,
+    ));
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let link = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(uri))
+        .expect("the owner's file URI is visible");
+    let (x, y) = (link.rect[0] + 55.0, link.rect[1] + 7.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some("File links open only inside an added project.")
+    );
+}
+
+#[test]
+fn bots_team_chat_lists_threads_opens_one_and_renders_posts() {
+    let thread = team_thread("th1", "t1", "Please fix the checkout", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.posts = vec![
+        team_post(
+            "p1",
+            "th1",
+            1,
+            protocol::team::TeamPostKind::Owner,
+            None,
+            "You",
+            "Please fix the checkout",
+            protocol::team::TeamPostStatus::Done,
+        ),
+        team_post(
+            "p2",
+            "th1",
+            2,
+            protocol::team::TeamPostKind::Member,
+            Some("b2"),
+            "Dev",
+            "On it.",
+            protocol::team::TeamPostStatus::Done,
+        ),
+        team_post(
+            "p3",
+            "th1",
+            3,
+            protocol::team::TeamPostKind::System,
+            None,
+            "",
+            "Task started: Fix the checkout",
+            protocol::team::TeamPostStatus::Done,
+        ),
+    ];
+    let second = team_thread("th2", "t1", "Second thread", 90);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamThreadOpen { thread_id, .. }) if thread_id == "th1"
+    ));
+    assert!(
+        bot_has(&rt, "Please fix the checkout"),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Dev"));
+    assert!(bot_has(&rt, "backend"));
+    assert!(bot_has(&rt, "Task started: Fix the checkout"));
+    assert_no_horizontal_overflow(&rt, 1400.0);
+
+    feed_thread_list(
+        &mut rt.state,
+        "t1",
+        vec![
+            second.clone(),
+            team_thread("th1", "t1", "Please fix the checkout", 100),
+        ],
+        None,
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    click_label(&mut rt, "Second thread");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamThreadOpen { thread_id, .. }) if thread_id == "th2"
+    ));
+    let _ = second;
+}
+
+#[test]
+fn bots_team_chat_shows_tasks_gates_and_worker_facts_without_rendering_report_links() {
+    use protocol::team::{
+        TeamDispatch, TeamDispatchStatus, TeamGate, TeamTask, TeamTaskStatus, TeamWorker,
+        TeamWorkerStatus,
+    };
+
+    let thread = team_thread("th1", "t1", "Shipping", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.tasks.push(TeamTask {
+        id: "T1".into(),
+        thread_id: "th1".into(),
+        title: "Fix the invoice".into(),
+        spec: "Do the work".into(),
+        status: TeamTaskStatus::Blocked,
+        block_reason: Some("Waiting for an answer".into()),
+        depends_on: vec!["T0".into()],
+        created_at: 1,
+        updated_at: 2,
+    });
+    detail.gates.push(TeamGate {
+        id: "G1".into(),
+        thread_id: "th1".into(),
+        task_id: "T1".into(),
+        question: "Which currency should we use?".into(),
+        options: vec!["USD".into(), "EUR".into()],
+        resolution: None,
+        created_at: 1,
+        resolved_at: None,
+    });
+    detail.gates.push(TeamGate {
+        id: "G2".into(),
+        thread_id: "th1".into(),
+        task_id: "T1".into(),
+        question: "Choose a currency".into(),
+        options: vec!["USD".into(), "EUR".into()],
+        resolution: Some("USD".into()),
+        created_at: 2,
+        resolved_at: Some(3),
+    });
+    detail.workers.push(TeamWorker {
+        id: "hidden-worker".into(),
+        thread_id: "th1".into(),
+        label: "W1".into(),
+        task_id: "T1".into(),
+        bot_id: "hidden-bot".into(),
+        ad_hoc: true,
+        agent_id: "devin".into(),
+        agent_label: "devin".into(),
+        chat_id: None,
+        branch: "goko/worker-one".into(),
+        path: "/tmp/worker-one".into(),
+        base_sha: "abc1234".into(),
+        status: TeamWorkerStatus::Running,
+        cleared: false,
+        accepted_sha: None,
+        created_at: 1,
+        updated_at: 2,
+        context: None,
+    });
+    detail.workers.push(TeamWorker {
+        id: "member-worker".into(),
+        thread_id: "th1".into(),
+        label: "W2".into(),
+        task_id: "T1".into(),
+        bot_id: "b2".into(),
+        ad_hoc: false,
+        agent_id: "opencode".into(),
+        agent_label: "OpenCode".into(),
+        chat_id: None,
+        branch: "goko/worker-two".into(),
+        path: "/tmp/worker-two".into(),
+        base_sha: "abc1234".into(),
+        status: TeamWorkerStatus::WaitingForYou,
+        cleared: false,
+        accepted_sha: None,
+        created_at: 2,
+        updated_at: 3,
+        context: None,
+    });
+    detail.dispatches.push(TeamDispatch {
+        id: "d1".into(),
+        thread_id: "th1".into(),
+        worker_id: "hidden-worker".into(),
+        task_id: "T1".into(),
+        attempt: 1,
+        status: TeamDispatchStatus::Succeeded,
+        outcome: Some("succeeded".into()),
+        summary: Some("Ready for review.".into()),
+        facts: Some(
+            serde_json::json!({
+                "branch": "goko/worker-one",
+                "head": "0123456789abcdef",
+                "clean": true,
+                "changed": 3
+            })
+            .to_string(),
+        ),
+        created_at: 1,
+        updated_at: 2,
+    });
+    let report = "[click](https://example.com) is untrusted";
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        report,
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.worker_id = Some("hidden-worker".into());
+    detail.posts.push(post);
+    // 41 pt taller than before: the Bots view now keeps the tab bar.
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 761.0));
+    rt.state.editor.acp.agents.push(app_core::acp::AcpAgent {
+        id: "devin".into(),
+        label: "Devin".into(),
+        enabled: true,
+        command: "devin acp".into(),
+        prompt: String::new(),
+        available: true,
+        is_default: false,
+    });
+    rt.invalidate();
+    settle(&mut rt);
+    let lines = texts_on(&rt);
+    for text in [
+        "Fix the invoice",
+        "Waiting for an answer",
+        "Which currency should we use?",
+        "W1",
+        "Devin",
+        "Ready for review.",
+        "0123456",
+        "3 changed file(s)",
+        "after T0",
+        "Options: USD, EUR",
+        "Resolved: USD",
+        "2 workers",
+        "1 waiting on you",
+        "W2 - Dev",
+        report,
+    ] {
+        assert!(
+            lines.iter().any(|line| line.contains(text)),
+            "{text}: {lines:?}"
+        );
+    }
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("worker-post:p1")),
+        "worker report is quoted and attributed"
+    );
+    assert!(
+        !els(&rt).iter().any(|e| e.role == "link"),
+        "worker reports are quoted text, not markdown links"
+    );
+    let messages = els(&rt)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("team-messages"))
+        .expect("message column");
+    assert!(
+        messages.rect[3] > 80.0,
+        "cards leave room for the thread: {:?}",
+        messages.rect
+    );
+    assert_no_horizontal_overflow(&rt, 1100.0);
+}
+
+#[test]
+fn bots_team_chat_new_posts_stay_visible_beside_many_settled_workers() {
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Work", 100),
+        vec![team_post(
+            "fresh",
+            "th1",
+            11,
+            protocol::team::TeamPostKind::Owner,
+            None,
+            "You",
+            "Latest owner note",
+            protocol::team::TeamPostStatus::Done,
+        )],
+        Vec::new(),
+        None,
+    );
+    for number in 1..=10 {
+        detail.workers.push(protocol::team::TeamWorker {
+            id: format!("worker-{number}"),
+            thread_id: "th1".into(),
+            label: format!("W{number}"),
+            task_id: format!("T{number}"),
+            bot_id: "b2".into(),
+            ad_hoc: false,
+            agent_id: "devin".into(),
+            agent_label: "devin".into(),
+            chat_id: None,
+            branch: format!("worker-{number}"),
+            path: "/tmp/work".into(),
+            base_sha: "abc1234".into(),
+            status: protocol::team::TeamWorkerStatus::Done,
+            cleared: false,
+            accepted_sha: None,
+            created_at: i64::from(number),
+            updated_at: i64::from(number),
+            context: None,
+        });
+    }
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let note = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("Latest owner note"))
+        .expect("latest post is mounted");
+    assert!(
+        note.visible[3] > 0.5,
+        "latest post hidden behind settled cards: {:?}",
+        note
+    );
+    assert!(
+        !bot_has(&rt, "0 workers"),
+        "settled workers should not leave an empty tray"
+    );
+    let elements = els(&rt);
+    let context = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("team-context"))
+        .expect("bounded worker cards");
+    let (x, y) = (
+        context.rect[0] + context.rect[2] / 2.0,
+        context.rect[1] + context.rect[3] / 2.0,
+    );
+    for _ in 0..5 {
+        rt.wheel_event(rune::WheelEvent::new(0.0, -320.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+    }
+    let last = els(&rt)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("team-worker:W10"))
+        .expect("last worker card mounted");
+    assert!(last.visible[3] > 0.5, "worker cards did not scroll");
+}
+
+#[test]
+fn bots_team_chat_task_list_is_bounded_with_many_tasks() {
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Work", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    for number in 0..20 {
+        detail.tasks.push(protocol::team::TeamTask {
+            id: format!("T{number}"),
+            thread_id: "th1".into(),
+            title: format!("Task number {number}"),
+            spec: String::new(),
+            status: protocol::team::TeamTaskStatus::Ready,
+            block_reason: None,
+            depends_on: Vec::new(),
+            created_at: i64::from(number),
+            updated_at: i64::from(number),
+        });
+    }
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    // With the side panel closed the task list sits above the messages.
+    bots::team_chat::toggle_panel(&mut rt.state);
+    rt.invalidate();
+    settle(&mut rt);
+    let elements = els(&rt);
+    let list = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("team-tasks"))
+        .expect("task list");
+    let messages = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("team-messages"))
+        .expect("message pane");
+    assert!(
+        list.rect[3] <= 120.5,
+        "task list is too tall: {:?}",
+        list.rect
+    );
+    assert!(
+        list.rect[1] + list.rect[3] <= messages.rect[1] + 0.5,
+        "task list overlaps messages"
+    );
+    let last = elements
+        .iter()
+        .find(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Task number 19"))
+        })
+        .expect("last task mounted for scrolling");
+    assert!(
+        last.visible[3] < 0.5,
+        "last task should be clipped by its scroll viewport: {:?}",
+        last
+    );
+    let (x, y) = (
+        list.rect[0] + list.rect[2] / 2.0,
+        list.rect[1] + list.rect[3] / 2.0,
+    );
+    for _ in 0..3 {
+        rt.wheel_event(rune::WheelEvent::new(0.0, -160.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+    }
+    let last = els(&rt)
+        .into_iter()
+        .find(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Task number 19"))
+        })
+        .expect("last task remains mounted");
+    assert!(last.visible[3] > 0.5, "task list did not scroll to its end");
+}
+
+#[test]
+fn bots_team_chat_worker_card_keeps_a_bounded_previous_report_during_follow_up() {
+    use protocol::team::{
+        TeamDispatch, TeamDispatchStatus, TeamTask, TeamTaskStatus, TeamWorker, TeamWorkerStatus,
+    };
+
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Work", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    let long_title = "Fix a long task title ".repeat(8);
+    detail.tasks.push(TeamTask {
+        id: "T1".into(),
+        thread_id: "th1".into(),
+        title: long_title.clone(),
+        spec: String::new(),
+        status: TeamTaskStatus::Dispatched,
+        block_reason: None,
+        depends_on: Vec::new(),
+        created_at: 1,
+        updated_at: 2,
+    });
+    detail.workers.push(TeamWorker {
+        id: "worker-1".into(),
+        thread_id: "th1".into(),
+        label: "W1".into(),
+        task_id: "T1".into(),
+        bot_id: "b2".into(),
+        ad_hoc: false,
+        agent_id: "opencode".into(),
+        agent_label: "OpenCode".into(),
+        chat_id: None,
+        branch: "goko/worker".into(),
+        path: "/tmp/work".into(),
+        base_sha: "abc1234".into(),
+        status: TeamWorkerStatus::Running,
+        cleared: false,
+        accepted_sha: None,
+        created_at: 1,
+        updated_at: 2,
+        context: None,
+    });
+    let summary = format!("Review summary: {}", "word ".repeat(1200));
+    detail.dispatches.push(TeamDispatch {
+        id: "first".into(),
+        thread_id: "th1".into(),
+        worker_id: "worker-1".into(),
+        task_id: "T1".into(),
+        attempt: 1,
+        status: TeamDispatchStatus::Succeeded,
+        outcome: Some("succeeded".into()),
+        summary: Some(summary),
+        facts: Some(
+            serde_json::json!({
+                "branch": "goko/worker",
+                "head": "deadbeef123",
+                "clean": true,
+                "changed": 1
+            })
+            .to_string(),
+        ),
+        created_at: 1,
+        updated_at: 2,
+    });
+    let mut follow_up = detail.dispatches[0].clone();
+    follow_up.id = "second".into();
+    follow_up.attempt = 2;
+    follow_up.status = TeamDispatchStatus::Running;
+    follow_up.outcome = None;
+    follow_up.summary = None;
+    follow_up.facts = None;
+    detail.dispatches.push(follow_up);
+
+    let rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let elements = els(&rt);
+    let excerpt = elements
+        .iter()
+        .find(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Review summary:"))
+        })
+        .expect("the last settled report remains on the card");
+    assert!(
+        excerpt.text.as_ref().unwrap().len() <= 283
+            && excerpt.text.as_ref().unwrap().ends_with("..."),
+        "card excerpt should be short"
+    );
+    assert!(
+        texts_on(&rt).iter().any(|text| text.contains("deadbee")),
+        "prior observed commit remains visible"
+    );
+    let title = elements
+        .iter()
+        .find(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains(&long_title))
+        })
+        .expect("full task title remains readable in the card");
+    let context = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("team-context"))
+        .expect("coordinator section");
+    assert!(
+        title.rect[0] >= context.rect[0]
+            && title.rect[0] + title.rect[2] <= context.rect[0] + context.rect[2],
+        "task title overflows its card: {:?}",
+        title.rect
+    );
+    assert_no_horizontal_overflow(&rt, 1100.0);
+}
+
+#[test]
+fn bots_team_chat_long_worker_report_stays_inside_a_narrow_thread() {
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Work", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    let report = format!("Report: {}", "unbroken_token".repeat(60));
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        &report,
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.worker_id = Some("W1".into());
+    detail.posts.push(post);
+    let rt = team_chat_scene_at(alpha_team(), detail, (1100.0, 720.0));
+    let messages = els(&rt)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("team-messages"))
+        .expect("the message column is visible");
+    let text = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(report.as_str()))
+        .expect("worker report is visible");
+    assert!(
+        text.rect[0] >= messages.rect[0]
+            && text.rect[0] + text.rect[2] <= messages.rect[0] + messages.rect[2],
+        "report is clipped: text={:?}, messages={:?}",
+        text.rect,
+        messages.rect
+    );
+    assert!(
+        text.text_size
+            .is_some_and(|size| size[0] <= text.rect[2] + 0.5),
+        "the drawn glyphs must wrap inside the report: {:?}",
+        text.text_size
+    );
+    assert_no_horizontal_overflow(&rt, 1100.0);
+}
+
+#[test]
+fn bots_team_chat_composer_shows_the_audience_and_member_chips_insert_mentions() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), Vec::new(), None),
+    );
+    let lines = |rt: &Runtime<State>| texts_on(rt);
+    assert!(lines(&rt).iter().any(|text| text == "To Scout (lead)"));
+
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("@Dev hi");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        lines(&rt).iter().any(|text| text == "To Dev"),
+        "{:?}",
+        lines(&rt)
+    );
+
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("@Ghost hi");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        lines(&rt)
+            .iter()
+            .any(|text| text == "@Ghost isn't in this team"),
+        "{:?}",
+        lines(&rt)
+    );
+
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("`@Dev` hi");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(lines(&rt).iter().any(|text| text == "To Scout (lead)"));
+
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("");
+    rt.invalidate();
+    settle(&mut rt);
+    click_label(&mut rt, "Mention Dev");
+    assert_eq!(rt.state.bots.teams.thread.draft.text, "@Dev ");
+}
+
+#[test]
+fn bots_team_chat_recipient_chip_picks_who_gets_an_unaddressed_message() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), Vec::new(), None),
+    );
+    assert!(bot_has(&rt, "To Scout (lead)"));
+    assert!(!bot_has(&rt, "To Lead (lead)"));
+    click_key(&mut rt, "team-recipient");
+    settle(&mut rt);
+    // Scout, Dev, QA, a separator, then Everyone.
+    click_key(&mut rt, "team-recipient-menu-item1");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.bots.teams.thread.recipient,
+        bots::team_chat::Recipient::Member("b2".into())
+    );
+    assert!(bot_has(&rt, "To Dev"), "{:?}", texts_on(&rt));
+
+    // A mention in the message wins over the chip.
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("@QA check this");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "To QA"), "{:?}", texts_on(&rt));
+
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("please fix the cart");
+    bots::team_chat::send(&mut rt.state);
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadPost { text, .. }) => {
+            assert_eq!(text, "@Dev please fix the cart");
+        }
+        other => panic!("expected bot.team_thread.post, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_chat_enter_sends_and_a_retry_reuses_the_message_id() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), Vec::new(), None),
+    );
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("hello");
+    let enter = KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    };
+    assert!(bots::team_chat::composer_key(&mut rt.state, &enter));
+    let first = match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadPost {
+            message_id, text, ..
+        }) => {
+            assert_eq!(text, "hello");
+            message_id.clone()
+        }
+        other => panic!("expected bot.team_thread.post, got {other:?}"),
+    };
+    bots::state::feed_chat_error(
+        &mut rt.state,
+        bots::team_chat::Pending::Post {
+            message_id: first.clone(),
+        },
+        app_core::error::BridgeError::new(
+            app_core::error::Code::Daemon(protocol::message::ErrorCode::InvalidArgument),
+            "the daemon refused the post",
+        ),
+    );
+    assert_eq!(rt.state.bots.teams.thread.draft.text, "hello");
+    assert!(bots::team_chat::composer_key(&mut rt.state, &enter));
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadPost { message_id, .. }) => {
+            assert_eq!(
+                message_id, &first,
+                "a retry of the same draft reuses its UUID"
+            );
+        }
+        other => panic!("expected bot.team_thread.post, got {other:?}"),
+    }
+    assert_eq!(
+        rt.state
+            .bots
+            .sent
+            .iter()
+            .filter(|request| matches!(
+                request,
+                protocol::message::Request::BotTeamThreadPost { .. }
+            ))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn bots_team_chat_pm_question_routes_send_to_the_run_answer() {
+    let thread = team_thread("th1", "t1", "Clarify the checkout", 100);
+    let mut run = team_run("r1", protocol::team::TeamRunStatus::NeedsYou, "th1");
+    run.question = Some(protocol::team::TeamQuestion {
+        id: "q1".into(),
+        questions: vec!["Which total?".into()],
+    });
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), vec![run], Some("r1")),
+    );
+    assert!(bot_has(&rt, "PM asks: Which total?"), "{:?}", texts_on(&rt));
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("Only merchandise.");
+    let enter = KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    };
+    assert!(bots::team_chat::composer_key(&mut rt.state, &enter));
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamRunAct {
+            run_id,
+            revision,
+            action,
+            ..
+        }) => {
+            assert_eq!(run_id, "r1");
+            assert_eq!(*revision, 2);
+            assert_eq!(
+                action,
+                &protocol::team::TeamRunAction::Answer {
+                    question_id: "q1".into(),
+                    text: "Only merchandise.".into(),
+                }
+            );
+        }
+        other => panic!("expected bot.team_run.act, got {other:?}"),
+    }
+    assert!(!rt.state.bots.sent.iter().any(|request| matches!(
+        request,
+        protocol::message::Request::BotTeamThreadPost { .. }
+    )));
+}
+
+#[test]
+fn bots_team_settings_lead_switch_prefills_worker_defaults_and_saves_them() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "Dev", None, 0),
+        bot_entry("b3", "QA", None, 0),
+    ];
+    feed_team_list(
+        &mut s,
+        vec![(
+            team_preset(
+                "t1",
+                "Alpha",
+                &[("b1", "Scout"), ("b2", "Dev"), ("b3", "QA")],
+            ),
+            Vec::new(),
+        )],
+    );
+    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "Alpha");
+    settle(&mut rt);
+    click_label(&mut rt, "Team settings");
+    settle(&mut rt);
+    assert!(!rt.state.bots.teams.form.as_ref().unwrap().lead_runs_workers);
+
+    click_label(&mut rt, "Lead can run workers");
+    settle(&mut rt);
+    {
+        let form = rt.state.bots.teams.form.as_ref().unwrap();
+        assert!(form.lead_runs_workers);
+        assert_eq!(form.worker_agent_id, "opencode");
+        assert_eq!(
+            form.worker_permission,
+            Some(protocol::bot::PermissionMode::FullAccess)
+        );
+    }
+    click_label(&mut rt, "Save");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::Save {
+                    lead_runs_workers,
+                    worker_agent_id,
+                    worker_permission,
+                    ..
+                } => {
+                    assert!(*lead_runs_workers);
+                    assert_eq!(worker_agent_id, "opencode");
+                    assert_eq!(
+                        *worker_permission,
+                        Some(protocol::bot::PermissionMode::FullAccess)
+                    );
+                }
+                other => panic!("expected a save action, got {other:?}"),
+            }
+        }
+        other => panic!("expected bot.team_preset.act, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_thread_target_chip_warning_and_target_sheet_needs_only_project_and_branch() {
+    let dir = app_core::test_support::TempDir::new("team-target-sheet");
+    let root = dir.path().join("web");
+    let fix = dir.path().join("web-fix");
+    let other = dir.path().join("api");
+    for folder in [&root, &fix, &other] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let (root, fix, other) = (
+        root.to_str().unwrap().to_owned(),
+        fix.to_str().unwrap().to_owned(),
+        other.to_str().unwrap().to_owned(),
+    );
+    let mut preset = alpha_team();
+    preset.lead_runs_workers = true;
+    let thread = team_thread("th1", "t1", "Fix the checkout", 100);
+    let posts = vec![team_post(
+        "o1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Owner,
+        None,
+        "You",
+        &format!("The bug is in {fix}/src/cart.rs, please fix it."),
+        protocol::team::TeamPostStatus::Done,
+    )];
+    let mut rt = team_chat_scene(preset, team_detail(thread, posts, Vec::new(), None));
+    rt.state.editor.projects = vec![project("p1", "web", &root), project("p2", "api", &other)];
+    // The editor shows another project; the path in the message wins.
+    rt.state.editor.project_id = Some("p2".into());
+    let mut linked = wt("web-fix", &fix, false);
+    linked.branch = Some("fix-cart".into());
+    linked.dirty = Some(true);
+    rt.state.editor.sidebar_worktrees.insert(
+        "p1".into(),
+        crate::editor::state::SidebarWorktrees {
+            list: Some(WorktreeList {
+                repo: true,
+                worktrees: vec![wt("web", &root, true), linked],
+            }),
+            loading: false,
+            error: None,
+        },
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Set project and branch"),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(!bot_has(&rt, "Set a project to let the lead run workers"));
+
+    click_key(&mut rt, "team-target-chip");
+    settle(&mut rt);
+    {
+        let sheet = rt.state.bots.teams.thread.start.as_ref().unwrap();
+        assert_eq!(sheet.project.as_deref(), Some("p1"));
+        assert_eq!(sheet.folder.as_deref(), Some(fix.as_str()));
+    }
+    // The base is the branch checked out in that worktree, not at the root.
+    bots::team_runs::on_branches(
+        &mut rt.state,
+        "p1",
+        &Ok(crate::editor::backend::ReplyData::WorktreeBranches(
+            app_core::worktrees::WorktreeBranches {
+                branches: vec![
+                    app_core::worktrees::BranchInfo {
+                        name: "main".into(),
+                        checked_out_at: Some(root.clone()),
+                    },
+                    app_core::worktrees::BranchInfo {
+                        name: "fix-cart".into(),
+                        checked_out_at: Some(fix.clone()),
+                    },
+                ],
+                bases: vec![
+                    app_core::worktrees::BaseRef {
+                        name: "main".into(),
+                        kind: "local".into(),
+                    },
+                    app_core::worktrees::BaseRef {
+                        name: "fix-cart".into(),
+                        kind: "local".into(),
+                    },
+                ],
+            },
+        )),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .bots
+            .teams
+            .thread
+            .start
+            .as_ref()
+            .unwrap()
+            .base
+            .as_deref(),
+        Some("refs/heads/fix-cart")
+    );
+    assert!(bot_has(
+        &rt,
+        "web-fix has uncommitted changes. Workers start from the last commit of fix-cart, so those changes are not included."
+    ));
+    assert!(!bot_has(
+        &rt,
+        "I trust this project to run these checks on this computer"
+    ));
+    assert!(
+        button_enabled(&rt, "Save"),
+        "no checks and no trust are needed"
+    );
+
+    // Optional checks still need the trust confirmation.
+    click_label(&mut rt, "Add checks (optional)");
+    settle(&mut rt);
+    rt.state.bots.teams.thread.start.as_mut().unwrap().command =
+        rune::edit::TextEdit::new("cargo test");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(
+        &rt,
+        "I trust this project to run these checks on this computer"
+    ));
+    assert!(
+        !button_enabled(&rt, "Save"),
+        "checks need the trust confirmation"
+    );
+    rt.state.bots.teams.thread.start.as_mut().unwrap().command = rune::edit::TextEdit::new("");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(button_enabled(&rt, "Save"));
+    click_label(&mut rt, "Save");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadSetTarget {
+            thread_id,
+            project_id,
+            base_ref,
+            checks,
+            trust,
+            ..
+        }) => {
+            assert_eq!(thread_id, "th1");
+            assert_eq!(project_id, "p1");
+            assert_eq!(base_ref, "refs/heads/fix-cart");
+            assert!(checks.is_empty());
+            assert!(!*trust);
+        }
+        other => panic!("expected bot.thread.set_target, got {other:?}"),
+    }
+
+    let mut saved = team_detail(
+        team_thread("th1", "t1", "Fix the checkout", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    saved.target = Some(protocol::team::TeamTarget {
+        project_id: "p1".into(),
+        base_ref: "refs/heads/main".into(),
+        checks: Vec::new(),
+    });
+    bots::state::feed_start(
+        &mut rt.state,
+        bots::team_chat_start::Pending::Target,
+        serde_json::to_value(saved).unwrap(),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "web · main"), "{:?}", texts_on(&rt));
+    assert!(!bot_has(&rt, "Set project and branch"));
+}
+
+#[test]
+fn bots_team_thread_target_chip_menu_holds_skills_and_a_new_thread_for_the_editor() {
+    let mut thread = team_thread("th1", "t1", "Plan the work", 100);
+    thread.project_id = Some("p1".into());
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![
+        project("p1", "Checkout", "/work/checkout"),
+        project("p2", "Payments", "/work/payments"),
+    ];
+    rt.state.editor.project_id = Some("p2".into());
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!bot_has(&rt, "New thread for Payments"));
+    click_label(&mut rt, "Thread options");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Set target"));
+    assert!(bot_has(&rt, "Project skills"));
+    click_label(&mut rt, "New thread for Payments");
+    settle(&mut rt);
+    assert!(rt.state.bots.teams.thread.selected_thread.is_none());
+    assert!(matches!(
+        rt.state.bots.teams.thread.choice,
+        bots::team_thread_project::Choice::Project(ref id) if id == "p2"
+    ));
+}
+
+#[test]
+fn bots_team_chat_activity_line_shows_who_replies_works_and_waits() {
+    let thread = team_thread("th1", "t1", "Ship it", 100);
+    let posts = vec![team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b1"),
+        "Scout",
+        "Thinking…",
+        protocol::team::TeamPostStatus::Running,
+    )];
+    let mut detail = team_detail(thread, posts, Vec::new(), None);
+    detail.waiting = vec!["QA".into()];
+    detail.tasks.push(protocol::team::TeamTask {
+        id: "T1".into(),
+        thread_id: "th1".into(),
+        title: "Fix the cart".into(),
+        spec: "Do it".into(),
+        status: protocol::team::TeamTaskStatus::Dispatched,
+        block_reason: None,
+        depends_on: Vec::new(),
+        created_at: 1,
+        updated_at: 2,
+    });
+    detail.workers.push(worker_entry(
+        "w1",
+        "W1",
+        protocol::team::TeamWorkerStatus::WaitingForYou,
+        false,
+    ));
+    let rt = team_chat_scene(alpha_team(), detail);
+    let line = els(&rt)
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("team-activity"))
+        .expect("the activity line is mounted");
+    let composer = els(&rt)
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("team-composer"))
+        .expect("the composer is mounted")
+        .rect[1];
+    assert!(line.rect[1] < composer, "{line:?}");
+    assert!(bot_has(&rt, "Scout is replying"), "{:?}", texts_on(&rt));
+    assert!(bot_has(&rt, "Dev on T1: Fix the cart (waiting for you)"));
+    assert!(bot_has(&rt, "Waiting: QA"));
+}
+
+#[test]
+fn bots_team_chat_side_panel_lists_tasks_and_workers_and_folds_away() {
+    let thread = team_thread("th1", "t1", "Ship it", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    detail.tasks.push(protocol::team::TeamTask {
+        id: "T1".into(),
+        thread_id: "th1".into(),
+        title: "Fix the cart".into(),
+        spec: "Do it".into(),
+        status: protocol::team::TeamTaskStatus::Dispatched,
+        block_reason: None,
+        depends_on: Vec::new(),
+        created_at: 1,
+        updated_at: 2,
+    });
+    let mut worker = worker_entry("w1", "W1", protocol::team::TeamWorkerStatus::Done, false);
+    worker.context = Some(protocol::team::ContextUsage {
+        used: 85_000,
+        size: 100_000,
+    });
+    detail.workers.push(worker);
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1280.0, 760.0));
+    settle(&mut rt);
+    let elements = els(&rt);
+    let panel = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("team-side-panel"))
+        .expect("the side panel is open by default");
+    let messages = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("team-messages"))
+        .expect("the message pane");
+    assert!(
+        messages.rect[0] + messages.rect[2] <= panel.rect[0] + 0.5,
+        "the panel sits beside the messages: {messages:?} {panel:?}"
+    );
+    assert!(panel.rect[0] + panel.rect[2] <= 1280.5, "{panel:?}");
+    assert!(
+        elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("team-panel-task:T1"))
+    );
+    assert!(bot_has(&rt, "Dev"), "{:?}", texts_on(&rt));
+    assert!(bot_has(&rt, "Dispatched"));
+    assert!(bot_has(&rt, "T1 · Done"));
+    let full = elements
+        .iter()
+        .find(|e| e.text.as_deref() == Some("85% context, compacting soon"))
+        .expect("the worker's context is shown");
+    assert_eq!(full.text_color, Some(rt.state.ink.warning));
+    // The task strip above the messages moved into the panel.
+    assert!(
+        !elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("team-tasks"))
+    );
+
+    click_key(&mut rt, "team-panel-toggle");
+    settle(&mut rt);
+    assert!(!rt.state.bots.teams.thread.panel_open);
+    assert!(
+        !els(&rt)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("team-side-panel"))
+    );
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("team-tasks"))
+    );
+}
+
+#[test]
+fn bots_team_chat_member_chips_wrap_instead_of_clipping() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let preset = team_preset(
+        "t1",
+        "Alpha",
+        &[
+            ("b1", "Scout"),
+            ("b2", "Dev"),
+            ("b3", "QA"),
+            ("b4", "Observer"),
+            ("b5", "Reviewer"),
+        ],
+    );
+    let rt = team_chat_scene_at(
+        preset,
+        team_detail(thread, Vec::new(), Vec::new(), None),
+        (1000.0, 900.0),
+    );
+    let elements = els(&rt);
+    let composer = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("team-composer"))
+        .expect("the composer is on screen");
+    let chips: Vec<_> = elements
+        .iter()
+        .filter(|element| {
+            element
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("Mention "))
+        })
+        .collect();
+    assert_eq!(chips.len(), 5, "{:?}", texts_on(&rt));
+    for chip in &chips {
+        assert!(
+            chip.rect[0] >= composer.rect[0] - 0.5
+                && chip.rect[0] + chip.rect[2] <= composer.rect[0] + composer.rect[2] + 0.5,
+            "chip {:?} is clipped by the composer {:?}",
+            chip.rect,
+            composer.rect
+        );
+    }
+    assert!(
+        chips
+            .iter()
+            .any(|chip| chip.rect[1] > chips[0].rect[1] + 1.0),
+        "the chips stayed on one line: {:?}",
+        chips.iter().map(|chip| chip.rect).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn bots_team_chat_a_review_card_approves_the_candidate_sha() {
+    let thread = team_thread("th1", "t1", "Fix the checkout", 100);
+    let mut run = team_run("r1", protocol::team::TeamRunStatus::ReadyForReview, "th1");
+    run.candidate = Some(protocol::team::TeamCandidate {
+        sha: "9d98cf1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e".into(),
+        branch: "goko/team-1".into(),
+        path: "/work/checkout".into(),
+    });
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        "Task started: Fix the checkout",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.run_id = Some("r1".into());
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![post], vec![run], Some("r1")),
+    );
+    for label in ["Review diff", "Open code", "Approve"] {
+        assert!(bot_has(&rt, label), "missing {label}: {:?}", texts_on(&rt));
+    }
+    click_label(&mut rt, "Approve");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamRunAct { action, .. }) => {
+            assert_eq!(
+                action,
+                &protocol::team::TeamRunAction::Accept {
+                    sha: "9d98cf1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e".into(),
+                }
+            );
+        }
+        other => panic!("expected bot.team_run.act, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_chat_a_running_member_shows_thinking_and_stop_stops_the_thread() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b2"),
+        "Dev",
+        "",
+        protocol::team::TeamPostStatus::Running,
+    );
+    post.chat_id = Some("c1".into());
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![post], Vec::new(), None),
+    );
+    assert!(bot_has(&rt, "Thinking…"), "{:?}", texts_on(&rt));
+    click_label(&mut rt, "Stop");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadStop { thread_id, .. }) => {
+            assert_eq!(thread_id, "th1");
+        }
+        other => panic!("expected bot.team_thread.stop, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_chat_new_thread_and_task_history_switch_the_page() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, Vec::new(), Vec::new(), None),
+    );
+    click_label(&mut rt, "New thread");
+    assert!(rt.state.bots.teams.thread.selected_thread.is_none());
+    assert!(rt.state.bots.teams.thread.new_thread);
+    assert!(rt.state.bots.teams.thread.draft.focused);
+
+    click_label(&mut rt, "Task history");
+    assert_eq!(rt.state.bots.teams.pane, bots::team_runs::TeamPane::History);
+    assert!(bot_has(&rt, "Back to chat"), "{:?}", texts_on(&rt));
+    click_label(&mut rt, "Back to chat");
+    assert_eq!(rt.state.bots.teams.pane, bots::team_runs::TeamPane::Chat);
+}
+
+#[test]
+fn bots_team_chat_show_work_opens_the_worker_transcript() {
+    let thread = team_thread("th1", "t1", "Plan", 100);
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b2"),
+        "Dev",
+        "The change is in.",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.chat_id = Some("c1".into());
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![post], Vec::new(), None),
+    );
+    click_label(&mut rt, "Show work");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotChatHistory {
+            bot_id, chat_id, ..
+        }) => {
+            assert_eq!(bot_id, "b2");
+            assert_eq!(chat_id, "c1");
+        }
+        other => panic!("expected bot.chat.history, got {other:?}"),
+    }
+    assert!(bot_has(&rt, "Back to thread"));
+    bots::state::feed_chat(
+        &mut rt.state,
+        bots::team_chat::Pending::WorkHistory {
+            chat_id: "c1".into(),
+        },
+        serde_json::json!({
+            "messages": [{
+                "id": "m1",
+                "seq": 1,
+                "role": "assistant",
+                "kind": "text",
+                "body": {"text": "I changed the total."},
+                "created_at": 1,
+            }],
+            "has_more": false,
+        }),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "I changed the total."), "{:?}", texts_on(&rt));
+}
+
+#[test]
+fn bots_team_chat_a_running_attempt_loads_and_shows_its_permission() {
+    let thread = team_thread("th1", "t1", "Fix the checkout", 100);
+    let run = team_run("r1", protocol::team::TeamRunStatus::Running, "th1");
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        "Task started: Fix the checkout",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.run_id = Some("r1".into());
+    let mut rt = team_chat_scene(
+        alpha_team(),
+        team_detail(thread, vec![post], vec![run.clone()], Some("r1")),
+    );
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamRunOpen {
+            run_id,
+            attempt_id: None,
+            ..
+        }) if run_id == "r1"
+    ));
+    let attempt = team_attempt(
+        "a1",
+        protocol::team::TeamStage::Dev,
+        "b2",
+        Some("c1"),
+        protocol::bot::TurnStatus::Running,
+    );
+    feed_run_detail(&mut rt.state, team_run_detail(run, vec![attempt.clone()]));
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamRunOpen {
+            run_id,
+            attempt_id: Some(attempt_id),
+            ..
+        }) if run_id == "r1" && attempt_id == "a1"
+    ));
+    feed_run_permissions(
+        &mut rt.state,
+        attempt,
+        vec![team_permission("perm1", "c1", "Run the tests")],
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Dev is waiting for your permission."),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Allow"), "{:?}", texts_on(&rt));
+    assert!(bot_has(&rt, "Needs you"), "{:?}", texts_on(&rt));
+}
+
+#[test]
+fn bots_team_chat_reselecting_a_thread_reasks_for_its_pending_permission() {
+    let (mut rt, attempt) = running_dev_attempt_scene();
+    feed_run_permissions(
+        &mut rt.state,
+        attempt.clone(),
+        vec![team_permission("perm1", "c1", "Run the tests")],
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Dev is waiting for your permission."),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Allow"), "{:?}", texts_on(&rt));
+
+    let thread = team_thread("th1", "t1", "Fix the checkout", 100);
+    let run = team_run("r1", protocol::team::TeamRunStatus::Running, "th1");
+    let mut post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::System,
+        None,
+        "",
+        "Task started: Fix the checkout",
+        protocol::team::TeamPostStatus::Done,
+    );
+    post.run_id = Some("r1".into());
+    let detail = team_detail(thread, vec![post], vec![run], Some("r1"));
+
+    let before = rt.state.bots.sent.len();
+    click_label(&mut rt, "Fix the checkout");
+    assert!(
+        matches!(
+            rt.state.bots.sent.last(),
+            Some(protocol::message::Request::BotTeamThreadOpen { thread_id, .. })
+                if thread_id == "th1"
+        ),
+        "clicking the open row selects the thread again"
+    );
+    feed_thread(&mut rt.state, detail);
+    assert!(
+        rt.state.bots.sent[before..].iter().any(|request| matches!(
+            request,
+            protocol::message::Request::BotTeamRunOpen {
+                run_id,
+                attempt_id: Some(attempt_id),
+                ..
+            } if run_id == "r1" && attempt_id == "a1"
+        )),
+        "the reopened thread asks for the running attempt again: {:?}",
+        &rt.state.bots.sent[before..]
+    );
+
+    feed_run_permissions(
+        &mut rt.state,
+        attempt,
+        vec![team_permission("perm1", "c1", "Run the tests")],
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Dev is waiting for your permission."),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Allow"), "{:?}", texts_on(&rt));
+}
+
+#[test]
+fn bots_team_chat_answering_a_run_permission_uses_the_attempt_bot_and_chat() {
+    let (mut rt, attempt) = running_dev_attempt_scene();
+    feed_run_permissions(
+        &mut rt.state,
+        attempt,
+        vec![team_permission("perm1", "c1", "Run the tests")],
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    click_label(&mut rt, "Allow");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotPermissionAnswer {
+            bot_id,
+            chat_id,
+            request_id,
+            option_id,
+            ..
+        }) => {
+            assert_eq!(bot_id, "b2");
+            assert_eq!(chat_id, "c1");
+            assert_eq!(request_id, "perm1");
+            assert_eq!(option_id.as_deref(), Some("allow-once"));
+        }
+        other => panic!("expected bot.permission.answer, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_chat_permission_events_update_the_task_card() {
+    let (mut rt, attempt) = running_dev_attempt_scene();
+    feed_run_permissions(&mut rt.state, attempt, Vec::new());
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Running"), "{:?}", texts_on(&rt));
+
+    bots::state::apply_event(
+        &mut rt.state,
+        protocol::message::Event::BotPermissionRequest {
+            chat_id: "c1".into(),
+            request: team_permission("perm1", "c1", "Run the tests"),
+        },
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Dev is waiting for your permission."),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "Allow"), "{:?}", texts_on(&rt));
+    assert!(bot_has(&rt, "Needs you"), "{:?}", texts_on(&rt));
+
+    bots::state::apply_event(
+        &mut rt.state,
+        protocol::message::Event::BotPermissionClosed {
+            chat_id: "c1".into(),
+            request_id: "perm1".into(),
+        },
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!bot_has(&rt, "Dev is waiting for your permission."));
+    assert!(!bot_has(&rt, "Allow"));
+    assert!(bot_has(&rt, "Running"), "{:?}", texts_on(&rt));
+}
+
+#[test]
+fn bots_team_chat_a_permission_event_for_another_chat_does_not_reach_the_task() {
+    let (mut rt, attempt) = running_dev_attempt_scene();
+    feed_run_permissions(&mut rt.state, attempt, Vec::new());
+    bots::state::apply_event(
+        &mut rt.state,
+        protocol::message::Event::BotPermissionRequest {
+            chat_id: "c9".into(),
+            request: team_permission("perm9", "c9", "Run something else"),
+        },
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!bot_has(&rt, "Dev is waiting for your permission."));
+    assert!(!bot_has(&rt, "Allow"));
+    assert!(
+        !rt.state
+            .bots
+            .teams
+            .thread
+            .run_permissions
+            .contains_key("c9")
+    );
+    assert!(bot_has(&rt, "Running"), "{:?}", texts_on(&rt));
+}
+
+#[test]
+fn team_mention_parser_matches_the_daemon_rules() {
+    let members = vec![
+        protocol::team::TeamMember {
+            bot_id: "b1".into(),
+            name: "Dev".into(),
+            role: String::new(),
+            instructions: String::new(),
+        },
+        protocol::team::TeamMember {
+            bot_id: "b2".into(),
+            name: "Dev Two".into(),
+            role: String::new(),
+            instructions: String::new(),
+        },
+    ];
+    assert_eq!(
+        bots::team_chat::mentions("@Dev Two please", &members).resolved,
+        vec![1],
+        "the longest member name wins"
+    );
+    assert_eq!(
+        bots::team_chat::mentions("@dev hi", &members).resolved,
+        vec![0],
+        "names match case-insensitively"
+    );
+    let boundary = bots::team_chat::mentions("@Developer hi", &members);
+    assert!(boundary.resolved.is_empty());
+    assert_eq!(boundary.unresolved, vec!["Developer".to_owned()]);
+    assert!(bots::team_chat::mentions("@all hi", &members).all);
+    for text in ["`@Dev`", "```\n@Dev\n```", "> @Dev", "\"@Dev\""] {
+        let found = bots::team_chat::mentions(text, &members);
+        assert!(!found.attempted, "{text}");
+        assert!(found.resolved.is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn team_command_line_parses_checks_and_quotes() {
+    use bots::team_chat_start::parse_command_line;
+    use protocol::team::TeamCheck;
+    assert_eq!(
+        parse_command_line("cargo test").unwrap(),
+        vec![TeamCheck {
+            program: "cargo".into(),
+            args: vec!["test".into()],
+        }]
+    );
+    assert_eq!(
+        parse_command_line("python3 -m unittest -v").unwrap(),
+        vec![TeamCheck {
+            program: "python3".into(),
+            args: vec!["-m".into(), "unittest".into(), "-v".into()],
+        }]
+    );
+    assert_eq!(
+        parse_command_line("npm run \"test:unit\"").unwrap(),
+        vec![TeamCheck {
+            program: "npm".into(),
+            args: vec!["run".into(), "test:unit".into()],
+        }]
+    );
+    assert!(parse_command_line("").is_err());
+    assert!(
+        parse_command_line("a\nb\nc\nd\ne\nf").is_err(),
+        "six lines are more than five checks"
+    );
+}
+
+fn bot_agent_options(agent: &str) -> protocol::bot::BotAgentOptions {
+    use protocol::bot::{BotAgentOptions, BotChoice, PermissionMode};
+    BotAgentOptions {
+        agent_id: agent.into(),
+        models: vec![
+            BotChoice {
+                value: "fast".into(),
+                name: "Fast Model".into(),
+                description: None,
+            },
+            BotChoice {
+                value: "accurate".into(),
+                name: "Accurate Model".into(),
+                description: None,
+            },
+        ],
+        current_model: Some("fast".into()),
+        efforts: vec![BotChoice {
+            value: "high".into(),
+            name: "High Effort".into(),
+            description: None,
+        }],
+        current_effort: Some("high".into()),
+        permission_modes: vec![PermissionMode::AcceptEdits, PermissionMode::FullAccess],
+        default_permission_mode: PermissionMode::AcceptEdits,
+        error: None,
+        hint: None,
+    }
+}
+
+#[test]
+fn bots_opening_the_dialog_requests_agent_options() {
+    let mut s = bots_scene();
+    bots::state::open_create(&mut s, Some("opencode".into()));
+    assert!(matches!(
+        s.bots.sent.last(),
+        Some(protocol::message::Request::BotAgentOptions { agent, refresh: false, .. })
+            if agent.id == "opencode" && agent.command.is_empty()
+    ));
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Loading models…"));
+    let mut s = bots_scene();
+    bots::state::open_edit(&mut s, &bot_info("b1", "Scout"));
+    assert!(matches!(
+        s.bots.sent.last(),
+        Some(protocol::message::Request::BotAgentOptions { .. })
+    ));
+}
+
+#[test]
+fn bots_switching_agent_resets_model_effort_and_mode() {
+    use protocol::bot::PermissionMode;
+    let mut s = bots_scene();
+    let mut devin = s.editor.acp.agents[0].clone();
+    devin.id = "devin".into();
+    devin.label = "Devin".into();
+    devin.command = app_core::acp::preset_command("devin").unwrap().into();
+    s.editor.acp.agents.push(devin);
+    let mut bot = bot_info("b1", "Scout");
+    bot.model = Some("old".into());
+    bot.effort = Some("old".into());
+    bots::state::open_edit(&mut s, &bot);
+    s.bots.options.insert(
+        "devin".into(),
+        bots::state::AgentOptionsState::Ready(bot_agent_options("devin")),
+    );
+    bots::state::switch_agent(&mut s, "devin");
+    let form = s.bots.form_mut().unwrap();
+    assert_eq!(form.model, None);
+    assert_eq!(form.effort, None);
+    assert_eq!(form.permission_mode, PermissionMode::AcceptEdits);
+    bots::state::update_bot(&mut s);
+    assert!(matches!(
+        s.bots.sent.last(),
+        Some(protocol::message::Request::BotUpdate { model: Some(model), effort: Some(effort), .. })
+            if model.is_empty() && effort.is_empty()
+    ));
+}
+
+#[test]
+fn bots_a_settings_reset_sends_an_empty_command() {
+    let mut s = bots_scene();
+    s.editor.acp.agents[0].command = "opencode acp --custom".into();
+    bots::state::follow_agent_changes(
+        &mut s,
+        &[app_core::acp::AcpOverride {
+            id: "opencode".into(),
+            enabled: true,
+            command: "opencode acp".into(),
+            prompt: String::new(),
+        }],
+    );
+    assert!(matches!(
+        s.bots.sent.last(),
+        Some(protocol::message::Request::BotUpdate { agent: Some(agent), .. })
+            if agent.command.is_empty()
+    ));
+}
+
+fn bots_dialog(options: protocol::bot::BotAgentOptions) -> Runtime<State> {
+    let mut s = bots_scene();
+    let id = options.agent_id.clone();
+    s.editor.acp.agents[0].id = id.clone();
+    bots::state::open_create(&mut s, Some(id.clone()));
+    let state = if options.error.is_some() {
+        bots::state::AgentOptionsState::Failed(options)
+    } else {
+        bots::state::AgentOptionsState::Ready(options)
+    };
+    s.bots.options.insert(id.clone(), state);
+    // Tall enough that the whole form, down to Permissions, is on screen.
+    let mut rt = Runtime::new(s, view, (1100.0, 1200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn bots_dialog_lists_models_and_efforts() {
+    let rt = bots_dialog(bot_agent_options("opencode"));
+    for text in [
+        "Model",
+        "Effort",
+        "Agent default (Fast Model)",
+        "Agent default (High Effort)",
+    ] {
+        assert!(bot_has(&rt, text), "missing {text}");
+    }
+}
+
+#[test]
+fn bots_dialog_shows_only_offered_modes() {
+    let rt = bots_dialog(bot_agent_options("devin"));
+    assert!(bot_has(&rt, "Accept edits"));
+    assert!(bot_has(&rt, "Full access"));
+    assert!(!bot_has(&rt, "Ask"));
+    assert!(!bot_has(&rt, "Read only"));
+}
+
+#[test]
+fn bots_full_access_shows_the_danger_line() {
+    let mut rt = bots_dialog(bot_agent_options("opencode"));
+    click_label(&mut rt, "Full access");
+    rt.frame(0.1);
+    assert!(bot_has(
+        &rt,
+        "Dangerous: everything is allowed without asking you."
+    ));
+}
+
+#[test]
+fn bots_options_error_shows_hint_and_retry() {
+    let mut options = bot_agent_options("gemini");
+    options.error = Some("Missing API key".into());
+    options.hint = Some("Sign in and retry.".into());
+    let mut rt = bots_dialog(options);
+    for text in [
+        "Missing API key",
+        "Sign in and retry.",
+        "Retry",
+        "Create bot",
+    ] {
+        assert!(bot_has(&rt, text), "missing {text}");
+    }
+    bots::state::request_agent_options(&mut rt.state, true);
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotAgentOptions { refresh: true, .. })
+    ));
+}
+
+#[test]
+fn bots_no_models_shows_the_extra_arguments_note() {
+    let mut options = bot_agent_options("opencode");
+    options.models.clear();
+    options.efforts.clear();
+    let rt = bots_dialog(options);
+    assert!(bot_has(
+        &rt,
+        "This agent does not report its models; use Extra arguments."
+    ));
+    assert!(!bot_has(&rt, "Model"));
+}
+
+#[test]
+fn bots_header_shows_model_effort_and_usage() {
+    use protocol::bot::{BotCost, BotUsage};
+    let mut s = bots_scene();
+    let bot = &mut s.bots.list[0].bot;
+    bot.model = Some("accurate".into());
+    bot.effort = Some("high".into());
+    let chat_id = bot.chat_id.clone();
+    s.bots.options.insert(
+        "opencode".into(),
+        bots::state::AgentOptionsState::Ready(bot_agent_options("opencode")),
+    );
+    let usage = BotUsage {
+        used: 15022,
+        size: 200000,
+        cost: Some(BotCost {
+            amount: 0.0264,
+            currency: "USD".into(),
+        }),
+    };
+    bots::state::apply_event(
+        &mut s,
+        protocol::message::Event::BotChatUsage {
+            chat_id: chat_id.clone(),
+            usage: usage.clone(),
+        },
+    );
+    assert_eq!(s.bots.usage.get(&chat_id), Some(&usage));
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    for text in [
+        "Accurate Model",
+        "High Effort",
+        "15k / 200k context · $0.03",
+    ] {
+        assert!(bot_has(&rt, text), "missing {text}");
+    }
+}
+
+#[test]
+fn bots_header_without_cost_shows_context_only() {
+    let mut s = bots_scene();
+    s.bots.usage.insert(
+        "chat-b1".into(),
+        protocol::bot::BotUsage {
+            used: 499,
+            size: 100000,
+            cost: None,
+        },
+    );
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "499 / 100k context"));
+}
+
+#[test]
+fn bots_selected_bot_persists_and_restores() {
+    let mut s = bots_scene();
+    s.bots.selected = None;
+    s.bots.restore_selection("b2");
+    s.bots.list = vec![
+        bot_entry("b1", "Scout", None, 0),
+        bot_entry("b2", "Other", None, 0),
+    ];
+    s.bots.ensure_selection();
+    assert_eq!(s.bots.selected.as_deref(), Some("b2"));
+    s.bots.list.retain(|entry| entry.bot.id != "b2");
+    s.bots.selected = None;
+    s.bots.ensure_selection();
+    assert_eq!(s.bots.selected.as_deref(), Some("b1"));
+}
+
+#[test]
+fn bots_home_groups_items_with_needs_you_first() {
+    let mut s = bots_scene();
+    s.bots.tab = bots::state::BotTab::Home;
+    s.bots.items = vec![
+        bot_item(1, "Planned one", protocol::bot::ItemStatus::Planned),
+        bot_item(2, "Needs you one", protocol::bot::ItemStatus::NeedsYou),
+        bot_item(3, "Done one", protocol::bot::ItemStatus::Done),
+    ];
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let texts: Vec<String> = els(&rt).into_iter().filter_map(|e| e.text).collect();
+    let position = |wanted: &str| texts.iter().position(|text| text == wanted).unwrap();
+    assert!(position("NEEDS YOU") < position("PLANNED"));
+    assert!(position("PLANNED") < position("CLOSED"));
+    assert!(bot_has(&rt, "Needs you one"));
+}
+
+#[test]
+fn bots_home_item_updated_event_moves_a_row_without_losing_the_selection() {
+    let mut s = bots_scene();
+    s.bots.items = vec![
+        bot_item(1, "Needs you one", protocol::bot::ItemStatus::NeedsYou),
+        bot_item(2, "Planned one", protocol::bot::ItemStatus::Planned),
+    ];
+    s.bots.selected_item = Some(1);
+    let mut done = bot_item(1, "Needs you one", protocol::bot::ItemStatus::Done);
+    done.closed_at = Some(5);
+    bots::state::apply_event(
+        &mut s,
+        protocol::message::Event::BotItemUpdated { item: done },
+    );
+    assert_eq!(s.bots.selected_item, Some(1));
+    assert_eq!(s.bots.items[0].number, 2, "the planned item moves first");
+    assert_eq!(s.bots.items[1].status, protocol::bot::ItemStatus::Done);
+}
+
+#[test]
+fn bots_home_selecting_an_item_loads_its_comments_with_bot_item_get() {
+    let mut s = bots_scene();
+    bots::state::open_item(&mut s, 3);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotItemGet { number, bot_id, .. }) => {
+            assert_eq!(*number, 3);
+            assert_eq!(bot_id, "b1");
+        }
+        other => panic!("expected bot.item.get, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_home_new_item_and_comment_send_the_right_requests() {
+    let mut s = bots_scene();
+    s.bots.item_form = Some(bots::state::ItemForm {
+        title: rune::edit::TextEdit::new("Check CI"),
+        done_means: rune::edit::TextEdit::new("green"),
+        ..bots::state::ItemForm::default()
+    });
+    bots::state::add_item(&mut s);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotItemAdd {
+            title, done_means, ..
+        }) => {
+            assert_eq!(title, "Check CI");
+            assert_eq!(done_means.as_deref(), Some("green"));
+        }
+        other => panic!("expected bot.item.add, got {other:?}"),
+    }
+    s.bots.item_comment = rune::edit::TextEdit::new("owner note");
+    bots::state::comment_item(&mut s, 1);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotItemComment { number, text, .. }) => {
+            assert_eq!(*number, 1);
+            assert_eq!(text, "owner note");
+        }
+        other => panic!("expected bot.item.comment, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_home_close_and_cancel_send_bot_item_set() {
+    let mut s = bots_scene();
+    bots::state::set_item_status(&mut s, 1, protocol::bot::ItemStatus::Done);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotItemSet { status, .. }) => {
+            assert_eq!(*status, Some(protocol::bot::ItemStatus::Done));
+        }
+        other => panic!("expected bot.item.set, got {other:?}"),
+    }
+    bots::state::set_item_status(&mut s, 1, protocol::bot::ItemStatus::Cancelled);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotItemSet { status, .. }) => {
+            assert_eq!(*status, Some(protocol::bot::ItemStatus::Cancelled));
+        }
+        other => panic!("expected bot.item.set, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_home_empty_bot_shows_the_empty_state() {
+    let mut s = bots_scene();
+    s.bots.tab = bots::state::BotTab::Home;
+    s.bots.items.clear();
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "No items yet."));
+}
+
+#[test]
+fn bots_chat_delta_appends_to_the_streaming_message() {
+    let mut s = bots_scene();
+    s.bots.chat = Some(chat_state("chat-b1"));
+    for (text, _) in [("he", 1), ("llo", 2)] {
+        bots::state::apply_event(
+            &mut s,
+            protocol::message::Event::BotChatDelta {
+                chat_id: "chat-b1".into(),
+                message_id: "m1".into(),
+                text: text.into(),
+            },
+        );
+    }
+    assert_eq!(
+        s.bots
+            .chat
+            .as_ref()
+            .unwrap()
+            .streaming
+            .as_ref()
+            .map(|(_, text)| text.as_str()),
+        Some("hello")
+    );
+}
+
+#[test]
+fn bots_chat_large_tool_card_collapses_to_show_more() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::ToolCall,
+        serde_json::json!({"title": "Read a big file", "content": "line\n".repeat(40)}),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Read a big file"));
+    assert!(
+        !bot_has(&rt, "Show more"),
+        "a closed tool row shows no output"
+    );
+    rt.state.bots.toggle_expanded("m1");
+    rt.invalidate();
+    assert!(rt.state.bots.chat.as_ref().unwrap().expanded.contains("m1"));
+    rt.frame(1.0 / 60.0);
+    assert!(bot_has(&rt, "Show more"));
+    rt.state.bots.toggle_full("m1");
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
+    assert!(bot_has(&rt, "Show less"));
+}
+
+#[test]
+fn bots_chat_merges_a_tool_call_with_its_updates() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::ToolCall,
+        serde_json::json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Read README.md",
+            "kind": "read",
+            "status": "pending",
+        }),
+    ));
+    chat.messages.push(bot_message(
+        "m2",
+        2,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::ToolResult,
+        serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "in_progress",
+        }),
+    ));
+    chat.messages.push(bot_message(
+        "m3",
+        3,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::ToolResult,
+        serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "# Goko readme"}}],
+        }),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let rows: Vec<_> = els(&rt)
+        .into_iter()
+        .filter(|element| {
+            element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("tool:"))
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "one row per toolCallId");
+    assert!(bot_has(&rt, "Read README.md"));
+    assert!(!bot_has(&rt, "# Goko readme"), "the row starts closed");
+    rt.state.bots.toggle_expanded("m1");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(bot_has(&rt, "# Goko readme"));
+    assert!(
+        !els(&rt).iter().any(|element| element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("sessionUpdate"))),
+        "the text replaces the JSON body"
+    );
+}
+
+#[test]
+fn bots_chat_collapses_consecutive_thoughts_into_one_row() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    for (id, seq, text) in [("t1", 1, "Let me "), ("t2", 2, "check the tests.")] {
+        chat.messages.push(bot_message(
+            id,
+            seq,
+            protocol::bot::MessageRole::Assistant,
+            protocol::bot::MessageKind::Thought,
+            serde_json::json!({ "text": text }),
+        ));
+    }
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let thinking = els(&rt)
+        .into_iter()
+        .filter(|element| element.text.as_deref() == Some("Thinking"))
+        .count();
+    assert_eq!(thinking, 1);
+    rt.state.bots.toggle_expanded("t1");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(bot_has(&rt, "Let me check the tests."));
+}
+
+#[test]
+fn bots_chat_empty_shows_the_greeting_with_the_purpose() {
+    let mut s = bots_scene();
+    s.bots.list[0].bot.purpose = "Watches CI".into();
+    s.bots.chat = Some(chat_state("chat-b1"));
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Chat with Scout"));
+    assert!(bot_has(&rt, "Watches CI"));
+    assert!(bot_has(&rt, "Enter to send · Shift+Enter for a new line"));
+}
+
+#[test]
+fn bots_settings_tab_edits_beside_the_list_and_tracks_changes() {
+    let mut s = bots_scene();
+    bots::state::set_tab(&mut s, bots::state::BotTab::Settings);
+    assert!(matches!(
+        &s.bots.dialog,
+        Some(bots::state::Dialog::Edit { bot_id, .. }) if bot_id == "b1"
+    ));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|element| element.key.as_deref() == Some("bots-list")),
+        "the bot list stays visible"
+    );
+    assert!(bot_has(&rt, "Pause this bot"));
+    assert!(bot_has(&rt, "Save"));
+    assert!(!rt.state.bots.form_mut().unwrap().changed());
+    assert!(!bot_has(&rt, "Unsaved changes"));
+    rt.state.bots.form_mut().unwrap().name = rune::edit::TextEdit::new("Scout 2");
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.bots.form_mut().unwrap().changed());
+    assert!(bot_has(&rt, "Unsaved changes"));
+    bots::state::set_tab(&mut rt.state, bots::state::BotTab::Home);
+    assert!(
+        rt.state.bots.dialog.is_none(),
+        "leaving Settings drops the form"
+    );
+}
+
+#[test]
+fn bots_skill_settings_are_gated_on_0_7_0() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    bots::state::set_tab(&mut s, bots::state::BotTab::Settings);
+    assert!(!s.bots.sent.iter().any(|request| matches!(
+        request,
+        protocol::message::Request::BotSkillProjectsList { .. }
+    )));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(
+        !els(&rt)
+            .iter()
+            .any(|element| element.key.as_deref() == Some("bot-skill-section"))
+    );
+
+    let mut s = bots_scene();
+    s.daemon.set_version("0.7.0");
+    s.editor.projects = vec![
+        project("p1", "Checkout", "/work/checkout"),
+        project("p2", "Payments", "/work/payments"),
+    ];
+    bots::state::set_tab(&mut s, bots::state::BotTab::Settings);
+    assert!(matches!(
+        s.bots.sent.last(),
+        Some(protocol::message::Request::BotSkillProjectsList { bot_id, .. }) if bot_id == "b1"
+    ));
+    s.bots.skills.pending = false;
+    s.bots.skills.loaded = Some(skill_view(
+        vec![skill_project(
+            "p1",
+            "Checkout",
+            &[("work-order", "Work on the fixture.")],
+        )],
+        None,
+    ));
+    let mut rt = Runtime::new(s, view, (1100.0, 720.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|element| element.key.as_deref() == Some("bot-skill-section"))
+    );
+    assert!(bot_has(&rt, "Link a project"));
+    assert!(bot_has(&rt, "Checkout"));
+    assert!(bot_has(&rt, "Unlink"));
+
+    click_label(&mut rt, "Link a project");
+    bots::state::open_skill_picker(&mut rt.state);
+    rt.invalidate();
+    rt.frame(0.1);
+    assert!(rt.state.bots.skills.picking);
+    assert!(bot_has(&rt, "Choose a project"));
+    rt.state.bots.skills.pending = false;
+    bots::state::preview_skill_project(&mut rt.state, "p2");
+    rt.invalidate();
+    rt.frame(0.2);
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotSkillProjectsList {
+            project_id: Some(project_id),
+            ..
+        }) if project_id == "p2"
+    ));
+    rt.state.bots.skills.pending = false;
+    rt.state.bots.skills.loaded = Some(skill_view(
+        vec![skill_project(
+            "p1",
+            "Checkout",
+            &[("work-order", "Work on the fixture.")],
+        )],
+        Some(skill_project(
+            "p2",
+            "Payments",
+            &[("ledger", "Reconcile the ledger.")],
+        )),
+    ));
+    rt.invalidate();
+    rt.frame(0.3);
+    bots::state::set_skill_project(&mut rt.state, "p2", true);
+    rt.frame(0.4);
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotSkillProjectsSet {
+            project_id,
+            linked: true,
+            ..
+        }) if project_id == "p2"
+    ));
+}
+
+#[test]
+fn bots_team_thread_project_controls_are_gated_on_0_8_0() {
+    let thread = team_thread("th1", "t1", "Plan the work", 100);
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.7.0");
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(
+        &rt,
+        "This daemon uses each bot's linked skills. Update Goko for project threads."
+    ));
+    assert!(!texts_on(&rt).iter().any(|text| text.contains("Project:")));
+
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![project("p1", "Checkout", "/work/checkout")];
+    if let Some(detail) = rt.state.bots.teams.thread.detail.as_mut() {
+        detail.thread.project_id = Some("p1".into());
+    }
+    if let Some(thread) = rt.state.bots.teams.thread.threads.first_mut() {
+        thread.project_id = Some("p1".into());
+    }
+    rt.invalidate();
+    settle(&mut rt);
+    // The thread's project is one chip in the top bar; the bottom card is gone.
+    assert!(bot_has(&rt, "Checkout"), "{:?}", texts_on(&rt));
+    assert!(!bot_has(&rt, "Project: Checkout"));
+    assert!(
+        !els(&rt)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("team-thread-context"))
+    );
+    click_label(&mut rt, "Thread options");
+    settle(&mut rt);
+    click_label(&mut rt, "Project skills");
+    rt.frame(0.1);
+    assert_ne!(
+        bots::team_thread_project::preview_request(&rt.state),
+        uuid::Uuid::nil()
+    );
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamThreadPreviewSkillProject { project_id, .. })
+            if project_id == "p1"
+    ));
+}
+
+#[test]
+fn bots_team_thread_draft_follows_the_editor_and_a_path_in_the_message() {
+    let thread = team_thread("th1", "t1", "Plan the work", 100);
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![
+        project("p1", "Checkout", "/work/checkout"),
+        project("p2", "Payments", "/work/payments"),
+    ];
+    rt.state.editor.project_id = Some("p1".into());
+    // Terminal shows another project; the editor's wins.
+    rt.state.terminal_project = Some("p2".into());
+    bots::team_chat::new_thread(&mut rt.state);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Project: Checkout"), "{:?}", texts_on(&rt));
+    rt.state.editor.project_id = Some("p2".into());
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Project: Payments"), "{:?}", texts_on(&rt));
+
+    // A path in the message picks its project when the owner never chose one.
+    rt.state.bots.teams.thread.draft =
+        rune::edit::TextEdit::new("Look at `/work/checkout/src/cart.rs:12` please");
+    bots::team_chat::send(&mut rt.state);
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadPost { project_id, .. }) => {
+            assert_eq!(project_id.as_deref(), Some("p1"));
+        }
+        other => panic!("expected bot.team_thread.post, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_thread_a_picked_draft_project_stays_put() {
+    let thread = team_thread("th1", "t1", "Plan the work", 100);
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![
+        project("p1", "Checkout", "/work/checkout"),
+        project("p2", "Payments", "/work/payments"),
+    ];
+    rt.state.editor.project_id = Some("p1".into());
+    bots::team_chat::new_thread_for(&mut rt.state, Some("p2"));
+    rt.state.editor.project_id = Some("p1".into());
+    rt.state.bots.teams.thread.draft =
+        rune::edit::TextEdit::new("Look at /work/checkout/src/cart.rs");
+    bots::team_chat::send(&mut rt.state);
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamThreadPost { project_id, .. }) => {
+            assert_eq!(project_id.as_deref(), Some("p2"));
+        }
+        other => panic!("expected bot.team_thread.post, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_team_thread_drafts_stay_with_their_own_project() {
+    let thread = team_thread("th1", "t1", "Plan the work", 100);
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![
+        project("p1", "Checkout", "/work/checkout"),
+        project("p2", "Payments", "/work/payments"),
+    ];
+    rt.state.editor.project_id = Some("p1".into());
+    bots::team_chat::new_thread(&mut rt.state);
+    assert!(matches!(
+        rt.state.bots.teams.thread.choice,
+        bots::team_thread_project::Choice::Project(ref id) if id == "p1"
+    ));
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("Only for Checkout");
+    bots::team_chat::new_thread_for(&mut rt.state, Some("p2"));
+    assert_eq!(rt.state.bots.teams.thread.draft.text, "");
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("Only for Payments");
+    bots::team_chat::new_thread_for(&mut rt.state, Some("p1"));
+    assert_eq!(rt.state.bots.teams.thread.draft.text, "Only for Checkout");
+}
+
+#[test]
+fn bots_team_code_setup_uses_the_thread_project_and_resets_trust() {
+    let mut thread = team_thread("th1", "t1", "Plan the work", 100);
+    thread.project_id = Some("p1".into());
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![project("p1", "Checkout", "/work/checkout")];
+    rt.invalidate();
+    settle(&mut rt);
+    click_key(&mut rt, "team-target-chip");
+    rt.frame(0.1);
+    let sheet = rt
+        .state
+        .bots
+        .teams
+        .thread
+        .start
+        .as_ref()
+        .expect("the target sheet is open");
+    assert_eq!(sheet.project.as_deref(), Some("p1"));
+    assert!(!sheet.trust);
+    assert!(!bot_has(
+        &rt,
+        "Workers already ran in this project, so this thread stays in it."
+    ));
+    rt.state.bots.teams.thread.start.as_mut().unwrap().trust = true;
+    bots::team_chat_start::pick_branch_for_test(&mut rt.state, "refs/heads/main");
+    assert!(!rt.state.bots.teams.thread.start.as_ref().unwrap().trust);
+}
+
+#[test]
+fn bots_skill_and_thread_project_context_fit_a_narrow_window() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.7.0");
+    s.editor.projects = vec![project("p1", "Checkout", "/work/checkout")];
+    bots::state::set_tab(&mut s, bots::state::BotTab::Settings);
+    s.bots.skills.pending = false;
+    s.bots.skills.loaded = Some(skill_view(
+        vec![skill_project(
+            "p1",
+            "Checkout",
+            &[("work-order", "Work on the fixture.")],
+        )],
+        None,
+    ));
+    let mut rt = Runtime::new(s, view, (760.0, 480.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert_element_fits(&rt, "bot-skill-section", 760.0);
+
+    let mut thread = team_thread("th1", "t1", "Plan the work", 100);
+    thread.project_id = Some("p1".into());
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene_at(alpha_team(), detail, (1024.0, 720.0));
+    rt.state.daemon.set_version("0.8.0");
+    rt.state.editor.projects = vec![project("p1", "Checkout", "/work/checkout")];
+    rt.invalidate();
+    settle(&mut rt);
+    assert_element_fits(&rt, "team-target-bar", 1024.0);
+    assert!(bot_has(&rt, "Checkout"));
+}
+
+#[test]
+fn bots_team_thread_post_omits_project_fields_on_an_old_daemon() {
+    let thread = team_thread("th1", "t1", "Plan the work", 100);
+    let detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.daemon.set_version("0.7.0");
+    rt.state.bots.teams.thread.draft = rune::edit::TextEdit::new("hello");
+    bots::team_chat::send(&mut rt.state);
+    let request = rt.state.bots.sent.last().expect("the post request");
+    let value = serde_json::to_value(request).unwrap();
+    assert_eq!(value["type"], "bot.team_thread.post", "{value}");
+    assert!(value.get("project_id").is_none(), "{value}");
+    assert!(value.get("project_skills_disabled").is_none(), "{value}");
+}
+
+#[test]
+fn bots_new_bot_form_has_no_pause_switch() {
+    let rt = bots_dialog(bot_agent_options("opencode"));
+    assert!(bot_has(&rt, "New bot"));
+    assert!(!bot_has(&rt, "Pause this bot"));
+    assert!(
+        els(&rt)
+            .iter()
+            .any(|element| element.key.as_deref() == Some("bots-list")),
+        "the bot list stays beside the form"
+    );
+}
+
+#[test]
+fn bots_chat_allow_and_deny_send_the_option_ids() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.permissions.push(protocol::bot::BotPermission {
+        request_id: "r1".into(),
+        chat_id: "chat-b1".into(),
+        tool_call: serde_json::json!({"title": "Edit src/main.rs"}),
+        options: vec![
+            protocol::bot::BotPermissionOption {
+                option_id: "allow".into(),
+                name: "Allow".into(),
+                kind: "allow_once".into(),
+            },
+            protocol::bot::BotPermissionOption {
+                option_id: "deny".into(),
+                name: "Deny".into(),
+                kind: "reject_once".into(),
+            },
+        ],
+    });
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "Allow"));
+    assert!(bot_has(&rt, "Deny"));
+    bots::state::answer_permission(&mut rt.state, "r1", Some("allow"));
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotPermissionAnswer { option_id, .. }) => {
+            assert_eq!(option_id.as_deref(), Some("allow"));
+        }
+        other => panic!("expected bot.permission.answer, got {other:?}"),
+    }
+    bots::state::answer_permission(&mut rt.state, "r1", Some("deny"));
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotPermissionAnswer { option_id, .. }) => {
+            assert_eq!(option_id.as_deref(), Some("deny"));
+        }
+        other => panic!("expected bot.permission.answer, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_chat_stop_sends_cancel() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.turn = Some(bot_turn(protocol::bot::TurnStatus::Running));
+    s.bots.chat = Some(chat);
+    bots::state::cancel_turn(&mut s);
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotChatCancel { chat_id, .. }) => {
+            assert_eq!(chat_id, "chat-b1");
+        }
+        other => panic!("expected bot.chat.cancel, got {other:?}"),
+    }
+}
+
+#[test]
+fn bots_chat_interrupted_turn_shows_the_banner() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.turn = Some(bot_turn(protocol::bot::TurnStatus::Interrupted));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(
+        &rt,
+        "This turn was interrupted when the daemon restarted. The partial answer was lost."
+    ));
+}
+
+#[test]
+fn bots_chat_loading_earlier_prepends_without_duplicates() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m5",
+        5,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({"text": "five"}),
+    ));
+    s.bots.chat = Some(chat);
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Ok(serde_json::json!({
+        "messages": [
+            bot_message("m3", 3, protocol::bot::MessageRole::User, protocol::bot::MessageKind::Text, serde_json::json!({"text": "three"})),
+            bot_message("m5", 5, protocol::bot::MessageRole::User, protocol::bot::MessageKind::Text, serde_json::json!({"text": "five"})),
+        ],
+        "has_more": false,
+    })))
+    .unwrap();
+    let chat_id = s.bots.chat.as_ref().unwrap().chat_id.clone();
+    s.bots
+        .pending
+        .push((bots::state::PendingKind::History(chat_id), rx));
+    bots::state::poll(&mut s);
+    let messages = &s.bots.chat.as_ref().unwrap().messages;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].id, "m3");
+    assert_eq!(messages[1].id, "m5");
+}
+
+#[test]
+fn bots_chat_composer_keeps_a_draft_across_bot_switches() {
+    let mut s = bots_scene();
+    s.bots.list.push(bot_entry("b2", "Other", None, 0));
+    s.bots.draft("b1").text = "hello".into();
+    bots::state::select_bot(&mut s, "b2");
+    bots::state::select_bot(&mut s, "b1");
+    assert_eq!(s.bots.draft_ref("b1").text, "hello");
+}
+
+#[test]
+fn bots_chat_enter_sends_and_shift_enter_inserts_a_newline() {
+    let mut s = bots_scene();
+    s.bots.chat = Some(chat_state("chat-b1"));
+    s.bots.draft("b1").text = "hello".into();
+    let enter = KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    };
+    assert!(bots::state::composer_key(&mut s, "b1", &enter));
+    assert_eq!(s.bots.draft_ref("b1").text, "");
+    match s.bots.sent.last() {
+        Some(protocol::message::Request::BotChatSend { text, .. }) => {
+            assert_eq!(text, "hello");
+        }
+        other => panic!("expected bot.chat.send, got {other:?}"),
+    }
+    {
+        let draft = s.bots.draft("b1");
+        draft.text = "line".into();
+        draft.anchor = 4;
+        draft.focus = 4;
+    }
+    let shift_enter = KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    };
+    assert!(bots::state::composer_key(&mut s, "b1", &shift_enter));
+    assert_eq!(s.bots.draft_ref("b1").text, "line\n");
+    assert_eq!(
+        s.bots
+            .sent
+            .iter()
+            .filter(|request| matches!(request, protocol::message::Request::BotChatSend { .. }))
+            .count(),
+        1
+    );
+}
+
+fn bot_request_body(text: &str, kind: &str, purpose: &str) -> serde_json::Value {
+    serde_json::json!({
+        "text": text,
+        "bot_request": {
+            "id": "r1",
+            "kind": kind,
+            "from": "PM",
+            "to": "Coder 1",
+            "purpose": purpose,
+            "depth": 1,
+        },
+    })
+}
+
+#[test]
+fn bots_avatar_matches_the_roster_in_the_header_and_chat() {
+    use protocol::bot::{MessageKind, MessageRole};
+
+    let mut s = bots_scene();
+    s.bots.list.push(bot_entry("b2", "PM", None, 0));
+    let mut chat = chat_state("chat-b1");
+    chat.messages = vec![
+        bot_message(
+            "incoming",
+            1,
+            MessageRole::User,
+            MessageKind::Text,
+            bot_request_body("Check it", "request", "handoff"),
+        ),
+        bot_message(
+            "reply",
+            2,
+            MessageRole::Assistant,
+            MessageKind::Text,
+            serde_json::json!({ "text": "Checked." }),
+        ),
+    ];
+    chat.streaming = Some(("stream".into(), "One more thing".into()));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 900.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    let elements = els(&rt);
+    let avatar_in = |key: &str, initial: &str| {
+        let (index, avatar) = elements
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| el.key.as_deref() == Some("bot-avatar"))
+            .find(|(_, el)| {
+                std::iter::successors(el.parent, |&parent| elements[parent].parent)
+                    .any(|parent| elements[parent].key.as_deref() == Some(key))
+            })
+            .unwrap_or_else(|| panic!("missing avatar in {key}"));
+        assert!(
+            elements
+                .iter()
+                .any(|el| { el.parent == Some(index) && el.text.as_deref() == Some(initial) })
+        );
+        avatar.fill
+    };
+    let scout = avatar_in("bot:b1", "S");
+    let pm = avatar_in("bot:b2", "P");
+    assert_ne!(
+        scout, pm,
+        "these two bots share a provider, not an identity"
+    );
+    assert_eq!(scout, avatar_in("bots-header", "S"));
+    assert_eq!(scout, avatar_in("message:reply", "S"));
+    assert_eq!(scout, avatar_in("message:stream", "S"));
+    assert_eq!(pm, avatar_in("message:incoming", "P"));
+}
+
+#[test]
+fn bots_chat_shows_a_request_line_and_the_sending_bot() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("Fix it", "request", "handoff"),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "PM asked Coder 1 (handoff)"));
+    assert!(bot_has(&rt, "PM (bot)"));
+    assert!(bot_has(&rt, "Fix it"));
+    assert!(!bot_has(&rt, "You"));
+}
+
+#[test]
+fn bots_chat_shows_status_answer_and_error_lines() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("CI is green", "status", "status"),
+    ));
+    chat.messages.push(bot_message(
+        "m2",
+        2,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("Done", "answer", "question"),
+    ));
+    chat.messages.push(bot_message(
+        "m3",
+        3,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("Handed over", "answer", "handoff"),
+    ));
+    chat.messages.push(bot_message(
+        "m4",
+        4,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("It failed", "error", "question"),
+    ));
+    chat.messages.push(bot_message(
+        "m5",
+        5,
+        protocol::bot::MessageRole::System,
+        protocol::bot::MessageKind::Text,
+        bot_request_body("Are you there?", "sent", "question"),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    for line in [
+        "PM told Coder 1 (status)",
+        "Coder 1 answered PM (question)",
+        "Coder 1 reported back to PM (handoff)",
+        "Coder 1 could not answer PM (question)",
+        "PM asked Coder 1 (question)",
+    ] {
+        assert!(bot_has(&rt, line), "missing {line}");
+    }
+    assert!(bot_has(&rt, "PM (bot)"));
+    assert!(bot_has(&rt, "Coder 1 (bot)"));
+    let danger = rt.state.ink.danger;
+    let error_line = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("Coder 1 could not answer PM (question)"))
+        .expect("the error line");
+    assert_eq!(error_line.text_color, Some(danger));
+}
+
+#[test]
+fn a_file_uri_can_target_a_registered_worktree_from_bot_chat() {
+    let (web, feature) = chat_link_dirs("worktree-link");
+    let uri = format!("file://{feature}/src/main.rs");
+    let uri = uri.as_str();
+    let mut s = bots_scene();
+    s.editor.projects = vec![project("p1", "web", &web)];
+    s.editor.sidebar_worktrees.insert(
+        "p1".into(),
+        crate::editor::state::SidebarWorktrees {
+            list: Some(WorktreeList {
+                repo: true,
+                worktrees: vec![wt("feature", &feature, false)],
+            }),
+            ..Default::default()
+        },
+    );
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({"text": uri}),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let link = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(uri))
+        .expect("the worktree link is visible");
+    let (x, y) = (link.rect[0] + 40.0, link.rect[1] + link.rect[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.view, View::Preview);
+    let tab = rt.state.preview.active_tab().expect("worktree file tab");
+    let located = tab.located.as_ref().expect("a file inside a project");
+    assert_eq!(located.checkout, PathBuf::from(&feature));
+    assert_eq!(located.relative, "src/main.rs");
+    assert!(rt.state.notice.is_none());
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&web).parent().unwrap());
+}
+
+#[test]
+fn a_file_uri_in_the_owners_bot_chat_opens_the_registered_project() {
+    let (web, _) = chat_link_dirs("owner-link");
+    let uri = format!("file://{web}/src/main.rs");
+    let uri = uri.as_str();
+    let mut s = bots_scene();
+    s.editor.projects = vec![project("p1", "web", &web)];
+    let session = seed_session(&mut s, "shell", &web);
+    s.focus_session_tab(&session);
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({"text": uri}),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let link = els(&rt)
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some(uri))
+        .expect("the owner's file URI is visible");
+    let (x, y) = (link.rect[0] + 40.0, link.rect[1] + link.rect[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.view,
+        View::Preview,
+        "clicking the link opens a read-only file tab"
+    );
+    assert_eq!(
+        rt.state
+            .preview
+            .active_tab()
+            .unwrap()
+            .located
+            .as_ref()
+            .map(|l| l.relative.as_str()),
+        Some("src/main.rs")
+    );
+    assert_eq!(rt.state.open_tabs.len(), 1);
+    let terminal = rt.state.open_tabs[0].id.clone();
+    click_key(&mut rt, &format!("tab:{terminal}"));
+    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(
+        rt.state.focused_session_key().as_deref(),
+        Some(session.as_str())
+    );
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&web).parent().unwrap());
+}
+
+#[test]
+fn a_bot_markdown_file_link_opens_a_preview_but_a_remote_host_does_not() {
+    let (web, _) = chat_link_dirs("bot-link");
+    let mut s = bots_scene();
+    s.editor.projects = vec![project("p1", "web", &web)];
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({
+            "text": &format!("[source](file://{web}/docs/plan.md) [remote](file://host/private.txt)")
+        }),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let click = |rt: &mut Runtime<State>, label: &str| {
+        let link = els(rt)
+            .into_iter()
+            .find(|e| e.role == "link" && e.text.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("missing {label} link"));
+        let (x, y) = (
+            link.rect[0] + link.rect[2] / 2.0,
+            link.rect[1] + link.rect[3] / 2.0,
+        );
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    };
+    click(&mut rt, "remote");
+    assert_eq!(rt.state.view, View::Bots);
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some("This file link is not a local path.")
+    );
+    assert!(rt.state.preview.tabs.is_empty());
+    click(&mut rt, "source");
+    assert_eq!(rt.state.view, View::Preview);
+    assert_eq!(
+        rt.state
+            .preview
+            .active_tab()
+            .unwrap()
+            .located
+            .as_ref()
+            .map(|l| l.relative.as_str()),
+        Some("docs/plan.md")
+    );
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&web).parent().unwrap());
+}
+
+#[test]
+fn bots_chat_an_owner_message_still_shows_you() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::User,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({"text": "Hello there"}),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(bot_has(&rt, "You"));
+    assert!(bot_has(&rt, "Hello there"));
+}
+
+fn worker_entry(
+    id: &str,
+    label: &str,
+    status: protocol::team::TeamWorkerStatus,
+    ad_hoc: bool,
+) -> protocol::team::TeamWorker {
+    protocol::team::TeamWorker {
+        id: id.into(),
+        thread_id: "th1".into(),
+        label: label.into(),
+        task_id: "T1".into(),
+        bot_id: if ad_hoc { "hidden".into() } else { "b2".into() },
+        ad_hoc,
+        agent_id: "devin".into(),
+        agent_label: "Devin".into(),
+        chat_id: Some(format!("chat-{id}")),
+        branch: format!("goko/{id}"),
+        path: format!("/tmp/{id}"),
+        base_sha: "abc1234".into(),
+        status,
+        cleared: false,
+        accepted_sha: None,
+        created_at: 1,
+        updated_at: 2,
+        context: None,
+    }
+}
+
+fn worker_dispatch(id: &str, worker: &str, head: &str) -> protocol::team::TeamDispatch {
+    protocol::team::TeamDispatch {
+        id: id.into(),
+        thread_id: "th1".into(),
+        worker_id: worker.into(),
+        task_id: "T1".into(),
+        attempt: 1,
+        status: protocol::team::TeamDispatchStatus::Succeeded,
+        outcome: Some("succeeded".into()),
+        summary: Some("Ready.".into()),
+        facts: Some(
+            serde_json::json!({"branch": "goko/worker", "head": head, "clean": true, "changed": 1})
+                .to_string(),
+        ),
+        created_at: 1,
+        updated_at: 2,
+    }
+}
+
+fn worker_scene(
+    worker: protocol::team::TeamWorker,
+    dispatch: Option<protocol::team::TeamDispatch>,
+    checks: bool,
+) -> Runtime<State> {
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Ship", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    if checks {
+        detail.target = Some(protocol::team::TeamTarget {
+            project_id: "p1".into(),
+            base_ref: "refs/heads/main".into(),
+            checks: vec![protocol::team::TeamCheck {
+                program: "python3".into(),
+                args: vec!["-c".into(), "print(1)".into()],
+            }],
+        });
+    }
+    detail.workers.push(worker);
+    if let Some(dispatch) = dispatch {
+        detail.dispatches.push(dispatch);
+    }
+    team_chat_scene(alpha_team(), detail)
+}
+
+#[test]
+fn bots_team_chat_worker_actions_send_review_checks_accept_and_stop() {
+    use protocol::team::{TeamWorkerAction, TeamWorkerStatus};
+    let done = worker_entry("w1", "W1", TeamWorkerStatus::Done, false);
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let mut rt = worker_scene(done, Some(worker_dispatch("d1", "w1", head)), true);
+    click_label(&mut rt, "Review diff");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerOpen { worker_id, diff, .. })
+            if worker_id == "w1" && *diff
+    ));
+    bots::state::feed_chat(
+        &mut rt.state,
+        bots::team_chat::Pending::WorkerDiff {
+            worker_id: "w1".into(),
+        },
+        serde_json::json!({
+            "worker": worker_entry("w1", "W1", TeamWorkerStatus::Done, false),
+            "dispatches": [worker_dispatch("d1", "w1", head)],
+            "diff": "diff --git a/x b/x\n+hello",
+            "checks": [],
+        }),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        texts_on(&rt)
+            .iter()
+            .any(|text| text.contains("diff --git a/x b/x")),
+        "{:?}",
+        texts_on(&rt)
+    );
+    assert!(bot_has(&rt, "W1 · 0123456 to HEAD"), "{:?}", texts_on(&rt));
+    click_label(&mut rt, "Back to thread");
+    rt.invalidate();
+    settle(&mut rt);
+
+    click_label(&mut rt, "Run checks");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerAct {
+            action: TeamWorkerAction::Verify,
+            ..
+        })
+    ));
+    bots::state::feed_chat(
+        &mut rt.state,
+        bots::team_chat::Pending::WorkerAct {
+            worker_id: "w1".into(),
+        },
+        serde_json::json!(worker_entry("w1", "W1", TeamWorkerStatus::Done, false)),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    click_label(&mut rt, "Accept");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerAct {
+            action: TeamWorkerAction::Accept { sha },
+            ..
+        }) if sha == head
+    ));
+
+    let running = worker_entry("w2", "W2", TeamWorkerStatus::Running, true);
+    let mut rt = worker_scene(running, None, true);
+    click_label(&mut rt, "Stop");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerAct {
+            action: TeamWorkerAction::Stop,
+            ..
+        })
+    ));
+    let interrupted = worker_entry("w3", "W3", TeamWorkerStatus::Interrupted, false);
+    let mut rt = worker_scene(interrupted, None, false);
+    click_label(&mut rt, "Abandon");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerAct {
+            action: TeamWorkerAction::Abandon,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn bots_team_chat_gate_options_resolve_and_the_tray_clears_failed() {
+    use protocol::team::{TeamGate, TeamWorkerStatus};
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Ship", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    detail.gates.push(TeamGate {
+        id: "g1".into(),
+        thread_id: "th1".into(),
+        task_id: "T1".into(),
+        question: "Which currency?".into(),
+        options: vec!["USD".into(), "EUR".into()],
+        resolution: None,
+        created_at: 1,
+        resolved_at: None,
+    });
+    detail
+        .workers
+        .push(worker_entry("w1", "W1", TeamWorkerStatus::Failed, false));
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    click_label(&mut rt, "EUR");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamGateResolve {
+            gate_id,
+            resolution,
+            thread_id: Some(_),
+            ..
+        }) if gate_id == "g1" && resolution == "EUR"
+    ));
+    assert!(bot_has(&rt, "Clear failed"), "{:?}", texts_on(&rt));
+    click_label(&mut rt, "Clear failed");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotTeamWorkerAct {
+            action: protocol::team::TeamWorkerAction::Clear,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn bots_team_chat_pinned_permission_allows_for_this_worker() {
+    use protocol::team::TeamWorkerStatus;
+    let mut detail = team_detail(
+        team_thread("th1", "t1", "Ship", 100),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    detail
+        .workers
+        .push(worker_entry("w1", "W1", TeamWorkerStatus::Running, false));
+    let mut rt = team_chat_scene(alpha_team(), detail);
+    rt.state.bots.teams.thread.worker_permissions.insert(
+        "chat-w1".into(),
+        vec![team_permission("p1", "chat-w1", "Edit src/main.rs")],
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Edit src/main.rs"), "{:?}", texts_on(&rt));
+    assert!(bot_has(&rt, "1 waiting on you"), "{:?}", texts_on(&rt));
+    click_label(&mut rt, "Allow for this worker");
+    assert!(matches!(
+        rt.state.bots.sent.last(),
+        Some(protocol::message::Request::BotPermissionAnswer {
+            for_worker: true,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn bots_team_chat_has_no_start_task_or_code_task_card() {
+    let thread = team_thread("th1", "t1", "Ship", 100);
+    let mut detail = team_detail(thread, Vec::new(), Vec::new(), None);
+    let post = team_post(
+        "p1",
+        "th1",
+        1,
+        protocol::team::TeamPostKind::Member,
+        Some("b1"),
+        "Scout",
+        "Do it.\n\n```goko-task\n{\"brief\": \"Fix checkout\"}\n```",
+        protocol::team::TeamPostStatus::Done,
+    );
+    detail.posts.push(post);
+    let rt = team_chat_scene(alpha_team(), detail);
+    let lines = texts_on(&rt);
+    assert!(!lines.iter().any(|line| line == "Start task"), "{lines:?}");
+    assert!(!lines.iter().any(|line| line == "Code task"), "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line == "Review and start"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("Fix checkout")),
+        "the block is inert text, not a card: {lines:?}"
+    );
 }
 
 /// A terminal showing `line` for a session in `cwd`, laid out and ready to click.
@@ -6465,4 +11265,198 @@ fn a_png_previews_as_an_image_without_a_text_read() {
     assert_eq!(image.wait().unwrap(), [1, 1], "the preview decodes");
     assert_eq!(s.view, View::Preview);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bots_starter_team_is_reviewed_then_created_with_full_access() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(&mut s, Vec::new());
+    let mut rt = Runtime::new(s, view, (1400.0, 2600.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "New team");
+    settle(&mut rt);
+    click_label(&mut rt, "Use starter team");
+    let team = match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::PreviewImport { text, starter } => {
+                    assert!(starter, "the starter team asks for agent defaults");
+                    serde_json::from_str::<protocol::team::PortableTeam>(text).unwrap()
+                }
+                other => panic!("expected a starter preview, got {other:?}"),
+            }
+        }
+        other => panic!("expected a team preset action, got {other:?}"),
+    };
+    assert_eq!(
+        team,
+        protocol::team::starter_team("opencode"),
+        "every starter bot uses the installed agent a new bot would get"
+    );
+    bots::state::feed_teams(
+        &mut rt.state,
+        bots::team_runs::Pending::Preset(bots::team_presets::Pending::Starter),
+        serde_json::json!({
+            "team": team,
+            "modes": {"pm":"full-access","dev":"full-access","qa":"full-access"}
+        }),
+    );
+    assert!(
+        matches!(
+            rt.state.bots.sent.last(),
+            Some(protocol::message::Request::BotAgentOptions { agent, .. }) if agent.id == "opencode"
+        ),
+        "the review loads the agent's models and efforts"
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Review starter team"));
+    assert!(bot_has(&rt, "Loading models…"));
+    for title in ["Lead and PM", "Developer", "QA"] {
+        assert!(bot_has(&rt, title), "{title}");
+    }
+    let badges = els(&rt)
+        .into_iter()
+        .filter(|element| element.text.as_deref() == Some("Full access"))
+        .count();
+    assert_eq!(badges, 3, "each member shows its mode");
+    assert!(
+        !bot_has(&rt, "Purpose"),
+        "purpose and guidance start folded"
+    );
+    let folded = els(&rt)
+        .into_iter()
+        .filter(|element| element.text.as_deref() == Some("Instructions (default)"))
+        .count();
+    assert_eq!(
+        folded, 3,
+        "each member's instructions start folded, on the default"
+    );
+    click_label(&mut rt, "Instructions (default)");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Hide instructions"));
+    assert!(!button_enabled(&rt, "Reset to default"));
+
+    rt.state.bots.options.insert(
+        "opencode".into(),
+        bots::state::AgentOptionsState::Ready(bot_agent_options("opencode")),
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(
+        bot_has(&rt, "Agent default (Fast Model)"),
+        "the model picker names the agent's default"
+    );
+    assert!(bot_has(&rt, "Agent default (High Effort)"));
+    click_label(&mut rt, "Show purpose and guidance");
+    settle(&mut rt);
+    assert!(bot_has(&rt, "Purpose"));
+    assert!(bot_has(&rt, &team.roles.pm.purpose));
+    bots::team_presets::choose_import_model(&mut rt.state, 1, "accurate");
+    bots::team_presets::set_import_instructions(&mut rt.state, 1, "Only touch tests.");
+    rt.invalidate();
+    settle(&mut rt);
+    click_label(&mut rt, "Create team");
+    match rt.state.bots.sent.last() {
+        Some(protocol::message::Request::BotTeamPresetAct { action, .. }) => {
+            match action.as_ref() {
+                protocol::team::TeamPresetAction::ConfirmImport { team, starter, .. } => {
+                    assert!(starter);
+                    assert_eq!(team.name, "Starter team");
+                    assert_eq!(team.roles.pm.name, "Lead");
+                    assert_eq!(team.roles.pm.model, None, "agent default stays unset");
+                    assert_eq!(team.roles.dev.model.as_deref(), Some("accurate"));
+                    assert_eq!(team.roles.pm.instructions, "", "the default is sent empty");
+                    assert_eq!(team.roles.dev.instructions, "Only touch tests.");
+                    assert_eq!(team.roles.qa.instructions, "");
+                }
+                other => panic!("expected a starter confirm, got {other:?}"),
+            }
+        }
+        other => panic!("expected a team preset action, got {other:?}"),
+    }
+    let mut created = team_preset(
+        "starter",
+        "Starter team",
+        &[("lead", "Lead"), ("dev", "Dev"), ("qa", "QA")],
+    );
+    created.lead_runs_workers = true;
+    bots::state::feed_teams(
+        &mut rt.state,
+        bots::team_runs::Pending::Preset(bots::team_presets::Pending::Imported),
+        serde_json::to_value(&created).unwrap(),
+    );
+    assert_eq!(
+        rt.state.bots.teams.selected_team.as_deref(),
+        Some("starter"),
+        "the new team opens"
+    );
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(!bot_has(&rt, "Review starter team"));
+    assert!(bot_has(&rt, "Team created."));
+}
+
+#[test]
+fn bots_starter_team_waits_for_an_enabled_agent() {
+    let mut s = bots_scene();
+    s.daemon.set_version("0.6.0");
+    feed_team_list(&mut s, Vec::new());
+    for agent in &mut s.editor.acp.agents {
+        agent.enabled = false;
+    }
+    let mut rt = Runtime::new(s, view, (1400.0, 1200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "New team");
+    settle(&mut rt);
+    let sent = rt.state.bots.sent.len();
+    click_label(&mut rt, "Use starter team");
+    assert_eq!(
+        rt.state.bots.sent.len(),
+        sent,
+        "no starter team is made on an agent the owner turned off"
+    );
+    bots::team_presets::use_starter_for_test(&mut rt.state);
+    assert_eq!(rt.state.bots.sent.len(), sent);
+    rt.invalidate();
+    settle(&mut rt);
+    assert!(bot_has(
+        &rt,
+        "Enable an agent in Settings → ACP agents first."
+    ));
+}
+
+#[test]
+fn a_bot_reply_and_its_code_block_copy_their_raw_text() {
+    let mut s = bots_scene();
+    let mut chat = chat_state("chat-b1");
+    let source = "Run **this**:\n\n```sh\necho hi\n```\n";
+    chat.messages.push(bot_message(
+        "m1",
+        1,
+        protocol::bot::MessageRole::Assistant,
+        protocol::bot::MessageKind::Text,
+        serde_json::json!({ "text": source }),
+    ));
+    s.bots.chat = Some(chat);
+    s.bots.tab = bots::state::BotTab::Chat;
+    let clipboard = rune::clipboard::memory();
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.use_clipboard(&clipboard);
+    rt.frame(0.0);
+    let copied = || clipboard.text().map(|text| text.to_string());
+    click_label(&mut rt, "Copy message");
+    assert_eq!(
+        copied().as_deref(),
+        Some(source),
+        "the Markdown, not the drawn text"
+    );
+    click_label(&mut rt, "Copy code");
+    assert_eq!(
+        copied().map(|text| text.trim_end().to_owned()).as_deref(),
+        Some("echo hi"),
+        "a code block copies its code without the fence"
+    );
+    assert_eq!(rt.state.notice.as_deref(), Some("Copied to clipboard"));
 }

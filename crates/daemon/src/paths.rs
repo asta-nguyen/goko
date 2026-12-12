@@ -62,6 +62,16 @@ impl Paths {
         self.dir.join("daemon.sock")
     }
 
+    /// The daemon-owned bot store.
+    pub fn bot_db(&self) -> PathBuf {
+        self.dir.join("bot.db")
+    }
+
+    /// The folder holding every bot home.
+    pub fn bots_dir(&self) -> PathBuf {
+        self.dir.join("bots")
+    }
+
     /// The transport endpoint to log: the socket path on Unix, the named-pipe
     /// name on Windows.
     pub fn endpoint(&self) -> String {

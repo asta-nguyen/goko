@@ -287,6 +287,7 @@ pub fn view(s: &State) -> El {
     panel = panel.child(
         TextArea::new(&s.editor.commit.message)
             .placeholder("Commit message")
+            .width(None)
             .rows(3)
             .spellcheck(false)
             .on_edit(move |st: &mut State| -> &mut rune::edit::TextEdit {

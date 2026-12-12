@@ -4,6 +4,8 @@
 //! drafts with Save/Discard/Cancel guards).
 
 mod askpass;
+mod bots;
+mod cadence;
 mod chrome;
 mod daemon;
 mod data;
@@ -45,6 +47,7 @@ pub enum View {
     Terminal,
     Preview,
     Editor,
+    Bots,
     Settings,
 }
 
@@ -60,6 +63,10 @@ pub struct State {
     debug: app_core::session_debug::Snapshot,
     debug_at: Option<f64>,
     tab_menu: Option<tab_debug::MenuTarget>,
+    /// The 2 s wake that closes a tab menu whose tab went away.
+    tab_menu_wake: cadence::Cadence,
+    /// The 5 s wake behind the usage, appearance and other idle reads.
+    idle_wake: cadence::Cadence,
     /// When the sub-agents were last read; the reader polls every two
     /// seconds.
     subagents_at: Option<f64>,
@@ -116,8 +123,13 @@ pub struct State {
     worktree_groups: HashMap<String, bool>,
     /// Per-worktree session list open, keyed by worktree path; absent = open.
     worktrees_open: HashMap<String, bool>,
-    /// Workspace column mode (terminal / editor / settings).
+    /// Workspace column mode (terminal / editor / bots / settings).
     view: View,
+    /// Where Settings was opened from, so closing it goes back there rather
+    /// than always to the terminal.
+    view_before_settings: View,
+    /// The Bots view: the list, the selected bot, Home items, and the chat.
+    bots: bots::BotsState,
     /// The native editor workspace: projects/checkouts, sections, docs,
     /// backend worker and ACP runtime.
     editor: editor::state::EditorState,
@@ -232,6 +244,9 @@ pub struct State {
     workspace_remove_confirm: Option<String>,
     /// The worktree or project removal awaiting confirmation.
     sidebar_confirm: Option<sidebar::SidebarConfirm>,
+    /// A tab or pane close that would stop a running agent, awaiting the
+    /// user's word.
+    pub close_confirm: Option<panes::CloseConfirm>,
     /// Monotonic token correlating a workspace-name prompt with its reply.
     workspace_token: u64,
     /// The workspace-name submission in flight, by token.
@@ -354,6 +369,8 @@ impl State {
             worktree_groups: HashMap::new(),
             worktrees_open: HashMap::new(),
             view: View::Terminal,
+            view_before_settings: View::Terminal,
+            bots: Default::default(),
             editor,
             preview: Default::default(),
             askpass: None,
@@ -404,6 +421,7 @@ impl State {
             workspace_restore_pending: true,
             workspace_remove_confirm: None,
             sidebar_confirm: None,
+            close_confirm: None,
             workspace_token: 0,
             workspace_pending: None,
             pending_argv: Vec::new(),
@@ -424,6 +442,8 @@ impl State {
             debug: Default::default(),
             debug_at: None,
             tab_menu: None,
+            tab_menu_wake: Default::default(),
+            idle_wake: Default::default(),
             subagents_at: None,
             usage_at: None,
             usage_menu: None,
@@ -445,9 +465,9 @@ impl State {
     /// Rebuild the palette (and the kit's) for the current theme choice:
     /// `System` resolves through the OS's last-reported appearance.
     fn apply_theme(&mut self) {
-        let dark = self.theme_choice.resolve(self.os_dark).dark();
-        self.ink = Ink::for_theme(self.theme_choice.resolve(self.os_dark));
-        self.editor.kit = rune_kit::Kit::neutral(dark);
+        let resolved = self.theme_choice.resolve(self.os_dark);
+        self.ink = Ink::for_theme(resolved);
+        self.editor.kit = resolved.kit();
         let ink = self.ink;
         // Every pane's terminal holds rows rendered in the old palette:
         // repaint them in the new one — parser, stream and PTY untouched.
@@ -793,6 +813,10 @@ impl State {
             self.preview.apply(*token, result);
             return;
         }
+        if let backend::Req::WorktreeBranches { project_id } = &reply.req {
+            bots::project_runs::on_branches(self, project_id, &reply.result);
+            bots::team_runs::on_branches(self, project_id, &reply.result);
+        }
         // A Push reply ends the passphrase prompt that push was waiting on.
         if matches!(&reply.req, backend::Req::Push) {
             self.askpass = None;
@@ -929,8 +953,14 @@ impl State {
                 // neither may take the other's answer.
                 match &reply.result {
                     Ok(backend::ReplyData::AgentArgv(argv)) => {
-                        if let Some(launch) = self.resolved_launch(*token, argv.clone()) {
-                            self.launch_session(launch);
+                        if let Some((launch, show)) =
+                            self.resolved_launch_shown(*token, argv.clone())
+                        {
+                            if show {
+                                self.launch_session_shown(launch);
+                            } else {
+                                self.launch_session(launch);
+                            }
                         }
                     }
                     Err(error) => {
@@ -1035,6 +1065,18 @@ impl State {
                 if let Ok(backend::ReplyData::Setting(Some(raw))) = &reply.result {
                     self.theme_choice = theme::Theme::parse(raw);
                     self.apply_theme();
+                }
+                return;
+            }
+            backend::Req::GetSetting { key } if key == bots::team_chat::PANEL_KEY => {
+                if let Ok(backend::ReplyData::Setting(Some(raw))) = &reply.result {
+                    self.bots.teams.thread.panel_open = raw != "closed";
+                }
+                return;
+            }
+            backend::Req::GetSetting { key } if key == bots::state::SELECTED_KEY => {
+                if let Ok(backend::ReplyData::Setting(Some(raw))) = &reply.result {
+                    self.bots.restore_selection(raw);
                 }
                 return;
             }
@@ -1345,6 +1387,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .min_h(0.0)
             .child(settings::view(s, ink))
+    } else if s.view == View::Bots {
+        // The tab bar stays so the view switch (and the way back to the
+        // terminal tabs) is always on screen.
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .child(chrome::tab_bar(s, ink))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .w_full()
+                    .child(bots::workspace(s, ink)),
+            )
     } else {
         let content = match s.view {
             View::Editor => editor::workspace::workspace(s, ink, &s.editor.kit),
@@ -1360,6 +1419,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .min_h(0.0)
             .child(chrome::tab_bar(s, ink));
+        if let Some(confirm) = &s.close_confirm {
+            stack = stack.child(chrome::close_confirm_bar(s, ink, confirm));
+        }
         if s.view == View::Terminal {
             stack = stack.child(chrome::controls_bar(s, ink));
         }
@@ -1567,6 +1629,20 @@ fn setup(s: &mut State, waker: rune::Waker) {
             key: editor::vim::VIM_KEY.to_string(),
         }),
     );
+    // The team chat's task panel restores on the same lane.
+    let _ = backend::enqueue(
+        &mut s.editor.backend,
+        backend::Job::project(backend::Req::GetSetting {
+            key: bots::team_chat::PANEL_KEY.to_string(),
+        }),
+    );
+    // The Bots view's selected bot restores on the same lane.
+    let _ = backend::enqueue(
+        &mut s.editor.backend,
+        backend::Job::project(backend::Req::GetSetting {
+            key: bots::state::SELECTED_KEY.to_string(),
+        }),
+    );
     s.editor.acp.refresh();
     // The quota chips, the accounts they name, and the stored theme.
     let _ = backend::enqueue(
@@ -1624,6 +1700,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // The replies the session requests are waiting for.
     changed |= s.drain_pending();
+    // The Bots view's replies: the list, chats, items, and dialogs.
+    changed |= bots::state::poll(s);
     changed |= editor::session::try_restore_last(s);
     changed |= editor::session::try_terminal_entry(s, tx);
     if let Some(path) = s.editor.files.scroll_to.take()
@@ -1739,7 +1817,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // worker.
     changed |= s.poll_subagents(now);
     if s.tab_menu.is_some() {
-        tx.wake_after(std::time::Duration::from_secs(2));
+        s.tab_menu_wake.arm(tx, 2.0);
         if s.view != View::Terminal
             || !s
                 .visible_tabs()
@@ -1753,7 +1831,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // the worker. The wake keeps the cadence alive while the UI is idle;
     // the `System` theme checks the OS appearance on the same tick.
     changed |= s.poll_usage(now);
-    tx.wake_after(std::time::Duration::from_secs(5));
+    s.idle_wake.arm(tx, 5.0);
     changed |= settings::poll_appearance(s);
     settings::sync_acp_drafts(s);
     if let Some(doc) = s.editor.doc.as_mut()
@@ -1800,6 +1878,9 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if s.tab_menu.is_some() {
         return true;
     }
+    if ev.key == rune::Key::Escape && s.close_confirm.take().is_some() {
+        return true;
+    }
     if s.project_map.open {
         return project_map::key(s, ev, tx);
     }
@@ -1815,16 +1896,16 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     // App shortcuts come before the Terminal forwards keys to the shell.
-    if ev.mods.cmd && !ev.mods.ctrl {
-        if matches!(ev.key, rune::Key::Command('c')) {
-            if s.view == View::Terminal && s.copy_pane_selection(tx) {
-                return true;
-            }
-            s.notice = Some("Copied to clipboard".into());
-        }
-        if app_shortcut(s, ev, tx) {
+    if ev.mods.cmd && !ev.mods.ctrl && matches!(ev.key, rune::Key::Command('c')) {
+        if s.view == View::Terminal && s.copy_pane_selection(tx) {
             return true;
         }
+        s.notice = Some("Copied to clipboard".into());
+    }
+    if let Some(c) = app_chord(ev, tx.key_base(), cfg!(target_os = "macos"))
+        && app_shortcut(s, c, tx)
+    {
+        return true;
     }
     if ev.mods.alt && alt_shortcut(s, ev, tx) {
         return true;
@@ -1902,6 +1983,7 @@ pub(crate) fn yield_focus(s: &State, tx: &mut Tx) {
 fn shortcut_owned(s: &State) -> bool {
     // The worktree form also holds `sidebar_input`, which `on_key` checked.
     s.sidebar_confirm.is_some()
+        || s.close_confirm_subject().is_some()
         || s.workspace_remove_confirm.is_some()
         || s.sidebar_menu.is_some()
         || s.sidebar_picker_open()
@@ -1920,15 +2002,37 @@ fn shortcut_owned(s: &State) -> bool {
         || (s.view == View::Terminal && !s.preedit.is_empty())
 }
 
+/// The key of an app chord (`app_shortcut`), or `None` for any other key.
+/// macOS takes ⌘ alone. Linux and Windows take Ctrl+Shift, as GNOME Terminal
+/// and VS Code's terminal do: Ctrl alone belongs to the shell (Ctrl+T, Ctrl+K)
+/// and Rune sets `cmd` with every Ctrl there, so ⌘ alone never arrives. The
+/// key is the unshifted one, so Ctrl+Shift+, is `,` rather than `<`. A bare
+/// `cmd` (a script or test) still counts everywhere.
+fn app_chord(ev: &rune::KeyEvent, base: Option<char>, mac: bool) -> Option<char> {
+    let rune::Key::Command(c) = ev.key else {
+        return None;
+    };
+    let m = ev.mods;
+    if m.alt {
+        return None;
+    }
+    if m.cmd && !m.ctrl && !m.shift {
+        return Some(c);
+    }
+    (!mac && m.ctrl && m.shift && !m.logo).then(|| {
+        base.filter(char::is_ascii_graphic)
+            .unwrap_or(c)
+            .to_ascii_lowercase()
+    })
+}
+
 /// The ⌘ shortcuts: `⌘T` a new shell tab, `⌘1`–`⌘9` the Nth tab, `⌘,` the
 /// Settings toggle. `⌘W` stays window close. Only plain ⌘ chords count: ⇧ and
 /// ⌥ chords belong to other commands. Returns `true` when one ran;
-/// none runs while a surface owns the keyboard.
-fn app_shortcut(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    let rune::Key::Command(c) = ev.key else {
-        return false;
-    };
-    if shortcut_owned(s) || ev.mods.shift || ev.mods.alt {
+/// none runs while a surface owns the keyboard. Off macOS each is
+/// Ctrl+Shift instead (`app_chord`).
+fn app_shortcut(s: &mut State, c: char, tx: &mut Tx) -> bool {
+    if shortcut_owned(s) {
         return false;
     }
     match c {
@@ -1942,11 +2046,7 @@ fn app_shortcut(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         'f' if s.view == View::Terminal => s.open_terminal_find(),
         ',' => {
-            let target = if s.view == View::Settings {
-                View::Terminal
-            } else {
-                View::Settings
-            };
+            let target = s.settings_toggle_target();
             editor::navigation::navigate(s, editor::navigation::PendingNav::SetView(target), tx);
             true
         }
@@ -1957,6 +2057,22 @@ fn app_shortcut(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
             activate_visible_tab(s, c as usize - '1' as usize, tx)
         }
         _ => false,
+    }
+}
+
+impl State {
+    /// Where the Settings toggle goes: into Settings, or out of it back to
+    /// the view it was opened from. A Preview with nothing left to show
+    /// falls back to the terminal.
+    pub fn settings_toggle_target(&self) -> View {
+        if self.view != View::Settings {
+            return View::Settings;
+        }
+        match self.view_before_settings {
+            View::Settings => View::Terminal,
+            View::Preview if self.preview.active.is_none() => View::Terminal,
+            view => view,
+        }
     }
 }
 

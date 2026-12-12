@@ -57,7 +57,7 @@ fn settings_button(open: bool, ink: &Ink) -> El {
         .role("toggle")
         .label("Settings")
         .checked(open)
-        .help("Settings (⌘,)")
+        .help(format!("Settings ({})", theme::app_chord_label(",")))
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
         .child(
@@ -67,14 +67,11 @@ fn settings_button(open: bool, ink: &Ink) -> El {
                 .motion(GEAR_SPRING),
         )
         // Settings toggles the app-level settings mode like App.tsx's gear;
-        // pressing it again returns to the terminal. Routed through the
-        // editor's draft guard so an unsaved file can't be hidden silently.
+        // pressing it again returns to the view it was opened from. Routed
+        // through the editor's draft guard so an unsaved file can't be
+        // hidden silently.
         .on_press_tx(|s: &mut State, tx: &mut Tx| {
-            let target = if s.view == View::Settings {
-                View::Terminal
-            } else {
-                View::Settings
-            };
+            let target = s.settings_toggle_target();
             navigation::navigate(s, PendingNav::SetView(target), tx);
             crate::yield_focus(s, tx);
         })
@@ -609,7 +606,11 @@ fn agents_button(open: bool, ink: &Ink) -> El {
         .help("Agent usage and quotas\nEach meter is the share of that window already used")
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
-        .child(theme::ic(&theme::BOT, 16.0, glyph).group_color(if open { glyph } else { ink.text }))
+        .child(theme::ic(&theme::GAUGE, 16.0, glyph).group_color(if open {
+            glyph
+        } else {
+            ink.text
+        }))
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
             if s.usage_menu.is_some() {
                 s.usage_menu = None;
@@ -780,22 +781,30 @@ pub fn tab_bar(s: &State, ink: &Ink) -> El {
         .child(tabs)
         .child(
             theme::btn_sm("New tab", Some((&theme::PLUS, 14.0)), false, ink)
-                .help("New tab (⌘T)")
-                .on_press(|s: &mut State| s.new_shell_tab()),
+                .help(format!("New tab ({})", theme::app_chord_label("T")))
+                // Above: below it the tooltip covered the controls bar's Stop.
+                .help_above()
+                .on_press(|s: &mut State| {
+                    // From Bots the new tab would open out of sight, so show
+                    // the terminal once the session exists; a failed launch
+                    // leaves the user in Bots.
+                    let show = s.view == View::Bots;
+                    s.new_shell_tab_with(show);
+                }),
         )
         .child(new_tab_menu(ink))
         .child(split_button(
             &theme::COLUMNS_2,
             "Split side by side",
             panes::Direction::SideBySide,
-            s.view != View::Preview && s.can_split(),
+            !matches!(s.view, View::Preview | View::Bots) && s.can_split(),
             ink,
         ))
         .child(split_button(
             &theme::ROWS_2,
             "Split stacked",
             panes::Direction::Stacked,
-            s.view != View::Preview && s.can_split(),
+            !matches!(s.view, View::Preview | View::Bots) && s.can_split(),
             ink,
         ))
 }
@@ -815,6 +824,7 @@ fn new_tab_menu(ink: &Ink) -> El {
         .role("button")
         .label("New tab menu")
         .help("Start an agent or a custom command")
+        .help_above()
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
         .child(theme::ic(&theme::CHEVRON_DOWN, 14.0, ink.text))
@@ -867,7 +877,8 @@ fn split_button(
             "{label} — connect the daemon and focus a terminal pane"
         ));
     }
-    b
+    // Above, like New tab's: below, it covered the controls bar's buttons.
+    b.help_above()
 }
 
 /// Session tab pill: `bg-bg/50 rounded-lg`; the active tab gets `bg-bg`. Close X on
@@ -884,7 +895,7 @@ fn split_button(
 /// follows the pointer, its neighbours step aside, and the drop moves the tab. A press
 /// that doesn't move is still a click.
 fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &Ink) -> El {
-    let active = s.view != View::Preview && index == s.active_tab;
+    let active = !matches!(s.view, View::Preview | View::Bots) && index == s.active_tab;
     let lifted = s.tab_reorder.dragging() == Some(pos);
     let title = tab.title.clone();
     let tab_id = tab.id.clone();
@@ -917,12 +928,13 @@ fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &In
             .press(ink.text.alpha(0.18))
             .press_scale(0.9)
             .help("Close tab".to_string())
+            .help_above()
             .focusable(true)
             .tab_index(-1)
             .on_press_tx(move |s: &mut State, tx: &mut Tx| {
                 // Every pane in the tab enters the close lifecycle; the
                 // tab itself drops when its last pane leaves.
-                s.begin_close_tab(index);
+                s.request_close_tab(index);
                 crate::yield_focus(s, tx);
             });
     }
@@ -1043,6 +1055,7 @@ fn view_switch(s: &State, ink: &Ink) -> El {
             "Terminal",
             View::Terminal,
             matches!(s.view, View::Terminal | View::Preview),
+            true,
             ink,
         ))
         .child(switch_item(
@@ -1050,6 +1063,15 @@ fn view_switch(s: &State, ink: &Ink) -> El {
             "Editor",
             View::Editor,
             s.view == View::Editor,
+            true,
+            ink,
+        ))
+        .child(switch_item(
+            &theme::BOT,
+            "Bots",
+            View::Bots,
+            s.view == View::Bots,
+            s.daemon.supports_bots(),
             ink,
         ))
 }
@@ -1062,16 +1084,23 @@ fn switch_item(
     label: &str,
     target: View,
     active: bool,
+    enabled: bool,
     ink: &Ink,
 ) -> El {
-    let tone = if active { ink.text } else { ink.muted };
+    let tone = if active {
+        ink.text
+    } else if enabled {
+        ink.muted
+    } else {
+        ink.muted.alpha(0.5)
+    };
     // An active segment is already at full strength; hover only lifts the others.
     let hover_tone = ink.text;
     let mut b = row()
         .key(format!("view:{label}"))
         .h(SEG_H)
-        .px(8.0)
-        .gap(6.0)
+        .px(6.0)
+        .gap(4.0)
         .items_center()
         .radius(SEG_RADIUS)
         .hover_group()
@@ -1098,22 +1127,91 @@ fn switch_item(
                 .matched("view-thumb"),
         );
     }
-    b.child(
-        theme::ic(icon, 14.0, tone)
-            .key("icon")
-            .group_color(hover_tone),
-    )
-    .child(
-        theme::txt(label, TAB, tone)
-            .key("label")
-            .group_color(hover_tone),
-    )
+    let mut b = b
+        .child(
+            theme::ic(icon, 14.0, tone)
+                .key("icon")
+                .group_color(hover_tone),
+        )
+        .child(
+            theme::txt(label, TAB, tone)
+                .key("label")
+                .group_color(hover_tone),
+        );
     // View switches pass through the editor's draft guard: leaving the
     // Editor view with unsaved work raises Save/Discard/Cancel first.
-    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-        navigation::navigate(s, PendingNav::SetView(target), tx);
-        crate::yield_focus(s, tx);
-    })
+    if enabled {
+        b = b.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            navigation::navigate(s, PendingNav::SetView(target), tx);
+            crate::yield_focus(s, tx);
+        });
+    } else {
+        b = b.help("Bots need gokod 0.3.0 or newer");
+    }
+    b
+}
+
+/// The question a close asks before it stops a running agent: which agent,
+/// in which tab, with Stop and close and Cancel.
+pub fn close_confirm_bar(s: &State, ink: &Ink, _confirm: &crate::panes::CloseConfirm) -> El {
+    let Some((agents, title)) = s.close_confirm_subject() else {
+        return el();
+    };
+    let who = match agents.as_slice() {
+        [] => "A session".to_string(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+    };
+    let verb = if agents.len() > 1 { "are" } else { "is" };
+    let message = if title.is_empty() {
+        format!("{who} {verb} still running. Closing stops it.")
+    } else {
+        format!("{who} {verb} still running in {title}. Closing stops it.")
+    };
+    let stop = row()
+        .key("close-confirm-stop")
+        .h(28.0)
+        .px(10.0)
+        .items_center()
+        .radius(8.0)
+        .fill(ink.danger.alpha(0.16))
+        .hover(ink.danger.alpha(0.24))
+        .press(ink.danger.alpha(0.30))
+        .press_scale(0.97)
+        .role("button")
+        .label("Stop and close")
+        .focusable(true)
+        .focus_ring(2.0, 1.0, ink.accent)
+        .child(theme::txt("Stop and close", theme::T128, ink.danger))
+        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            s.confirm_close();
+            crate::yield_focus(s, tx);
+        });
+    let cancel = theme::btn_sm("Cancel", None, true, ink)
+        .key("close-confirm-cancel")
+        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            s.close_confirm = None;
+            crate::yield_focus(s, tx);
+        });
+    row()
+        .key("close-confirm")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(16.0)
+        .py(8.0)
+        .fill(ink.warning.alpha(0.08))
+        .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
+        .role("alert")
+        .child(
+            theme::txt(&message, T14, ink.text)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(el().grow(1.0))
+        .child(cancel)
+        .child(stop)
 }
 
 // ---------------------------------------------------------------------------
@@ -1254,7 +1352,7 @@ pub fn controls_bar(s: &State, ink: &Ink) -> El {
     // stays on the pane until Retry.
     let close =
         theme::btn_sm("Close pane", None, false, ink).on_press_tx(|s: &mut State, tx: &mut Tx| {
-            s.close_focused_pane();
+            s.request_close_focused_pane();
             crate::yield_focus(s, tx);
         });
 

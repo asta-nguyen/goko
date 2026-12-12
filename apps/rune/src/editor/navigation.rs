@@ -9,7 +9,7 @@
 //! navigation, matching the desktop store's semantics.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rune::Tx;
 
@@ -36,6 +36,10 @@ pub enum PendingNav {
     },
     /// Switch project+checkout (validated before use).
     SelectCheckout {
+        project_id: String,
+        checkout: PathBuf,
+    },
+    OpenProjectRunCheckout {
         project_id: String,
         checkout: PathBuf,
     },
@@ -156,10 +160,11 @@ pub fn navigate(s: &mut State, pending: PendingNav, tx: &mut Tx) {
     // A file preview never changes the Editor's documents, so moving between
     // the Terminal and the previews hides no draft; a switch that starts in
     // the Editor (or Settings) still goes through the guard below.
-    if matches!(s.view, View::Terminal | View::Preview)
+    if matches!(s.view, View::Terminal | View::Preview | View::Bots)
         && matches!(
             &pending,
-            PendingNav::SelectPreview { .. } | PendingNav::SetView(View::Terminal | View::Preview)
+            PendingNav::SelectPreview { .. }
+                | PendingNav::SetView(View::Terminal | View::Preview | View::Bots)
         )
     {
         apply(s, pending, tx);
@@ -200,6 +205,9 @@ pub fn navigate(s: &mut State, pending: PendingNav, tx: &mut Tx) {
         }
         s.editor.section = Section::Files;
         s.editor.visited.insert(Section::Files);
+        if matches!(pending, PendingNav::ExternalOpen { .. }) {
+            apply(s, PendingNav::SetView(View::Editor), tx);
+        }
         return;
     }
     // Within the current checkout, opening and switching tabs never asks:
@@ -263,6 +271,7 @@ pub fn navigate(s: &mut State, pending: PendingNav, tx: &mut Tx) {
                     }
                     s.editor.section = Section::Files;
                     s.editor.visited.insert(Section::Files);
+                    apply(s, PendingNav::SetView(View::Editor), tx);
                     return;
                 }
                 apply(
@@ -378,12 +387,35 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             line,
         } => {
             open_external(s, project_id, checkout, path, line);
+            apply(s, PendingNav::SetView(View::Editor), tx);
         }
         PendingNav::SelectCheckout {
             project_id,
             checkout,
         } => {
             select_checkout(s, project_id, checkout);
+        }
+        PendingNav::OpenProjectRunCheckout {
+            project_id,
+            checkout,
+        } => {
+            let validated = s
+                .editor
+                .projects
+                .iter()
+                .find(|p| p.project.id == project_id)
+                .and_then(|p| {
+                    app_core::projects::project_checkout(&p.project.root, checkout.to_str()?).ok()
+                })
+                .is_some_and(|path| Path::new(&path) == checkout);
+            if validated {
+                select_checkout(s, project_id, checkout);
+                s.view = View::Editor;
+                set_section(s, Section::Changes);
+            } else {
+                s.notice =
+                    Some("The project run worktree is no longer registered or available.".into());
+            }
         }
         PendingNav::SelectProject { project_id } => {
             select_project(s, project_id);
@@ -472,6 +504,9 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             }
         }
         PendingNav::SetView(view) => {
+            if view == View::Settings && s.view != View::Settings {
+                s.view_before_settings = s.view;
+            }
             s.view = view;
             // Go-to-definition belongs to the Editor view's Files surface:
             // leaving the view cancels the lookup so a late reply cannot
@@ -613,15 +648,7 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     s.editor.files.delete_prompt = None;
     s.editor.changes.reset();
     s.editor.branch = Default::default();
-    s.editor.history.commits.clear();
-    s.editor.history.graph = None;
-    s.editor.history.next_skip = None;
-    s.editor.history.selected = None;
-    s.editor.history.detail = None;
-    s.editor.history.checkout = None;
-    s.editor.history.file_menu = None;
-    s.editor.history.collapsed_dirs.clear();
-    s.editor.history.body_expanded = None;
+    reset_history(s);
     s.editor.stashes.stashes.clear();
     s.editor.stashes.selected = None;
     s.editor.stashes.detail = None;
@@ -686,6 +713,25 @@ pub fn select_project(s: &mut State, project_id: String) {
     s.sync_selection();
 }
 
+/// History's per-checkout state. The branch filter and the branch list name
+/// refs of one repository, so they go with the commits: the next checkout
+/// must not be asked for a ref it does not have.
+fn reset_history(s: &mut State) {
+    let history = &mut s.editor.history;
+    history.commits.clear();
+    history.graph = None;
+    history.next_skip = None;
+    history.selected = None;
+    history.detail = None;
+    history.checkout = None;
+    history.file_menu = None;
+    history.collapsed_dirs.clear();
+    history.body_expanded = None;
+    history.branch = None;
+    history.branches.clear();
+    history.branch_picker = Default::default();
+}
+
 /// Drop the checkout selection and every per-checkout cache (the shared tail
 /// of `ClearCheckout` and a foreign-checkout project switch).
 fn clear_checkout(s: &mut State) {
@@ -712,15 +758,7 @@ fn clear_checkout(s: &mut State) {
     s.editor.files.delete_prompt = None;
     s.editor.changes.reset();
     s.editor.branch = Default::default();
-    s.editor.history.commits.clear();
-    s.editor.history.graph = None;
-    s.editor.history.next_skip = None;
-    s.editor.history.selected = None;
-    s.editor.history.detail = None;
-    s.editor.history.checkout = None;
-    s.editor.history.file_menu = None;
-    s.editor.history.collapsed_dirs.clear();
-    s.editor.history.body_expanded = None;
+    reset_history(s);
     s.editor.stashes.stashes.clear();
     s.editor.stashes.selected = None;
     s.editor.stashes.detail = None;
@@ -931,7 +969,6 @@ pub fn quit_after_save(s: &mut State) {
 /// event) lands with the live-terminal milestone. The consumer — path
 /// validation, once-only application, wrong-checkout rejection — is real
 /// and tested now, so the seam stays `pub` for that producer.
-#[allow(dead_code)]
 pub fn external_open(
     s: &mut State,
     project_id: &str,
@@ -947,14 +984,18 @@ pub fn external_open(
     {
         return; // malformed paths are rejected, not guessed at
     }
-    s.editor
+    if !s
+        .editor
         .backend
         .send(backend::Job::project(backend::Req::ExternalOpen {
             project_id: project_id.to_string(),
             checkout_path: checkout_path.to_string(),
             path: path.to_string(),
             line,
-        }));
+        }))
+    {
+        s.notice = Some("The editor queue is full; file not opened".into());
+    }
 }
 
 /// `PendingNav::ExternalOpen` application — post-guard, so the draft is
@@ -1874,6 +1915,49 @@ mod tests {
         assert!(!s.editor.commit.committing);
         assert!(!s.editor.commit.pushing);
         assert!(s.editor.notice.is_none());
+    }
+
+    /// A History branch filter names a ref of one repository, so it must not
+    /// outlive the checkout it was chosen in.
+    fn pick_history_branch(s: &mut State) {
+        let ref_name = "refs/heads/feat/only-in-the-old-repo";
+        s.editor.history.branch = Some(ref_name.into());
+        s.editor.history.branches = vec![app_core::git_view::GitViewBranch {
+            ref_name: ref_name.into(),
+            name: "feat/only-in-the-old-repo".into(),
+            remote: false,
+            current: false,
+        }];
+        s.editor.history.branch_picker.open = true;
+    }
+
+    fn assert_history_filter_cleared(s: &State) {
+        assert_eq!(s.editor.history.branch, None, "the filter is dropped");
+        assert!(
+            s.editor.history.branches.is_empty(),
+            "the old repository's branch list is dropped"
+        );
+        assert!(
+            !s.editor.history.branch_picker.open,
+            "the picker starts closed"
+        );
+    }
+
+    #[test]
+    fn a_history_branch_filter_does_not_follow_a_checkout_switch() {
+        let mut s = checkout_state();
+        pick_history_branch(&mut s);
+        select_checkout(&mut s, "p1".into(), PathBuf::from("/tmp/other"));
+        assert_history_filter_cleared(&s);
+    }
+
+    #[test]
+    fn a_history_branch_filter_does_not_follow_a_project_switch() {
+        let mut s = checkout_state();
+        pick_history_branch(&mut s);
+        // p2's checkout key can't prefix-match p1's → clear_checkout runs.
+        select_project(&mut s, "p2".into());
+        assert_history_filter_cleared(&s);
     }
 
     #[test]

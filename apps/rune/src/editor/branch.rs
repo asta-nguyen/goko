@@ -32,6 +32,7 @@ pub struct BranchState {
     pub error: Option<String>,
     pub pending: bool,
     pub checked_at: Option<f64>,
+    pub wake: crate::cadence::Cadence,
 }
 
 /// Named branches need one metadata read; detached HEAD needs its short commit ID.
@@ -78,7 +79,7 @@ pub fn poll(ed: &mut EditorState, active: bool, now: f64, tx: &mut Tx) -> bool {
             ..Default::default()
         };
     }
-    tx.wake_after(std::time::Duration::from_secs_f64(INTERVAL));
+    ed.branch.wake.arm(tx, INTERVAL);
     if ed.branch.pending || ed.branch.checked_at.is_some_and(|at| now - at < INTERVAL) {
         return false;
     }

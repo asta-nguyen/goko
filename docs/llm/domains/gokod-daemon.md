@@ -1,6 +1,6 @@
 # Gokod daemon
 
-`gokod` is the standalone process that owns every PTY and child process. It
+`gokod` is the standalone process that owns every PTY and child process, and the bot store and chat runtime (see [Goko bots](goko-bots.md)). It
 holds `daemon.lock`, writes `daemon.token`, serves the transport, and logs to
 `daemon.log`. The wire protocol, framing, token auth, and `GOKO_HOME` file
 names are identical on every platform; the transport, PTY driver, and process

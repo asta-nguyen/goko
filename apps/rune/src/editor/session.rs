@@ -261,6 +261,16 @@ fn remember_live(saved: &mut SessionDoc, editor: &EditorState) {
     saved.last = Some(key.clone());
 }
 
+/// Fold the live checkout into the stored doc before taking a snapshot. The
+/// overlay stamps `saved_at` when the tabs or section move; stamped only on a
+/// clone, every poll after a change got a new time, so every poll wrote the
+/// session again and each write's reply woke the next frame.
+fn keep_live(editor: &mut EditorState) {
+    if editor.session.restore.is_none() && editor.checkout_key.is_some() {
+        remember_checkout(editor);
+    }
+}
+
 pub fn remember_checkout(editor: &mut EditorState) {
     let mut doc = std::mem::take(&mut editor.session.doc);
     remember_live(&mut doc, editor);
@@ -370,6 +380,7 @@ pub fn save_if_changed(editor: &mut EditorState, now: f64) {
     if !editor.session.loaded || editor.session.pending.is_some() || now < editor.session.retry_at {
         return;
     }
+    keep_live(editor);
     let current = snapshot(editor);
     if editor.session.saved.as_deref() == Some(current.as_str()) {
         return;
@@ -391,6 +402,7 @@ pub fn queue_save(editor: &mut EditorState) {
     if !editor.session.loaded {
         return;
     }
+    keep_live(editor);
     let current = snapshot(editor);
     if editor.session.pending.as_deref() == Some(current.as_str())
         || (editor.session.pending.is_none()
@@ -887,6 +899,29 @@ mod tests {
                 .text
                 .contains("queue is full")
         );
+    }
+
+    #[test]
+    fn a_changed_tab_list_is_written_once_not_every_poll() {
+        let mut state = crate::State::new(crate::test_handle());
+        let (backend, jobs) = backend::channel_backend();
+        state.editor.backend = backend;
+        state.editor.session.loaded = true;
+        state.editor.session.saved = Some(snapshot(&state.editor));
+        state.editor.checkout_key = Some("p\u{1f}/work/a".into());
+        state.editor.tabs.order.push("Cargo.toml".into());
+        save_if_changed(&mut state.editor, 1.0);
+        assert!(jobs.try_recv().is_ok(), "the new tab list is saved");
+        state.editor.session.save_finished(true, 1.0);
+        // Later polls, a few milliseconds apart, see nothing new to write.
+        for frame in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            save_if_changed(&mut state.editor, 1.0 + frame as f64);
+            assert!(
+                jobs.try_recv().is_err(),
+                "poll {frame} wrote the session again"
+            );
+        }
     }
 
     #[test]

@@ -101,7 +101,90 @@ pub fn files_view(s: &State, ink: &Ink, k: &Kit) -> El {
     if let Some(dialog) = stage_dialog(s, ink) {
         root = root.child(dialog);
     }
+    if let Some(dialog) = reload_dialog(s, ink) {
+        root = root.child(dialog);
+    }
     root
+}
+
+/// "Reload from disk": a clean doc reloads at once; unsaved edits ask first,
+/// since the reload replaces them.
+fn ask_reload(st: &mut State) {
+    match st.editor.doc.as_ref() {
+        Some(doc) if doc.dirty() => st.editor.files.reload_prompt = Some(doc.path.clone()),
+        Some(_) => navigation::request_doc_reload(st),
+        None => {}
+    }
+}
+
+/// The reload confirmation's Reload: only for the doc it asked about.
+fn confirm_reload(st: &mut State) {
+    let asked = st.editor.files.reload_prompt.take();
+    let same = st
+        .editor
+        .doc
+        .as_ref()
+        .is_some_and(|d| Some(&d.path) == asked.as_ref());
+    if same && st.editor.doc_reload.is_none() {
+        navigation::request_doc_reload(st);
+    }
+}
+
+/// The "replace unsaved edits?" confirmation in front of Reload from disk.
+fn reload_dialog(s: &State, ink: &Ink) -> Option<El> {
+    let path = s.editor.files.reload_prompt.clone()?;
+    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+    let cancel = |st: &mut State| st.editor.files.reload_prompt = None;
+    Some(
+        col()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(rune::Color::BLACK.alpha(0.45))
+            .items_center()
+            .justify_center()
+            .child(
+                col()
+                    .role("dialog")
+                    .label("Reload from disk?")
+                    .w(400.0)
+                    .gap(12.0)
+                    .padding(16.0)
+                    .radius(12.0)
+                    .fill(ink.panel)
+                    .border(1.0, ink.border)
+                    .child(theme::txt("Reload from disk?", T12M, ink.text))
+                    .child(
+                        theme::txt(
+                            &format!(
+                                "{name} has unsaved edits. Reloading replaces them with the \
+                             file on disk. Undo brings them back."
+                            ),
+                            T12,
+                            ink.muted,
+                        )
+                        .wrap()
+                        .w_full(),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .justify_end()
+                            .w_full()
+                            .child(
+                                theme::btn_sm("Cancel", None, true, ink).on_press(
+                                    |st: &mut State| st.editor.files.reload_prompt = None,
+                                ),
+                            )
+                            .child(
+                                theme::btn_sm("Reload", None, false, ink)
+                                    .on_press(|st: &mut State| confirm_reload(st)),
+                            ),
+                    )
+                    .modal(true, cancel)
+                    .modal_click_outside(true),
+            ),
+    )
 }
 
 /// The file filter's `on_change`: rebuild the tree for the new text and show it.
@@ -1655,7 +1738,7 @@ fn editor_pane(s: &State, ink: &Ink, k: &Kit) -> El {
                             .as_ref()
                             .is_some_and(|d| d.disk_notice == Some(draft::DiskNotice::Changed));
                     if ok {
-                        navigation::request_doc_reload(st);
+                        ask_reload(st);
                     }
                 }),
         );
@@ -1690,7 +1773,7 @@ fn editor_pane(s: &State, ink: &Ink, k: &Kit) -> El {
                                 // One reload in flight at a time — a second
                                 // press would only supersede the first token.
                                 if st.editor.doc_reload.is_none() {
-                                    navigation::request_doc_reload(st);
+                                    ask_reload(st);
                                 }
                             }),
                     ),
@@ -1705,7 +1788,10 @@ fn editor_pane(s: &State, ink: &Ink, k: &Kit) -> El {
         pane.child(crate::editor::media::view(media, ink))
     } else if is_md && doc.markdown_preview {
         pane.child(markdown_surface(s, k).grow(1.0).min_h(0.0))
-    } else if doc.editable() {
+    } else if doc.kind == DocKind::Text {
+        // A truncated text file is read-only, but it is still code: the code
+        // surface draws it in the monospace face with line numbers and its
+        // own find bar (`code.read_only` keeps every edit path off).
         pane.child(editor_surface(s, ink, k).grow(1.0).min_h(0.0))
     } else {
         pane.child(read_only_surface(s, ink, k).grow(1.0).min_h(0.0))
@@ -1800,7 +1886,7 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         )
         .item(
             MenuItem::new("Cut")
-                .shortcut("⌘X")
+                .shortcut(crate::theme::primary_chord_label("X", false))
                 .disabled(!selected)
                 .on_select_tx(|st: &mut State, tx: &mut Tx| {
                     close_code_menu(st);
@@ -1813,7 +1899,7 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         )
         .item(
             MenuItem::new("Copy")
-                .shortcut("⌘C")
+                .shortcut(crate::theme::primary_chord_label("C", false))
                 .disabled(!selected)
                 .on_select_tx(|st: &mut State, tx: &mut Tx| {
                     close_code_menu(st);
@@ -1822,7 +1908,7 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         )
         .item(
             MenuItem::new("Paste")
-                .shortcut("⌘V")
+                .shortcut(crate::theme::primary_chord_label("V", false))
                 .on_select_tx(|st: &mut State, tx: &mut Tx| {
                     close_code_menu(st);
                     tx.read_clipboard(|st: &mut State, clip, tx: &mut Tx| {
@@ -1835,7 +1921,7 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         )
         .item(
             MenuItem::new("Select All")
-                .shortcut("⌘A")
+                .shortcut(crate::theme::primary_chord_label("A", false))
                 .on_select(|st: &mut State| {
                     close_code_menu(st);
                     let edit = &mut code_get_mut(st).edit;
@@ -1844,15 +1930,17 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
                 }),
         )
         .separator()
-        .item(MenuItem::new("Copy Snapshot").shortcut("⌘⇧C").on_select_tx(
-            |st: &mut State, tx: &mut Tx| {
-                close_code_menu(st);
-                crate::editor::snapshot::copy_unfocused(st, tx);
-            },
-        ))
+        .item(
+            MenuItem::new("Copy Snapshot")
+                .shortcut(crate::theme::primary_chord_label("C", true))
+                .on_select_tx(|st: &mut State, tx: &mut Tx| {
+                    close_code_menu(st);
+                    crate::editor::snapshot::copy_unfocused(st, tx);
+                }),
+        )
         .item(
             MenuItem::new("Send Snapshot to Terminal")
-                .shortcut("⌘⇧↵")
+                .shortcut(crate::theme::primary_chord_label("↵", true))
                 .on_select_tx(|st: &mut State, tx: &mut Tx| {
                     close_code_menu(st);
                     crate::editor::snapshot::send(st, tx);
@@ -3141,6 +3229,36 @@ mod tests {
         assert_eq!(doc.save_error.as_deref(), Some("disk conflict"));
     }
 
+    /// Reload from disk over unsaved edits asks first; Cancel keeps them and
+    /// Reload sends the read. A clean doc reloads without asking.
+    #[test]
+    fn reload_over_unsaved_edits_asks_first() {
+        let mut s = scene();
+        open_text_doc(&mut s, "src/a.rs", "fn main() {}\n");
+        ask_reload(&mut s);
+        assert!(
+            s.editor.files.reload_prompt.is_none(),
+            "clean doc: no question"
+        );
+        assert!(s.editor.doc_reload.is_some());
+
+        let mut s = scene();
+        open_text_doc(&mut s, "src/a.rs", "fn main() {}\n");
+        s.editor.doc.as_mut().unwrap().code.edit.insert("edited\n");
+        ask_reload(&mut s);
+        assert_eq!(s.editor.files.reload_prompt.as_deref(), Some("src/a.rs"));
+        assert!(
+            s.editor.doc_reload.is_none(),
+            "nothing sent before the answer"
+        );
+        s.editor.files.reload_prompt = None; // Cancel
+        assert!(s.editor.doc_reload.is_none());
+        ask_reload(&mut s);
+        confirm_reload(&mut s);
+        assert!(s.editor.files.reload_prompt.is_none());
+        assert!(s.editor.doc_reload.is_some(), "Reload sends the read");
+    }
+
     #[test]
     fn rejected_reload_arms_no_token_and_keeps_draft() {
         let mut s = scene();
@@ -3505,6 +3623,36 @@ mod tests {
         assert!(
             rt.state.editor.doc.as_ref().unwrap().markdown_preview,
             "read-only markdown previews"
+        );
+    }
+
+    /// A truncated text file uses the code surface: the monospace code text
+    /// with the line-number gutter, not the proportional read-only text.
+    #[test]
+    fn truncated_text_uses_the_code_surface() {
+        let mut s = scene();
+        let file = app_core::git_view::GitViewFile {
+            path: "big.log".into(),
+            kind: "text",
+            text: Some("one\ntwo\nthree\n".into()),
+            truncated: true,
+            size: 2 * 1024 * 1024,
+        };
+        s.editor.doc = Some(crate::editor::draft::OpenDoc::new("big.log", &file));
+        let mut rt = Runtime::new(s, files_only, (900.0, 700.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let keys: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.key.clone())
+            .collect();
+        assert!(
+            keys.iter().any(|k| k == crate::editor::code::TEXT_KEY),
+            "read-only code text mounted: {keys:?}"
+        );
+        assert!(
+            !keys.iter().any(|k| k == crate::editor::code::FIELD_KEY),
+            "no editable field for a truncated file"
         );
     }
 

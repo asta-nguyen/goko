@@ -1,10 +1,11 @@
 [package]
 name = "daemon"
-version = "0.1.4"
+version = "0.8.0"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bots = { path = "../bots" }
 getrandom = { workspace = true }
 libc = { workspace = true }
 portable-pty = "0.9"
@@ -16,6 +17,9 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 vt = { path = "../vt" }
+
+[dev-dependencies]
+app-core = { path = "../app-core" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

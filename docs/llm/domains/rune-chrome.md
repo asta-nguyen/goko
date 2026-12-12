@@ -1,8 +1,9 @@
 # Rune chrome
 
 The `goko-rune` app renders the Goko header, project sidebar, workspace tabs,
-terminal panes, session controls and Settings. Tabs and panes attach to
-daemon sessions, joined with stored app metadata. The sidebar lists
+terminal panes, session controls, Settings, and the Bots view (see [Goko bots](goko-bots.md)). Terminal tabs and panes attach to
+daemon sessions, joined with stored app metadata; read-only file preview tabs
+are ephemeral and separate from those sessions. The sidebar lists
 registered projects and worktrees from the app backend; checkout selection
 passes through the editor's draft guard. See [Rune editor](rune-editor.md)
 for project, Git, file and ACP work in the Editor view.
@@ -280,6 +281,37 @@ The system SHALL open a read-only file tab beside the terminal tabs when a `file
 - THEN both offer Reveal in Finder and Copy Path, only the first offers Open in Editor and Copy Relative Path, and text tabs add Word Wrap
 
 Evidence: `apps/rune/src/file_preview.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/term.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/main.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/view_tests.rs`, `apps/rune/src/editor/backend/tests.rs`
+
+### RNC-chat-file-links
+
+The system SHALL open a local `file:///` link in a bot or team chat message as a read-only file preview tab only for a regular file that, after resolving symbolic links, is still inside a registered project checkout or one of its worktrees, open `http(s)` and `mailto` links externally, and refuse a `file://` link naming another host, a missing file, a file outside every registered checkout, or a symbolic link that leaves its checkout, with a notice.
+
+#### Scenario: Open a file link from a chat
+
+- GIVEN a registered project and a chat message containing `file:///<project>/src/main.rs`
+- WHEN the owner clicks the link
+- THEN a read-only preview tab opens for that file beside the terminal tabs, and the owner's Editor draft is unchanged
+
+#### Scenario: Open a link into a worktree
+
+- GIVEN a registered project with a worktree and a chat link to a file in that worktree
+- WHEN the owner clicks the link
+- THEN the preview opens and its Open in Editor action targets the worktree checkout
+
+#### Scenario: Refuse a link outside the registered projects
+
+- GIVEN a chat link to a file outside every registered checkout, or to a symbolic link inside one that points outside it
+- WHEN the owner clicks the link
+- THEN no preview opens and a notice says file links open only inside an added project
+
+#### Scenario: Refuse a remote host
+
+- GIVEN a chat message with `file://host/private.txt`
+- WHEN the owner clicks the link
+- THEN nothing opens and a notice says the link is not a local path
+
+Evidence: `apps/rune/src/bots/links.rs`, `apps/rune/src/file_preview.rs`, `crates/rune-kit/src/markdown/autolink.rs`, `apps/rune/src/view_tests.rs`
+
 
 ### RNC-header-status
 
@@ -1169,13 +1201,19 @@ The system SHALL mark http(s) URLs, `file:///` URIs and file paths (with a `/` o
 - WHEN the user clicks the path
 - THEN the file opens as a preview tab, or a notice reports that it does not exist
 
+#### Scenario: click a local file URI
+
+- GIVEN a terminal row showing `file:///work/project/docs/plan.md`
+- WHEN the user clicks the URI
+- THEN the file opens in a read-only preview beside the live terminal, or a notice reports it is outside registered projects
+
 #### Scenario: drag across a link
 
 - GIVEN a terminal row showing a URL
 - WHEN the user drags from the link to another row and releases
 - THEN the rows are selected and nothing opens
 
-Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/main.rs`
+Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/bots/links.rs`, `apps/rune/src/file_preview.rs`, `apps/rune/src/main.rs`, `apps/rune/src/view_tests.rs`
 
 ### RNC-terminal-paste
 
@@ -1650,6 +1688,7 @@ attributed tools without charging the shared server.
 
 - `apps/rune/src/terminal_branch.rs`
 
+- `apps/rune/src/bots/links.rs`
 - `apps/rune/src/chrome.rs`
 - `apps/rune/src/daemon.rs`
 - `apps/rune/src/data.rs`
@@ -1663,6 +1702,7 @@ attributed tools without charging the shared server.
 - `apps/rune/src/editor/state.rs`
 - `apps/rune/src/editor/workspace.rs`
 - `apps/rune/src/editor/worktree_form.rs`
+- `apps/rune/src/file_preview.rs`
 - `apps/rune/src/handoff.rs`
 - `apps/rune/src/handoff/tests.rs`
 - `apps/rune/src/main.rs`
@@ -1684,6 +1724,7 @@ attributed tools without charging the shared server.
 - `crates/app-core/src/handoff/tests.rs`
 - `crates/app-core/src/opencode.rs`
 - `crates/app-core/src/projects.rs`
+- `crates/app-core/src/git_view.rs`
 - `crates/app-core/src/session_debug.rs`
 - `crates/app-core/src/store.rs`
 - `crates/app-core/src/usage.rs`

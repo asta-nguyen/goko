@@ -3,28 +3,16 @@
 //! implementation differs.
 //!
 //! The pipe name is derived from `GOKO_HOME` so one home maps to one daemon,
-//! like `daemon.sock` does. The client (`apps/rune`) re-derives it with the
-//! same FNV-1a helper and a shared test vector.
+//! like `daemon.sock` does. The derivation lives in `protocol::transport` so
+//! the app and `gokoc` compute the same name.
 
 #[cfg(unix)]
 pub use unix::*;
 #[cfg(windows)]
 pub use windows::*;
 
-/// The pipe name a `GOKO_HOME` maps to: `\\.\pipe\goko-<16 hex>`.
-///
-/// FNV-1a over the home path's lossy bytes — a stable, dependency-free hash
-/// both binaries can compute; collisions only merge two homes into one pipe,
-/// which the token auth still rejects.
-#[cfg_attr(unix, allow(dead_code))]
-pub fn pipe_name(home: &std::path::Path) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in home.to_string_lossy().as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!(r"\\.\pipe\goko-{hash:016x}")
-}
+/// The pipe name a `GOKO_HOME` maps to, shared with the app and `gokoc`.
+pub use protocol::transport::pipe_name;
 
 #[cfg(unix)]
 mod unix {

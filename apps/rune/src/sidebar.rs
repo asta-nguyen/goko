@@ -108,8 +108,9 @@ impl RowTarget {
 /// A text the sidebar asks the user for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarInput {
-    /// The command a custom session runs.
-    CustomCommand { target: RowTarget },
+    /// The command a custom session runs; `show` switches to the terminal
+    /// once the session exists.
+    CustomCommand { target: RowTarget, show: bool },
     /// The name of a new worktree.
     NewWorktree { project_id: String },
     /// A named workspace's new name.
@@ -555,8 +556,8 @@ fn input_key(s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
                     let input = s.sidebar_input.take();
                     s.sidebar_text = rune::edit::TextEdit::new("");
                     match input {
-                        Some(SidebarInput::CustomCommand { target }) => {
-                            s.launch_custom_session(target, &text);
+                        Some(SidebarInput::CustomCommand { target, show }) => {
+                            s.launch_custom_session_with(target, &text, show);
                         }
                         Some(SidebarInput::NewWorktree { project_id }) => {
                             s.create_worktree(&project_id, &text);
@@ -846,7 +847,7 @@ pub fn sidebar(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
                     .center()
                     .role("button")
                     .label("Project Map")
-                    .help("Project Map (⌘K)")
+                    .help(format!("Project Map ({})", theme::app_chord_label("K")))
                     .focusable(true)
                     .disabled(!crate::project_map::available(s))
                     .hover(ink.text.alpha(0.08))
@@ -1057,11 +1058,14 @@ fn start_picked_session(s: &mut State, id: &str) {
     let in_view = from_row.is_none();
     let target =
         from_row.unwrap_or_else(|| s.active_checkout_target().unwrap_or(RowTarget::Workspace));
-    s.view = crate::View::Terminal;
+    // The terminal shows once the session exists, so a launch that fails
+    // leaves the user in the view they picked it from.
     match id {
-        PICK_CUSTOM => s.ask_for_input(SidebarInput::CustomCommand { target }),
-        "shell" if in_view => s.new_shell_tab(),
-        agent => s.request_session_argv(target, agent.to_string()),
+        PICK_CUSTOM => s.ask_for_input(SidebarInput::CustomCommand { target, show: true }),
+        "shell" if in_view => {
+            s.new_shell_tab_with(true);
+        }
+        agent => s.request_session_argv_with(target, agent.to_string(), true),
     }
 }
 
@@ -3722,5 +3726,102 @@ mod tests {
             .expect("a shell launch went out");
         assert_eq!(launch.project_id, None, "not the other workspace's project");
         assert_eq!(workspace_id.as_deref(), Some("w1"));
+    }
+
+    /// The launch `start_picked_session` sent, with its reply swapped for one
+    /// the test controls.
+    fn take_create(
+        s: &mut State,
+    ) -> std::sync::mpsc::Sender<Result<protocol::session::SessionInfo, app_core::error::BridgeError>>
+    {
+        use crate::sessions::Pending;
+        let index = s
+            .pending
+            .iter()
+            .position(|p| matches!(p, Pending::Create { .. }))
+            .expect("a launch went out");
+        let Pending::Create {
+            launch,
+            placement,
+            workspace_id,
+            handoff,
+            show,
+            ..
+        } = s.pending.remove(index)
+        else {
+            unreachable!()
+        };
+        assert!(show, "a launch picked from another view asks to be shown");
+        let (tx, reply) = std::sync::mpsc::channel();
+        s.pending.push(Pending::Create {
+            reply,
+            launch,
+            placement,
+            workspace_id,
+            handoff,
+            show,
+        });
+        tx
+    }
+
+    /// A shell picked from Bots switches to the terminal only once the
+    /// daemon created it.
+    #[test]
+    fn a_shell_picked_from_bots_shows_the_terminal_once_it_exists() {
+        use protocol::session::{SessionId, SessionInfo, SessionState};
+        let mut s = State::new(test_handle());
+        s.view = crate::View::Bots;
+        start_picked_session(&mut s, "shell");
+        assert_eq!(s.view, crate::View::Bots, "nothing to show yet");
+        let tx = take_create(&mut s);
+        tx.send(Ok(SessionInfo {
+            id: SessionId::new(),
+            title: "zsh".into(),
+            argv: vec!["/bin/zsh".into()],
+            cwd: "/work".into(),
+            state: SessionState::Running,
+            pid: Some(30),
+            exit_code: None,
+            error: None,
+            started_at: 2,
+            ended_at: None,
+        }))
+        .unwrap();
+        s.drain_pending();
+        assert_eq!(s.view, crate::View::Terminal);
+    }
+
+    /// A shell the daemon could not create leaves the user in Bots.
+    #[test]
+    fn a_shell_that_fails_to_open_from_bots_stays_in_bots() {
+        let mut s = State::new(test_handle());
+        s.view = crate::View::Bots;
+        start_picked_session(&mut s, "shell");
+        drop(take_create(&mut s));
+        s.drain_pending();
+        assert_eq!(s.view, crate::View::Bots);
+        assert!(s.notice.is_some(), "the failure is said");
+
+        // A request that never went out stays in Bots too.
+        s.daemon.shutdown();
+        start_picked_session(&mut s, "shell");
+        assert_eq!(s.view, crate::View::Bots);
+    }
+
+    /// An agent or a custom command picked from Bots carries the same ask
+    /// to show the terminal only once the session exists.
+    #[test]
+    fn an_agent_or_custom_command_from_bots_waits_for_its_session() {
+        let mut s = State::new(test_handle());
+        s.view = crate::View::Bots;
+        start_picked_session(&mut s, "claude");
+        assert_eq!(s.view, crate::View::Bots);
+        assert!(s.pending_argv.last().expect("the agent was asked for").show);
+        start_picked_session(&mut s, PICK_CUSTOM);
+        assert_eq!(s.view, crate::View::Bots);
+        assert!(matches!(
+            s.sidebar_input,
+            Some(SidebarInput::CustomCommand { show: true, .. })
+        ));
     }
 }

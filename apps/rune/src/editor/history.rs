@@ -25,7 +25,7 @@ use crate::editor::history_layout::{
     DEFAULT_LAYOUT, DetailPosition, HistoryColumn, HistoryField, HistoryLayout,
 };
 use crate::editor::patch::{self, Pane};
-use crate::editor::state::{HistoryRowMenu, HistoryState, ListView, Section};
+use crate::editor::state::{HistoryRowMenu, HistorySearch, HistoryState, ListView, Section};
 use crate::editor::table::{Cell, Table, TableColumn, TableState, TableStyle};
 use crate::theme::{Ink, STATE_SPRING, T11M_LH, T11MN_BADGE, T12, T12M, btn_sm, txt};
 
@@ -716,7 +716,69 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     changed |= ensure_changes_data(s);
     changed |= clear_expired_copy_feedback(s);
     changed |= drop_stale_row_menu(s);
+    changed |= poll_search(s, tx);
     changed
+}
+
+/// Quiet time after the last filter edit before the repo-wide search runs.
+const SEARCH_DEBOUNCE: f64 = 0.3;
+
+/// Run the filter over the whole history, not only the loaded pages: once
+/// typing pauses (or the branch or file scope changes), one `HistorySearch`
+/// read answers the `(query, branch, path)` and the toolbar counts and steps
+/// through every match.
+fn poll_search(s: &mut State, tx: &mut Tx) -> bool {
+    let now = s.clock;
+    let text = s.editor.history.filter.text.trim().to_string();
+    let h = &mut s.editor.history;
+    if text != h.search.typed {
+        if text.is_empty() {
+            h.search = HistorySearch::default();
+            return true;
+        }
+        h.search.typed = text.clone();
+        h.search.due = Some(now + SEARCH_DEBOUNCE);
+        tx.wake_after(std::time::Duration::from_secs_f64(SEARCH_DEBOUNCE));
+        return true;
+    }
+    if text.is_empty() {
+        return false;
+    }
+    let key = (text, h.branch.clone(), h.path.clone());
+    if h.search.asked.as_ref() == Some(&key) {
+        return false;
+    }
+    // A branch or file-scope change needs no debounce.
+    let due = *h.search.due.get_or_insert(now);
+    if now < due {
+        return false;
+    }
+    let (Some(checkout), Some(checkout_key)) =
+        (s.editor.checkout.clone(), s.editor.checkout_key.clone())
+    else {
+        return false;
+    };
+    let search = &mut s.editor.history.search;
+    search.due = None;
+    search.asked = Some(key.clone());
+    search.loading = true;
+    search.done = false;
+    search.error = None;
+    let (query, branch, path) = key;
+    if !s.editor.enqueue_read(
+        checkout,
+        checkout_key,
+        Req::HistorySearch {
+            query,
+            branch,
+            path,
+        },
+    ) {
+        let search = &mut s.editor.history.search;
+        search.loading = false;
+        search.error = Some("Backend queue is full — try again".into());
+    }
+    true
 }
 
 /// Desktop clears the detail "Copied" note on a 1500ms `setTimeout`; Rune
@@ -839,6 +901,7 @@ fn enqueue_commit_diff(s: &mut State, id: &str) {
         s.editor.history.path.clone()
     };
     s.editor.history.detail_loading = true;
+    s.editor.history.detail_error = None;
     if !s.editor.enqueue_read(
         checkout,
         key,
@@ -849,9 +912,37 @@ fn enqueue_commit_diff(s: &mut State, id: &str) {
         },
     ) {
         s.editor.history.detail_loading = false;
+        s.editor.history.detail_error =
+            Some((id.to_string(), "Backend queue is full — try again".into()));
     } else {
         s.editor.history.scroll_pending = s.editor.history.path.is_some();
     }
+}
+
+/// The selected commit's patch failed to load: say so with Retry, rather
+/// than falling back to "Select a commit" as if nothing were selected.
+fn detail_error_pane(s: &State, ink: &Ink) -> Option<El> {
+    let h = &s.editor.history;
+    let (id, err) = h.detail_error.as_ref()?;
+    if h.selected.as_deref() != Some(id.as_str()) {
+        return None;
+    }
+    let retry = id.clone();
+    Some(
+        col()
+            .grow(1.0)
+            .items_center()
+            .justify_center()
+            .gap(8.0)
+            .px(24.0)
+            .child(txt("Couldn't load this commit", T12M, ink.text))
+            .child(txt(err, T12, ink.danger).wrap_anywhere().max_w(520.0))
+            .child(
+                btn_sm("Retry", None, true, ink).on_press_tx(
+                    move |st: &mut State, _tx: &mut Tx| enqueue_commit_diff(st, &retry),
+                ),
+            ),
+    )
 }
 
 /// Scroll the installed commit patch to the file scope once, after the diff
@@ -917,10 +1008,16 @@ fn load_more(s: &mut State) {
     let branch = h.branch.clone();
     let path = h.path.clone();
     s.editor.history.loading_more = true;
-    if !s
-        .editor
-        .enqueue_read(checkout, key, Req::History { skip, branch, path })
-    {
+    if !s.editor.enqueue_read(
+        checkout,
+        key,
+        Req::History {
+            skip,
+            count: 0,
+            branch,
+            path,
+        },
+    ) {
         s.editor.history.loading_more = false;
     }
 }
@@ -1074,6 +1171,7 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
                 key,
                 Req::History {
                     skip: 0,
+                    count: 0,
                     branch,
                     path,
                 },
@@ -1104,12 +1202,7 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
     );
 
     if filter_active(s) {
-        let n = match_ids(s).len();
-        bar = bar.child(txt(
-            &format!("{n} {}", if n == 1 { "match" } else { "matches" }),
-            T12,
-            ink.muted,
-        ));
+        bar = bar.child(txt(&match_count_label(s), T12, ink.muted));
         bar = bar.child(
             btn_sm("↑", None, false, ink)
                 .label("Previous match")
@@ -1226,6 +1319,35 @@ fn filter_active(s: &State) -> bool {
     !s.editor.history.filter.text.trim().is_empty()
 }
 
+/// The toolbar's match count: the repo-wide answer once it is in, the
+/// loaded rows only while it runs or when it failed (and says so).
+fn match_count_label(s: &State) -> String {
+    let search = &s.editor.history.search;
+    let plural = |n: usize| if n == 1 { "match" } else { "matches" };
+    if search_answers_filter(s) {
+        let n = search.ids.len();
+        let more = if search.truncated { "+" } else { "" };
+        return format!("{n}{more} {}", plural(n));
+    }
+    let n = match_ids(s).len();
+    if search.error.is_some() {
+        format!("{n} {} in loaded commits", plural(n))
+    } else {
+        "Searching…".into()
+    }
+}
+
+/// `true` when the repo-wide result answers the filter, branch and file
+/// scope on screen right now.
+fn search_answers_filter(s: &State) -> bool {
+    let h = &s.editor.history;
+    h.search.done
+        && h.search
+            .asked
+            .as_ref()
+            .is_some_and(|(q, b, p)| q == h.filter.text.trim() && *b == h.branch && *p == h.path)
+}
+
 fn match_ids(s: &State) -> HashSet<String> {
     let h = &s.editor.history;
     let q = h.filter.text.trim();
@@ -1252,7 +1374,57 @@ fn match_ids(s: &State) -> HashSet<String> {
 }
 
 /// Port of `jumpToMatch`: circular walk from the selection to the next match.
+/// With the repo-wide result in, the walk covers every match: one that is not
+/// loaded yet becomes `jump_to`, and `poll` pages History until it lands.
 fn jump_match(s: &mut State, tx: &mut Tx, direction: i64) {
+    if search_answers_filter(s) && !s.editor.history.search.ids.is_empty() {
+        let h = &s.editor.history;
+        let ids = &h.search.ids;
+        let position: std::collections::HashMap<&str, usize> = h
+            .commits
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id.as_str(), i))
+            .collect();
+        let selected = h.selected.as_deref();
+        let target = match selected.and_then(|id| ids.iter().position(|m| m == id)) {
+            Some(i) => {
+                let n = ids.len() as i64;
+                ids[(i as i64 + direction).rem_euclid(n) as usize].clone()
+            }
+            None => {
+                let at = selected.and_then(|id| position.get(id).copied());
+                if direction >= 0 {
+                    ids.iter()
+                        .find(|id| match (position.get(id.as_str()), at) {
+                            (Some(p), Some(at)) => *p > at,
+                            _ => true,
+                        })
+                        .unwrap_or(&ids[0])
+                        .clone()
+                } else {
+                    ids.iter()
+                        .rev()
+                        .find(|id| match (position.get(id.as_str()), at) {
+                            (Some(p), Some(at)) => *p < at,
+                            (Some(_), None) => true,
+                            (None, _) => false,
+                        })
+                        .unwrap_or(&ids[ids.len() - 1])
+                        .clone()
+                }
+            }
+        };
+        if position.contains_key(target.as_str()) {
+            s.editor.history.selected = Some(target.clone());
+            s.editor.history.detail = None;
+            s.editor.history.table.reveal(target.clone(), tx);
+            enqueue_commit_diff(s, &target);
+        } else {
+            s.editor.history.jump_to = Some(target);
+        }
+        return;
+    }
     let matches = match_ids(s);
     if matches.is_empty() || s.editor.history.commits.is_empty() {
         return;
@@ -1417,15 +1589,16 @@ fn table_view(s: &State, ink: &Ink, k: &Kit) -> El {
     );
 
     // Desktop `HistoryTable` chrome: h-7 header/rows, px-2 cells, 11px
-    // semibold muted uppercase titles, `bg-secondary/70` selection
-    // (`--secondary` is `ink.panel`). "Graph" stays title-case: uppercase
+    // semibold muted uppercase titles. The selection uses an accent wash
+    // (as the sidebar does) instead of `bg-secondary/70`, which sat too
+    // close to the background to find the selected commit. "Graph" stays title-case: uppercase
     // "GRAPH" cannot fit the 48pt layout-contract minimum at 11px, while
     // "Graph" renders fully — the compact treatment the narrow column needs.
     let mut style = TableStyle::from_kit(k);
     style.header_height = ROW_H;
     style.cell_pad = CELL_PAD;
     style.header_font = k.ty.small_medium;
-    style.selected = ink.panel.alpha(0.7);
+    style.selected = ink.accent.alpha(0.16);
     style.rule = ink.border;
 
     let cell_font = style.font;
@@ -1599,7 +1772,72 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
             // branch tips line up down the column instead of hugging the far
             // edge.
             if c.head || !c.refs.is_empty() {
-                let mut badges = row().items_center().gap(4.0).shrink().clip_soft(0.0);
+                // The pills get at most 40% of the cell, so the subject keeps
+                // the rest. When that is narrow, the first pill stays (its
+                // remote suffix moves into the chip) and the other refs fold
+                // into a "+N" chip that names them all on hover.
+                let desc_w = h.desc_width;
+                let cap = if desc_w > 0.0 {
+                    (desc_w * PILL_SHARE).max(PILL_CAP_FLOOR)
+                } else {
+                    f32::INFINITY
+                };
+                let mut pills = fuse_refs(&c.refs, remote_refs);
+                // Room left for a first pill beside HEAD and the chip; when it
+                // cannot hold a readable name, every ref goes into the chip.
+                let head_w = if c.head { HEAD_PILL_W } else { 0.0 };
+                let natural = head_w + pills.iter().map(pill_width_estimate).sum::<f32>();
+                let room = cap - head_w - FOLD_CHIP_W;
+                let keep = if room >= MIN_PILL_W { 1 } else { 0 };
+                // A lone pill truncates in place: a "+1" chip would say less.
+                let folded: Vec<RefPill> = if natural > cap && pills.len() > 1 {
+                    let mut rest = pills.split_off(keep.min(pills.len()));
+                    if keep == 0 {
+                        // Nothing stays visible: the chip lists each branch,
+                        // then its fused remote-tracking twins.
+                        rest = rest
+                            .into_iter()
+                            .flat_map(|p| {
+                                let twin = (!p.remotes.is_empty()).then(|| RefPill {
+                                    name: p.name.clone(),
+                                    label: p.label.clone(),
+                                    is_tag: false,
+                                    is_remote: true,
+                                    remotes: p.remotes.clone(),
+                                });
+                                std::iter::once(RefPill {
+                                    remotes: Vec::new(),
+                                    ..p
+                                })
+                                .chain(twin)
+                            })
+                            .collect();
+                        rest
+                    } else {
+                        let first = &mut pills[0];
+                        if !first.remotes.is_empty() {
+                            rest.insert(
+                                0,
+                                RefPill {
+                                    name: first.name.clone(),
+                                    label: first.label.clone(),
+                                    is_tag: false,
+                                    is_remote: true,
+                                    remotes: std::mem::take(&mut first.remotes),
+                                },
+                            );
+                        }
+                        rest
+                    }
+                } else {
+                    Vec::new()
+                };
+                let mut badges = row()
+                    .items_center()
+                    .gap(4.0)
+                    .shrink()
+                    .clip_soft(0.0)
+                    .max_w(cap);
                 if c.head {
                     badges = badges.child(
                         el().px(6.0)
@@ -1612,10 +1850,21 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
                             .child(txt("HEAD", T11MN_BADGE, ink.white)),
                     );
                 }
-                for pill in fuse_refs(&c.refs, remote_refs) {
-                    badges = badges.child(ref_badge_el(&pill, paint, ink, color));
+                for pill in &pills {
+                    badges = badges.child(ref_badge_el(pill, paint, ink, color));
+                }
+                if !folded.is_empty() {
+                    badges = badges.child(folded_refs_chip(&folded, paint, color));
                 }
                 content = content.child(badges);
+                // Measure the cell on pill rows only; the cap reads it next frame.
+                content = content.on_layout_tx(|st: &mut State, r: [f32; 4], tx: &mut Tx| {
+                    let h = &mut st.editor.history;
+                    if (r[2] - h.desc_width).abs() > 0.5 {
+                        h.desc_width = r[2];
+                        tx.wake_after(std::time::Duration::from_millis(16));
+                    }
+                });
             }
             content = content.child(
                 txt(
@@ -1714,8 +1963,13 @@ fn author_badge(name: &str) -> (String, Color) {
         hash ^= u32::from(byte);
         hash = hash.wrapping_mul(16777619);
     }
-    let colors = crate::editor::history_graph::GRAPH_PALETTE.len();
-    (initials, palette(hash as usize % colors))
+    // Avatars keep the colours they had before the lane palette was
+    // reordered (lane 0 moved off red): the same name, the same colour.
+    const AVATAR_ORDER: [usize; 8] = [7, 4, 6, 2, 1, 0, 3, 5];
+    (
+        initials,
+        palette(AVATAR_ORDER[hash as usize % AVATAR_ORDER.len()]),
+    )
 }
 
 /// Table ref badge: desktop colours every badge's text and border with the
@@ -1805,6 +2059,68 @@ fn ref_badge_el(pill: &RefPill, paint: Color, ink: &Ink, color: impl Fn(Color) -
             });
     }
     badge
+}
+
+/// Share of the description cell the ref pills may take.
+const PILL_SHARE: f32 = 0.4;
+/// Rough widths (gap included) used to decide whether a first pill still
+/// fits beside HEAD and the "+N" chip, and the least a readable name needs.
+const HEAD_PILL_W: f32 = 48.0;
+const FOLD_CHIP_W: f32 = 36.0;
+const MIN_PILL_W: f32 = 70.0;
+/// Narrowest the pill group is capped to, so HEAD and one short pill fit.
+const PILL_CAP_FLOOR: f32 = 72.0;
+/// Advance of one character in the pills' 11pt monospace face.
+const PILL_CHAR_W: f32 = 6.6;
+
+/// A pill's natural width, gap included, from its text: padding and border,
+/// the label (capped like the badge's own 240pt), a tag glyph and each
+/// fused remote suffix. Close enough to decide whether the pills fit.
+fn pill_width_estimate(pill: &RefPill) -> f32 {
+    let chars = |t: &str| t.chars().count() as f32 * PILL_CHAR_W;
+    let mut w = 14.0 + chars(&pill.label).min(240.0) + 4.0;
+    if pill.is_tag {
+        w += 12.0;
+    }
+    for remote in &pill.remotes {
+        w += 11.0 + chars(remote);
+    }
+    w
+}
+
+/// "+N" chip standing in for refs that did not fit; its tooltip and label
+/// name every folded ref.
+fn folded_refs_chip(folded: &[RefPill], paint: Color, color: impl Fn(Color) -> Color) -> El {
+    let names: Vec<String> = folded
+        .iter()
+        .map(|p| {
+            if p.remotes.is_empty() {
+                p.label.clone()
+            } else {
+                // A remote twin of the visible pill: name the tracking refs.
+                p.remotes
+                    .iter()
+                    .map(|r| format!("{r}/{}", p.label))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        })
+        .collect();
+    let all = names.join(", ");
+    row()
+        .px(6.0)
+        .h(20.0)
+        .radius(10.0)
+        .items_center()
+        .justify_center()
+        .border(1.0, color(paint.alpha(0.6)))
+        .label(format!("{} more refs: {all}", folded.len()))
+        .help(all)
+        .child(txt(
+            &format!("+{}", folded.len()),
+            T11MN_BADGE,
+            color(paint),
+        ))
 }
 
 /// One ref pill: a ref name, plus the remotes whose tracking ref of the same
@@ -1917,6 +2233,9 @@ fn right_diff_pane(s: &State, ink: &Ink, _k: &Kit) -> El {
     if h.detail_loading {
         return loading_pane("Loading commit…", ink);
     }
+    if let Some(pane) = detail_error_pane(s, ink) {
+        return pane;
+    }
     empty_pane(ink, "Select a commit to see its patch", "")
 }
 
@@ -1966,6 +2285,9 @@ fn bottom_detail_pane(s: &State, ink: &Ink, _k: &Kit) -> El {
     }
     if h.detail_loading {
         return loading_pane("Loading commit…", ink);
+    }
+    if let Some(pane) = detail_error_pane(s, ink) {
+        return pane;
     }
     empty_pane(ink, "Select a commit to see its patch", "")
 }
@@ -2787,7 +3109,7 @@ mod tests {
 
     #[test]
     fn palette_converts_srgb_to_linear() {
-        let c = palette(0); // #e23636
+        let c = palette(7); // #e23636
         assert!(c.r > 0.7 && c.r < 0.85, "{:?}", c.r);
     }
 
@@ -2812,6 +3134,84 @@ mod tests {
         assert!(poll(&mut s, &mut tx), "first poll selects the HEAD commit");
         assert_eq!(s.editor.history.selected.as_deref(), Some("b"));
         assert!(!poll(&mut s, &mut tx), "converged — no further changes");
+    }
+
+    fn history_with_checkout() -> State {
+        let mut s = state_on_history();
+        s.editor.project_id = Some("p1".into());
+        let co = std::path::PathBuf::from("/tmp/co");
+        s.editor.checkout_key = Some(crate::editor::state::checkout_key("p1", &co));
+        s.editor.checkout = Some(co);
+        s
+    }
+
+    /// The filter searches the whole history once typing pauses, with one
+    /// read for the query left standing.
+    #[test]
+    fn filter_searches_the_whole_history_after_typing_pauses() {
+        let mut s = history_with_checkout();
+        let mut tx = Tx::default();
+        for (clock, text) in [(0.0, "dae"), (0.1, "daem"), (0.2, "daemon")] {
+            s.clock = clock;
+            s.editor.history.filter.text = text.into();
+            poll(&mut s, &mut tx);
+            assert!(
+                s.editor.history.search.asked.is_none(),
+                "no read mid-typing"
+            );
+        }
+        s.clock = 0.45;
+        poll(&mut s, &mut tx);
+        assert!(
+            s.editor.history.search.asked.is_none(),
+            "still inside the window"
+        );
+        s.clock = 0.55;
+        poll(&mut s, &mut tx);
+        assert_eq!(
+            s.editor.history.search.asked,
+            Some(("daemon".to_string(), None, None))
+        );
+        assert!(s.editor.history.search.loading);
+        assert_eq!(match_count_label(&s), "Searching…");
+        // Clearing the box drops the search.
+        s.editor.history.filter.text.clear();
+        poll(&mut s, &mut tx);
+        assert!(s.editor.history.search.asked.is_none());
+    }
+
+    /// With the repo-wide result in, the count covers every match and Next
+    /// steps to one that is not loaded yet by paging History to it.
+    #[test]
+    fn next_match_reaches_a_commit_that_is_not_loaded() {
+        let mut s = state_on_history();
+        s.editor.history.commits = vec![commit("b", &["a"], true), commit("a", &[], false)];
+        s.editor.history.selected = Some("b".into());
+        s.editor.history.filter.text = "fix".into();
+        let search = &mut s.editor.history.search;
+        search.typed = "fix".into();
+        search.asked = Some(("fix".into(), None, None));
+        search.ids = vec!["b".into(), "z".into()];
+        search.id_set = search.ids.iter().cloned().collect();
+        search.done = true;
+        assert_eq!(match_count_label(&s), "2 matches");
+        let mut tx = Tx::default();
+        jump_match(&mut s, &mut tx, 1);
+        assert_eq!(s.editor.history.jump_to.as_deref(), Some("z"));
+        s.editor.history.jump_to = None;
+        jump_match(&mut s, &mut tx, -1);
+        assert_eq!(
+            s.editor.history.jump_to.as_deref(),
+            Some("z"),
+            "wraps backwards"
+        );
+        // From a selection that is not a match, Next lands on the next one in
+        // list order.
+        s.editor.history.jump_to = None;
+        s.editor.history.selected = Some("a".into());
+        s.editor.history.search.ids = vec!["b".into()];
+        jump_match(&mut s, &mut tx, 1);
+        assert_eq!(s.editor.history.selected.as_deref(), Some("b"));
     }
 
     #[test]
@@ -2976,6 +3376,62 @@ mod tests {
     /// left `history.filter` read-only — typing changed nothing and rows
     /// never filtered. Click the field, type, and the parent `TextEdit` plus
     /// the toolbar match count must follow; backspacing clears it.
+    /// A narrow description cell folds the HEAD row's refs into a "+N" chip
+    /// that names them; a wide one shows every pill.
+    #[test]
+    fn narrow_description_folds_ref_pills_into_a_chip() {
+        use crate::View;
+        use rune::{Env, Runtime};
+
+        let home = app_core::test_support::TempDir::new("history-pill-fold");
+        let _guard = HomeGuard::set(home.path());
+        let build = |w: f32| {
+            let mut s = State::new(crate::test_handle());
+            s.view = View::Editor;
+            s.editor.project_id = Some("p1".into());
+            let co = PathBuf::from("/tmp/goko-qa-checkout");
+            s.editor.checkout_key = Some(checkout_key("p1", &co));
+            s.editor.checkout = Some(co);
+            s.editor.section = Section::History;
+            let mut c = commit("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &[], true);
+            c.subject = "Take a bot's compaction from the agent when it says so".into();
+            c.refs = vec![
+                "feature/long-branch-name".into(),
+                "v1.2".into(),
+                "spare".into(),
+            ];
+            s.editor.history.commits = vec![c];
+            Runtime::new(s, crate::view, (w, 700.0), Env::new(true, 2.0))
+        };
+        let labels = |rt: &Runtime<State>| -> Vec<String> {
+            rt.elements().into_iter().filter_map(|e| e.label).collect()
+        };
+
+        let mut rt = build(760.0);
+        for i in 0..4 {
+            rt.frame(i as f64 / 60.0);
+        }
+        assert!(rt.state.editor.history.desc_width > 0.0, "cell measured");
+        let ls = labels(&rt);
+        assert!(
+            ls.iter()
+                .any(|l| l.starts_with("3 more refs: feature/long-branch-name")),
+            "narrow cell folds every ref: {ls:?}"
+        );
+
+        let mut rt = build(2400.0);
+        for i in 0..4 {
+            rt.frame(i as f64 / 60.0);
+        }
+        let ls = labels(&rt);
+        assert!(!ls.iter().any(|l| l.contains("more refs")), "{ls:?}");
+        assert!(
+            ls.iter()
+                .any(|l| l == "Copy branch feature/long-branch-name"),
+            "wide cell shows the pills: {ls:?}"
+        );
+    }
+
     #[test]
     fn filter_input_types_and_filters_commit_rows() {
         use crate::View;
@@ -3041,6 +3497,22 @@ mod tests {
             rt.state.editor.history.filter.text, "merge",
             "typing must reach history.filter"
         );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Searching…")),
+            "the repo-wide search shows while it runs"
+        );
+        // The repo-wide answer lands: the count is the whole history's.
+        {
+            let search = &mut rt.state.editor.history.search;
+            search.asked = Some(("merge".into(), None, None));
+            search.loading = false;
+            search.done = true;
+            search.ids = vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()];
+        }
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
         assert!(
             rt.elements()
                 .iter()
@@ -3954,7 +4426,8 @@ mod tests {
         use rune::{Env, Runtime};
 
         let s = pill_scene();
-        let mut rt = Runtime::new(s, crate::view, (1200.0, 800.0), Env::new(true, 2.0));
+        // Wide enough that the Description cell shows every pill unfolded.
+        let mut rt = Runtime::new(s, crate::view, (2400.0, 800.0), Env::new(true, 2.0));
         let clip = rune::clipboard::memory();
         rt.use_clipboard(&clip);
         rt.frame(0.0);
@@ -4135,7 +4608,16 @@ mod tests {
             );
         };
         check_row("Head commit", &[name]);
-        check_row("Dev commit", &[other, "release/second"]);
+        // Two long pills cannot share this 200pt cell with the subject: they
+        // fold into one chip that still names both.
+        check_row("Dev commit", &[]);
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.label.as_deref()
+                    == Some(&*format!("2 more refs: {other}, release/second"))),
+            "the folded refs are named on the chip"
+        );
 
         // The middle-ellipsized pill is still a real target: a press at this
         // width copies the exact name the tooltip shows.
@@ -4371,5 +4853,67 @@ index 1111111..2222222 100644
             Req::Diff { path, .. } => assert_eq!(path.as_deref(), Some("b.rs")),
             _ => panic!("expected a commit diff request"),
         }
+    }
+
+    fn history_view(s: &State, _cx: &mut rune::Cx<State>) -> El {
+        view(s)
+    }
+
+    fn has_branch_picker(rt: &rune::Runtime<State>) -> bool {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some("history-branch-value-trigger"))
+    }
+
+    #[test]
+    fn a_failed_branch_filter_keeps_the_picker_so_it_can_be_cleared() {
+        use rune::{Env, Runtime};
+
+        let mut s = State::new(crate::test_handle());
+        s.editor.history.branch = Some("refs/heads/feat/gone".into());
+        s.editor.history.error =
+            Some("the branch 'refs/heads/feat/gone' does not resolve to a commit".into());
+        let mut rt = Runtime::new(s, history_view, (900.0, 400.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(
+            has_branch_picker(&rt),
+            "an error under a branch filter still shows the picker"
+        );
+
+        let trigger = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("history-branch-value-trigger"))
+            .unwrap();
+        let (x, y) = (
+            trigger.rect[0] + 4.0,
+            trigger.rect[1] + trigger.rect[3] / 2.0,
+        );
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        // The list animates open before its rows take presses.
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let all = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "option")
+            .expect("All branches is offered");
+        let (x, y) = (
+            all.rect[0] + all.rect[2] / 2.0,
+            all.rect[1] + all.rect[3] / 2.0,
+        );
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.editor.history.branch, None);
+        assert!(rt.state.editor.history.error.is_none());
+        assert!(
+            rt.state.editor.history.loading,
+            "History reloads unfiltered"
+        );
     }
 }

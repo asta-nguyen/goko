@@ -1,6 +1,21 @@
 use crate::paths::{remove_if_exists, Paths};
+use bots::capability::BotCaller;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
+
+/// Who a connection authenticated as: the owner's daemon token, or one bot
+/// turn's capability.
+#[derive(Clone, Debug)]
+pub enum Caller {
+    Owner,
+    Bot(BotCaller),
+}
+
+impl Caller {
+    pub fn is_owner(&self) -> bool {
+        matches!(self, Self::Owner)
+    }
+}
 
 /// The shared secret clients must present in `Hello`: 64 hex characters.
 pub struct Token(String);

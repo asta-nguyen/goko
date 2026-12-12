@@ -539,6 +539,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bots"
+version = "0.5.0"
+dependencies = [
+ "app-core",
+ "getrandom 0.3.4",
+ "libc",
+ "protocol",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -816,9 +833,11 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "daemon"
-version = "0.1.4"
+version = "0.8.0"
 dependencies = [
+ "app-core",
  "base64 0.23.1",
+ "bots",
  "getrandom 0.3.4",
  "libc",
  "portable-pty",
@@ -1293,6 +1312,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "goko-cli"
+version = "0.5.0"
+dependencies = [
+ "goko-client",
+ "protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "goko-client"
+version = "0.5.0"
+dependencies = [
+ "protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "goko-rune"
 version = "0.5.0"
 dependencies = [
@@ -1300,6 +1340,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "getrandom 0.3.4",
+ "goko-client",
  "lsp-types",
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
@@ -1311,6 +1352,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
  "vt",
  "windows-sys 0.61.2",
 ]
@@ -3718,8 +3760,8 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d204abcbdf8e88729306a8d0ca01a79d8a49969fe1f84696909d6dbc4321c1a"
 dependencies = [
- "foldhash 0.1.5",
- "hashbrown 0.15.5",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -4048,6 +4090,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4185,6 +4233,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

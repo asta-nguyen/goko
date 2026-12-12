@@ -64,6 +64,8 @@ pub struct Output {
 }
 
 /// Everything the runtime thread wants `State` to know, drained in `poll`.
+/// `Event` grew with the bot records; the box would only move the cost.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     /// The handshake completed; the dot goes green and the version is kept
@@ -332,6 +334,12 @@ impl Daemon {
         self.version.lock().unwrap().clone()
     }
 
+    /// Test hook: report a version without a live daemon.
+    #[cfg(test)]
+    pub(crate) fn set_version(&self, version: &str) {
+        *self.version.lock().unwrap() = Some(version.to_owned());
+    }
+
     /// True when the daemon is new enough to keep the terminal stream
     /// flowing (it acknowledges the bytes it has sent).
     pub fn supports_flow_control(&self) -> bool {
@@ -350,6 +358,34 @@ impl Daemon {
     pub fn supports_session_output(&self) -> bool {
         self.daemon_version()
             .is_some_and(|version| version_at_least(&version, (0, 1, 4)))
+    }
+
+    /// True when the daemon owns the bot store and serves `bot.*`.
+    pub fn supports_bots(&self) -> bool {
+        self.daemon_version()
+            .is_some_and(|version| version_at_least(&version, (0, 3, 0)))
+    }
+
+    pub fn supports_project_runs(&self) -> bool {
+        self.daemon_version()
+            .is_some_and(|version| version_at_least(&version, (0, 4, 0)))
+    }
+
+    pub fn supports_teams(&self) -> bool {
+        self.daemon_version()
+            .is_some_and(|version| version_at_least(&version, (0, 6, 0)))
+    }
+
+    /// True when the daemon serves the bot's personal skill links.
+    pub fn supports_bot_skills(&self) -> bool {
+        self.daemon_version()
+            .is_some_and(|version| version_at_least(&version, (0, 7, 0)))
+    }
+
+    /// True when a team thread can pin its own project and skill choice.
+    pub fn supports_team_thread_projects(&self) -> bool {
+        self.daemon_version()
+            .is_some_and(|version| version_at_least(&version, (0, 8, 0)))
     }
 
     fn send(&self, cmd: Cmd) -> bool {
@@ -534,7 +570,12 @@ async fn bootstrap(
     event_tx: &mpsc::Sender<UiEvent>,
     wake: &Wake,
 ) -> Result<(), BridgeError> {
-    let response = conn.request(|id| Request::EventsSubscribe { id }).await?;
+    let response = conn
+        .request(|id| Request::EventsSubscribe {
+            id,
+            features: vec!["bots".into()],
+        })
+        .await?;
     result_of(&response)?;
     let response = conn.request(|id| Request::SessionList { id }).await?;
     let list: SessionList =
@@ -756,7 +797,7 @@ fn route_control(shared: &Shared, payload: &[u8], event_tx: &mpsc::Sender<UiEven
             }
         }
         Incoming::Event(event) => {
-            push_event(event_tx, wake, UiEvent::Event(event));
+            push_event(event_tx, wake, UiEvent::Event(*event));
         }
     }
 }
@@ -854,7 +895,7 @@ async fn handshake(stream: &mut net::Stream, token: String) -> Result<String, Br
 #[serde(untagged)]
 enum Incoming {
     Response(Response),
-    Event(Event),
+    Event(Box<Event>),
 }
 
 async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Frame> {
