@@ -422,9 +422,15 @@ pub fn on_query_change(s: &mut State, tx: &mut Tx) {
         }
         return;
     }
-    s.editor.files.search.pending = Some((query, 0.0));
-    tx.wake_after(Duration::from_millis(250));
+    // Every keystroke pushes the deadline out; `poll` issues only once the
+    // input has been still for `DEBOUNCE`, so typing a word runs one grep,
+    // not one per character.
+    s.editor.files.search.pending = Some((query, s.clock + DEBOUNCE.as_secs_f64()));
+    tx.wake_after(DEBOUNCE);
 }
+
+/// Quiet time after the last keystroke before a typed query is issued.
+const DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// Switch the pane's mode, clearing the previous mode's state and issuing the
 /// existing input again for the new mode.
@@ -496,9 +502,15 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         issue_concept(state, query);
         changed = true;
     }
-    let Some((query, _due)) = state.editor.files.search.pending.take() else {
+    let Some((query, due)) = state.editor.files.search.pending.take() else {
         return changed;
     };
+    if now < due {
+        // Still typing: keep the query parked and wake when it is due.
+        state.editor.files.search.pending = Some((query, due));
+        tx.wake_after(Duration::from_secs_f64((due - now).max(0.001)));
+        return changed;
+    }
     let Some(checkout) = state.editor.checkout.clone() else {
         return changed;
     };
@@ -506,8 +518,11 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         return changed;
     };
     if state.editor.files.search_edit.text.trim() != query {
-        state.editor.files.search.pending =
-            Some((state.editor.files.search_edit.text.trim().to_string(), 0.0));
+        state.editor.files.search.pending = Some((
+            state.editor.files.search_edit.text.trim().to_string(),
+            now + DEBOUNCE.as_secs_f64(),
+        ));
+        tx.wake_after(DEBOUNCE);
         return true;
     }
     // Issuing a query makes the aside show its results (the filter hides them).
@@ -667,10 +682,30 @@ mod tests {
         let mut tx = Tx::default();
         s.editor.files.search_edit.text = "needle".into();
         on_query_change(&mut s, &mut tx);
-        assert!(poll(&mut s, 0.0, &mut tx));
+        assert!(poll(&mut s, 1.0, &mut tx));
         assert!(s.editor.files.search.searching);
         assert_eq!(s.editor.files.search.query, "needle");
-        assert!(!poll(&mut s, 0.0, &mut tx));
+        assert!(!poll(&mut s, 1.0, &mut tx));
+    }
+
+    /// Keystrokes inside the debounce window issue nothing; only the query
+    /// left standing once typing pauses runs.
+    #[test]
+    fn typing_issues_one_search_after_the_pause() {
+        let mut s = state_with_checkout();
+        let mut tx = Tx::default();
+        for (i, text) in ["ne", "nee", "need", "needl", "needle"].iter().enumerate() {
+            s.clock = i as f64 * 0.1;
+            s.editor.files.search_edit.text = (*text).into();
+            on_query_change(&mut s, &mut tx);
+            let mid = s.clock + 0.05;
+            assert!(!poll(&mut s, mid, &mut tx), "no search mid-typing");
+            assert!(!s.editor.files.search.searching);
+        }
+        assert!(!poll(&mut s, 0.6, &mut tx), "still inside the window");
+        assert!(poll(&mut s, 0.7, &mut tx));
+        assert_eq!(s.editor.files.search.query, "needle");
+        assert!(s.editor.files.search.pending.is_none());
     }
 
     #[test]
@@ -776,7 +811,7 @@ mod tests {
         s.editor.files.search.mode = SearchMode::Concept;
         s.editor.files.search_edit.text = "needle".into();
         on_query_change(&mut s, &mut tx);
-        assert!(poll(&mut s, 0.0, &mut tx));
+        assert!(poll(&mut s, 1.0, &mut tx));
         assert_eq!(s.editor.files.search.sync, SyncState::Idle);
         assert_eq!(s.editor.files.search.query, "needle");
         assert_eq!(requests(&s), ["pass"]);
