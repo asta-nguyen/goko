@@ -290,7 +290,7 @@ impl<S: 'static> PopupList<S> {
                 }
                 if let Some(on_choose) = &self.on_choose {
                     let on_choose = on_choose.clone();
-                    item = item.on_press_tx(move |s: &mut S, tx| on_choose(s, &id, tx));
+                    item = item.on_press(move |s: &mut S, tx: &mut rune::Tx| on_choose(s, &id, tx));
                 } else {
                     item = item.on_press(|_: &mut S| {});
                 }

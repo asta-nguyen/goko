@@ -2187,7 +2187,7 @@ fn start_button(
             .motion(theme::STATE_SPRING)
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 action(s);
                 crate::yield_focus(s, tx);
             });
@@ -2705,7 +2705,7 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
     );
     bar = bar.child(theme::txt(&find.count_label(), theme::T12, ink.muted).min_w(58.0));
     bar = bar.child(
-        theme::btn_sm("Aa", None, find.case_sensitive, ink).on_press_tx(
+        theme::btn_sm("Aa", None, find.case_sensitive, ink).on_press(
             move |s: &mut State, _tx: &mut Tx| {
                 s.with_attachment(&case, |att, ink| {
                     att.find.case_sensitive = !att.find.case_sensitive;
@@ -2715,17 +2715,17 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
             },
         ),
     );
-    bar = bar.child(theme::btn_sm("Prev", None, false, ink).on_press_tx(
+    bar = bar.child(theme::btn_sm("Prev", None, false, ink).on_press(
         move |s: &mut State, _tx: &mut Tx| {
             s.with_attachment(&prev, |att, ink| att.step(false, ink, &prev));
         },
     ));
-    bar = bar.child(theme::btn_sm("Next", None, false, ink).on_press_tx(
+    bar = bar.child(theme::btn_sm("Next", None, false, ink).on_press(
         move |s: &mut State, _tx: &mut Tx| {
             s.with_attachment(&next, |att, ink| att.step(true, ink, &next));
         },
     ));
-    bar.child(theme::btn_sm("Close", None, false, ink).on_press_tx(
+    bar.child(theme::btn_sm("Close", None, false, ink).on_press(
         move |s: &mut State, tx: &mut Tx| {
             s.close_terminal_find(&close, tx);
         },
@@ -2794,7 +2794,7 @@ fn badge_button(label: &str, tone: Color, ink: &Ink, f: impl Fn(&mut State) + 's
         .focus_ring(2.0, 1.0, ink.accent)
         .hover(tone.alpha(0.12))
         .child(theme::txt(label, theme::T11M, tone))
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             f(s);
             crate::yield_focus(s, tx);
         })

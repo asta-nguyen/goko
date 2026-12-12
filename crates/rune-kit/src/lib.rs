@@ -209,7 +209,12 @@ impl Acts {
         self.0.push(Box::new(move |e: El| e.on_press(f)));
     }
     pub(crate) fn press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press_tx(f)));
+        let h = rune::TxHandler::new(f);
+        self.0.push(Box::new(move |e: El| e.on_press(h)));
+    }
+    pub(crate) fn press_any<M>(&mut self, f: impl rune::IntoPressHandler<M>) {
+        let h = f.into_tx_handler();
+        self.0.push(Box::new(move |e: El| e.on_press(h)));
     }
     pub(crate) fn apply(self, mut e: El, enabled: bool) -> El {
         if enabled {

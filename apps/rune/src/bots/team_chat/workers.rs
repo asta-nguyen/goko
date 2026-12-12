@@ -492,7 +492,7 @@ fn worker_actions(s: &State, ink: &Ink, detail: &TeamThreadDetail, worker: &Team
             Button::new("Open code")
                 .variant(ButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Small)
-                .on_press_tx(move |s, tx| {
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     crate::editor::navigation::navigate(
                         s,
                         crate::editor::navigation::PendingNav::OpenProjectRunCheckout {

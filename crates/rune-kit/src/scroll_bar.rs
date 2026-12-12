@@ -816,7 +816,7 @@ impl ScrollBar for El {
 
     fn scroll_bar_hover(self, viewport_key: &str) -> El {
         let bar = kept(&format!("{viewport_key}-scroll-area"));
-        self.chain_hover_change_any(move |inside, tx| {
+        self.on_hover_change_any(move |inside, tx| {
             tx.live_only();
             bar.hover_target(inside);
         })

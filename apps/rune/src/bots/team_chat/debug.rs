@@ -86,7 +86,7 @@ pub(super) fn view(s: &State, ink: &Ink, cx: &Cx<State>) -> El {
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .icon(&theme::COPY)
-                            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
                                 tx.copy(id.clone());
                                 s.notice = Some("Thread ID copied".into());
                             })
@@ -98,7 +98,7 @@ pub(super) fn view(s: &State, ink: &Ink, cx: &Cx<State>) -> El {
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .icon(&theme::FILE_DOWN)
-                            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
                                 tx.copy(payload.clone());
                                 s.notice = Some("Thread debug copied".into());
                             })
@@ -240,7 +240,7 @@ fn copy_value(ink: &Ink, label: &str, value: &str, shown: &str, action: &str, ke
         .help(action)
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             tx.copy(copy.clone());
             s.notice = Some(notice.clone());
         })
@@ -451,7 +451,7 @@ fn meta_chip(s: &State, text: &str, value: String, action: &str, key: String) ->
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
         .help(action)
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             tx.copy(value.clone());
             s.notice = Some(notice.clone());
         })

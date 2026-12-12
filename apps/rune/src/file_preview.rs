@@ -370,7 +370,7 @@ pub fn tab_el(tab: &Tab, s: &State, ink: &Ink) -> El {
                 .focusable(true)
                 .tab_index(-1)
                 .child(theme::ic(&theme::X, 12.0, ink.muted))
-                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     s.preview.close(&close_path);
                     if s.preview.active.is_none() && s.view == View::Preview {
                         s.view = View::Terminal;
@@ -384,7 +384,7 @@ pub fn tab_el(tab: &Tab, s: &State, ink: &Ink) -> El {
                 at: Some((p.x, p.y)),
             });
         })
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             navigation::navigate(
                 s,
                 PendingNav::SelectPreview {

@@ -563,7 +563,7 @@ fn export_view(s: &State, ink: &Ink, export: &Export) -> El {
                     Button::new("Save team file")
                         .icon(&theme::FILE_DOWN)
                         .variant(ButtonVariant::Submit)
-                        .on_press_tx(save_export)
+                        .on_press(save_export)
                         .build(&s.editor.kit),
                 )
                 .child(button(s, "Cancel", |s| s.bots.teams.presets.export = None)),

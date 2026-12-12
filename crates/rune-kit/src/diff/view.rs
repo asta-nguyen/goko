@@ -675,7 +675,7 @@ impl<S: 'static> View<S> {
             .role("button")
             .label("Comment on this line")
             .child(icon(&PLUS, 12.0).color(l.on_accent))
-            .on_press_tx(move |s: &mut S, tx| {
+            .on_press(move |s: &mut S, tx: &mut rune::Tx| {
                 let st = get(s);
                 let lines = match st.selection() {
                     Some(sel) if sel.file == f && st.contains(&sel, at) => sel,
@@ -745,7 +745,7 @@ impl<S: 'static> View<S> {
                         .role("button")
                         .label(label)
                         .child(icon(glyph, 16.0).color(l.muted))
-                        .on_press_tx(move |s: &mut S, _| get(s).expand(f, gap, how)),
+                        .on_press(move |s: &mut S, _: &mut rune::Tx| get(s).expand(f, gap, how)),
                 );
             };
             let step = hidden.min(EXPAND_STEP);
@@ -783,7 +783,7 @@ impl<S: 'static> View<S> {
                     .cursor(Cursor::Pointer)
                     .role("button")
                     .label(format!("Show all {hidden} lines"))
-                    .on_press_tx(move |s: &mut S, _| get(s).expand(f, gap, Expand::All))
+                    .on_press(move |s: &mut S, _: &mut rune::Tx| get(s).expand(f, gap, Expand::All))
                     .child(count)
             } else {
                 row().key("all").px(6.0).child(count)
@@ -843,7 +843,7 @@ impl<S: 'static> View<S> {
             .label(if collapsed { "Expand file" } else { "Collapse file" })
             .expanded(!collapsed)
             .child(icon(if collapsed { l.triangle_right } else { l.triangle_down }, 16.0).color(l.muted))
-            .on_press_tx(move |s: &mut S, tx| {
+            .on_press(move |s: &mut S, tx: &mut rune::Tx| {
                 let st = get(s);
                 st.set_collapsed(f, !st.collapsed(f));
                 if sticky {

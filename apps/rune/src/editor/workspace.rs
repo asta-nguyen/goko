@@ -299,7 +299,7 @@ fn pickers(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
                 .help(format!("{path_copy} (click to copy)"))
                 .focusable(true)
                 .focus_ring(2.0, 1.0, ink.accent)
-                .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+                .on_press(move |st: &mut State, tx: &mut Tx| {
                     tx.copy(path_copy.clone());
                     st.notice = Some("Copied to clipboard".into());
                 })
@@ -345,7 +345,7 @@ fn section_tabs(s: &State, ink: &Ink) -> El {
         .focus_group();
     for section in Section::ALL {
         let active = s.editor.section == section;
-        tabs = tabs.child(el_tab(section, active, ink).on_press_tx(
+        tabs = tabs.child(el_tab(section, active, ink).on_press(
             move |st: &mut State, tx: &mut Tx| {
                 navigation::navigate(st, PendingNav::SetSection(section), tx);
             },
@@ -493,7 +493,7 @@ fn project_row(project: &ProjectView, ink: &Ink) -> El {
                 .truncate_middle()
                 .help_when_truncated(root.clone())
         })
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             navigation::navigate(
                 s,
                 PendingNav::SelectCheckout {
@@ -530,7 +530,7 @@ fn empty_state(s: &State, ink: &Ink) -> El {
         column = column.child(list);
     }
     column.child(
-        theme::btn_sm("Add project", Some((&theme::FOLDER_PLUS, 14.0)), true, ink).on_press_tx(
+        theme::btn_sm("Add project", Some((&theme::FOLDER_PLUS, 14.0)), true, ink).on_press(
             |st: &mut State, tx: &mut Tx| {
                 crate::nested_import::start_add_project(st, tx);
             },
@@ -579,11 +579,11 @@ fn guard_dialog(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) {
         .gap(8.0)
         .justify_end()
         .w_full()
-        .child(theme::btn_sm("Cancel", None, true, ink).on_press_tx(
-            |st: &mut State, tx: &mut Tx| {
+        .child(
+            theme::btn_sm("Cancel", None, true, ink).on_press(|st: &mut State, tx: &mut Tx| {
                 navigation::resolve_guard(st, GuardAction::Cancel, tx);
-            },
-        ))
+            }),
+        )
         .child(
             theme::btn_sm(
                 if multi { "Discard All" } else { "Discard" },
@@ -591,7 +591,7 @@ fn guard_dialog(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) {
                 true,
                 ink,
             )
-            .on_press_tx(|st: &mut State, tx: &mut Tx| {
+            .on_press(|st: &mut State, tx: &mut Tx| {
                 if st.editor.quit_vetoed {
                     navigation::quit_discard(st);
                 } else {
@@ -600,7 +600,7 @@ fn guard_dialog(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) {
             }),
         )
         .child(
-            theme::btn_sm(if multi { "Save All" } else { "Save" }, None, false, ink).on_press_tx(
+            theme::btn_sm(if multi { "Save All" } else { "Save" }, None, false, ink).on_press(
                 |st: &mut State, tx: &mut Tx| {
                     if st.editor.quit_vetoed {
                         navigation::quit_after_save(st);

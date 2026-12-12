@@ -70,7 +70,7 @@ fn settings_button(open: bool, ink: &Ink) -> El {
         // pressing it again returns to the view it was opened from. Routed
         // through the editor's draft guard so an unsaved file can't be
         // hidden silently.
-        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+        .on_press(|s: &mut State, tx: &mut Tx| {
             let target = s.settings_toggle_target();
             navigation::navigate(s, PendingNav::SetView(target), tx);
             crate::yield_focus(s, tx);
@@ -480,7 +480,7 @@ pub fn usage_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
                             } else {
                                 theme::txt(&summary, T10_SUB, ink.muted)
                             })
-                            .on_press_tx(move |st: &mut State, _tx: &mut Tx| {
+                            .on_press(move |st: &mut State, _tx: &mut Tx| {
                                 if !is_active {
                                     let _ = backend::enqueue(
                                         &mut st.editor.backend,
@@ -509,15 +509,13 @@ pub fn usage_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         .items_center()
         .justify_between()
         .pt(2.0)
-        .child(
-            theme::btn_sm("Manage accounts…", None, true, ink).on_press_tx(
-                |st: &mut State, tx: &mut Tx| {
-                    st.usage_menu = None;
-                    st.settings.section = crate::settings::Section::Accounts;
-                    navigation::navigate(st, PendingNav::SetView(View::Settings), tx);
-                },
-            ),
-        )
+        .child(theme::btn_sm("Manage accounts…", None, true, ink).on_press(
+            |st: &mut State, tx: &mut Tx| {
+                st.usage_menu = None;
+                st.settings.section = crate::settings::Section::Accounts;
+                navigation::navigate(st, PendingNav::SetView(View::Settings), tx);
+            },
+        ))
         .child(
             theme::btn_sm("Close", None, true, ink).on_press(|st: &mut State| {
                 st.usage_menu = None;
@@ -611,7 +609,7 @@ fn agents_button(open: bool, ink: &Ink) -> El {
         } else {
             ink.text
         }))
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             if s.usage_menu.is_some() {
                 s.usage_menu = None;
             } else {
@@ -681,7 +679,7 @@ pub fn header(s: &State, ink: &Ink, inset: f32) -> El {
             .role("button")
             .label(format!("Path: {path}"))
             .help(format!("{path} (click to copy)"))
-            .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+            .on_press(move |st: &mut State, tx: &mut Tx| {
                 tx.copy(path_copy.clone());
                 st.notice = Some("Copied to clipboard".into());
             })
@@ -830,7 +828,7 @@ fn new_tab_menu(ink: &Ink) -> El {
         .child(theme::ic(&theme::CHEVRON_DOWN, 14.0, ink.text))
         // The same new-session picker as the sidebar's `+`, dropping from
         // this caret: it starts where the app is looking, as New tab does.
-        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+        .on_press(|s: &mut State, tx: &mut Tx| {
             sidebar::open_new_session(s, "new-tab-menu".to_string(), None, 300.0);
             crate::yield_focus(s, tx);
         })
@@ -868,7 +866,7 @@ fn split_button(
             .help(label.to_string())
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 s.split_active(direction);
                 crate::yield_focus(s, tx);
             });
@@ -931,7 +929,7 @@ fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &In
             .help_above()
             .focusable(true)
             .tab_index(-1)
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 // Every pane in the tab enters the close lifecycle; the
                 // tab itself drops when its last pane leaves.
                 s.request_close_tab(index);
@@ -1003,7 +1001,7 @@ fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &In
             });
             s.subagents_at = None;
         })
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             // By id: a drop just before this press has moved the tab.
             s.activate_tab_id(&tab_id_press);
             // And shows it: from the Editor the click leaves for the Terminal.
@@ -1141,7 +1139,7 @@ fn switch_item(
     // View switches pass through the editor's draft guard: leaving the
     // Editor view with unsaved work raises Save/Discard/Cancel first.
     if enabled {
-        b = b.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        b = b.on_press(move |s: &mut State, tx: &mut Tx| {
             navigation::navigate(s, PendingNav::SetView(target), tx);
             crate::yield_focus(s, tx);
         });
@@ -1183,13 +1181,13 @@ pub fn close_confirm_bar(s: &State, ink: &Ink, _confirm: &crate::panes::CloseCon
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
         .child(theme::txt("Stop and close", theme::T128, ink.danger))
-        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+        .on_press(|s: &mut State, tx: &mut Tx| {
             s.confirm_close();
             crate::yield_focus(s, tx);
         });
     let cancel = theme::btn_sm("Cancel", None, true, ink)
         .key("close-confirm-cancel")
-        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+        .on_press(|s: &mut State, tx: &mut Tx| {
             s.close_confirm = None;
             crate::yield_focus(s, tx);
         });
@@ -1312,7 +1310,7 @@ pub fn controls_bar(s: &State, ink: &Ink) -> El {
     if !live || !s.data.connected {
         stop = stop.opacity(0.5);
     }
-    let stop = stop.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+    let stop = stop.on_press(move |s: &mut State, tx: &mut Tx| {
         let Some(id) = s.selected_session.clone() else {
             return;
         };
@@ -1336,7 +1334,7 @@ pub fn controls_bar(s: &State, ink: &Ink) -> El {
             resume = resume.opacity(0.5).disabled(true);
         } else {
             let key = info.id.clone();
-            resume = resume.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            resume = resume.on_press(move |s: &mut State, tx: &mut Tx| {
                 s.request_resume(&key);
                 crate::yield_focus(s, tx);
             });
@@ -1351,7 +1349,7 @@ pub fn controls_bar(s: &State, ink: &Ink) -> El {
     // desktop's pane close. The daemon drives the lifecycle; a failure
     // stays on the pane until Retry.
     let close =
-        theme::btn_sm("Close pane", None, false, ink).on_press_tx(|s: &mut State, tx: &mut Tx| {
+        theme::btn_sm("Close pane", None, false, ink).on_press(|s: &mut State, tx: &mut Tx| {
             s.request_close_focused_pane();
             crate::yield_focus(s, tx);
         });

@@ -734,7 +734,7 @@ fn render(s: &State, ink: &Ink, k: &Kit) -> El {
             } else {
                 pane = pane.child(theme::txt("No changes data", T12, ink.muted));
             }
-            pane.child(theme::btn_sm("Retry", None, true, ink).on_press_tx(
+            pane.child(theme::btn_sm("Retry", None, true, ink).on_press(
                 |st: &mut State, _tx: &mut Tx| {
                     st.editor.changes.error = None;
                     st.editor.changes.loading = false;
@@ -812,13 +812,11 @@ fn clean_view(s: &State, ink: &Ink) -> El {
                     T12,
                     ink.muted,
                 ))
-                .child(
-                    theme::btn_sm("Refresh changes", None, true, ink).on_press_tx(
-                        |st: &mut State, _tx: &mut Tx| {
-                            st.editor.refresh_active();
-                        },
-                    ),
-                ),
+                .child(theme::btn_sm("Refresh changes", None, true, ink).on_press(
+                    |st: &mut State, _tx: &mut Tx| {
+                        st.editor.refresh_active();
+                    },
+                )),
         )
         .child(crate::editor::commit::view(s))
 }
@@ -887,7 +885,7 @@ fn aside(s: &State, ink: &Ink, k: &Kit, data: &app_core::git_view::GitViewChange
                             .control_size(ControlSize::Small)
                             .label("Refresh changes")
                             .help("Refresh changes")
-                            .on_press_tx(|st: &mut State, _tx: &mut Tx| {
+                            .on_press(|st: &mut State, _tx: &mut Tx| {
                                 st.editor.refresh_active();
                             })
                             .build(k),
@@ -997,7 +995,7 @@ fn group_block(s: &State, ink: &Ink, k: &Kit, group: &RowGroup<'_>, filter: &str
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
                     .disabled(s.editor.changes.busy.is_some())
-                    .on_press_tx(move |st: &mut State, _tx: &mut Tx| {
+                    .on_press(move |st: &mut State, _tx: &mut Tx| {
                         if st.editor.changes.busy.is_some() {
                             return;
                         }
@@ -1028,7 +1026,7 @@ fn group_block(s: &State, ink: &Ink, k: &Kit, group: &RowGroup<'_>, filter: &str
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
                     .disabled(s.editor.changes.busy.is_some())
-                    .on_press_tx(move |st: &mut State, _tx: &mut Tx| {
+                    .on_press(move |st: &mut State, _tx: &mut Tx| {
                         if st.editor.changes.busy.is_some() {
                             return;
                         }
@@ -1414,7 +1412,7 @@ fn entry_row(
         .help(name.clone())
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
-        .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+        .on_press(move |st: &mut State, tx: &mut Tx| {
             activate_entry(st, layer, &sel_path, tx);
         });
 
@@ -1441,7 +1439,7 @@ fn entry_row(
     // the file tree uses (draft-guarded, switches to the Files section).
     row_el = row_el.child(
         row_icon(&theme::OPEN_FILE, "Open file", &path)
-            .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+            .on_press(move |st: &mut State, tx: &mut Tx| {
                 crate::editor::files::open_doc(st, &open_path, None, tx);
             })
             .build(k)
@@ -1451,7 +1449,7 @@ fn entry_row(
         RowKind::Stage => {
             row_el = row_el.child(
                 row_icon(&theme::PLUS, "Stage", &path)
-                    .on_press_tx(move |st: &mut State, _tx: &mut Tx| {
+                    .on_press(move |st: &mut State, _tx: &mut Tx| {
                         if busy || st.editor.changes.busy.is_some() {
                             return;
                         }
@@ -1464,7 +1462,7 @@ fn entry_row(
         RowKind::Unstage => {
             row_el = row_el.child(
                 row_icon(&MINUS, "Unstage", &path)
-                    .on_press_tx(move |st: &mut State, _tx: &mut Tx| {
+                    .on_press(move |st: &mut State, _tx: &mut Tx| {
                         if busy || st.editor.changes.busy.is_some() {
                             return;
                         }
@@ -1480,7 +1478,7 @@ fn entry_row(
         let layer_owned = layer.to_string();
         row_el = row_el.child(
             row_icon(&TRASH_2, "Discard", &path)
-                .on_press_tx(move |st: &mut State, _tx: &mut Tx| {
+                .on_press(move |st: &mut State, _tx: &mut Tx| {
                     if busy || st.editor.changes.busy.is_some() {
                         return;
                     }

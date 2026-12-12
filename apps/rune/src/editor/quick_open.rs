@@ -325,7 +325,7 @@ pub fn layers(s: &State, ink: &Ink, k: &rune_kit::Kit) -> Vec<El> {
             .gap(8.0)
             .radius(4.0)
             .hover(ink.text.alpha(0.06))
-            .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+            .on_press(move |st: &mut State, tx: &mut Tx| {
                 st.editor.quick_open.index = idx;
                 activate_index(st, idx, tx);
             })

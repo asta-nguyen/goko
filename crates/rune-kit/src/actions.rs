@@ -307,8 +307,8 @@ impl Button {
         self.shortcut = Some(s.into());
         self
     }
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
+    pub fn on_press<M>(mut self, f: impl rune::IntoPressHandler<M>) -> Self {
+        self.acts.press_any(f);
         self
     }
     pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
@@ -470,8 +470,8 @@ impl IconButton {
         self.shortcut = Some(s.into());
         self
     }
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
+    pub fn on_press<M>(mut self, f: impl rune::IntoPressHandler<M>) -> Self {
+        self.acts.press_any(f);
         self
     }
     pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {

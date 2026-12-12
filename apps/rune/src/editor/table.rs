@@ -627,7 +627,7 @@ impl<S: 'static> Table<S> {
                 r = r.child(cell_el(c, sz[j], content, &style).key(c.id.clone()));
             }
             let sel = sel.clone();
-            r = r.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            r = r.on_press(move |s: &mut S, tx: &mut Tx| {
                 let n = len(s);
                 if i >= n {
                     return;
@@ -643,7 +643,7 @@ impl<S: 'static> Table<S> {
                 }
             });
             if let Some(f) = open.clone() {
-                r = r.on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+                r = r.on_double_press(move |s: &mut S, tx: &mut Tx| {
                     if i < len(s) {
                         let id = row_id(s, i).into_owned();
                         f(s, &id, tx);
@@ -855,7 +855,7 @@ fn header_row<S: 'static>(
         if c.sortable {
             let id = c.id.clone();
             let on_sort = on_sort.clone();
-            cell = cell.cursor(Cursor::Pointer).hover(k.c.hover).on_press_tx(
+            cell = cell.cursor(Cursor::Pointer).hover(k.c.hover).on_press(
                 move |s: &mut S, tx: &mut Tx| {
                     let st = get_mut(s);
                     let dir = st.next_sort(&id);

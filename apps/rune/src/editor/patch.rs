@@ -266,7 +266,7 @@ fn wrap_button(pane: Pane, wrap: bool, ink: &Ink) -> El {
                 .key("label")
                 .group_color(ink.text),
         )
-        .on_press_tx(move |st: &mut State, _tx: &mut Tx| {
+        .on_press(move |st: &mut State, _tx: &mut Tx| {
             let next = !diff_state(st, pane).wrap();
             diff_state_mut(st, pane).set_wrap(next);
         })
@@ -344,7 +344,7 @@ fn diff_mode_item(
             .key("label")
             .group_color(hover_tone),
     )
-    .on_press_tx(move |st: &mut State, _tx: &mut Tx| {
+    .on_press(move |st: &mut State, _tx: &mut Tx| {
         diff_state_mut(st, pane).set_mode(target);
     })
 }
@@ -487,7 +487,7 @@ fn open_file_action(s: &State, pane: Pane, idx: usize) -> El {
         .control_size(ControlSize::Small)
         .label(format!("Open file {path}"))
         .help("Open file")
-        .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+        .on_press(move |st: &mut State, tx: &mut Tx| {
             crate::editor::files::open_doc(st, &path, None, tx);
         })
         .build(&s.editor.kit)

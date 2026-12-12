@@ -159,7 +159,7 @@ pub fn view(ed: &EditorState, ink: &Ink) -> El {
             .press(ink.text.alpha(0.12))
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
-            .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+            .on_press(move |st: &mut State, tx: &mut Tx| {
                 tx.copy(value.clone());
                 st.notice = Some("Copied to clipboard".into());
             })

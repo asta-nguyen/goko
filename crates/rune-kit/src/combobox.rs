@@ -145,7 +145,7 @@ fn action_button<S: 'static>(
     }
     let (act, access) = (act.clone(), access.clone());
     let (option_id, action_id) = (option_id.to_owned(), action.id.clone());
-    button.focusable(shown).on_press_tx(move |s: &mut S, tx| {
+    button.focusable(shown).on_press(move |s: &mut S, tx: &mut rune::Tx| {
         access(s).close();
         act(s, &option_id, &action_id, tx);
     })
@@ -317,7 +317,7 @@ impl<S: 'static> Combobox<S> {
             trigger = trigger.help(help);
         }
         if !self.disabled && self.anchor.is_none() {
-            trigger = trigger.on_press_tx(move |s: &mut S, tx| {
+            trigger = trigger.on_press(move |s: &mut S, tx: &mut rune::Tx| {
                 let state = access(s);
                 state.open = !state.open;
                 state.search.clear();

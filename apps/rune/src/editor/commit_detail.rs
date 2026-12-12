@@ -69,7 +69,7 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
             .child(txt("⧉", T12, ink.muted))
-            .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+            .on_press(move |st: &mut State, tx: &mut Tx| {
                 mark_copied(st, &oid_press, tx);
                 tx.copy(oid_press.clone());
             })
@@ -202,7 +202,7 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
             let btn = if enabled {
                 btn.cursor(rune::Cursor::Pointer)
                     .hover(ink.panel)
-                    .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
                         history::select_commit_pub(st, &oid, tx);
                     })
                     .on_key(move |st: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
@@ -243,7 +243,7 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
                     false,
                     ink,
                 )
-                .on_press_tx({
+                .on_press({
                     let oid = oid.clone();
                     move |st: &mut State, _tx: &mut Tx| toggle_body_expanded(st, &oid)
                 })
@@ -504,7 +504,7 @@ fn changed_file_row(
         .help(name.clone())
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
-        .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+        .on_press(move |st: &mut State, tx: &mut Tx| {
             let diff = host_diff(st, host);
             if let Some(idx) = diff.file_index(&path) {
                 diff.scroll_to_file(idx, tx);
@@ -537,7 +537,7 @@ fn changed_file_row(
                 .control_size(ControlSize::Small)
                 .label(format!("Open file {}", f.path))
                 .help("Open file")
-                .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+                .on_press(move |st: &mut State, tx: &mut Tx| {
                     crate::editor::files::open_doc(st, &open_path, None, tx);
                 })
                 .build(k)
@@ -594,7 +594,7 @@ pub(crate) fn uncommitted_view(s: &State, ink: &Ink) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
             .child(txt("Uncommitted changes", T12M, ink.text))
             .child(el().grow(1.0))
-            .child(btn_sm("Open in Changes", None, true, ink).on_press_tx(
+            .child(btn_sm("Open in Changes", None, true, ink).on_press(
                 |st: &mut State, _tx: &mut Tx| {
                     st.editor.section = Section::Changes;
                     st.editor.visited.insert(Section::Changes);
