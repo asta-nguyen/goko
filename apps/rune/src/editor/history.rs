@@ -25,7 +25,7 @@ use crate::editor::history_layout::{
     DEFAULT_LAYOUT, DetailPosition, HistoryColumn, HistoryField, HistoryLayout,
 };
 use crate::editor::patch::{self, Pane};
-use crate::editor::state::{HistoryRowMenu, HistoryState, ListView, Section};
+use crate::editor::state::{HistoryRowMenu, HistorySearch, HistoryState, ListView, Section};
 use crate::editor::table::{Cell, Table, TableColumn, TableState, TableStyle};
 use crate::theme::{Ink, STATE_SPRING, T11M_LH, T11MN_BADGE, T12, T12M, btn_sm, txt};
 
@@ -716,7 +716,69 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     changed |= ensure_changes_data(s);
     changed |= clear_expired_copy_feedback(s);
     changed |= drop_stale_row_menu(s);
+    changed |= poll_search(s, tx);
     changed
+}
+
+/// Quiet time after the last filter edit before the repo-wide search runs.
+const SEARCH_DEBOUNCE: f64 = 0.3;
+
+/// Run the filter over the whole history, not only the loaded pages: once
+/// typing pauses (or the branch or file scope changes), one `HistorySearch`
+/// read answers the `(query, branch, path)` and the toolbar counts and steps
+/// through every match.
+fn poll_search(s: &mut State, tx: &mut Tx) -> bool {
+    let now = s.clock;
+    let text = s.editor.history.filter.text.trim().to_string();
+    let h = &mut s.editor.history;
+    if text != h.search.typed {
+        if text.is_empty() {
+            h.search = HistorySearch::default();
+            return true;
+        }
+        h.search.typed = text.clone();
+        h.search.due = Some(now + SEARCH_DEBOUNCE);
+        tx.wake_after(std::time::Duration::from_secs_f64(SEARCH_DEBOUNCE));
+        return true;
+    }
+    if text.is_empty() {
+        return false;
+    }
+    let key = (text, h.branch.clone(), h.path.clone());
+    if h.search.asked.as_ref() == Some(&key) {
+        return false;
+    }
+    // A branch or file-scope change needs no debounce.
+    let due = *h.search.due.get_or_insert(now);
+    if now < due {
+        return false;
+    }
+    let (Some(checkout), Some(checkout_key)) =
+        (s.editor.checkout.clone(), s.editor.checkout_key.clone())
+    else {
+        return false;
+    };
+    let search = &mut s.editor.history.search;
+    search.due = None;
+    search.asked = Some(key.clone());
+    search.loading = true;
+    search.done = false;
+    search.error = None;
+    let (query, branch, path) = key;
+    if !s.editor.enqueue_read(
+        checkout,
+        checkout_key,
+        Req::HistorySearch {
+            query,
+            branch,
+            path,
+        },
+    ) {
+        let search = &mut s.editor.history.search;
+        search.loading = false;
+        search.error = Some("Backend queue is full — try again".into());
+    }
+    true
 }
 
 /// Desktop clears the detail "Copied" note on a 1500ms `setTimeout`; Rune
@@ -1111,12 +1173,7 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
     );
 
     if filter_active(s) {
-        let n = match_ids(s).len();
-        bar = bar.child(txt(
-            &format!("{n} {}", if n == 1 { "match" } else { "matches" }),
-            T12,
-            ink.muted,
-        ));
+        bar = bar.child(txt(&match_count_label(s), T12, ink.muted));
         bar = bar.child(
             btn_sm("↑", None, false, ink)
                 .label("Previous match")
@@ -1233,6 +1290,35 @@ fn filter_active(s: &State) -> bool {
     !s.editor.history.filter.text.trim().is_empty()
 }
 
+/// The toolbar's match count: the repo-wide answer once it is in, the
+/// loaded rows only while it runs or when it failed (and says so).
+fn match_count_label(s: &State) -> String {
+    let search = &s.editor.history.search;
+    let plural = |n: usize| if n == 1 { "match" } else { "matches" };
+    if search_answers_filter(s) {
+        let n = search.ids.len();
+        let more = if search.truncated { "+" } else { "" };
+        return format!("{n}{more} {}", plural(n));
+    }
+    let n = match_ids(s).len();
+    if search.error.is_some() {
+        format!("{n} {} in loaded commits", plural(n))
+    } else {
+        "Searching…".into()
+    }
+}
+
+/// `true` when the repo-wide result answers the filter, branch and file
+/// scope on screen right now.
+fn search_answers_filter(s: &State) -> bool {
+    let h = &s.editor.history;
+    h.search.done
+        && h.search
+            .asked
+            .as_ref()
+            .is_some_and(|(q, b, p)| q == h.filter.text.trim() && *b == h.branch && *p == h.path)
+}
+
 fn match_ids(s: &State) -> HashSet<String> {
     let h = &s.editor.history;
     let q = h.filter.text.trim();
@@ -1259,7 +1345,57 @@ fn match_ids(s: &State) -> HashSet<String> {
 }
 
 /// Port of `jumpToMatch`: circular walk from the selection to the next match.
+/// With the repo-wide result in, the walk covers every match: one that is not
+/// loaded yet becomes `jump_to`, and `poll` pages History until it lands.
 fn jump_match(s: &mut State, tx: &mut Tx, direction: i64) {
+    if search_answers_filter(s) && !s.editor.history.search.ids.is_empty() {
+        let h = &s.editor.history;
+        let ids = &h.search.ids;
+        let position: std::collections::HashMap<&str, usize> = h
+            .commits
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id.as_str(), i))
+            .collect();
+        let selected = h.selected.as_deref();
+        let target = match selected.and_then(|id| ids.iter().position(|m| m == id)) {
+            Some(i) => {
+                let n = ids.len() as i64;
+                ids[(i as i64 + direction).rem_euclid(n) as usize].clone()
+            }
+            None => {
+                let at = selected.and_then(|id| position.get(id).copied());
+                if direction >= 0 {
+                    ids.iter()
+                        .find(|id| match (position.get(id.as_str()), at) {
+                            (Some(p), Some(at)) => *p > at,
+                            _ => true,
+                        })
+                        .unwrap_or(&ids[0])
+                        .clone()
+                } else {
+                    ids.iter()
+                        .rev()
+                        .find(|id| match (position.get(id.as_str()), at) {
+                            (Some(p), Some(at)) => *p < at,
+                            (Some(_), None) => true,
+                            (None, _) => false,
+                        })
+                        .unwrap_or(&ids[ids.len() - 1])
+                        .clone()
+                }
+            }
+        };
+        if position.contains_key(target.as_str()) {
+            s.editor.history.selected = Some(target.clone());
+            s.editor.history.detail = None;
+            s.editor.history.table.reveal(target.clone(), tx);
+            enqueue_commit_diff(s, &target);
+        } else {
+            s.editor.history.jump_to = Some(target);
+        }
+        return;
+    }
     let matches = match_ids(s);
     if matches.is_empty() || s.editor.history.commits.is_empty() {
         return;
@@ -2821,6 +2957,84 @@ mod tests {
         assert!(!poll(&mut s, &mut tx), "converged — no further changes");
     }
 
+    fn history_with_checkout() -> State {
+        let mut s = state_on_history();
+        s.editor.project_id = Some("p1".into());
+        let co = std::path::PathBuf::from("/tmp/co");
+        s.editor.checkout_key = Some(crate::editor::state::checkout_key("p1", &co));
+        s.editor.checkout = Some(co);
+        s
+    }
+
+    /// The filter searches the whole history once typing pauses, with one
+    /// read for the query left standing.
+    #[test]
+    fn filter_searches_the_whole_history_after_typing_pauses() {
+        let mut s = history_with_checkout();
+        let mut tx = Tx::default();
+        for (clock, text) in [(0.0, "dae"), (0.1, "daem"), (0.2, "daemon")] {
+            s.clock = clock;
+            s.editor.history.filter.text = text.into();
+            poll(&mut s, &mut tx);
+            assert!(
+                s.editor.history.search.asked.is_none(),
+                "no read mid-typing"
+            );
+        }
+        s.clock = 0.45;
+        poll(&mut s, &mut tx);
+        assert!(
+            s.editor.history.search.asked.is_none(),
+            "still inside the window"
+        );
+        s.clock = 0.55;
+        poll(&mut s, &mut tx);
+        assert_eq!(
+            s.editor.history.search.asked,
+            Some(("daemon".to_string(), None, None))
+        );
+        assert!(s.editor.history.search.loading);
+        assert_eq!(match_count_label(&s), "Searching…");
+        // Clearing the box drops the search.
+        s.editor.history.filter.text.clear();
+        poll(&mut s, &mut tx);
+        assert!(s.editor.history.search.asked.is_none());
+    }
+
+    /// With the repo-wide result in, the count covers every match and Next
+    /// steps to one that is not loaded yet by paging History to it.
+    #[test]
+    fn next_match_reaches_a_commit_that_is_not_loaded() {
+        let mut s = state_on_history();
+        s.editor.history.commits = vec![commit("b", &["a"], true), commit("a", &[], false)];
+        s.editor.history.selected = Some("b".into());
+        s.editor.history.filter.text = "fix".into();
+        let search = &mut s.editor.history.search;
+        search.typed = "fix".into();
+        search.asked = Some(("fix".into(), None, None));
+        search.ids = vec!["b".into(), "z".into()];
+        search.id_set = search.ids.iter().cloned().collect();
+        search.done = true;
+        assert_eq!(match_count_label(&s), "2 matches");
+        let mut tx = Tx::default();
+        jump_match(&mut s, &mut tx, 1);
+        assert_eq!(s.editor.history.jump_to.as_deref(), Some("z"));
+        s.editor.history.jump_to = None;
+        jump_match(&mut s, &mut tx, -1);
+        assert_eq!(
+            s.editor.history.jump_to.as_deref(),
+            Some("z"),
+            "wraps backwards"
+        );
+        // From a selection that is not a match, Next lands on the next one in
+        // list order.
+        s.editor.history.jump_to = None;
+        s.editor.history.selected = Some("a".into());
+        s.editor.history.search.ids = vec!["b".into()];
+        jump_match(&mut s, &mut tx, 1);
+        assert_eq!(s.editor.history.selected.as_deref(), Some("b"));
+    }
+
     #[test]
     fn poll_consumes_jump_to() {
         let mut s = state_on_history();
@@ -3048,6 +3262,22 @@ mod tests {
             rt.state.editor.history.filter.text, "merge",
             "typing must reach history.filter"
         );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Searching…")),
+            "the repo-wide search shows while it runs"
+        );
+        // The repo-wide answer lands: the count is the whole history's.
+        {
+            let search = &mut rt.state.editor.history.search;
+            search.asked = Some(("merge".into(), None, None));
+            search.loading = false;
+            search.done = true;
+            search.ids = vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()];
+        }
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
         assert!(
             rt.elements()
                 .iter()

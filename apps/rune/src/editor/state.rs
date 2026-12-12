@@ -374,6 +374,9 @@ pub struct HistoryState {
     pub detail_loading: bool,
     /// Search text filtering commit subjects (desktop match dimming/jump).
     pub filter: TextEdit,
+    /// Repo-wide matches for the filter, so the count and Prev/Next cover
+    /// commits that are not loaded yet.
+    pub search: HistorySearch,
     /// Persisted layout (columns px + detail height), loaded from settings.
     pub layout: history_layout::HistoryLayout,
     pub layout_dirty: bool,
@@ -416,6 +419,26 @@ pub struct HistoryState {
     pub body_expanded: Option<String>,
     /// One-shot: scroll the installed commit patch to the file scope.
     pub scroll_pending: bool,
+}
+
+/// The repo-wide history filter search: the query being typed waits out a
+/// short debounce, then one git walk answers it.
+#[derive(Clone, Debug, Default)]
+pub struct HistorySearch {
+    /// The filter text last seen by `history::poll`, and when it is due to be
+    /// searched (it moves out on every edit).
+    pub typed: String,
+    pub due: Option<f64>,
+    /// The `(query, branch, path)` the read in flight or `result` answers.
+    pub asked: Option<(String, Option<String>, Option<String>)>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Matching ids in list order, plus the same ids as a set for dimming.
+    pub ids: Vec<String>,
+    pub id_set: HashSet<String>,
+    pub truncated: bool,
+    /// `true` once `ids` answers `asked`.
+    pub done: bool,
 }
 
 /// A secondary press on a commit row awaiting its menu choice.
@@ -734,6 +757,7 @@ impl EditorState {
                 detail: None,
                 detail_loading: false,
                 filter: TextEdit::new(""),
+                search: HistorySearch::default(),
                 layout: history_layout::HistoryLayout::default(),
                 layout_dirty: false,
                 layout_save_pending: false,

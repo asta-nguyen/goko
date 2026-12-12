@@ -532,6 +532,37 @@ impl EditorState {
                     self.notice = Some(stale_notice(&e));
                 }
             }
+            (
+                Req::HistorySearch {
+                    query,
+                    branch,
+                    path,
+                },
+                result,
+            ) => {
+                let search = &mut self.history.search;
+                let answers = search
+                    .asked
+                    .as_ref()
+                    .is_some_and(|(q, b, p)| q == query && b == branch && p == path);
+                if answers {
+                    search.loading = false;
+                    match result {
+                        Ok(ReplyData::HistorySearch(found)) => {
+                            search.id_set = found.ids.iter().cloned().collect();
+                            search.ids = found.ids;
+                            search.truncated = found.truncated;
+                            search.error = None;
+                            search.done = true;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            search.error = Some(e);
+                            search.done = false;
+                        }
+                    }
+                }
+            }
             (Req::Branches, Ok(ReplyData::Branches(branches))) => {
                 self.history.branches = branches;
             }

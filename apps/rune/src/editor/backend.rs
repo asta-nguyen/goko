@@ -291,6 +291,13 @@ pub enum Req {
         /// Checkout-relative file scope; `Some` follows renames from one tip.
         path: Option<String>,
     },
+    /// Repo-wide history filter: every commit the list would show whose id,
+    /// subject or author matches `query`, loaded or not.
+    HistorySearch {
+        query: String,
+        branch: Option<String>,
+        path: Option<String>,
+    },
     Branches,
     FileList,
     Search {
@@ -529,6 +536,7 @@ pub enum ReplyData {
     CurrentBranch(crate::editor::branch::Branch),
     Diff(GitViewDiff),
     History(GitViewHistory),
+    HistorySearch(app_core::git_view::GitViewHistorySearch),
     Branches(Vec<GitViewBranch>),
     /// Tracked + non-ignored paths, then Git's ignored entries (`dir/` collapsed),
     /// then whether a folder list hit its cap.
@@ -1771,6 +1779,7 @@ fn is_git_request(req: &Req) -> bool {
             | Req::ChangesPoll
             | Req::Diff { .. }
             | Req::History { .. }
+            | Req::HistorySearch { .. }
             | Req::Branches
             | Req::Search { .. }
             | Req::GoToSearch { .. }
@@ -1840,6 +1849,13 @@ fn run_checkout(
             path,
         } => git_view::history_window(checkout, *skip, *count, branch.as_deref(), path.as_deref())
             .map(ReplyData::History)
+            .map_err(|e| e.to_string()),
+        Req::HistorySearch {
+            query,
+            branch,
+            path,
+        } => git_view::history_search(checkout, query, branch.as_deref(), path.as_deref())
+            .map(ReplyData::HistorySearch)
             .map_err(|e| e.to_string()),
         Req::Branches => git_view::branches(checkout)
             .map(ReplyData::Branches)
@@ -2752,6 +2768,7 @@ fn kind_key(req: &Req) -> &'static str {
         } => "commitdiff",
         Req::Diff { .. } => "diff",
         Req::History { .. } => "history",
+        Req::HistorySearch { .. } => "historysearch",
         Req::Branches => "branches",
         Req::FileList => "filelist",
         Req::Search { .. } => "search",
