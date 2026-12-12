@@ -176,6 +176,9 @@ pub struct FilesState {
     pub delete_prompt: Option<String>,
     /// The path awaiting the "stage with conflict markers" confirmation.
     pub stage_prompt: Option<String>,
+    /// The open doc's path while "Reload from disk" asks before replacing
+    /// unsaved edits.
+    pub reload_prompt: Option<String>,
     /// The row context menu: the entry it was opened on and where.
     pub menu: Option<FileMenu>,
     pub actions_open: bool,
@@ -372,8 +375,14 @@ pub struct HistoryState {
     /// Detail patch for the selected commit.
     pub detail: Option<Patch>,
     pub detail_loading: bool,
+    /// `(commit id, error)` when the selected commit's patch failed to load;
+    /// the detail pane shows it with Retry instead of "Select a commit".
+    pub detail_error: Option<(String, String)>,
     /// Search text filtering commit subjects (desktop match dimming/jump).
     pub filter: TextEdit,
+    /// Repo-wide matches for the filter, so the count and Prev/Next cover
+    /// commits that are not loaded yet.
+    pub search: HistorySearch,
     /// Persisted layout (columns px + detail height), loaded from settings.
     pub layout: history_layout::HistoryLayout,
     pub layout_dirty: bool,
@@ -393,6 +402,9 @@ pub struct HistoryState {
     /// History root width measured by `on_layout_tx`; feeds the Right
     /// position's detail-width render clamp.
     pub measured_root_width: f32,
+    /// Measured width of a commit row's description cell; caps the ref
+    /// pills so the subject keeps room. 0 until measured.
+    pub desc_width: f32,
     /// Detail pane height measured by `on_layout_tx`; feeds the metadata
     /// scroll cap in `commit_detail`.
     pub measured_detail_height: f32,
@@ -416,6 +428,26 @@ pub struct HistoryState {
     pub body_expanded: Option<String>,
     /// One-shot: scroll the installed commit patch to the file scope.
     pub scroll_pending: bool,
+}
+
+/// The repo-wide history filter search: the query being typed waits out a
+/// short debounce, then one git walk answers it.
+#[derive(Clone, Debug, Default)]
+pub struct HistorySearch {
+    /// The filter text last seen by `history::poll`, and when it is due to be
+    /// searched (it moves out on every edit).
+    pub typed: String,
+    pub due: Option<f64>,
+    /// The `(query, branch, path)` the read in flight or `result` answers.
+    pub asked: Option<(String, Option<String>, Option<String>)>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Matching ids in list order, plus the same ids as a set for dimming.
+    pub ids: Vec<String>,
+    pub id_set: HashSet<String>,
+    pub truncated: bool,
+    /// `true` once `ids` answers `asked`.
+    pub done: bool,
 }
 
 /// A secondary press on a commit row awaiting its menu choice.
@@ -687,6 +719,7 @@ impl EditorState {
                 ignored_open: Default::default(),
                 delete_prompt: None,
                 stage_prompt: None,
+                reload_prompt: None,
                 empty_dirs: Default::default(),
                 reveal: None,
                 scroll_to: None,
@@ -733,7 +766,9 @@ impl EditorState {
                 selected: None,
                 detail: None,
                 detail_loading: false,
+                detail_error: None,
                 filter: TextEdit::new(""),
+                search: HistorySearch::default(),
                 layout: history_layout::HistoryLayout::default(),
                 layout_dirty: false,
                 layout_save_pending: false,
@@ -742,6 +777,7 @@ impl EditorState {
                 table: TableState::new(),
                 measured_root_height: 0.0,
                 measured_root_width: 0.0,
+                desc_width: 0.0,
                 measured_detail_height: 0.0,
                 row_menu: None,
                 copied_hash: None,
