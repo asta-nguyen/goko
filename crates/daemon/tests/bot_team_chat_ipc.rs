@@ -696,6 +696,65 @@ async fn each_member_gets_only_its_own_instructions() {
 }
 
 #[tokio::test]
+async fn a_team_member_does_not_load_its_home_chat_rules() {
+    let home = TempDir::new("team-chat-own-rules");
+    let paths = Paths::at(home.path()).unwrap();
+    let _daemon = Daemon::start(&home);
+    let mut owner = common::connect(&paths).await;
+    let (_lead, dev, team) = lead_and_dev_team(&mut owner, &home).await;
+    let team_id = team["id"].as_str().unwrap();
+    // Dev is also used in Home chat, which writes its private rules into its
+    // home folder as AGENTS.md and CLAUDE.md.
+    let chat_id = bot_chat_id(&mut owner, &dev).await;
+    result(
+        &mut owner,
+        json!({"type": "bot.chat.send", "bot_id": dev, "chat_id": chat_id, "text": "[owner] hi"}),
+    )
+    .await;
+    for _ in 0..500 {
+        if new_sessions(&home, "Dev") == 1 && prompt_count(&home, "Dev") == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let list = result(&mut owner, json!({"type":"bot.list"})).await;
+    let bot_home = list["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["bot"]["id"] == json!(dev))
+        .unwrap()["bot"]["home_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(Path::new(&bot_home).join("CLAUDE.md").is_file());
+
+    owner_turn(&mut owner, team_id, None, 1, "@Dev check this").await;
+    let log = fs::read_to_string(home.path().join("Dev.log")).unwrap();
+    let sessions: Vec<Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["event"] == "session_new")
+        .collect();
+    assert_eq!(sessions.len(), 2, "{log}");
+    let team_session = &sessions[1];
+    let cwd = team_session["cwd"].as_str().unwrap();
+    assert!(!Path::new(cwd).starts_with(&bot_home), "{team_session}");
+    let loaded: Vec<&str> = team_session["instruction_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        loaded.iter().all(|path| !path.starts_with(&bot_home)),
+        "the team member loaded its Home chat rules: {loaded:?}"
+    );
+    // The Home chat still runs in the bot's home, with its own rules.
+    assert_eq!(sessions[0]["cwd"], bot_home.as_str());
+}
+
+#[tokio::test]
 async fn a_mention_chain_stops_after_twelve_replies() {
     let home = TempDir::new("team-chat-budget");
     let paths = Paths::at(home.path()).unwrap();

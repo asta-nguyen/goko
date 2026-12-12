@@ -168,13 +168,28 @@ def new_session(request_id, params):
     _sessions += 1
     session_id = "sess-%d" % _sessions
     log({"event": "session_new", "sessionId": session_id, "cwd": params.get("cwd"),
-         "meta": params.get("_meta")})
+         "meta": params.get("_meta"), "instruction_files": instruction_files(params.get("cwd"))})
     if CASE == "hang_new":
         return
     result = {"sessionId": session_id}
     if CASE in OPTION_CASES:
         result.update(config_result(session_id))
     send({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+
+def instruction_files(cwd):
+    """The AGENTS.md and CLAUDE.md files a real agent would load: in the
+    working folder and each folder above it, as Claude Code and Codex do."""
+    found = []
+    folder = os.path.abspath(cwd) if cwd else None
+    while folder:
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            path = os.path.join(folder, name)
+            if os.path.isfile(path):
+                found.append(path)
+        parent = os.path.dirname(folder)
+        folder = parent if parent != folder else None
+    return found
 
 
 def load_session(request_id, params):

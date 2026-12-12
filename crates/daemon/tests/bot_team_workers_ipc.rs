@@ -1079,12 +1079,16 @@ async fn a_lead_start_and_a_worker_done_settle_over_the_wire() {
     let home_path = home.path().to_path_buf();
     let server = TestServer::start_with_bots_in(home);
     let mut owner = server.authenticated().await;
-    let (team, lead, _dev) = team_with_member_case(
+    let (team, lead, dev) = team_with_member_case(
         &mut owner,
         &home_path,
         "team_worker_done FAKE_ACP_USED=5000",
     )
     .await;
+    // Dev's Home chat rules, as its Home chat writes them.
+    let dev_home = dev["home_path"].as_str().unwrap().to_owned();
+    std::fs::write(Path::new(&dev_home).join("CLAUDE.md"), "Home chat rules").unwrap();
+    std::fs::write(Path::new(&dev_home).join("AGENTS.md"), "Home chat rules").unwrap();
     let team_id = team["id"].as_str().unwrap();
     let thread_id = new_thread(&mut owner, team_id, 1).await;
     set_target(&mut owner, team_id, &thread_id, &project).await;
@@ -1147,6 +1151,22 @@ async fn a_lead_start_and_a_worker_done_settle_over_the_wire() {
     assert_eq!(git(&root, &["status", "--porcelain"]), "");
     let log = std::fs::read_to_string(home_path.join("Dev.log")).unwrap();
     assert!(log.contains("\"code\": 0"), "{log}");
+    // The worker runs in its worktree and loads none of Dev's Home chat rules.
+    let session = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry["event"] == "session_new")
+        .expect("the worker opened a session");
+    assert_eq!(session["cwd"], worker["path"], "{session}");
+    assert!(
+        session["instruction_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .all(|path| !path.starts_with(&dev_home)),
+        "{session}"
+    );
     bots.revoke_capability(&lead_token);
 }
 

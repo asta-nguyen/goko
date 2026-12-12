@@ -1600,17 +1600,18 @@ async fn run_member_turn(service: &Arc<BotService>, thread_id: &str, wake: Wake,
         },
     );
     let turn_id = uuid::Uuid::new_v4().to_string();
-    let home = PathBuf::from(&bot.home_path);
-    let started = service.chats.start_team_member(
-        bot,
-        turn_id,
-        chat_id.clone(),
-        home,
-        scope,
-        Some(thread_skills),
-        prompt,
-        resume,
-    );
+    let started = member_folder(&service.home, &bot.id).and_then(|folder| {
+        service.chats.start_team_member(
+            bot,
+            turn_id,
+            chat_id.clone(),
+            folder,
+            scope,
+            Some(thread_skills),
+            prompt,
+            resume,
+        )
+    });
     let receiver = match started {
         Ok(receiver) => receiver,
         Err(error) => {
@@ -1845,6 +1846,31 @@ fn lead_code_facts(runs_workers: bool) -> &'static str {
 const LEAD_SECTION_CAP: usize = 12 * 1024;
 const WORKER_REPORT_CAP: usize = 1024;
 const STATE_CUT: &str = "(cut here: run task list and worker list for the rest)\n";
+/// The folder a team member's agent runs in: its own empty folder outside
+/// the bot's home. The home holds the bot's Home chat rules as `AGENTS.md`
+/// and `CLAUDE.md`, which agents load from their folder and every folder
+/// above it; a team member follows only the team prompt.
+pub(crate) fn member_folder(home: &Path, bot_id: &str) -> Result<PathBuf, BotError> {
+    if bot_id.is_empty()
+        || !bot_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    {
+        return Err(BotError::invalid("the bot id cannot name a folder"));
+    }
+    let parent = home.join("bot-team-members");
+    let folder = parent.join(bot_id);
+    for dir in [&parent, &folder] {
+        app_core::platform::create_private_dir(dir).map_err(|error| {
+            BotError::internal(format!("cannot create {}: {error}", dir.display()))
+        })?;
+        if dir.symlink_metadata()?.file_type().is_symlink() {
+            return Err(BotError::invalid("team directories must not be symlinks"));
+        }
+    }
+    Ok(folder)
+}
+
 const WORKER_AGENTS: [&str; 5] = ["claude", "codex", "devin", "gemini", "opencode"];
 
 /// Text added to the lead's prompt when the lead runs workers; empty when it does not.
