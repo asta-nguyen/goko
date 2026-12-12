@@ -5,6 +5,7 @@
 
 mod askpass;
 mod bots;
+mod cadence;
 mod chrome;
 mod daemon;
 mod data;
@@ -62,6 +63,10 @@ pub struct State {
     debug: app_core::session_debug::Snapshot,
     debug_at: Option<f64>,
     tab_menu: Option<tab_debug::MenuTarget>,
+    /// The 2 s wake that closes a tab menu whose tab went away.
+    tab_menu_wake: cadence::Cadence,
+    /// The 5 s wake behind the usage, appearance and other idle reads.
+    idle_wake: cadence::Cadence,
     /// When the sub-agents were last read; the reader polls every two
     /// seconds.
     subagents_at: Option<f64>,
@@ -437,6 +442,8 @@ impl State {
             debug: Default::default(),
             debug_at: None,
             tab_menu: None,
+            tab_menu_wake: Default::default(),
+            idle_wake: Default::default(),
             subagents_at: None,
             usage_at: None,
             usage_menu: None,
@@ -1810,7 +1817,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // worker.
     changed |= s.poll_subagents(now);
     if s.tab_menu.is_some() {
-        tx.wake_after(std::time::Duration::from_secs(2));
+        s.tab_menu_wake.arm(tx, 2.0);
         if s.view != View::Terminal
             || !s
                 .visible_tabs()
@@ -1824,7 +1831,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // the worker. The wake keeps the cadence alive while the UI is idle;
     // the `System` theme checks the OS appearance on the same tick.
     changed |= s.poll_usage(now);
-    tx.wake_after(std::time::Duration::from_secs(5));
+    s.idle_wake.arm(tx, 5.0);
     changed |= settings::poll_appearance(s);
     settings::sync_acp_drafts(s);
     if let Some(doc) = s.editor.doc.as_mut()

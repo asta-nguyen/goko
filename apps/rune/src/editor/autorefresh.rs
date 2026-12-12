@@ -48,6 +48,8 @@ pub struct AutoRefresh {
     pub was_active: bool,
     /// Last recorded poll's `focused`, for the became-active edge.
     pub was_focused: bool,
+    /// The wake that keeps the 3 s cadence alive while the UI idles.
+    pub wake: crate::cadence::Cadence,
 }
 
 /// The wait after a read that took `took`: the 3 s cadence, or five times
@@ -131,7 +133,7 @@ pub fn poll(
         if !checkable {
             return sent;
         }
-        tx.wake_after(Duration::from_secs_f64(INTERVAL));
+        ed.autorefresh.wake.arm(tx, INTERVAL);
         if ed.autorefresh.check_pending || now < ed.autorefresh.check_next_at {
             return sent;
         }
@@ -151,7 +153,7 @@ pub fn poll(
         return sent;
     }
     // Keep the cadence alive while the UI idles, like the branch probe.
-    tx.wake_after(Duration::from_secs_f64(INTERVAL));
+    ed.autorefresh.wake.arm(tx, INTERVAL);
     if ed.changes.busy.is_some() {
         return sent;
     }
