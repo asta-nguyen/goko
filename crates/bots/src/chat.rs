@@ -180,8 +180,9 @@ struct ChatSlot {
     restart: bool,
     shutting_down: bool,
     usage: Option<BotUsage>,
-    /// The agent's context shrank since the skills index was last sent, as it
-    /// does when the agent compacts its history; the index is sent again.
+    /// The agent compacted its history since the last turn: it said so, or,
+    /// for an agent that does not say, its context shrank. The next turn sends
+    /// the full context and the skills index again.
     compacted: bool,
     /// A kept team member agent: the slot goes away with its idle close.
     team_member: bool,
@@ -1833,9 +1834,10 @@ async fn execute_turn(
               }
               match item {
                 TurnItem::Update(update) => {
-                    match acp_driver::translate(&update) {
+                    match acp_driver::translate(&job.bot.agent_id, &update) {
                         Update::Config => turn.track_config_update(&update),
                         Update::Usage(usage) => publish_usage(job, usage),
+                        Update::Compacted => mark_compacted(job),
                         Update::Text(_) if reply_cut => {}
                         Update::Text(chunk) => {
                             let chunk = match team_worker {
@@ -1909,11 +1911,21 @@ fn cap_team_reply(text: &str, chunk: String, cut: &mut bool) -> String {
     format!("{kept}{TEAM_REPLY_CUT}")
 }
 
+/// The agent said it compacted, so the next turn sends the full context again.
+fn mark_compacted(job: &TurnJob) {
+    if let Some(slot) = job.chats.lock().unwrap().get_mut(&job.chat_id) {
+        slot.compacted = true;
+    }
+}
+
 fn publish_usage(job: &TurnJob, usage: BotUsage) {
+    // An agent that does not say when it compacts is taken to have compacted
+    // when its context shrinks.
+    let guess = !acp_driver::reports_compaction(&job.bot.agent_id);
     let mut chats = job.chats.lock().unwrap();
     if let Some(slot) = chats.get_mut(&job.chat_id) {
         if slot.usage.as_ref() != Some(&usage) {
-            if slot.usage.as_ref().is_some_and(|old| usage.used < old.used) {
+            if guess && slot.usage.as_ref().is_some_and(|old| usage.used < old.used) {
                 slot.compacted = true;
             }
             slot.usage = Some(usage.clone());
@@ -3525,6 +3537,78 @@ mod tests {
         assert!(prompts[3].contains("feat: demo"), "{}", prompts[3]);
         assert!(prompts[3].ends_with("\n\nfour"), "{}", prompts[3]);
         h.manager.shutdown().await;
+    }
+
+    /// The four prompts of a bot on `agent` that says, during its third turn,
+    /// that it compacted; `case` sets the fake agent's report and usage.
+    async fn compaction_prompts(agent: &str, case: &str) -> (Vec<String>, Vec<String>) {
+        let mut h = Harness::new(
+            case,
+            PermissionMode::FullAccess,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        h.apply(BotChanges {
+            agent_id: Some(agent.into()),
+            ..Default::default()
+        });
+        for text in ["one", "two", "three", "four"] {
+            assert_eq!(h.turn(text).await, TurnStatus::Done);
+        }
+        let replies = messages(&h.store, &h.chat())
+            .into_iter()
+            .filter(|m| m.role == MessageRole::Assistant && m.kind == MessageKind::Text)
+            .map(|m| m.body["text"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        let prompts = prompts(&h.log);
+        h.manager.shutdown().await;
+        (prompts, replies)
+    }
+
+    fn resends_everything(prompt: &str) -> bool {
+        prompt.contains("No available project skills.")
+            && prompt.contains("<bot-context>")
+            && prompt.contains("three")
+            && prompt.ends_with("\n\nfour")
+    }
+
+    #[tokio::test]
+    async fn claude_saying_it_compacted_sends_the_full_context_again() {
+        let (prompts, replies) = compaction_prompts("claude", "ok FAKE_ACP_COMPACT=3").await;
+        assert_eq!(prompts.len(), 4, "{prompts:?}");
+        assert_eq!(prompts[2], "three");
+        assert!(resends_everything(&prompts[3]), "{}", prompts[3]);
+        // The adapter's notes about compacting are not part of the reply.
+        assert!(
+            replies.iter().all(|reply| !reply.contains("Compacting")),
+            "{replies:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_whose_context_only_shrinks_has_not_compacted() {
+        // Claude says when it compacts, so a smaller context alone (a
+        // subagent's usage, say) does not resend everything.
+        let (prompts, _) = compaction_prompts("claude", "ok FAKE_ACP_USED=900,1000,400,500").await;
+        assert_eq!(prompts.len(), 4, "{prompts:?}");
+        assert_eq!(prompts[3], "four");
+    }
+
+    #[tokio::test]
+    async fn codex_saying_it_compacted_sends_the_full_context_again() {
+        let (prompts, replies) = compaction_prompts(
+            "codex",
+            "ok FAKE_ACP_COMPACT=3 FAKE_ACP_COMPACT_STYLE=codex",
+        )
+        .await;
+        assert_eq!(prompts.len(), 4, "{prompts:?}");
+        assert!(resends_everything(&prompts[3]), "{}", prompts[3]);
+        assert!(
+            replies
+                .iter()
+                .all(|reply| !reply.contains("Context compacted")),
+            "{replies:?}"
+        );
     }
 
     #[tokio::test]

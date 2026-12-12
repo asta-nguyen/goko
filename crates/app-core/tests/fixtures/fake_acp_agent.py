@@ -44,6 +44,7 @@ if CASE == "with_grandchild" and CHILD_PIDFILE:
 _sessions = 0
 _prompts = 0
 _usage_prompts = 0
+_compact_prompts = 0
 _configs = {}
 CONFIG_CASES = ("config", "config_noload")
 OPTION_CASES = CONFIG_CASES + ("perm_options", "perm_kinds", "perm_repeat", "team_pm", "team_dev", "team_qa", "team_chat")
@@ -356,6 +357,20 @@ def prompt(request_id, params):
         value = int(values[min(_usage_prompts, len(values) - 1)])
         _usage_prompts += 1
         session_update(session_id, {"sessionUpdate": "usage_update", "used": value, "size": 200000})
+    # FAKE_ACP_COMPACT="3" names the prompts (counted from 1) during which the
+    # agent compacts and says so the way its ACP adapter does: Claude's by
+    # default, Codex's with FAKE_ACP_COMPACT_STYLE=codex.
+    compact = os.environ.get("FAKE_ACP_COMPACT")
+    if compact:
+        global _compact_prompts
+        _compact_prompts += 1
+        if str(_compact_prompts) in compact.split(","):
+            if os.environ.get("FAKE_ACP_COMPACT_STYLE") == "codex":
+                notes = ["Context compacted\n"]
+            else:
+                notes = ["Compacting...", "\n\nCompacting completed."]
+            for note in notes:
+                update(session_id, note)
     if CASE in ("team_pm", "team_dev", "team_qa"):
         import subprocess
         if CASE == "team_pm":

@@ -234,10 +234,40 @@ pub(crate) enum Update {
     Message(MessageKind, Value),
     Config,
     Usage(BotUsage),
+    /// The agent says it compacted its history.
+    Compacted,
     Ignore,
 }
 
-pub(crate) fn translate(update: &Value) -> Update {
+/// What an agent's ACP adapter writes into the reply when it compacts. None
+/// of them has an ACP update of its own for it, so these whole chunks are the
+/// signal: `@zed-industries/claude-agent-acp` sends "Compacting..." while
+/// Claude Code compacts and "\n\nCompacting completed." at its compact
+/// boundary; `@zed-industries/codex-acp` sends "Context compacted" when Codex
+/// reports the context compacted. Each chunk is matched whole and only for its
+/// own agent, so a reply that mentions compacting stays text.
+const COMPACTION_NOTES: [(&str, &str, bool); 3] = [
+    ("claude", "Compacting...", false),
+    ("claude", "Compacting completed.", true),
+    ("codex", "Context compacted", true),
+];
+
+/// Whether `agent` tells goko when it compacts, so a smaller context alone
+/// does not mean that it did. Only Claude's adapter is known to send its note
+/// every time; for every other agent the context shrinking stays the sign.
+pub(crate) fn reports_compaction(agent: &str) -> bool {
+    agent == "claude"
+}
+
+fn compaction_note(agent: &str, text: &str) -> Option<bool> {
+    let text = text.trim();
+    COMPACTION_NOTES
+        .iter()
+        .find(|(owner, note, _)| *owner == agent && *note == text)
+        .map(|&(_, _, done)| done)
+}
+
+pub(crate) fn translate(agent: &str, update: &Value) -> Update {
     let chunk = || {
         let content = &update["content"];
         (content["type"].as_str()? == "text")
@@ -245,7 +275,14 @@ pub(crate) fn translate(update: &Value) -> Update {
             .flatten()
     };
     match update["sessionUpdate"].as_str() {
-        Some("agent_message_chunk") => chunk().map_or(Update::Ignore, |s| Update::Text(s.into())),
+        Some("agent_message_chunk") => match chunk() {
+            None => Update::Ignore,
+            Some(text) => match compaction_note(agent, text) {
+                Some(true) => Update::Compacted,
+                Some(false) => Update::Ignore,
+                None => Update::Text(text.into()),
+            },
+        },
         Some("agent_thought_chunk") => chunk().map_or(Update::Ignore, |s| {
             Update::Message(MessageKind::Thought, json!({ "text": s }))
         }),
@@ -293,5 +330,32 @@ pub(crate) fn acp_error(error: AcpError) -> BotError {
         },
         message: bridge.message,
         hint: bridge.hint,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compaction_note_counts_only_whole_and_from_its_own_agent() {
+        let chunk = |text: &str| {
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": text },
+            })
+        };
+        let kind = |agent: &str, text: &str| match translate(agent, &chunk(text)) {
+            Update::Compacted => "compacted",
+            Update::Ignore => "ignored",
+            Update::Text(_) => "text",
+            _ => "other",
+        };
+        assert_eq!(kind("claude", "\n\nCompacting completed."), "compacted");
+        assert_eq!(kind("claude", "Compacting..."), "ignored");
+        assert_eq!(kind("codex", "Context compacted\n"), "compacted");
+        assert_eq!(kind("codex", "Compacting completed."), "text");
+        assert_eq!(kind("opencode", "Context compacted"), "text");
+        assert_eq!(kind("claude", "Compacting completed. Next I will"), "text");
     }
 }
