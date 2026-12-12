@@ -970,6 +970,17 @@ impl<S: 'static> Code<S> {
     /// binary file, or a Git error leaves the column empty.
     fn blame_error_bar(&self, code: &CodeState, ink: &Ink) -> Option<El> {
         let error = code.blame_error.as_ref()?;
+        // A file that simply has no history yet is not a failure: say so
+        // plainly in the muted colour, and keep the warning for real errors.
+        let expected = matches!(
+            error.as_str(),
+            crate::editor::blame::NOT_COMMITTED | crate::editor::blame::NO_COMMITS
+        );
+        let (text, color) = if expected {
+            (error.clone(), ink.muted)
+        } else {
+            (format!("Blame unavailable — {error}"), ink.warning)
+        };
         Some(
             row()
                 .w_full()
@@ -977,11 +988,7 @@ impl<S: 'static> Code<S> {
                 .px(10.0)
                 .items_center()
                 .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
-                .child(theme::txt(
-                    &format!("Blame unavailable — {error}"),
-                    T11M_LH,
-                    ink.warning,
-                )),
+                .child(theme::txt(&text, T11M_LH, color).truncate()),
         )
     }
 
