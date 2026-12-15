@@ -17,6 +17,106 @@ same entry. Keep each link on one line: What's new shows it as its text. The
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-14
+
+### Added
+
+- Create persistent bots in **Bots**, with their own Home chat, instructions,
+  memory and work items. Replies stream into the chat, and you can stop a turn
+  or answer a permission request without opening a terminal. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `d03a678`, `8b7f048`
+  and `93d86b0`.
+- Start a project run with a brief and acceptance criteria. Goko gives the bot
+  its own Git worktree and keeps the transcript and checkout for review. Link
+  project skills to individual bots or scope them to a team thread. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `f5cf72e`, `ed909ec`
+  and `8477bdd`.
+- Create a team from scratch or from a starter team, edit its members and
+  their instructions, and import or export reusable team files. Open a
+  thread and mention a member or pick a recipient beside the composer. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `e3aa728`, `79165bc`,
+  `18c605f`, `cb91fd3`, `e8aeac6`, `f619448`, `c31a0f0`, `54cb0e4`, `986f49c`
+  and `43a8e26`.
+- Let the lead split work into dependent tasks and start workers in separate
+  worktrees. Workers can ask the lead a question, report back and retain their
+  task in follow-up turns. Permission requests and decisions are shown in
+  the thread, including when you reopen it. Contributed by
+  [@asta-nguyen](https://github.com/asta-nguyen) and
+  [@briannus](https://github.com/briannus) in #39 (`1d695b5`, `8f3c1c5`),
+  building on `d0316d2`, `7d0373f`, `fb8337a`, `bc9e69a` and `8477bdd`, with
+  fixes in `15774e1` and `9fbc2fe`.
+- Team threads show their project and branch at the top, live activity above
+  the composer, and a panel with tasks, dependencies and workers. Short role
+  labels and context percentages sit beside the people they describe. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `6f10e14`, `464a739`,
+  `51c5341`, `e59f20b`, `a78c991`, `ec5a91d`, `f3cbf4d` and `2d1c7da`.
+- Copy a bot or team message, or just a code block, from its own Copy button.
+  Open local links in terminal output or chat in a file preview; eligible
+  links can open in the Editor. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `f6cdaed`, `6f0b29b` and
+  `bd006c7`.
+- Resume an ended agent in the same terminal pane when Goko can verify its
+  last conversation and account. By [@briannus](https://github.com/briannus)
+  in `7d3737d`.
+- Move files and folders from the Files tree, and find and replace text in an
+  open file. By [@asta-nguyen](https://github.com/asta-nguyen) in `e66e0c5`
+  and `d034ea4`.
+- In History, refresh the list, copy branch names and view the commits that
+  touched a particular file. By [@asta-nguyen](https://github.com/asta-nguyen)
+  in `ad3ad46` and `df7ea01`.
+- On macOS, use `goko-dev` to launch an isolated build, `goko-install` to
+  replace your daily build with a backup, and `goko-status` to tell them apart.
+  By [@asta-nguyen](https://github.com/asta-nguyen) in `7922a36`.
+
+### Changed
+
+- Terminal tabs follow the active project instead of mixing tabs from
+  different projects. The view switch no longer overlaps **Close pane**.
+  By [@asta-nguyen](https://github.com/asta-nguyen) in `9e0b624` and
+  `93507f2`.
+- **Set target** uses the project and exact branch from a worktree mentioned
+  in the thread when possible, warns about uncommitted changes and lets you
+  start workers without configuring checks. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `adbb917`.
+- Home and team chats keep separate instructions. Continuing a chat uses the
+  existing agent session when possible and avoids resending context that it
+  already has. After compaction or reconnect, Goko restores the relevant
+  instructions and recent context, and reports reload failures. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `e6c3310`, `0649b89`,
+  `f66c5a6`, `d6fac6f`, `8cccfb1`, `f8f14c8`, `3fe542a`, `8bbb60b` and
+  `3659708`.
+
+### Fixed
+
+- Closing a live terminal tab, pane or sidebar session asks first, even for
+  a plain shell. **Cancel** keeps the session and its commands running. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `9d63bc3`.
+- History keeps loaded pages and the selected commit after a refresh. The
+  commit filter searches beyond the loaded pages and clears its branch filter
+  when you change checkout. By [@asta-nguyen](https://github.com/asta-nguyen)
+  in `67b1bda`, `fad17f9` and `af4e9ba`.
+- Commit details wrap instead of getting cut off, branch pills no longer
+  squeeze the subject, and failed patches show a **Retry** button. The main
+  line in the graph no longer looks like an error. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `31556d5`, `8d748d9`,
+  `91bd08a`, `02b0fb0` and `0fa8c8a`.
+- **Search in files** waits for a pause in typing. **Reload from disk** asks
+  before overwriting unsaved edits and lets you undo the reload. Blame explains
+  when a file has no history, and text files over 1 MiB open with line numbers
+  in a searchable, read-only editor. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `e0ac457`, `e7ceb24`,
+  `f638723` and `988753b`.
+- Team replies no longer fail on very long output or leave blocks of empty
+  lines. Members stop needlessly mentioning one another just to acknowledge
+  a reply. By [@asta-nguyen](https://github.com/asta-nguyen) in `169a9f3`,
+  `39586ba` and `a18bb3d`.
+- A team task card keeps its dependency list, so a task waiting on another
+  no longer reads as ready once its title is truncated. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `8a4d6aa`.
+- The app no longer queues redundant wake-ups or rewrites the saved Editor
+  session every frame while idle. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `4b5c2d1` and `566e930`.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added
