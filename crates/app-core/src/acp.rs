@@ -609,11 +609,23 @@ impl Drop for Inner {
     }
 }
 
-/// Remove a temp directory only when the connection created it.
+/// Remove a temp directory only when the connection created it. On Windows
+/// a just-terminated agent can hold the directory open as its working
+/// directory for a moment after the kill, so the removal retries briefly.
 fn remove_owned_dir(dir: &Option<PathBuf>) {
-    if let Some(dir) = dir {
-        let _ = std::fs::remove_dir_all(dir);
+    let Some(dir) = dir else {
+        return;
+    };
+    #[cfg(windows)]
+    for _ in 0..40 {
+        match std::fs::remove_dir_all(dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => return,
+        }
     }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Removes a session's temp directory however its turn ends.

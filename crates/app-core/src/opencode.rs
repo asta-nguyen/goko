@@ -175,6 +175,7 @@ fn file_url(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
     use crate::test_support::TempDir;
 
     #[cfg(not(windows))]
@@ -232,6 +233,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn a_stop_requests_one_fresh_route_report() {
         let home = TempDir::new("opencode-route");
@@ -269,6 +271,7 @@ mod tests {
         assert!(request_route(&channel.route).is_err());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn a_route_report_must_be_a_small_plain_file() {
         let home = TempDir::new("opencode-route-file");

@@ -686,8 +686,9 @@ mod tests {
         assert_eq!(
             fs::read_link(native_root.join(".claude/skills/one"))
                 .unwrap()
-                .as_path(),
-            file.parent().unwrap().canonicalize().unwrap().as_path()
+                .canonicalize()
+                .unwrap(),
+            file.parent().unwrap().canonicalize().unwrap()
         );
         assert!(!native_root.join("AGENTS.md").exists());
         assert!(!native_root.join(".agents").exists());

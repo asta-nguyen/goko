@@ -2994,8 +2994,11 @@ mod tests {
                 .unwrap();
             let skills = thread_skill_context(&l.service.home, &l.service.store, "thread");
             assert!(skills.index.contains("a-only"), "{}", skills.index);
+            // The index is JSON data, so a Windows path shows its backslashes
+            // escaped.
+            let project_json = serde_json::to_string(project.path().to_str().unwrap()).unwrap();
             assert!(
-                skills.index.contains(project.path().to_str().unwrap()),
+                skills.index.contains(project_json.trim_matches('"')),
                 "{}",
                 skills.index
             );
