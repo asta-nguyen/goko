@@ -1,0 +1,31 @@
+crates/daemon/tests/bot_team_workers_ipc.rs
+  s_e78c470be9616f::t_ece2130c0d9470 148-149
+crates/daemon/tests/common/mod.rs
+  s_e78c470be9616f::t_ca0080a73e8d1c 274-278
+crates/daemon/src/test_support.rs
+  s_e78c470be9616f::t_200a744f7f959a 2,21,23-25
+  s_e78c470be9616f::t_82cf9794b22522 22
+  s_e78c470be9616f::t_c6e8dfd0d30b10 3,15-20
+crates/app-core/tests/fixtures/fake_acp_agent.py
+  s_e78c470be9616f::t_c7b6529fa7162f 31,589,596,611,663,688
+apps/rune/src/view_tests.rs
+  s_e78c470be9616f::t_e30f7994d7a820 7022,7044,7047,7067-7079,7141,7147,7775,9327
+crates/daemon/tests/bot_team_e2e_ipc.rs
+  s_e78c470be9616f::t_38aea1f701b5cd 73-74
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a90798f444b5b19d04fe28d19bfa47bab969acb5",
+  "prompts": {},
+  "sessions": {
+    "s_e78c470be9616f": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "polydactyl-cocoa",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
