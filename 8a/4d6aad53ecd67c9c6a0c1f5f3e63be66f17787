@@ -1,0 +1,19 @@
+apps/rune/src/bots/team_chat/workers.rs
+  s_e78c470be9616f::t_320343957b3976 4,14-21,28-29,39-40,98,114,118
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "8a4d6aad53ecd67c9c6a0c1f5f3e63be66f17787",
+  "prompts": {},
+  "sessions": {
+    "s_e78c470be9616f": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "polydactyl-cocoa",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
