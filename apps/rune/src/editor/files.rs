@@ -267,7 +267,7 @@ fn tree_toolbar(s: &State, ink: &Ink, k: &Kit) -> El {
                 .help("Go to the top of Files. Drop an entry here to move it to the checkout root.")
                 .focusable(true)
                 .focus_ring(2.0, 1.0, ink.accent)
-                .on_press_tx(|st: &mut State, tx: &mut Tx| {
+                .on_press(|st: &mut State, tx: &mut Tx| {
                     if let Some(first) = tree_get(st).visible_id(0) {
                         tx.scroll_into_view_in("files", first);
                     }
@@ -425,7 +425,7 @@ fn toolbar_icon(
         .help(label)
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
-        .on_press_tx(on_press)
+        .on_press(on_press)
 }
 
 /// The folder a new entry goes in: the selected folder, the folder of the
@@ -1434,7 +1434,7 @@ fn doc_tab(s: &State, ink: &Ink, order: &[String], path: &str) -> El {
                 .hover(ink.text.alpha(0.12))
                 .press(ink.text.alpha(0.18))
                 .child(theme::ic(&theme::X, 9.0, ink.muted).group_color(ink.text))
-                .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+                .on_press(move |st: &mut State, tx: &mut Tx| {
                     navigation::navigate(
                         st,
                         PendingNav::CloseTab {
@@ -1444,7 +1444,7 @@ fn doc_tab(s: &State, ink: &Ink, order: &[String], path: &str) -> El {
                     );
                 }),
         );
-    pill.on_press_tx(move |st: &mut State, tx: &mut Tx| {
+    pill.on_press(move |st: &mut State, tx: &mut Tx| {
         navigation::navigate(
             st,
             PendingNav::SwitchTab {
@@ -1543,7 +1543,7 @@ fn doc_bar(s: &State, ink: &Ink) -> El {
         bar = bar.child(
             theme::btn_sm(if doc.saving { "Saving…" } else { "Save" }, None, true, ink)
                 .disabled(!can_save)
-                .on_press_tx(|st: &mut State, _tx: &mut Tx| {
+                .on_press(|st: &mut State, _tx: &mut Tx| {
                     // `.disabled` is ARIA/focus only — the press still fires,
                     // so re-check the same gate the button showed.
                     let ok = st
@@ -1586,7 +1586,7 @@ fn doc_bar(s: &State, ink: &Ink) -> El {
             );
         }
         let path = doc.path.clone();
-        bar = bar.child(theme::btn_sm("Show changes", None, true, ink).on_press_tx(
+        bar = bar.child(theme::btn_sm("Show changes", None, true, ink).on_press(
             move |st: &mut State, tx: &mut Tx| {
                 navigation::navigate(
                     st,
@@ -2170,7 +2170,7 @@ fn search_results(s: &State, ink: &Ink, k: &Kit) -> El {
                             .grow(1.0)
                             .truncate_middle(),
                     )
-                    .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
                         open_doc(st, &file, Some(line), tx);
                     }),
             );

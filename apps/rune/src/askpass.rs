@@ -335,11 +335,11 @@ pub fn modal(s: &State, ink: &Ink, k: &rune_kit::Kit, layer: &mut Vec<rune::El>)
         .w_full()
         .child(
             crate::theme::btn_sm("Cancel", None, true, ink)
-                .on_press_tx(|st: &mut State, _tx| cancel(st)),
+                .on_press(|st: &mut State, _tx: &mut rune::Tx| cancel(st)),
         )
         .child(
             crate::theme::btn_sm("Unlock", None, false, ink)
-                .on_press_tx(|st: &mut State, _tx| submit(st)),
+                .on_press(|st: &mut State, _tx: &mut rune::Tx| submit(st)),
         );
     Dialog::new("editor-askpass", "SSH key passphrase")
         .open(true)

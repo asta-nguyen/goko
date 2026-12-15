@@ -402,7 +402,7 @@ pub(super) fn view(s: &State, ink: &Ink) -> El {
             .child(
                 Button::new("Open worktree")
                     .disabled(!available)
-                    .on_press_tx({
+                    .on_press({
                         let run = run.clone();
                         move |s: &mut State, tx: &mut Tx| {
                             if !checkout_available(s, &run) {

@@ -59,7 +59,7 @@ fn copy_button(ink: &Ink, label: &'static str, text: String) -> El {
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
         .child(theme::ic(&glyphs::COPY, 13.0, ink.muted).group_color(ink.text))
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             tx.copy(text.clone());
             s.notice = Some("Copied to clipboard".into());
         })

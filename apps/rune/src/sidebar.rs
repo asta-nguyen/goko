@@ -169,7 +169,7 @@ fn action_button(
         .focusable(true)
         .tab_index(-1)
         .child(theme::ic(icon, 12.0, ink.muted).group_color(ink.text))
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             action(s);
             crate::yield_focus(s, tx);
         })
@@ -242,7 +242,7 @@ fn session_action_button(
         .focusable(true)
         .tab_index(-1)
         .child(theme::ic(icon, 12.0, ink.muted).group_color(hover_color))
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             action(s);
             crate::yield_focus(s, tx);
         })
@@ -631,7 +631,7 @@ pub(crate) fn add_project(ink: &Ink) -> El {
         .child(theme::ic(&theme::FOLDER_PLUS, 14.0, ink.text).group_color(lit(ink)))
         .child(theme::txt("Add Project", T128, ink.text).group_color(lit(ink)))
         .label("Add Project")
-        .on_press_tx(choose_project)
+        .on_press(choose_project)
 }
 
 /// Ask for a project folder, then scan it for nested repositories.
@@ -852,7 +852,7 @@ pub fn sidebar(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
                     .disabled(!crate::project_map::available(s))
                     .hover(ink.text.alpha(0.08))
                     .press(ink.text.alpha(0.12))
-                    .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
                         crate::project_map::open(s, tx);
                         crate::yield_focus(s, tx);
                     })
@@ -908,7 +908,7 @@ pub fn sidebar(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
                                         theme::ic(&theme::FOLDER_PLUS, 12.0, ink.muted)
                                             .group_color(ink.text),
                                     )
-                                    .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                                    .on_press(|s: &mut State, tx: &mut Tx| {
                                         choose_project(s, tx);
                                         crate::yield_focus(s, tx);
                                     }),
@@ -936,7 +936,7 @@ pub fn sidebar(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
                                         theme::ic(&theme::PLUS, 12.0, ink.muted)
                                             .group_color(ink.text),
                                     )
-                                    .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                                    .on_press(|s: &mut State, tx: &mut Tx| {
                                         let width = picker_width(s);
                                         open_new_session(
                                             s,
@@ -1404,7 +1404,7 @@ fn small_button(label: &str, tone: Color, ink: &Ink, action: impl Fn(&mut State)
         .hover(ink.text.alpha(0.10))
         .press(ink.text.alpha(0.16))
         .child(theme::txt(label, T11M, tone).group_color(ink.white))
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             action(s);
             crate::yield_focus(s, tx);
         })
@@ -1593,7 +1593,7 @@ fn project_node(
     row_el = row_el
         .label(accessible.clone())
         .key(format!("sidebar-project:{pid}"))
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             navigation::navigate(
                 s,
                 PendingNav::SelectCheckout {
@@ -1794,7 +1794,7 @@ fn session_row(s: &State, ink: &Ink, sv: &SessionView, workspace_id: &str, inden
     b = b.key(format!("sidebar-session:{}", info.id));
     let sid = info.id.clone();
     let wid = workspace_id.to_string();
-    b = b.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+    b = b.on_press(move |s: &mut State, tx: &mut Tx| {
         activate_session(s, &sid, &wid, tx);
     });
 
@@ -2144,7 +2144,7 @@ fn worktree_node(
     let wt_checkout = PathBuf::from(&wt.path);
     row_el = row_el
         .key(format!("sidebar-worktree:{project_id}:{index}"))
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             navigation::navigate(
                 s,
                 PendingNav::SelectCheckout {

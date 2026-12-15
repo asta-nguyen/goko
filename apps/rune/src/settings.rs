@@ -895,7 +895,7 @@ fn updates_section(s: &State, ink: &Ink) -> El {
         } else {
             ghost("Copy install command", ink)
                 .key("update-copy")
-                .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     tx.copy(update::INSTALL_COMMAND.to_string());
                     s.notice = Some("Install command copied — paste it in a terminal".into());
                 })
@@ -1069,7 +1069,7 @@ fn agent_card(s: &State, ink: &Ink, agent: &str, title: &str) -> El {
                 .child(if s.settings.add_open.as_deref() == Some(agent) {
                     el().size(0.0, 0.0)
                 } else {
-                    ghost("Add account", ink).on_press_tx({
+                    ghost("Add account", ink).on_press({
                         let agent = agent.to_string();
                         move |s: &mut State, _tx: &mut Tx| {
                             s.settings.add_open = Some(agent.clone());
@@ -1287,7 +1287,7 @@ fn add_form(s: &State, ink: &Ink, agent: &str) -> El {
                             .grow(1.0)
                             .min_w(0.0),
                         )
-                        .child(ghost("Choose…", ink).on_press_tx({
+                        .child(ghost("Choose…", ink).on_press({
                             let agent = agent.clone();
                             move |_s: &mut State, tx: &mut Tx| {
                                 tx.open_folder(

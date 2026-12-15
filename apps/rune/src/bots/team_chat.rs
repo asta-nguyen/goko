@@ -2577,7 +2577,7 @@ fn review_actions(s: &State, run: &BotTeamRun) -> El {
     actions = actions.child(
         Button::new("Open code")
             .variant(ButtonVariant::Outline)
-            .on_press_tx(move |s, tx| {
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 crate::editor::navigation::navigate(
                     s,
                     crate::editor::navigation::PendingNav::OpenProjectRunCheckout {

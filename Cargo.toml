@@ -19,9 +19,7 @@ uuid = { version = "1.29.0", features = ["v4"] }
 windows-sys = "0.61"
 
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "f0dd0ea046689de89c42e386ff693ea7ba16ffcb" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "f0dd0ea046689de89c42e386ff693ea7ba16ffcb" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "f0dd0ea046689de89c42e386ff693ea7ba16ffcb" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "f0dd0ea046689de89c42e386ff693ea7ba16ffcb" }

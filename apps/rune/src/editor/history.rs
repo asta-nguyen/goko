@@ -938,9 +938,8 @@ fn detail_error_pane(s: &State, ink: &Ink) -> Option<El> {
             .child(txt("Couldn't load this commit", T12M, ink.text))
             .child(txt(err, T12, ink.danger).wrap_anywhere().max_w(520.0))
             .child(
-                btn_sm("Retry", None, true, ink).on_press_tx(
-                    move |st: &mut State, _tx: &mut Tx| enqueue_commit_diff(st, &retry),
-                ),
+                btn_sm("Retry", None, true, ink)
+                    .on_press(move |st: &mut State, _tx: &mut Tx| enqueue_commit_diff(st, &retry)),
             ),
     )
 }
@@ -1206,18 +1205,18 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
         bar = bar.child(
             btn_sm("↑", None, false, ink)
                 .label("Previous match")
-                .on_press_tx(|st: &mut State, tx: &mut Tx| jump_match(st, tx, -1)),
+                .on_press(|st: &mut State, tx: &mut Tx| jump_match(st, tx, -1)),
         );
         bar = bar.child(
             btn_sm("↓", None, false, ink)
                 .label("Next match")
-                .on_press_tx(|st: &mut State, tx: &mut Tx| jump_match(st, tx, 1)),
+                .on_press(|st: &mut State, tx: &mut Tx| jump_match(st, tx, 1)),
         );
     }
 
     // Jump to HEAD.
     if let Some(id) = h.commits.iter().find(|c| c.head).map(|c| c.id.clone()) {
-        bar = bar.child(btn_sm("Jump to HEAD", None, false, ink).on_press_tx(
+        bar = bar.child(btn_sm("Jump to HEAD", None, false, ink).on_press(
             move |st: &mut State, tx: &mut Tx| {
                 st.editor.history.selected = Some(id.clone());
                 st.editor.history.detail = None;
@@ -1230,7 +1229,7 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
     bar = bar.child(
         btn_sm("Refresh", None, false, ink)
             .label("Refresh history")
-            .on_press_tx(|st: &mut State, _tx: &mut Tx| {
+            .on_press(|st: &mut State, _tx: &mut Tx| {
                 st.editor.refresh_active();
                 if let Some(id) = st.editor.history.selected.clone()
                     && id != UNCOMMITTED_ID
@@ -1307,7 +1306,7 @@ fn detail_pos_item(label: &'static str, target: DetailPosition, active: bool, in
             .key("label")
             .group_color(hover_tone),
     )
-    .on_press_tx(move |st: &mut State, _tx: &mut Tx| {
+    .on_press(move |st: &mut State, _tx: &mut Tx| {
         if st.editor.history.layout.detail_position != target {
             st.editor.history.layout.detail_position = target;
             st.editor.history.layout_dirty = true;
@@ -1722,7 +1721,7 @@ fn cell_content(s: &State, i: usize, col_id: &str, ctx: &CellCtx) -> Cell {
                     )
                     .w_full()
                     .disabled(h.loading || h.loading_more)
-                    .on_press_tx(|st: &mut State, _tx: &mut Tx| load_more(st)),
+                    .on_press(|st: &mut State, _tx: &mut Tx| load_more(st)),
                 ),
             ),
             _ => Cell::text(""),
@@ -2044,7 +2043,7 @@ fn ref_badge_el(pill: &RefPill, paint: Color, ink: &Ink, color: impl Fn(Color) -
             .press(ink.text.alpha(0.12))
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
-            .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+            .on_press(move |st: &mut State, tx: &mut Tx| {
                 tx.copy(value.clone());
                 st.notice = Some("Copied to clipboard".into());
             })
@@ -2500,7 +2499,7 @@ pub(crate) fn error_pane(err: &str, ink: &Ink) -> El {
         .gap(8.0)
         .child(txt(err, T12, ink.danger))
         .child(
-            btn_sm("Retry", None, true, ink).on_press_tx(|st: &mut State, _tx: &mut Tx| {
+            btn_sm("Retry", None, true, ink).on_press(|st: &mut State, _tx: &mut Tx| {
                 st.editor.refresh_active();
             }),
         )
@@ -2548,12 +2547,12 @@ fn scope_chip_row(s: &State, ink: &Ink) -> El {
             } else {
                 "Show the whole commit"
             })
-            .on_press_tx(|st: &mut State, _tx: &mut Tx| toggle_show_all_files(st)),
+            .on_press(|st: &mut State, _tx: &mut Tx| toggle_show_all_files(st)),
         )
         .child(
             btn_sm("Clear", None, false, ink)
                 .label("Clear file history")
-                .on_press_tx(|st: &mut State, _tx: &mut Tx| clear_file_scope(st)),
+                .on_press(|st: &mut State, _tx: &mut Tx| clear_file_scope(st)),
         )
 }
 
@@ -2597,14 +2596,14 @@ fn scoped_empty_pane(ink: &Ink) -> El {
     )
     .child(
         btn_sm("Clear file history", None, true, ink)
-            .on_press_tx(|st: &mut State, _tx: &mut Tx| clear_file_scope(st)),
+            .on_press(|st: &mut State, _tx: &mut Tx| clear_file_scope(st)),
     )
 }
 
 fn no_commits_pane(ink: &Ink) -> El {
     empty_pane(ink, "No commits", "This branch has no commits.").child(
         btn_sm("Refresh", None, true, ink)
-            .on_press_tx(|st: &mut State, _tx: &mut Tx| st.editor.refresh_active()),
+            .on_press(|st: &mut State, _tx: &mut Tx| st.editor.refresh_active()),
     )
 }
 
@@ -2785,7 +2784,7 @@ fn empty_history_pane(ink: &Ink) -> El {
         .child(
             btn_sm("Refresh", None, true, ink)
                 .label("Refresh history")
-                .on_press_tx(|st: &mut State, _tx: &mut Tx| st.editor.refresh_history()),
+                .on_press(|st: &mut State, _tx: &mut Tx| st.editor.refresh_history()),
         )
 }
 

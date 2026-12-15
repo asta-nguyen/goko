@@ -1008,7 +1008,7 @@ pub(super) fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El
         actions = actions.child(
             Button::new("Open code")
                 .variant(ButtonVariant::Outline)
-                .on_press_tx(move |s, tx| {
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     crate::editor::navigation::navigate(
                         s,
                         crate::editor::navigation::PendingNav::OpenProjectRunCheckout {
@@ -1026,7 +1026,7 @@ pub(super) fn detail_view(s: &State, ink: &Ink, detail: &BotTeamRunDetail) -> El
                 Button::new("Approve")
                     .variant(ButtonVariant::Submit)
                     .help("Records approval of this exact commit. Does not merge or push.")
-                    .on_press(move |s| {
+                    .on_press(move |s: &mut State| {
                         act(s, &id, revision, TeamRunAction::Accept { sha: sha.clone() })
                     })
                     .build(&s.editor.kit),

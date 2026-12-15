@@ -651,7 +651,7 @@ pub(super) fn view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) 
                     Button::new("Import team file")
                         .variant(ButtonVariant::Outline)
                         .icon(&theme::FILE_UP)
-                        .on_press_tx(team_presets::pick_import),
+                        .on_press(team_presets::pick_import),
                     s.bots.teams.presets.busy(),
                     kit,
                 )),

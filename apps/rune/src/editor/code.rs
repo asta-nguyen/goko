@@ -917,28 +917,28 @@ impl<S: 'static> Code<S> {
         );
         bar = bar.child(theme::txt(&code.find.count_label(), T12, ink.muted).min_w(58.0));
         let case = code.find.case_sensitive;
-        bar = bar.child(
-            theme::btn_sm("Aa", None, case, ink).on_press_tx(move |st, _tx| {
+        bar = bar.child(theme::btn_sm("Aa", None, case, ink).on_press(
+            move |st: &mut S, _tx: &mut rune::Tx| {
                 let code = get_mut(st);
                 code.find.case_sensitive = !code.find.case_sensitive;
                 code.find.refresh(&code.edit.text);
-            }),
-        );
-        bar = bar.child(
-            theme::btn_sm("Prev", None, false, ink).on_press_tx(move |st, tx| {
+            },
+        ));
+        bar = bar.child(theme::btn_sm("Prev", None, false, ink).on_press(
+            move |st: &mut S, tx: &mut rune::Tx| {
                 let _ = get_mut(st).find_prev(tx);
-            }),
-        );
-        bar = bar.child(
-            theme::btn_sm("Next", None, false, ink).on_press_tx(move |st, tx| {
+            },
+        ));
+        bar = bar.child(theme::btn_sm("Next", None, false, ink).on_press(
+            move |st: &mut S, tx: &mut rune::Tx| {
                 let _ = get_mut(st).find_next(tx);
-            }),
-        );
+            },
+        ));
         // Opens the replace row; the row's own buttons take over from there
         // (Close or Esc hides both).
         if !code.read_only && !code.find.replace_open {
-            bar = bar.child(theme::btn_sm("Replace…", None, false, ink).on_press_tx(
-                move |st, _tx| {
+            bar = bar.child(theme::btn_sm("Replace…", None, false, ink).on_press(
+                move |st: &mut S| {
                     let find = &mut get_mut(st).find;
                     find.replace_open = true;
                     find.query.focused = false;
@@ -946,11 +946,11 @@ impl<S: 'static> Code<S> {
                 },
             ));
         }
-        bar.child(
-            theme::btn_sm("Close", None, false, ink).on_press_tx(move |st, tx| {
+        bar.child(theme::btn_sm("Close", None, false, ink).on_press(
+            move |st: &mut S, tx: &mut rune::Tx| {
                 get_mut(st).close_find(tx);
-            }),
-        )
+            },
+        ))
     }
 
     /// Replace row under the find bar: the replacement field, Replace (one
@@ -1004,7 +1004,7 @@ impl<S: 'static> Code<S> {
         bar = bar.child(
             theme::btn_sm("Replace", None, false, ink)
                 .disabled(!has_matches)
-                .on_press_tx(move |st, tx| {
+                .on_press(move |st: &mut S, tx: &mut rune::Tx| {
                     if get_mut(st).replace_active(tx)
                         && let Some(cb) = &changed_one
                     {
@@ -1015,7 +1015,7 @@ impl<S: 'static> Code<S> {
         bar.child(
             theme::btn_sm("Replace all", None, false, ink)
                 .disabled(!has_matches)
-                .on_press_tx(move |st, tx| {
+                .on_press(move |st: &mut S, tx: &mut rune::Tx| {
                     if get_mut(st).replace_all(tx) > 0
                         && let Some(cb) = &changed_all
                     {
@@ -1198,7 +1198,7 @@ impl<S: 'static> Code<S> {
                         .key(format!("conflict-{}-{choice:?}", block.range.start))
                         .h(CODE_STYLE.line_px())
                         .disabled(code.read_only)
-                        .on_press_tx(move |st: &mut S, tx| {
+                        .on_press(move |st: &mut S, tx: &mut rune::Tx| {
                             let code = get_mut(st);
                             if code.read_only || code.revision != revision {
                                 return;
@@ -1261,8 +1261,8 @@ impl<S: 'static> Code<S> {
         }
         for (label, previous) in [("Previous conflict", true), ("Next conflict", false)] {
             let get_mut = self.get_mut;
-            bar = bar.child(theme::btn_sm(label, None, false, ink).on_press_tx(
-                move |st: &mut S, tx| {
+            bar = bar.child(theme::btn_sm(label, None, false, ink).on_press(
+                move |st: &mut S, tx: &mut rune::Tx| {
                     let code = get_mut(st);
                     let caret = code.edit.focus;
                     let block = if previous {
@@ -1340,7 +1340,7 @@ impl<S: 'static> Code<S> {
             .label("Show file history")
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
-            .on_press_tx(move |st, tx| {
+            .on_press(move |st: &mut S, tx: &mut rune::Tx| {
                 if let Some(cb) = &on_history {
                     cb(st, tx);
                 }
@@ -1364,7 +1364,7 @@ impl<S: 'static> Code<S> {
             .label("Send snapshot to terminal")
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
-            .on_press_tx(move |st, tx| {
+            .on_press(move |st: &mut S, tx: &mut rune::Tx| {
                 if let Some(cb) = &on_send {
                     cb(st, tx);
                 }
@@ -1393,7 +1393,7 @@ impl<S: 'static> Code<S> {
             .label("Blame")
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
-            .on_press_tx(move |st, tx| {
+            .on_press(move |st: &mut S, tx: &mut rune::Tx| {
                 let next = !(get)(st).blame_enabled;
                 if let Some(cb) = &on_blame {
                     cb(st, next, tx);
@@ -1413,7 +1413,7 @@ impl<S: 'static> Code<S> {
         };
         let get = self.get;
         let on_indent = self.on_indent.clone();
-        theme::btn_sm(&label, None, false, ink).on_press_tx(move |st, tx| {
+        theme::btn_sm(&label, None, false, ink).on_press(move |st: &mut S, tx: &mut rune::Tx| {
             let next = (get)(st).indent_choice.next();
             if let Some(cb) = &on_indent {
                 cb(st, next, tx);
@@ -2166,7 +2166,7 @@ fn blame_el<S: 'static>(
             .press(ink.text.alpha(0.12))
             .role("button")
             .label("Open commit in History")
-            .on_press_tx(move |st: &mut S, tx| open(st, &commit, tx));
+            .on_press(move |st: &mut S, tx: &mut rune::Tx| open(st, &commit, tx));
     }
     Some(note)
 }
