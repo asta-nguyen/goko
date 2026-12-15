@@ -70,7 +70,8 @@ fn repo(home: &TempDir) -> (String, PathBuf) {
 
 async fn fake_bot(client: &mut Client, home: &Path, name: &str, env: &str) -> Value {
     let command = format!(
-        "{env} FAKE_ACP_LOG='{}' python3 '{}'",
+        "{env} FAKE_ACP_TEAM_CLI='{}' FAKE_ACP_LOG='{}' python3 '{}'",
+        common::gokoc().display(),
         home.join(format!("{name}.log")).display(),
         fixture().display()
     );

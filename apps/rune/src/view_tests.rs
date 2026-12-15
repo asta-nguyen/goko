@@ -7019,8 +7019,7 @@ fn bots_team_settings_prefills_fields_and_deletes_with_the_revision() {
     );
     preset.revision = 7;
     feed_team_list(&mut s, vec![(preset, Vec::new())]);
-    // Room for the tab bar the Bots view now keeps, so the delete prompt stays on screen.
-    let mut rt = Runtime::new(s, view, (1400.0, 1441.0), Env::new(true, 2.0));
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), Env::new(true, 2.0));
     rt.frame(0.0);
     click_label(&mut rt, "Alpha");
     settle(&mut rt);
@@ -7042,8 +7041,10 @@ fn bots_team_settings_prefills_fields_and_deletes_with_the_revision() {
     settle(&mut rt);
     assert!(button_enabled(&rt, "Save"));
 
+    scroll_team_settings_to_bottom(&mut rt);
     click_label(&mut rt, "Delete team");
     settle(&mut rt);
+    scroll_team_settings_to_bottom(&mut rt);
     assert!(bot_has(&rt, "Delete Alpha? Bots and their chats are kept."));
     click_label(&mut rt, "Delete team");
     match rt.state.bots.sent.last() {
@@ -7061,6 +7062,19 @@ fn bots_team_settings_prefills_fields_and_deletes_with_the_revision() {
         }
         other => panic!("expected bot.team_preset.act, got {other:?}"),
     }
+}
+
+fn scroll_team_settings_to_bottom(rt: &mut Runtime<State>) {
+    let form = els(rt)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("team-form"))
+        .expect("scrollable team settings");
+    rt.wheel(
+        form.rect[0] + form.rect[2] / 2.0,
+        form.rect[1] + form.rect[3] / 2.0,
+        -4000.0,
+    );
+    settle(rt);
 }
 
 #[test]
@@ -7124,12 +7138,13 @@ fn bots_team_export_reports_the_omitted_team_fields() {
             Vec::new(),
         )],
     );
-    let mut rt = Runtime::new(s, view, (1400.0, 1400.0), Env::new(true, 2.0));
+    let mut rt = Runtime::new(s, view, (1400.0, 900.0), Env::new(true, 2.0));
     rt.frame(0.0);
     click_label(&mut rt, "Alpha");
     settle(&mut rt);
     click_label(&mut rt, "Team settings");
     settle(&mut rt);
+    scroll_team_settings_to_bottom(&mut rt);
     click_label(&mut rt, "Export team file");
     assert!(matches!(
         rt.state.bots.sent.last(),
@@ -7757,7 +7772,7 @@ fn bots_team_chat_lists_threads_opens_one_and_renders_posts() {
         texts_on(&rt)
     );
     assert!(bot_has(&rt, "Dev"));
-    assert!(bot_has(&rt, "backend"));
+    assert!(bot_has(&rt, "On it."));
     assert!(bot_has(&rt, "Task started: Fix the checkout"));
     assert_no_horizontal_overflow(&rt, 1400.0);
 
@@ -9309,7 +9324,7 @@ fn team_command_line_parses_checks_and_quotes() {
             args: vec!["run".into(), "test:unit".into()],
         }]
     );
-    assert!(parse_command_line("").is_err());
+    assert!(parse_command_line("").unwrap().is_empty());
     assert!(
         parse_command_line("a\nb\nc\nd\ne\nf").is_err(),
         "six lines are more than five checks"

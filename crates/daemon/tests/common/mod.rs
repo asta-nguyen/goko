@@ -271,6 +271,11 @@ pub fn frame_bytes(kind: u8, payload: &[u8]) -> Vec<u8> {
 
 pub const GOKOD: &str = env!("CARGO_BIN_EXE_gokod");
 
+/// The workspace CLI is built beside Cargo's exported daemon binary, regardless of the test executable's location.
+pub fn gokoc() -> std::path::PathBuf {
+    Path::new(GOKOD).with_file_name("gokoc")
+}
+
 /// A running `gokod` that is killed when dropped, so a failed test leaves nothing behind.
 pub struct Daemon(pub Child);
 

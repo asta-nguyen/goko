@@ -145,7 +145,8 @@ fn repo_named(home: &TempDir, name: &str) -> (String, PathBuf) {
 
 async fn hanging_bot(client: &mut Client, home: &Path, name: &str, case: &str) -> Value {
     let command = format!(
-        "FAKE_ACP_CASE={case} FAKE_ACP_LOG='{}' python3 '{}'",
+        "FAKE_ACP_CASE={case} FAKE_ACP_TEAM_CLI='{}' FAKE_ACP_LOG='{}' python3 '{}'",
+        common::gokoc().display(),
         home.join(format!("{name}.log")).display(),
         fixture().display()
     );

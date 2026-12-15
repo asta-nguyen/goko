@@ -28,6 +28,7 @@ if PIDFILE:
 
 LOG = os.environ.get("FAKE_ACP_LOG")
 CASE = os.environ.get("FAKE_ACP_CASE", "ok")
+TEAM_CLI = os.environ.get("FAKE_ACP_TEAM_CLI") or os.environ.get("GOKO_CLI")
 
 CHILD_PIDFILE = os.environ.get("FAKE_ACP_CHILD_PIDFILE")
 if CASE == "with_grandchild" and CHILD_PIDFILE:
@@ -372,7 +373,6 @@ def prompt(request_id, params):
             for note in notes:
                 update(session_id, note)
     if CASE in ("team_pm", "team_dev", "team_qa"):
-        import subprocess
         if CASE == "team_pm":
             gate = os.environ.get("FAKE_ACP_GATE")
             if gate:
@@ -577,7 +577,6 @@ def prompt(request_id, params):
         wait_for_answers(session_id, request_id, params)
         return
     if CASE == "team_worker_ask_once":
-        import subprocess
         marker = os.path.join(
             os.environ.get("GOKO_HOME", ""),
             "ask-once-" + os.environ.get("GOKO_BOT_ID", ""),
@@ -585,21 +584,16 @@ def prompt(request_id, params):
         first = not os.path.exists(marker)
         with open(marker, "a", encoding="utf-8") as handle:
             handle.write("1")
-        cli = os.environ.get("GOKO_CLI")
-        if cli and not os.path.exists(cli):
-            candidate = os.path.join(os.path.dirname(os.path.dirname(cli)), "gokoc")
-            if os.path.exists(candidate):
-                cli = candidate
         if first:
             result = subprocess.run(
-                [cli, "team", "ask", "--question", "Which base?", "--options", "main,dev"],
+                [TEAM_CLI, "team", "ask", "--question", "Which base?", "--options", "main,dev"],
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
         else:
             result = subprocess.run(
-                [cli, "team", "done", "--outcome", "succeeded", "--summary", "Answered"],
+                [TEAM_CLI, "team", "done", "--outcome", "succeeded", "--summary", "Answered"],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -613,15 +607,8 @@ def prompt(request_id, params):
         # A lead that plans FAKE_LEAD_TASKS chained tasks on its first turn and,
         # on every turn, starts a worker (member FAKE_LEAD_WORKER, default Dev)
         # for each ready task, then ends the turn as its prompt tells it to.
-        import subprocess
-        cli = os.environ.get("GOKO_CLI")
-        if cli and not os.path.exists(cli):
-            candidate = os.path.join(os.path.dirname(os.path.dirname(cli)), "gokoc")
-            if os.path.exists(candidate):
-                cli = candidate
-
         def gokoc(*args):
-            result = subprocess.run([cli, "team", *args], capture_output=True,
+            result = subprocess.run([TEAM_CLI, "team", *args], capture_output=True,
                                     text=True, timeout=30)
             log({"event": "gokoc", "args": list(args), "code": result.returncode,
                  "stdout": result.stdout, "stderr": result.stderr})
@@ -659,7 +646,6 @@ def prompt(request_id, params):
     if CASE == "team_worker_forgets_once":
         # Commits on its first turn but ends it without reporting, as real
         # agents often do; reports `done` only when reminded.
-        import subprocess
         if "ended without a report" not in text:
             with open("worker.txt", "w", encoding="utf-8") as handle:
                 handle.write("forgot\n")
@@ -673,13 +659,8 @@ def prompt(request_id, params):
             update(session_id, "All finished, the change is committed.")
             send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
             return
-        cli = os.environ.get("GOKO_CLI")
-        if cli and not os.path.exists(cli):
-            candidate = os.path.join(os.path.dirname(os.path.dirname(cli)), "gokoc")
-            if os.path.exists(candidate):
-                cli = candidate
         result = subprocess.run(
-            [cli, "team", "done", "--outcome", "succeeded", "--summary", "Reported when reminded"],
+            [TEAM_CLI, "team", "done", "--outcome", "succeeded", "--summary", "Reported when reminded"],
             capture_output=True,
             text=True,
             timeout=30,
@@ -694,7 +675,6 @@ def prompt(request_id, params):
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
         return
     if CASE == "team_worker_done":
-        import subprocess
         with open("worker.txt", "w", encoding="utf-8") as handle:
             handle.write("done\n")
         subprocess.run(["git", "add", "--", "worker.txt"], check=True)
@@ -704,15 +684,8 @@ def prompt(request_id, params):
             check=True,
             stdout=subprocess.DEVNULL,
         )
-        cli = os.environ.get("GOKO_CLI")
-        if cli and not os.path.exists(cli):
-            # An in-process daemon points at its test binary's directory; the
-            # workspace build keeps gokoc one level up.
-            candidate = os.path.join(os.path.dirname(os.path.dirname(cli)), "gokoc")
-            if os.path.exists(candidate):
-                cli = candidate
         result = subprocess.run(
-            [cli, "team", "done", "--outcome", "succeeded", "--summary", "Worker done"],
+            [TEAM_CLI, "team", "done", "--outcome", "succeeded", "--summary", "Worker done"],
             capture_output=True,
             text=True,
             timeout=30,
