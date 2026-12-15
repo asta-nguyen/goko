@@ -8,15 +8,39 @@ Goko is planned as a native desktop app for running interactive commands in a te
 
 The Rust protocol and daemon live in `crates/protocol/` and `crates/daemon/`, shared backend logic in `crates/app-core/`, and the native app in `apps/rune/`. The former Tauri/React app (`apps/desktop`) has been removed.
 
+## External design references
+
+Use Goko's own terms in UI, code, tests, and docs. When a design note needs to distinguish reference material, use role labels such as `coordination reference`, `terminal reference`, or `editor reference`; keep the mapping outside the repository. Use exact names for real dependencies, providers, configuration values, and required attribution.
+
 ## Verification
 
 - `cargo build --workspace`, `cargo fmt --check`, and `cargo clippy --workspace -- -D warnings` — passed.
-- `cargo test --workspace` runs the protocol and daemon tests (the daemon integration tests start the real `gokod` in a temp `GOKO_HOME`).
-- `gokod --version` prints `gokod 0.1.0`; an unsupported arg prints the usage and exits 2; no args runs the daemon: it holds `daemon.lock` in `GOKO_HOME` (default `~/Library/Application Support/Goko` on macOS, `~/.local/state/goko` on Linux), serves `daemon.sock`, writes `daemon.token` and `daemon.log`, and exits cleanly on SIGTERM/SIGINT. A second `gokod` prints `gokod: already running` and exits 0.
+- `cargo test --workspace` runs the protocol, app-core, bots, client, CLI, and daemon tests (the daemon integration tests start the real `gokod` in a temp `GOKO_HOME`).
+- Bots: `cargo test -p app-core acp` covers ACP session options; `cargo test -p bots` covers migrations, launch specs, the options probe, chat configuration and usage with the fake ACP agent, homes, capabilities, items, and service. `cargo test -p goko-cli` drives `gokoc` against a fake daemon. `cargo test -p daemon --test bots_ipc` covers the owner-only options probe, capability handshakes, opt-in events, a corrupt `bot.db`, shutdown with a live turn, and bot-to-bot requests (a handoff and its answer, refusals, a deleted target, a queued request resumed after a restart). The `bots` chat tests also cover bot-to-bot requests and the session-scoped capability with the fake agent's `gate` case. `cargo test -p goko-rune bots` covers the Bots view, dialog, usage header, and the request lines in Chat. `cargo test -p daemon --test bot_team_workers_ipc` covers lead and worker capabilities, worker start validation, owner stop/clear/open, lead approve/deny, Allow for this worker, and a lead start whose worker commits and reports `done` through `gokoc` over the wire. `cargo test -p daemon --test bot_team_e2e_ipc` runs whole jobs from one owner post: a fake lead plans chained tasks and starts a worker per ready task through `gokoc` until every task is completed (three and eight steps), and a worker that ends without reporting is reminded once. The app requires `gokod` 0.3.0 or newer for Bots, 0.6.0 for Teams, 0.7.0 for a bot's personal Skills links, and 0.8.0 for project threads and their skill choice.
+- `gokod --version` prints `gokod 0.8.0`; project runs require 0.4.0 or newer, Teams requires 0.6.0 or newer, personal bot Skills require 0.7.0 or newer, and a team thread's pinned project requires 0.8.0 or newer. `cargo test -p daemon --test bot_skill_projects_ipc` covers owner-only preview, link and unlink, the atomic 20-project cap, stale links, restart, and capability refusal; `cargo test -p daemon --test bot_team_chat_ipc` covers thread project pinning and replay, per-thread skill opt-out, Home/project/General skill isolation, code-target refusal, team threads, mention routing, the 12-turn budget, Stop, restart and starting a task from a thread. An unsupported arg prints the usage and exits 2; no args runs the daemon: it holds `daemon.lock` in `GOKO_HOME` (default `~/Library/Application Support/Goko` on macOS, `~/.local/state/goko` on Linux), serves `daemon.sock`, writes `daemon.token` and `daemon.log`, and exits cleanly on SIGTERM/SIGINT. A second `gokod` prints `gokod: already running` and exits 0.
 - The observed checks are recorded in [s1-01 task results](docs/agent-devkit/changes/archive/s1-01-repo-init/tasks.md).
 - `cargo build --workspace` also builds `crates/vt`, which needs Zig 0.16, the `vendor/ghostty` submodule (`git submodule update --init --depth 1`) and libclang. macOS: `brew install zig@0.16`, then `export ZIG=$(brew --prefix zig@0.16)/bin/zig`. Linux: `apt install clang libclang-dev` and Zig 0.16 from ziglang.org. Windows: Zig 0.16 and LLVM, with `LIBCLANG_PATH` pointing at LLVM's `bin`. Zig fetches its package dependencies over the network on the first build.
 
 The Rune app is a native binary (`apps/rune` → `goko-rune`). On macOS a bare binary opens **no window** — without a bundle, LaunchServices never activates the app, so its window is never ordered in. Run it through `apps/rune/run-macos.sh [release|debug]`, which builds the workspace, assembles `target/Goko.app` (the app plus `gokod` beside it, so the app can start the daemon) and launches it. The daemon client spawns `gokod` out of `GOKO_HOME` (`app_core::home::home_dir`), so a fresh home gets its own daemon.
+
+### Stable and dev channels
+
+- Use `~/Applications/Goko.app` for daily use. Each dev worktree gets its own
+  home and daemon under `~/Library/Application Support/Goko Dev` (override
+  with `GOKO_DEV_ROOT`), a unique bundle ID, and a build-specific display name.
+  The dev bundle is never named `Goko.app`, so it cannot self-update.
+- `goko-dev --worktree PATH` builds and launches an isolated copy.
+  `--stop` stops the dev app, not its daemon. `--shared-home` writes real data;
+  never run stable and dev against that home at the same time.
+  Use a short `GOKO_DEV_ROOT` override for scratch runs (for example,
+  `mktemp -d /tmp/goko.XXXXXXXX`) to fit the macOS daemon socket path limit.
+- `goko-install --worktree PATH` replaces stable and archives the prior bundle.
+  Test installs with `--app-dir DIR`; a dirty worktree requires `--yes`.
+  The installer leaves daemons running.
+- `goko-status` lists the bundles, app PIDs, and daemon homes without changing
+  anything.
+- Separate homes do not isolate project files: two daemons can still touch the
+  same project directories. Test against a separate worktree or repository.
 
 A release is a pushed tag `vX.Y.Z`: `.github/workflows/release.yml` runs `cargo fmt`, `cargo clippy`, and `cargo test`, then builds macOS (Apple Silicon) with `apps/rune/package-macos.sh`, Linux (x86_64 on `ubuntu-22.04`, aarch64 on `ubuntu-22.04-arm`) with `apps/rune/package-linux.sh`, and Windows (x86_64 on `windows-2022`: `windows-latest` is Visual Studio 2026, whose C++ library needs Clang 22 while Zig 0.16 bundles Clang 21) with `apps/rune/package-windows.ps1` (each an archive and a `<target>.target.json` entry), merges the entries into `latest.json` with `jq` (with `notes`, the `CHANGELOG.md` entry for the tag, which Settings → Updates shows), and publishes them with `distribution/install.sh` and `distribution/install.ps1` as a GitHub release; users install with the command in the README. `bundle-macos.sh` is the one place the macOS bundle is assembled, shared with `run-macos.sh`.
 

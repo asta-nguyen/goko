@@ -265,6 +265,38 @@ impl OpenDoc {
         // highlight debounce so the restored text gets re-coloured.
         self.highlight_dirty_at = Some(std::time::Instant::now());
     }
+
+    /// Reload from disk as ONE undo step, built like `discard`: the disk text
+    /// becomes the baseline and the buffer, and Undo brings the replaced
+    /// edits back. The caret stays where the new length allows. Returns
+    /// `false` (changing nothing) when the doc cannot take the text in place
+    /// — it is not editable, or the file is no longer complete text — so the
+    /// caller rebuilds the doc instead.
+    pub fn reload_in_place(&mut self, file: &app_core::git_view::GitViewFile) -> bool {
+        let Some(text) = file.text.as_ref() else {
+            return false;
+        };
+        if !self.editable() || file.kind != "text" || file.truncated {
+            return false;
+        }
+        let (anchor, focus) = (self.code.edit.anchor, self.code.edit.focus);
+        self.code.edit.undo_group(|edit| {
+            let len = edit.text.len();
+            edit.set_selection(0, len);
+            edit.insert(text);
+        });
+        let len = self.code.edit.text.len();
+        self.code
+            .edit
+            .set_selection(anchor.min(len), focus.min(len));
+        self.code.text_edited();
+        self.original = text.clone();
+        self.size = file.size;
+        self.save_error = None;
+        self.disk_notice = None;
+        self.highlight_dirty_at = Some(std::time::Instant::now());
+        true
+    }
 }
 
 #[cfg(test)]
@@ -285,6 +317,26 @@ mod tests {
             truncated,
             size: text.map_or(0, |t| t.len() as u64),
         }
+    }
+
+    /// Reload replaces the unsaved edits with the disk text as one undo
+    /// step: the doc is clean afterwards and Undo brings the edits back.
+    #[test]
+    fn reload_in_place_is_one_undo_step() {
+        let mut doc = OpenDoc::new("a.txt", &file("text", Some("hi\n"), false));
+        doc.code.edit.set_selection(3, 3);
+        doc.code.edit.insert("my edit");
+        doc.code.text_edited();
+        assert!(doc.dirty());
+        assert!(doc.reload_in_place(&file("text", Some("disk\n"), false)));
+        assert_eq!(doc.code.edit.text, "disk\n");
+        assert_eq!(doc.original, "disk\n");
+        assert!(!doc.dirty());
+        doc.code.edit.undo();
+        assert_eq!(doc.code.edit.text, "hi\nmy edit");
+        // A file that stopped being complete text is not taken in place.
+        assert!(!doc.reload_in_place(&file("binary", None, false)));
+        assert!(!doc.reload_in_place(&file("text", Some("big"), true)));
     }
 
     #[test]

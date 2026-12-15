@@ -1,8 +1,9 @@
 # Rune chrome
 
 The `goko-rune` app renders the Goko header, project sidebar, workspace tabs,
-terminal panes, session controls and Settings. Tabs and panes attach to
-daemon sessions, joined with stored app metadata. The sidebar lists
+terminal panes, session controls, Settings, and the Bots view (see [Goko bots](goko-bots.md)). Terminal tabs and panes attach to
+daemon sessions, joined with stored app metadata; read-only file preview tabs
+are ephemeral and separate from those sessions. The sidebar lists
 registered projects and worktrees from the app backend; checkout selection
 passes through the editor's draft guard. See [Rune editor](rune-editor.md)
 for project, Git, file and ACP work in the Editor view.
@@ -125,6 +126,36 @@ The system SHALL bind `⌘T` to a new shell tab, `⌘1`–`⌘9` to the Nth visi
 - THEN no session starts
 
 Evidence: `apps/rune/src/main.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/chrome.rs`
+
+### RNC-chat-file-links
+
+The system SHALL open a local `file:///` link in a bot or team chat message as a read-only file preview tab only for a regular file that, after resolving symbolic links, is still inside a registered project checkout or one of its worktrees, open `http(s)` and `mailto` links externally, and refuse a `file://` link naming another host, a missing file, a file outside every registered checkout, or a symbolic link that leaves its checkout, with a notice.
+
+#### Scenario: Open a file link from a chat
+
+- GIVEN a registered project and a chat message containing `file:///<project>/src/main.rs`
+- WHEN the owner clicks the link
+- THEN a read-only preview tab opens for that file beside the terminal tabs, and the owner's Editor draft is unchanged
+
+#### Scenario: Open a link into a worktree
+
+- GIVEN a registered project with a worktree and a chat link to a file in that worktree
+- WHEN the owner clicks the link
+- THEN the preview opens and its Open in Editor action targets the worktree checkout
+
+#### Scenario: Refuse a link outside the registered projects
+
+- GIVEN a chat link to a file outside every registered checkout, or to a symbolic link inside one that points outside it
+- WHEN the owner clicks the link
+- THEN no preview opens and a notice says file links open only inside an added project
+
+#### Scenario: Refuse a remote host
+
+- GIVEN a chat message with `file://host/private.txt`
+- WHEN the owner clicks the link
+- THEN nothing opens and a notice says the link is not a local path
+
+Evidence: `apps/rune/src/bots/links.rs`, `apps/rune/src/file_preview.rs`, `crates/rune-kit/src/markdown/autolink.rs`, `apps/rune/src/view_tests.rs`
 
 ### RNC-claude-resume
 
@@ -616,10 +647,13 @@ Evidence: `apps/rune/src/data.rs`, `apps/rune/src/sidebar.rs`
 
 ### RNC-session-actions
 
-The system SHALL make the controls strip's buttons drive the daemon: Stop
-ends the selected session without removing its pane; Close pane starts the
-stop-then-delete lifecycle for that pane. When the session is deleted, the
-app removes its metadata and collapses the pane or removes its now-empty tab.
+The system SHALL let the controls strip's Stop end a session without
+removing its pane, and ask for confirmation before Close pane, the sidebar
+close action, or a tab's close button would stop a live session. This
+includes idle shells, because their prompt does not prove that no commands
+are running. Cancel leaves sessions untouched. If all affected sessions
+have ended, closing needs no confirmation. Deleting a placed session clears
+its metadata and collapses its pane or removes its now-empty tab.
 
 #### Scenario: stop a running session
 
@@ -627,13 +661,13 @@ app removes its metadata and collapses the pane or removes its now-empty tab.
 - WHEN Stop is pressed
 - THEN `session.stop` is sent and the badge/elapsed update when the daemon reports the new state
 
-#### Scenario: close the selected pane
+#### Scenario: close a live shell
 
-- GIVEN the selected session is open in a terminal pane
-- WHEN Close pane is pressed
-- THEN the session is stopped if needed and deleted, its metadata is removed, and the pane disappears
+- GIVEN a live shell in a terminal pane
+- WHEN Close pane or the tab's close button is pressed
+- THEN Cancel leaves the shell running, and Stop and close starts the stop-then-delete lifecycle
 
-Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`, `crates/app-core/src/store.rs`
+Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/sidebar.rs`, `apps/rune/src/sessions.rs`, `crates/app-core/src/store.rs`
 
 ### RNC-settings-page
 
@@ -851,9 +885,9 @@ that checkout and records session metadata, and a "more actions" menu
 (Open Editor, Refresh worktrees, Create worktree, Remove worktree on
 worktree rows; Open Editor, Create worktree, Refresh worktrees, Remove
 project on project rows) routed through the editor backend's guarded lanes;
-session rows offer Stop and Close pane mapped to `session.stop` /
-`session.delete`. A custom command is split into shell words — a quoted
-argument stays one word — and an empty or unparseable command is refused
+session rows offer Stop and Close pane, with the close guard in
+[RNC-session-actions](#rnc-session-actions). A custom command is split into
+shell words — a quoted argument stays one word — and an empty or unparseable command is refused
 with a notice instead of starting a session.
 
 #### Scenario: spawn a session from a project row
@@ -977,13 +1011,14 @@ Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/data.rs`, `apps/rune/src/dae
 ### RNC-tab-close
 
 The system SHALL start the stop-then-delete lifecycle for all panes when
-the tab's close control is pressed. The tab is removed after its last pane
-is deleted; selection then follows the remaining active pane, if any.
+the tab's close is accepted under [RNC-session-actions](#rnc-session-actions).
+The tab is removed after its last pane is deleted; selection then follows
+the remaining active pane, if any.
 
 #### Scenario: close the active tab
 
 - GIVEN three open tabs with the last one active
-- WHEN its close control is pressed
+- WHEN its close proceeds after any required confirmation
 - THEN closing starts for its panes; once all are deleted, selection moves to the new last tab
 
 Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`
@@ -1169,13 +1204,19 @@ The system SHALL mark http(s) URLs, `file:///` URIs and file paths (with a `/` o
 - WHEN the user clicks the path
 - THEN the file opens as a preview tab, or a notice reports that it does not exist
 
+#### Scenario: click a local file URI
+
+- GIVEN a terminal row showing `file:///work/project/docs/plan.md`
+- WHEN the user clicks the URI
+- THEN the file opens in a read-only preview beside the live terminal, or a notice reports it is outside registered projects
+
 #### Scenario: drag across a link
 
 - GIVEN a terminal row showing a URL
 - WHEN the user drags from the link to another row and releases
 - THEN the rows are selected and nothing opens
 
-Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/main.rs`
+Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/bots/links.rs`, `apps/rune/src/file_preview.rs`, `apps/rune/src/main.rs`, `apps/rune/src/view_tests.rs`
 
 ### RNC-terminal-paste
 
@@ -1262,7 +1303,7 @@ a force kill after the stop hangs.
 #### Scenario: close a pane
 
 - GIVEN a pane whose session is running
-- WHEN its Close is pressed
+- WHEN its Close is confirmed
 - THEN `session.stop` is sent, the pane collapses on delete, and a failure
   stays visible on the pane until retried or force-killed
 
@@ -1650,6 +1691,7 @@ attributed tools without charging the shared server.
 
 - `apps/rune/src/terminal_branch.rs`
 
+- `apps/rune/src/bots/links.rs`
 - `apps/rune/src/chrome.rs`
 - `apps/rune/src/daemon.rs`
 - `apps/rune/src/data.rs`
@@ -1663,6 +1705,7 @@ attributed tools without charging the shared server.
 - `apps/rune/src/editor/state.rs`
 - `apps/rune/src/editor/workspace.rs`
 - `apps/rune/src/editor/worktree_form.rs`
+- `apps/rune/src/file_preview.rs`
 - `apps/rune/src/handoff.rs`
 - `apps/rune/src/handoff/tests.rs`
 - `apps/rune/src/main.rs`
@@ -1677,6 +1720,7 @@ attributed tools without charging the shared server.
 - `apps/rune/src/theme.rs`
 - `apps/rune/src/view_tests.rs`
 - `crates/rune-kit/src/combobox.rs`
+- `crates/rune-kit/src/markdown/autolink.rs`
 - `crates/app-core/src/accounts.rs`
 - `crates/app-core/src/acp.rs`
 - `crates/app-core/src/agents.rs`
@@ -1684,6 +1728,7 @@ attributed tools without charging the shared server.
 - `crates/app-core/src/handoff/tests.rs`
 - `crates/app-core/src/opencode.rs`
 - `crates/app-core/src/projects.rs`
+- `crates/app-core/src/git_view.rs`
 - `crates/app-core/src/session_debug.rs`
 - `crates/app-core/src/store.rs`
 - `crates/app-core/src/usage.rs`

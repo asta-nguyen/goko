@@ -129,7 +129,7 @@ pub(crate) fn menu_anchor(k: &Kit, content: El, anchor: &str, placement: Placeme
 
 /// A transparent full-window press target under an open overlay: pressing outside closes it.
 pub fn scrim<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S) + 'static) -> El {
-    el().key(key).role("none").absolute(0.0, 0.0).w_full().h_full().on_press(close)
+    el().key(key.into()).role("none").absolute(0.0, 0.0).w_full().h_full().on_press(close)
 }
 
 /// The older raised surface (popover, hover card): raised fill, half-strength border, md shadow.
@@ -298,12 +298,12 @@ impl Popover {
 
 /// Text that inherits the page's type (13 / 440 on a 24 line, `--text-base`).
 pub fn body_text(k: &Kit, s: impl Into<String>) -> El {
-    text(s).font(TextStyle { tracking: 0.0, ..k.ty.ui }.lh(24.0)).color(k.c.std_text)
+    text(s.into()).font(TextStyle { tracking: 0.0, ..k.ty.ui }.lh(24.0)).color(k.c.std_text)
 }
 
 /// Text inside overlay surfaces, which inherit the document's strong text colour.
 pub fn overlay_text(k: &Kit, s: impl Into<String>) -> El {
-    text(s).font(TextStyle { tracking: 0.0, ..k.ty.ui }.lh(24.0)).color(k.c.text_strong)
+    text(s.into()).font(TextStyle { tracking: 0.0, ..k.ty.ui }.lh(24.0)).color(k.c.text_strong)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

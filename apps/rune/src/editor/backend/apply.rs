@@ -420,6 +420,7 @@ impl EditorState {
                 if let Some(commit) = commit {
                     // Commit detail (history pane): only the selected commit.
                     if self.history.selected.as_deref() == Some(commit.as_str()) {
+                        self.history.detail_error = None;
                         let files = rune_kit::diff::parse(&patch.raw);
                         let files = if self.history.show_all_files {
                             files
@@ -445,20 +446,29 @@ impl EditorState {
             }
             (
                 Req::Diff {
-                    commit: Some(_), ..
+                    commit: Some(commit),
+                    ..
                 },
                 Err(e),
             ) => {
                 // Commit-detail diff (history pane): release its spinner and
-                // surface the failure — the changes patch lane is untouched.
+                // show the failure in the detail pane (with Retry) for the
+                // commit it was read for — the changes patch lane is untouched.
                 self.history.detail_loading = false;
-                self.notice = Some(err_notice(&e));
+                if self.history.selected.as_deref() == Some(commit.as_str()) {
+                    self.history.detail_error = Some((commit.clone(), e));
+                }
             }
             (Req::Diff { .. }, Err(e)) => {
                 self.changes.patch_loading = false;
                 self.changes.error = Some(e);
             }
-            (Req::History { skip, branch, path }, Ok(ReplyData::History(page))) => {
+            (
+                Req::History {
+                    skip, branch, path, ..
+                },
+                Ok(ReplyData::History(page)),
+            ) => {
                 let matches_filter = self.history.branch == *branch && self.history.path == *path;
                 if matches_filter {
                     // A page applies only at the offset it was read from: a
@@ -482,6 +492,26 @@ impl EditorState {
                     if applied {
                         if *skip == 0 {
                             self.history.empty_repo = page.empty_repo;
+                            // A reload that no longer lists the selected
+                            // commit would leave the pane on "Select a
+                            // commit". With more history to read, page on
+                            // until it turns up (new commits pushed it past
+                            // the window); with none, it was rewritten
+                            // (rebase, amend, reset), so drop the stale pick
+                            // and let `auto_select` land on HEAD.
+                            let missing = self.history.selected.clone().filter(|id| {
+                                id != crate::editor::history::UNCOMMITTED_ID
+                                    && !self.history.commits.iter().any(|c| &c.id == id)
+                            });
+                            if let Some(id) = missing {
+                                if page.next_skip.is_some() {
+                                    self.history.jump_to.get_or_insert(id);
+                                } else {
+                                    self.history.selected = None;
+                                    self.history.detail = None;
+                                    self.history.detail_loading = false;
+                                }
+                            }
                         }
                         self.history.graph = if self.history.path.is_some() {
                             None
@@ -498,13 +528,48 @@ impl EditorState {
                     self.history.loading_more = false;
                 }
             }
-            (Req::History { .. }, Err(e)) => {
-                self.history.loading = false;
-                self.history.loading_more = false;
-                if self.history.commits.is_empty() {
-                    self.history.error = Some(e);
-                } else {
-                    self.notice = Some(stale_notice(&e));
+            (Req::History { branch, path, .. }, Err(e)) => {
+                // A failure for a branch or file scope the list has moved on
+                // from says nothing about the rows on screen.
+                if self.history.branch == *branch && self.history.path == *path {
+                    self.history.loading = false;
+                    self.history.loading_more = false;
+                    if self.history.commits.is_empty() {
+                        self.history.error = Some(e);
+                    } else {
+                        self.notice = Some(stale_notice(&e));
+                    }
+                }
+            }
+            (
+                Req::HistorySearch {
+                    query,
+                    branch,
+                    path,
+                },
+                result,
+            ) => {
+                let search = &mut self.history.search;
+                let answers = search
+                    .asked
+                    .as_ref()
+                    .is_some_and(|(q, b, p)| q == query && b == branch && p == path);
+                if answers {
+                    search.loading = false;
+                    match result {
+                        Ok(ReplyData::HistorySearch(found)) => {
+                            search.id_set = found.ids.iter().cloned().collect();
+                            search.ids = found.ids;
+                            search.truncated = found.truncated;
+                            search.error = None;
+                            search.done = true;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            search.error = Some(e);
+                            search.done = false;
+                        }
+                    }
                 }
             }
             (Req::Branches, Ok(ReplyData::Branches(branches))) => {

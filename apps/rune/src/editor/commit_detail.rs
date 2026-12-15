@@ -69,7 +69,7 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
             .child(txt("⧉", T12, ink.muted))
-            .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+            .on_press(move |st: &mut State, tx: &mut Tx| {
                 mark_copied(st, &oid_press, tx);
                 tx.copy(oid_press.clone());
             })
@@ -92,13 +92,15 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
     }
     body = body.child(top);
 
-    body = body.child(txt(&commit.subject, T12M, ink.text));
+    // Long subjects, emails and bodies wrap inside the detail column
+    // instead of running off its right edge (Bottom layout is 380pt wide).
+    body = body.child(txt(&commit.subject, T12M, ink.text).wrap().w_full());
 
     // HEAD + ref badges — desktop `ui/badge.tsx` is a 20pt rounded-full pill
     // (HistoryTable only shrinks the font); the 14/15pt boxes used here let
     // the 16pt line-height glyphs poke through the border.
     if commit.head || !commit.refs.is_empty() {
-        let mut badges = row().items_center().gap(4.0);
+        let mut badges = row().w_full().flex_wrap().items_center().gap(4.0);
         if commit.head {
             badges = badges.child(
                 el().px(6.0)
@@ -151,11 +153,17 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
             .items_center()
             .gap(6.0)
             .child(history::author_avatar(&commit.author, ink))
-            .child(txt(
-                &format!("{author_line} · {}", format_time(commit.time)),
-                T12,
-                ink.muted,
-            )),
+            .child(
+                txt(
+                    &format!("{author_line} · {}", format_time(commit.time)),
+                    T12,
+                    ink.muted,
+                )
+                .wrap_anywhere()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+            ),
     );
 
     if let Some(d) = patch_detail
@@ -166,11 +174,11 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
         } else {
             format!(" <{}>", d.committer_email)
         };
-        body = body.child(txt(
-            &format!("Committer: {}{}", d.committer, ce),
-            T12,
-            ink.muted,
-        ));
+        body = body.child(
+            txt(&format!("Committer: {}{}", d.committer, ce), T12, ink.muted)
+                .wrap_anywhere()
+                .w_full(),
+        );
     }
 
     // Parents: clickable when loaded, muted-disabled otherwise.
@@ -194,7 +202,7 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
             let btn = if enabled {
                 btn.cursor(rune::Cursor::Pointer)
                     .hover(ink.panel)
-                    .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
                         history::select_commit_pub(st, &oid, tx);
                     })
                     .on_key(move |st: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
@@ -224,7 +232,7 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
         } else {
             body_text.to_string()
         };
-        body = body.child(txt(&shown, T12, ink.muted));
+        body = body.child(txt(&shown, T12, ink.muted).wrap_anywhere().w_full());
         if lines > 6 {
             let oid = commit.id.clone();
             let key_oid = commit.id.clone();
@@ -235,7 +243,7 @@ pub(crate) fn view_for(s: &State, ink: &Ink, commit: &GitViewCommit) -> El {
                     false,
                     ink,
                 )
-                .on_press_tx({
+                .on_press({
                     let oid = oid.clone();
                     move |st: &mut State, _tx: &mut Tx| toggle_body_expanded(st, &oid)
                 })
@@ -496,7 +504,7 @@ fn changed_file_row(
         .help(name.clone())
         .focusable(true)
         .focus_ring(2.0, 1.0, ink.accent)
-        .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+        .on_press(move |st: &mut State, tx: &mut Tx| {
             let diff = host_diff(st, host);
             if let Some(idx) = diff.file_index(&path) {
                 diff.scroll_to_file(idx, tx);
@@ -529,7 +537,7 @@ fn changed_file_row(
                 .control_size(ControlSize::Small)
                 .label(format!("Open file {}", f.path))
                 .help("Open file")
-                .on_press_tx(move |st: &mut State, tx: &mut Tx| {
+                .on_press(move |st: &mut State, tx: &mut Tx| {
                     crate::editor::files::open_doc(st, &open_path, None, tx);
                 })
                 .build(k)
@@ -586,7 +594,7 @@ pub(crate) fn uncommitted_view(s: &State, ink: &Ink) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
             .child(txt("Uncommitted changes", T12M, ink.text))
             .child(el().grow(1.0))
-            .child(btn_sm("Open in Changes", None, true, ink).on_press_tx(
+            .child(btn_sm("Open in Changes", None, true, ink).on_press(
                 |st: &mut State, _tx: &mut Tx| {
                     st.editor.section = Section::Changes;
                     st.editor.visited.insert(Section::Changes);
@@ -935,6 +943,54 @@ index 1111111..2222222 100644\n\
             rt.state.editor.history.detail.is_none(),
             "stale detail cleared for the new selection"
         );
+    }
+
+    /// Long subjects, emails and body lines wrap inside the detail column in
+    /// the Bottom layout instead of running past its right edge.
+    #[test]
+    fn long_detail_text_wraps_inside_the_column() {
+        let (mut s, _home, _guard) = detail_scene();
+        s.editor.history.commits[0].subject =
+            "A very long subject line that keeps going well past the width of the detail column "
+                .repeat(3);
+        if let Some(d) = s
+            .editor
+            .history
+            .detail
+            .as_mut()
+            .and_then(|p| p.detail.as_mut())
+        {
+            d.author_email = format!("someone@a-very-long-domain{}.example.com", "-x".repeat(60));
+            d.body = "One body line that is much longer than the detail column is wide, so it has to wrap. ".repeat(3);
+        }
+        let mut rt = Runtime::new(s, crate::view, (1512.0, 814.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let meta: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && in_meta(e))
+            .collect();
+        let column = meta
+            .iter()
+            .max_by(|a, b| (a.rect[2] * a.rect[3]).total_cmp(&(b.rect[2] * b.rect[3])))
+            .expect("metadata viewport mounted");
+        let right = column.rect[0] + column.rect[2] + 0.5;
+        // One line of T12 text, for telling a wrapped text from a clipped one.
+        let line = find_meta_text(&rt, "Parents").expect("parents row").rect[3];
+        for needle in ["A very long subject", "long-domain", "One body line"] {
+            let e = find_meta_text(&rt, needle).expect("text mounted");
+            assert!(
+                e.rect[0] + e.rect[2] <= right,
+                "{needle:?} overflows the column: {:?} vs right edge {right}",
+                e.rect
+            );
+            assert!(
+                e.rect[3] > line * 1.5,
+                "{needle:?} is cut off on one line instead of wrapping: {:?}",
+                e.rect
+            );
+        }
     }
 
     /// "Show more" expands the clamped body through the real press path.

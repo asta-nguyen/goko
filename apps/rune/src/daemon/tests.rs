@@ -653,3 +653,29 @@ fn a_real_daemon_serves_a_session() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn the_bootstrap_subscribes_to_bot_events() {
+    let home = TempHome::new("bots-subscribe");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let handler = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |message: Value, stream: &mut UnixStream| {
+            seen.lock().unwrap().push(message.clone());
+            write_json(stream, &reply_for(&message));
+        }) as Handler
+    };
+    let _fake = FakeDaemon::start(home.path(), handler);
+    let mut daemon = Daemon::spawn_connect_only(home.path(), || {});
+    let mut events = Events::default();
+    events.wait_for(&daemon, |event| matches!(event, UiEvent::Sessions(_)));
+    let subscribe = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|message| message["type"] == "events.subscribe")
+        .cloned()
+        .expect("the bootstrap subscribes to events");
+    assert_eq!(subscribe["features"], json!(["bots"]));
+    daemon.shutdown();
+}

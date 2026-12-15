@@ -138,7 +138,7 @@ impl Select {
     pub fn on_choose<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + Clone + 'static) -> Self {
         self.choose = Some(Box::new(move |v: &str| {
             let (f, v) = (f.clone(), v.to_owned());
-            Box::new(move |e: El| e.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &v, tx)))
+            Box::new(move |e: El| e.on_press(move |s: &mut S, tx: &mut Tx| f(s, &v, tx)))
         }));
         self
     }

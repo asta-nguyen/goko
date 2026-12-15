@@ -412,7 +412,7 @@ impl<S: 'static, T: 'static> Tree<S, T> {
             // on a folder it also opens or closes it, as a file tree's does.
             let pick = id.clone();
             let sel = sel.clone();
-            e = e.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            e = e.on_press(move |s: &mut S, tx: &mut Tx| {
                 let m = get_mut(s);
                 let plain = m.click(&pick, tx.mods());
                 if openable && plain {
@@ -423,7 +423,7 @@ impl<S: 'static, T: 'static> Tree<S, T> {
                 }
             });
             if !openable && let Some(f) = open.clone() {
-                e = e.on_double_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
+                e = e.on_double_press(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
             }
             e
         };

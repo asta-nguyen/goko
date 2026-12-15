@@ -63,7 +63,7 @@ impl SegmentedControl {
     pub fn on_pick<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static) -> Self {
         self.pick = Some(Box::new(move |i| {
             let f = f.clone();
-            Box::new(move |e: El| e.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s, i, tx)))
+            Box::new(move |e: El| e.on_press(move |s: &mut S, tx: &mut Tx| f(s, i, tx)))
         }));
         self
     }

@@ -166,6 +166,20 @@ pub fn configure_child(command: &mut tokio::process::Command) {
     }
 }
 
+pub fn kill_child_tree(
+    child: &mut tokio::process::Child,
+    #[cfg_attr(windows, allow(unused_variables))] pid: u32,
+    job: &ChildJob,
+) {
+    #[cfg(unix)]
+    if pid > 0 {
+        // SAFETY: configure_child made this child the leader of its own group.
+        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    job.terminate();
+    let _ = child.start_kill();
+}
+
 /// The handle that owns a child's process tree. Unix: the child's own process
 /// group (no handle needed); Windows: a kill-on-close Job Object.
 #[cfg(unix)]

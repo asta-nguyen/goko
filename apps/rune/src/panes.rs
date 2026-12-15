@@ -75,6 +75,13 @@ pub struct Pane {
     pub close_error: Option<String>,
 }
 
+/// A close that would stop a live session, awaiting confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseConfirm {
+    Tab { tab: String },
+    Session { key: String },
+}
+
 /// A binary split: `first` takes `ratio` of the space, `second` the rest,
 /// with the separator between them.
 #[derive(Clone, Debug)]
@@ -1220,13 +1227,20 @@ impl State {
             .map(|view| view.info.cwd.clone())
             .filter(|cwd| !cwd.is_empty())
             .unwrap_or(fallback_cwd);
+        // Named like New tab's shell: a loose one gets a generated name, so
+        // two split panes never both read "bash".
+        let title = if project_id.is_none() {
+            sessions::generate_session_name()
+        } else {
+            String::new()
+        };
         self.launch_session_placed(
             SessionLaunch {
                 argv: vec![backend::default_shell()],
                 cwd,
                 project_id,
                 agent: "shell".to_string(),
-                title: String::new(),
+                title,
             },
             Placement::Split {
                 tab: tab_id,
@@ -1283,17 +1297,105 @@ impl State {
         tab.closing = true;
     }
 
-    /// The controls bar's Close pane: begin the focused pane's close.
-    pub fn close_focused_pane(&mut self) {
-        let Some(tab) = self.current_tab() else {
-            return;
-        };
-        let (tab_id, pane_id) = (tab.id.clone(), tab.active_pane.clone());
-        self.begin_close_pane(&tab_id, &pane_id);
+    fn live_session_label(&self, key: &str) -> Option<String> {
+        let view = self.session_by_key(key).filter(|view| !view.ended())?;
+        if view.agent_id().is_some_and(|agent| agent != "shell") {
+            return view.agent_label(&self.data.agents).map(str::to_owned);
+        }
+        let title = view.title();
+        Some(if title.is_empty() {
+            "A terminal session".into()
+        } else {
+            title
+        })
     }
 
-    /// The sidebar row's Close pane: a placed session begins the pane-close
-    /// lifecycle; an unplaced one is stopped (force) or deleted when ended.
+    fn live_sessions_in(&self, panes: &[&Pane]) -> Vec<String> {
+        panes
+            .iter()
+            .filter(|pane| pane.closing_at.is_none())
+            .filter_map(|pane| self.live_session_label(&pane.session))
+            .collect()
+    }
+
+    /// The tab's close X asks before stopping any live session in the tab.
+    pub fn request_close_tab(&mut self, index: usize) {
+        let Some(tab) = self.open_tabs.get(index) else {
+            return;
+        };
+        if self
+            .live_sessions_in(&collect_panes(&tab.layout))
+            .is_empty()
+        {
+            self.begin_close_tab(index);
+        } else {
+            self.close_confirm = Some(CloseConfirm::Tab {
+                tab: tab.id.clone(),
+            });
+        }
+    }
+
+    /// The controls bar's Close pane uses the same guard as a sidebar close.
+    pub fn request_close_focused_pane(&mut self) {
+        if let Some(key) = self.focused_pane_key() {
+            self.request_close_session(&key);
+        }
+    }
+
+    pub fn request_close_session(&mut self, key: &str) {
+        if self.open_tabs.iter().any(|tab| {
+            pane_by_session(&tab.layout, key).is_some_and(|pane| pane.closing_at.is_some())
+        }) {
+            return;
+        }
+        if self.live_session_label(key).is_some() {
+            self.close_confirm = Some(CloseConfirm::Session {
+                key: key.to_owned(),
+            });
+        } else {
+            self.close_session(key);
+        }
+    }
+
+    /// The confirmation's Stop and close: run the close it held. A tab or
+    /// pane that went away meanwhile closes nothing.
+    pub fn confirm_close(&mut self) {
+        match self.close_confirm.take() {
+            Some(CloseConfirm::Tab { tab }) => {
+                if let Some(index) = self.open_tabs.iter().position(|t| t.id == tab) {
+                    self.begin_close_tab(index);
+                }
+            }
+            Some(CloseConfirm::Session { key }) if self.session_by_key(&key).is_some() => {
+                self.close_session(&key);
+            }
+            Some(CloseConfirm::Session { .. }) => {}
+            None => {}
+        }
+    }
+
+    /// The live sessions the confirmation would stop, plus the title for a tab close.
+    pub fn close_confirm_subject(&self) -> Option<(Vec<String>, String)> {
+        match self.close_confirm.as_ref()? {
+            CloseConfirm::Tab { tab } => {
+                let tab = self.open_tabs.iter().find(|t| &t.id == tab)?;
+                Some((
+                    self.live_sessions_in(&collect_panes(&tab.layout)),
+                    tab.title.clone(),
+                ))
+            }
+            CloseConfirm::Session { key } => {
+                self.session_by_key(key)?;
+                Some((
+                    self.live_session_label(key).into_iter().collect(),
+                    String::new(),
+                ))
+            }
+        }
+    }
+
+    /// Close after confirmation or an internal cleanup: placed sessions begin
+    /// the pane-close lifecycle; others are stopped or deleted when ended.
     pub fn close_session(&mut self, key: &str) {
         let located = self.open_tabs.iter().find_map(|tab| {
             pane_by_session(&tab.layout, key).map(|p| (tab.id.clone(), p.id.clone()))
@@ -1963,6 +2065,14 @@ pub fn terminal_workspace(s: &State, ink: &Ink) -> El {
 /// The Terminal view with no open tab: the line, then start buttons for
 /// the target. A selected workspace with no project offers Add Project.
 fn start_view(s: &State, ink: &Ink) -> El {
+    let target = start_target(s);
+    // Say what works from here: with no project there are no start buttons
+    // below, only Add Project and New tab's shell.
+    let line = if target.is_some() {
+        "No terminal sessions. Start one below, from the sidebar, or with New tab."
+    } else {
+        "No terminal sessions. Add a project to start an agent in it, or open a shell with New tab."
+    };
     let mut empty = col()
         .grow(1.0)
         .min_w(0.0)
@@ -1974,17 +2084,13 @@ fn start_view(s: &State, ink: &Ink) -> El {
         .gap(12.0)
         .px(16.0)
         .child(
-            theme::txt(
-                "No terminal sessions — start one from the sidebar or New tab",
-                theme::T12,
-                ink.muted,
-            )
-            .wrap()
-            .shrink()
-            .align(rune::Align::Center)
-            .max_w(340.0),
+            theme::txt(line, theme::T12, ink.muted)
+                .wrap()
+                .shrink()
+                .align(rune::Align::Center)
+                .max_w(420.0),
         );
-    let Some(target) = start_target(s) else {
+    let Some(target) = target else {
         // The sidebar's own button, keyed apart so the two never share one.
         return empty.child(sidebar::add_project(ink).key("terminal-add-project"));
     };
@@ -2084,7 +2190,7 @@ fn start_button(
             .motion(theme::STATE_SPRING)
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 action(s);
                 crate::yield_focus(s, tx);
             });
@@ -2280,13 +2386,19 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
             line.on_link(|s: &mut State, id: &str, tx: &mut Tx| s.open_terminal_link(id, tx))
         })
         .collect();
+    // In a split the focused pane is the one Stop, Close pane and the keys
+    // act on, so it gets a full accent border and every pane names itself.
+    let split = matches!(tab.layout, Layout::Split(_));
     let border = if s.drop_pane.as_deref() == Some(key.as_str()) {
         ink.accent
+    } else if focused && split {
+        ink.accent.alpha(0.85)
     } else if focused {
         ink.accent.alpha(0.4)
     } else {
         ink.accent.alpha(0.0)
     };
+    let name_tag = split.then(|| pane_name_tag(&title, focused, ink));
     let mut cell = el()
         .key(format!("pane:{}", pane.id))
         .label(title)
@@ -2494,6 +2606,9 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
             cell = cell.child(preedit_el(&s.preedit, ink).absolute(x, y));
         }
     }
+    if let Some(tag) = name_tag {
+        cell = cell.child(tag);
+    }
     if pane.closing_at.is_some() {
         cell = cell.child(closing_badge(s, ink, pane, &key));
     } else if let Some(att) = s.attachments.get(&key)
@@ -2502,6 +2617,36 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
         cell = cell.child(find_bar(&att.find, ink, &key));
     }
     cell
+}
+
+/// A split pane's name in its top-right corner, so each pane can be told
+/// apart (the controls bar names only the focused one): accent on the focused
+/// pane, muted on the others.
+fn pane_name_tag(title: &str, focused: bool, ink: &Ink) -> El {
+    row()
+        .pin(None, Some(6.0), Some(8.0), None)
+        .h(20.0)
+        .px(6.0)
+        .items_center()
+        .radius(4.0)
+        .fill(ink.panel.alpha(0.9))
+        .border(
+            1.0,
+            if focused {
+                ink.accent.alpha(0.6)
+            } else {
+                ink.border
+            },
+        )
+        .child(
+            theme::txt(
+                title,
+                theme::T11M,
+                if focused { ink.accent } else { ink.muted },
+            )
+            .max_w(220.0)
+            .truncate_middle(),
+        )
 }
 
 /// The `TextEdit` of `key`'s find query. The field's events can outlive the
@@ -2563,7 +2708,7 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
     );
     bar = bar.child(theme::txt(&find.count_label(), theme::T12, ink.muted).min_w(58.0));
     bar = bar.child(
-        theme::btn_sm("Aa", None, find.case_sensitive, ink).on_press_tx(
+        theme::btn_sm("Aa", None, find.case_sensitive, ink).on_press(
             move |s: &mut State, _tx: &mut Tx| {
                 s.with_attachment(&case, |att, ink| {
                     att.find.case_sensitive = !att.find.case_sensitive;
@@ -2573,17 +2718,17 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
             },
         ),
     );
-    bar = bar.child(theme::btn_sm("Prev", None, false, ink).on_press_tx(
+    bar = bar.child(theme::btn_sm("Prev", None, false, ink).on_press(
         move |s: &mut State, _tx: &mut Tx| {
             s.with_attachment(&prev, |att, ink| att.step(false, ink, &prev));
         },
     ));
-    bar = bar.child(theme::btn_sm("Next", None, false, ink).on_press_tx(
+    bar = bar.child(theme::btn_sm("Next", None, false, ink).on_press(
         move |s: &mut State, _tx: &mut Tx| {
             s.with_attachment(&next, |att, ink| att.step(true, ink, &next));
         },
     ));
-    bar.child(theme::btn_sm("Close", None, false, ink).on_press_tx(
+    bar.child(theme::btn_sm("Close", None, false, ink).on_press(
         move |s: &mut State, tx: &mut Tx| {
             s.close_terminal_find(&close, tx);
         },
@@ -2652,7 +2797,7 @@ fn badge_button(label: &str, tone: Color, ink: &Ink, f: impl Fn(&mut State) + 's
         .focus_ring(2.0, 1.0, ink.accent)
         .hover(tone.alpha(0.12))
         .child(theme::txt(label, theme::T11M, tone))
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             f(s);
             crate::yield_focus(s, tx);
         })
@@ -2717,6 +2862,109 @@ mod tests {
         s.upsert_session(info.clone());
         s.focus_session_tab(&key);
         (key, info)
+    }
+
+    fn give_agent(s: &mut State, key: &str, agent: &str) {
+        let view = s
+            .data
+            .sessions
+            .iter_mut()
+            .find(|v| v.info.id == key)
+            .unwrap();
+        view.meta = Some(app_core::store::SessionMeta {
+            session_id: key.to_owned(),
+            project_id: None,
+            agent: agent.into(),
+            argv: vec![],
+            cwd: "/work/repo".into(),
+            title: String::new(),
+            created_at: 0,
+            workspace_id: None,
+        });
+    }
+
+    #[test]
+    fn a_loose_split_pane_gets_a_generated_name_like_a_new_tab() {
+        let mut s = state();
+        s.data.connected = true;
+        let _ = tabbed_session(&mut s, "zen-sparrow");
+        s.split_active(Direction::SideBySide);
+        let Some(Pending::Create { launch, .. }) = s.pending.first() else {
+            panic!("the split asked for a session");
+        };
+        assert!(
+            sessions::is_generated_name(&launch.title),
+            "not a bare shell name: {:?}",
+            launch.title
+        );
+    }
+
+    #[test]
+    fn closing_a_running_agent_asks_first() {
+        let mut s = state();
+        let (agent, _) = tabbed_session(&mut s, "fix the parser");
+        give_agent(&mut s, &agent, "claude");
+        let agent_tab = s.active_tab;
+        s.request_close_tab(agent_tab);
+        assert!(
+            !s.open_tabs[agent_tab].closing,
+            "the agent keeps running until the user says"
+        );
+        assert_eq!(
+            s.close_confirm,
+            Some(CloseConfirm::Tab {
+                tab: s.open_tabs[agent_tab].id.clone()
+            })
+        );
+        let (agents, title) = s.close_confirm_subject().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(title, "fix the parser");
+        // Cancel keeps the tab; asking again and confirming closes it.
+        s.close_confirm = None;
+        s.request_close_focused_pane();
+        assert_eq!(s.close_confirm, Some(CloseConfirm::Session { key: agent }));
+        s.confirm_close();
+        assert!(s.close_confirm.is_none());
+        assert!(
+            collect_panes(&s.open_tabs[agent_tab].layout)[0]
+                .closing_at
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn closing_a_live_shell_requires_confirmation_for_tab_and_pane() {
+        let mut s = state();
+        let (shell, mut info) = tabbed_session(&mut s, "zsh");
+        give_agent(&mut s, &shell, "shell");
+        let tab = s.active_tab;
+
+        s.request_close_tab(tab);
+        assert!(matches!(s.close_confirm, Some(CloseConfirm::Tab { .. })));
+        assert!(!s.open_tabs[tab].closing);
+
+        s.close_confirm = None;
+        s.request_close_focused_pane();
+        assert_eq!(
+            s.close_confirm,
+            Some(CloseConfirm::Session { key: shell.clone() })
+        );
+        assert!(!s.open_tabs[tab].closing);
+
+        s.close_confirm = None;
+        s.request_close_session(&shell);
+        assert_eq!(s.close_confirm, Some(CloseConfirm::Session { key: shell }));
+        assert!(!s.open_tabs[tab].closing);
+        s.close_confirm = None;
+
+        info.state = DaemonState::Exited;
+        s.upsert_session(info);
+        s.request_close_tab(tab);
+        assert!(
+            s.close_confirm.is_none(),
+            "an ended shell closes immediately"
+        );
+        assert!(s.open_tabs[tab].closing);
     }
 
     /// An attachment whose terminal printed `line0` … `line99`, rows drawn.
@@ -2966,6 +3214,7 @@ mod tests {
             },
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info.clone())).unwrap();
         assert!(s.drain_pending());
@@ -3001,6 +3250,7 @@ mod tests {
             },
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -3028,6 +3278,7 @@ mod tests {
             placement: Placement::Tab,
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -3174,6 +3425,7 @@ mod tests {
             },
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -3326,6 +3578,7 @@ mod tests {
             },
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();
@@ -3626,6 +3879,7 @@ mod tests {
             },
             workspace_id: None,
             handoff: None,
+            show: false,
         });
         reply_tx.send(Ok(info)).unwrap();
         s.drain_pending();

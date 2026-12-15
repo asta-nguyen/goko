@@ -421,6 +421,34 @@ fn clean_merge_message(raw: &str) -> Option<String> {
 
 /// Unified diff for one layer: `staged`, `unstaged`, `untracked`, `conflict`
 /// (file layers), or `commit` (whole-commit patch with a changed-file list).
+pub fn commit_range_diff(
+    checkout: &Path,
+    base: &str,
+    candidate: &str,
+) -> Result<GitViewDiff, BridgeError> {
+    let base = object_id(base)?;
+    let candidate = object_id(candidate)?;
+    let (patch, truncated) = worktrees::git_bounded(
+        checkout,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            candidate,
+            "--",
+        ],
+        128 * 1024,
+    )?;
+    Ok(GitViewDiff {
+        label: format!("{base}..{candidate}"),
+        patch: String::from_utf8_lossy(&patch).into_owned(),
+        truncated,
+        files: Vec::new(),
+        detail: None,
+    })
+}
+
 pub fn diff(
     checkout: &Path,
     layer: &str,
@@ -644,6 +672,21 @@ pub fn history(
     branch: Option<&str>,
     path: Option<&str>,
 ) -> Result<GitViewHistory, BridgeError> {
+    history_window(checkout, skip, HISTORY_PAGE, branch, path)
+}
+
+/// [`history`] with the page size chosen by the caller: a refresh re-reads
+/// every row the list already shows (`count` = rows loaded) so reloading
+/// page one never drops the pages loaded after it.
+/// `count` is clamped to at least one page.
+pub fn history_window(
+    checkout: &Path,
+    skip: u64,
+    count: u64,
+    branch: Option<&str>,
+    path: Option<&str>,
+) -> Result<GitViewHistory, BridgeError> {
+    let count = count.max(HISTORY_PAGE);
     let path = path.map(validate_history_path).transpose()?;
     let head_oid = head_oid(checkout)?;
     if path.is_some() && head_oid.is_empty() {
@@ -663,7 +706,7 @@ pub fn history(
                     empty_repo: false,
                 });
             }
-            let max_arg = format!("--max-count={}", skip.saturating_add(HISTORY_PAGE + 1));
+            let max_arg = format!("--max-count={}", skip.saturating_add(count + 1));
             // `--literal-pathspecs` makes the path a literal, not a glob or
             // magic pathspec. `--follow` is only valid with one path.
             let mut args = vec![
@@ -685,7 +728,7 @@ pub fn history(
         }
         None => {
             let skip_arg = format!("--skip={skip}");
-            let max_arg = format!("--max-count={}", HISTORY_PAGE + 1);
+            let max_arg = format!("--max-count={}", count + 1);
             // `--topo-order` keeps every parent after its children before
             // `--skip` and `--max-count` page the ordered walk; date order can
             // emit a parent first.
@@ -716,9 +759,9 @@ pub fn history(
         let start = start.min(commits.len());
         commits.drain(..start);
     }
-    let next_skip = if commits.len() as u64 > HISTORY_PAGE {
-        commits.truncate(HISTORY_PAGE as usize);
-        Some(skip + HISTORY_PAGE)
+    let next_skip = if commits.len() as u64 > count {
+        commits.truncate(count as usize);
+        Some(skip + count)
     } else {
         None
     };
@@ -727,6 +770,100 @@ pub fn history(
         next_skip,
         empty_repo: head_oid.is_empty(),
     })
+}
+
+/// Commits the history filter matches across the whole history, not only the
+/// pages loaded so far.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct GitViewHistorySearch {
+    /// Matching commit ids in the list's own (topological) order.
+    pub ids: Vec<String>,
+    /// `true` when the walk stopped at [`HISTORY_SEARCH_MAX`] commits.
+    pub truncated: bool,
+}
+
+/// Most commits one history search walks.
+pub const HISTORY_SEARCH_MAX: u64 = 200_000;
+
+/// Search the history the list shows (same refs, order and file scope) for
+/// commits whose id, subject or author contain every whitespace term of
+/// `query`, case-insensitively, the rule the filter uses on loaded rows.
+pub fn history_search(
+    checkout: &Path,
+    query: &str,
+    branch: Option<&str>,
+    path: Option<&str>,
+) -> Result<GitViewHistorySearch, BridgeError> {
+    let terms: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    if terms.is_empty() {
+        return Ok(GitViewHistorySearch::default());
+    }
+    let path = path.map(validate_history_path).transpose()?;
+    if head_oid(checkout)?.is_empty() {
+        return Ok(GitViewHistorySearch::default());
+    }
+    let cap = if path.is_some() {
+        FILE_HISTORY_MAX
+    } else {
+        HISTORY_SEARCH_MAX
+    };
+    let max_arg = format!("--max-count={}", cap + 1);
+    let mut args = vec![
+        "--literal-pathspecs",
+        "log",
+        "--format=%H%x00%an%x00%s",
+        "--topo-order",
+    ];
+    if path.is_some() {
+        args.push("--follow");
+    }
+    args.push(max_arg.as_str());
+    match branch {
+        Some(branch) => {
+            verify_branch_ref(checkout, branch)?;
+            args.push("--end-of-options");
+            args.push(branch);
+        }
+        None if path.is_none() => args.extend(["--branches", "--tags", "--remotes"]),
+        None => {}
+    }
+    if let Some(path) = path {
+        args.push("--");
+        args.push(path);
+    }
+    let out = worktrees::git(checkout, &args)?;
+    let mut ids = Vec::new();
+    let mut walked = 0u64;
+    let mut truncated = false;
+    for line in out.split(|b| *b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        walked += 1;
+        if walked > cap {
+            truncated = true;
+            break;
+        }
+        let f: Vec<&[u8]> = line.splitn(3, |b| *b == 0).collect();
+        if f.len() < 3 {
+            continue;
+        }
+        let id = lossy(f[0]);
+        let id_l = id.to_lowercase();
+        let author = lossy(f[1]).to_lowercase();
+        let subject = lossy(f[2]).to_lowercase();
+        if terms
+            .iter()
+            .all(|t| id_l.contains(t) || subject.contains(t) || author.contains(t))
+        {
+            ids.push(id);
+        }
+    }
+    Ok(GitViewHistorySearch { ids, truncated })
 }
 
 /// A file scope is one checkout-relative path with no parent or root
@@ -2633,11 +2770,52 @@ mod tests {
         assert_eq!(page1.commits.len(), 6);
         assert_eq!(page1.next_skip, None);
 
+        // A refresh re-reads every listed row in one window; the next page
+        // continues after it.
+        let window = history_window(&root, 0, 103, None, None).unwrap();
+        assert_eq!(window.commits.len(), 103);
+        assert_eq!(window.next_skip, Some(103));
+        assert_eq!(window.commits[..100], page0.commits[..]);
+        let rest = history_window(&root, 103, 0, None, None).unwrap();
+        assert_eq!(rest.commits.len(), 3);
+        assert_eq!(rest.next_skip, None);
+
         let dir = TempDir::new("empty-history");
         let empty = dir.path().canonicalize().unwrap();
         git_ok(&empty, &["init", "-b", "main"]);
         let page = history(&empty, 0, None, None).unwrap();
         assert!(page.commits.is_empty() && page.next_skip.is_none() && page.empty_repo);
+    }
+
+    #[test]
+    fn history_search_finds_commits_beyond_the_loaded_pages() {
+        let (_t, root) = repository("history-search");
+        for i in 0..150 {
+            let subject = if i % 50 == 0 {
+                format!("daemon change {i}")
+            } else {
+                format!("c{i}")
+            };
+            git_ok(&root, &["commit", "-q", "--allow-empty", "-m", &subject]);
+        }
+        let found = history_search(&root, "DAEMON change", None, None).unwrap();
+        assert_eq!(found.ids.len(), 3, "matches outside page one count too");
+        assert!(!found.truncated);
+        // Same order as the list: newest first.
+        let all = history_window(&root, 0, 1000, None, None).unwrap();
+        let order: Vec<&str> = all
+            .commits
+            .iter()
+            .filter(|c| c.subject.starts_with("daemon"))
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(found.ids, order);
+        assert!(history_search(&root, "   ", None, None)
+            .unwrap()
+            .ids
+            .is_empty());
+        let by_hash = history_search(&root, &all.commits[120].id[..10], None, None).unwrap();
+        assert_eq!(by_hash.ids, vec![all.commits[120].id.clone()]);
     }
 
     #[test]
