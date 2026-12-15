@@ -244,7 +244,7 @@ pub struct State {
     workspace_remove_confirm: Option<String>,
     /// The worktree or project removal awaiting confirmation.
     sidebar_confirm: Option<sidebar::SidebarConfirm>,
-    /// A tab or pane close that would stop a running agent, awaiting the
+    /// A tab or pane close that would stop a live session, awaiting the
     /// user's word.
     pub close_confirm: Option<panes::CloseConfirm>,
     /// Monotonic token correlating a workspace-name prompt with its reply.
@@ -1419,8 +1419,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .min_h(0.0)
             .child(chrome::tab_bar(s, ink));
-        if let Some(confirm) = &s.close_confirm {
-            stack = stack.child(chrome::close_confirm_bar(s, ink, confirm));
+        if s.close_confirm.is_some() {
+            stack = stack.child(chrome::close_confirm_bar(s, ink));
         }
         if s.view == View::Terminal {
             stack = stack.child(chrome::controls_bar(s, ink));

@@ -274,7 +274,7 @@ fn session_actions(ink: &Ink, session_id: String, title: &str) -> El {
             &format!("Close pane {title}"),
             format!("sidebar-action:close:{session_id}"),
             move |s: &mut State| {
-                s.close_session(&close);
+                s.request_close_session(&close);
             },
         ))
 }

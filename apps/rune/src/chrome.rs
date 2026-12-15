@@ -1151,22 +1151,23 @@ fn switch_item(
     b
 }
 
-/// The question a close asks before it stops a running agent: which agent,
-/// in which tab, with Stop and close and Cancel.
-pub fn close_confirm_bar(s: &State, ink: &Ink, _confirm: &crate::panes::CloseConfirm) -> El {
-    let Some((agents, title)) = s.close_confirm_subject() else {
+/// The question a close asks before stopping live terminal sessions.
+pub fn close_confirm_bar(s: &State, ink: &Ink) -> El {
+    let Some((sessions, title)) = s.close_confirm_subject() else {
         return el();
     };
-    let who = match agents.as_slice() {
-        [] => "A session".to_string(),
-        [one] => one.clone(),
-        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
-    };
-    let verb = if agents.len() > 1 { "are" } else { "is" };
-    let message = if title.is_empty() {
-        format!("{who} {verb} still running. Closing stops it.")
+    let location = if title.is_empty() {
+        String::new()
     } else {
-        format!("{who} {verb} still running in {title}. Closing stops it.")
+        format!(" in {title}")
+    };
+    let message = match sessions.as_slice() {
+        [] => "The session has already ended.".to_owned(),
+        [one] => format!("{one} is still running{location}. Closing stops it."),
+        [first, rest @ ..] => format!(
+            "{first} and {} more are still running{location}. Closing stops them.",
+            rest.len()
+        ),
     };
     let stop = row()
         .key("close-confirm-stop")
