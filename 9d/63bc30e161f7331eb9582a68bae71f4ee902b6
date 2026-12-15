@@ -1,0 +1,35 @@
+apps/rune/src/main.rs
+  s_e78c470be9616f::t_ade6bab8b69593 247,1422-1423
+docs/agent-devkit/INDEX.md
+  s_e78c470be9616f::t_fcb501fa1ae1f3 35
+  s_e78c470be9616f::t_0613a7075ca421 36
+apps/rune/src/chrome.rs
+  s_e78c470be9616f::t_3ce863af22cd3b 1154-1156,1159-1160,1162-1170
+apps/rune/src/sidebar.rs
+  s_e78c470be9616f::t_3743c0ed61a336 277
+apps/rune/src/panes.rs
+  s_e78c470be9616f::t_00c6fcbe7e7985 78,82,1300-1313,1317,1321,1327,1338,1340-1348,1350-1353,1355-1356,1369-1372,1377,1379-1390,1392-1394,1397-1398,2925,2948-2951,2955-2959
+  s_e78c470be9616f::t_7b4d6b5c007708 2903,2933,2935-2938,2940-2947,2952-2954,2960-2967
+  s_e78c470be9616f::t_cab96b69259ee4 1391
+docs/agent-devkit/changes/archive/2026-12-14-confirm-terminal-close/delta.md
+  s_e78c470be9616f::t_7d93f855a362b4 1-62
+docs/llm/domains/rune-chrome.md
+  s_e78c470be9616f::t_635874cc5355ea 650-656,664,666-668,670,888,1021,1306
+  s_e78c470be9616f::t_151a4362a4b8fa 130-159,889-890,1014-1016,1723
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9d63bc30e161f7331eb9582a68bae71f4ee902b6",
+  "prompts": {},
+  "sessions": {
+    "s_e78c470be9616f": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "polydactyl-cocoa",
+        "model": "unknown"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
