@@ -17,7 +17,7 @@ same entry. Keep each link on one line: What's new shows it as its text. The
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-14
+## [0.6.0] - 2026-12-15
 
 ### Added
 
