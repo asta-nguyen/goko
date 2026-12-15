@@ -74,6 +74,7 @@ impl BotsHome {
     ) -> Result<Self, BotError> {
         validate_name(name)?;
         validate_purpose(purpose)?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

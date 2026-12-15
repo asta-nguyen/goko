@@ -2344,7 +2344,7 @@ fn tidy_post_text(text: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl TeamChat {
     pub(crate) fn queued_wakes(&self, thread_id: &str) -> usize {
         self.queues

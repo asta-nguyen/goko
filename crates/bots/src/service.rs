@@ -1267,6 +1267,7 @@ mod tests {
     };
     use protocol::message::ErrorCode;
     use std::path::Path;
+    #[cfg(unix)]
     use std::time::Duration;
 
     fn create(name: &str) -> BotCreate {

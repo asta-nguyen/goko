@@ -218,11 +218,6 @@ pub fn argv_for_account(
             // `env`; the dir stays a single argv element even with spaces.
             // Windows has no `/usr/bin/env`: a named account there shares the
             // default environment (documented v1 degradation).
-            #[cfg(windows)]
-            let env_word: Option<String> = {
-                let _ = account;
-                None
-            };
             #[cfg(not(windows))]
             let env_word = match (agent, account.dir.as_ref()) {
                 ("claude", Some(dir)) => Some(format!("CLAUDE_CONFIG_DIR={}", dir.display())),
