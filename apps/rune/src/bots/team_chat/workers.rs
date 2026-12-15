@@ -1,7 +1,7 @@
 //! Read-only coordinator context in a team thread. Worker-origin text is never markdown.
 
 use protocol::team::{
-    TeamDispatch, TeamGate, TeamPreset, TeamTaskStatus, TeamThreadDetail, TeamWorker,
+    TeamDispatch, TeamGate, TeamPreset, TeamTask, TeamTaskStatus, TeamThreadDetail, TeamWorker,
     TeamWorkerAction, TeamWorkerStatus,
 };
 use rune::{El, ScrollSpec, col, row};
@@ -11,30 +11,22 @@ use serde_json::Value;
 use crate::State;
 use crate::theme::{self, Ink, T11, T11M, T12, T12M};
 
+fn task_title(task: &TeamTask) -> String {
+    let mut title = format!("{} - {}", task.id, task.title);
+    if !task.depends_on.is_empty() {
+        title.push_str(&format!(" (after {})", task.depends_on.join(", ")));
+    }
+    title
+}
+
 pub(super) fn tasks(ink: &Ink, detail: &TeamThreadDetail) -> Option<El> {
     if detail.tasks.is_empty() {
         return None;
     }
     let mut list = col().w_full().min_w(0.0).gap(4.0);
     for task in &detail.tasks {
-        let status = match task.status {
-            TeamTaskStatus::Pending => "Pending",
-            TeamTaskStatus::Ready => "Ready",
-            TeamTaskStatus::Dispatched => "Dispatched",
-            TeamTaskStatus::Completed => "Completed",
-            TeamTaskStatus::Failed => "Failed",
-            TeamTaskStatus::Blocked => "Blocked",
-        };
-        let color = match task.status {
-            TeamTaskStatus::Completed => ink.success,
-            TeamTaskStatus::Blocked | TeamTaskStatus::Failed => ink.warning,
-            TeamTaskStatus::Dispatched => ink.accent,
-            _ => ink.muted,
-        };
-        let mut label = format!("{} - {}", task.id, task.title);
-        if !task.depends_on.is_empty() {
-            label.push_str(&format!(" (after {})", task.depends_on.join(", ")));
-        }
+        let (status, color) = task_status(task.status, ink);
+        let label = task_title(task);
         let mut line = row()
             .w_full()
             .min_w(0.0)
@@ -44,7 +36,8 @@ pub(super) fn tasks(ink: &Ink, detail: &TeamThreadDetail) -> Option<El> {
                 theme::txt(&label, T11M, ink.text)
                     .grow(1.0)
                     .min_w(0.0)
-                    .truncate(),
+                    .truncate()
+                    .help(&label),
             )
             .child(theme::txt(status, T11, color));
         if let Some(reason) = &task.block_reason {
@@ -102,6 +95,7 @@ pub(super) fn panel(
         body = body.child(theme::txt("Tasks", T11M, ink.muted));
         for task in &detail.tasks {
             let (label, color) = task_status(task.status, ink);
+            let title = task_title(task);
             let assignee = detail
                 .workers
                 .iter()
@@ -117,11 +111,11 @@ pub(super) fn panel(
                 .radius(6.0)
                 .fill(ink.text.alpha(0.04))
                 .child(
-                    theme::txt(&format!("{} - {}", task.id, task.title), T11M, ink.text)
+                    theme::txt(&title, T11M, ink.text)
                         .w_full()
                         .min_w(0.0)
                         .truncate()
-                        .help(&task.title),
+                        .help(&title),
                 )
                 .child(
                     row()
