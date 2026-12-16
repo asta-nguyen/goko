@@ -1,8 +1,9 @@
 # Rune chrome
 
 The `goko-rune` app renders the Goko header, project sidebar, workspace tabs,
-terminal panes, session controls and Settings. Tabs and panes attach to
-daemon sessions, joined with stored app metadata. The sidebar lists
+terminal panes, session controls, Settings, and the Bots view (see [Goko bots](goko-bots.md)). Terminal tabs and panes attach to
+daemon sessions, joined with stored app metadata; read-only file preview tabs
+are ephemeral and separate from those sessions. The sidebar lists
 registered projects and worktrees from the app backend; checkout selection
 passes through the editor's draft guard. See [Rune editor](rune-editor.md)
 for project, Git, file and ACP work in the Editor view.
@@ -66,6 +67,24 @@ The system SHALL let the user hand off the focused pane of a registered project'
 
 Evidence: `apps/rune/src/handoff.rs`, `apps/rune/src/tab_debug.rs`, `apps/rune/src/main.rs`, `apps/rune/src/sessions.rs`, `apps/rune/src/editor/backend.rs`, `crates/app-core/src/handoff.rs`, `crates/app-core/src/accounts.rs`, `crates/app-core/src/agents.rs`, `crates/app-core/src/session_debug.rs`
 
+### RNC-agent-resume
+
+The system SHALL capture the exact active conversation when stopping a Codex, Devin, OpenCode, or Antigravity preset pane, and offer Resume in that pane to reopen only that verified conversation with its original profile and checkout.
+
+#### Scenario: stop and resume a verified conversation
+
+- GIVEN an agent preset pane exposes its active conversation and the conversation is saved in the original profile and checkout
+- WHEN the user presses Stop and then Resume
+- THEN the replacement PTY resumes that exact ID without changing the pane, tab, split layout, or workspace
+
+#### Scenario: the original conversation cannot be verified
+
+- GIVEN the identity is missing, stale, ambiguous, or no longer verifies against the original profile and checkout
+- WHEN the user presses Stop and then Resume
+- THEN Stop still ends the process, and Resume keeps the stopped pane and shows why it cannot reopen rather than guessing an ID or opening a new conversation
+
+Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/sidebar.rs`, `apps/rune/src/sessions.rs`, `apps/rune/src/editor/backend.rs`, `crates/app-core/src/agents.rs`, `crates/app-core/src/session_debug.rs`, `crates/app-core/src/handoff.rs`
+
 ### RNC-alt-shortcuts
 
 The system SHALL bind `⌥1`–`⌥9` to the Nth visible tab, `⌥←`/`⌥→` to the previous/next visible tab wrapping around, and `⌥↑`/`⌥↓` to walk the sidebar's actionable rows in render order — projects and their root checkouts, session rows, worktree groups and worktree checkouts, and Unassigned — highlighting the landed row and running the same action its press runs, in the Terminal view only and under the same owned-input rules as the `⌘` shortcuts, leaving the chord to the terminal when its target does not exist.
@@ -108,13 +127,62 @@ The system SHALL bind `⌘T` to a new shell tab, `⌘1`–`⌘9` to the Nth visi
 
 Evidence: `apps/rune/src/main.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/chrome.rs`
 
+### RNC-chat-file-links
+
+The system SHALL open a local `file:///` link in a bot or team chat message as a read-only file preview tab only for a regular file that, after resolving symbolic links, is still inside a registered project checkout or one of its worktrees, open `http(s)` and `mailto` links externally, and refuse a `file://` link naming another host, a missing file, a file outside every registered checkout, or a symbolic link that leaves its checkout, with a notice.
+
+#### Scenario: Open a file link from a chat
+
+- GIVEN a registered project and a chat message containing `file:///<project>/src/main.rs`
+- WHEN the owner clicks the link
+- THEN a read-only preview tab opens for that file beside the terminal tabs, and the owner's Editor draft is unchanged
+
+#### Scenario: Open a link into a worktree
+
+- GIVEN a registered project with a worktree and a chat link to a file in that worktree
+- WHEN the owner clicks the link
+- THEN the preview opens and its Open in Editor action targets the worktree checkout
+
+#### Scenario: Refuse a link outside the registered projects
+
+- GIVEN a chat link to a file outside every registered checkout, or to a symbolic link inside one that points outside it
+- WHEN the owner clicks the link
+- THEN no preview opens and a notice says file links open only inside an added project
+
+#### Scenario: Refuse a remote host
+
+- GIVEN a chat message with `file://host/private.txt`
+- WHEN the owner clicks the link
+- THEN nothing opens and a notice says the link is not a local path
+
+Evidence: `apps/rune/src/bots/links.rs`, `apps/rune/src/file_preview.rs`, `crates/rune-kit/src/markdown/autolink.rs`, `apps/rune/src/view_tests.rs`
+
+### RNC-claude-resume
+
+The system SHALL offer Resume for an ended Claude preset pane, verifying its recorded conversation in the original account and checkout before starting a new PTY with `claude --resume <id>` in that same pane, without opening a tab or falling back to another conversation.
+
+#### Scenario: stop and continue the same Claude conversation
+
+- GIVEN a Claude preset pane has a saved conversation and its terminal process has ended
+- WHEN the user presses Resume in the terminal controls
+- THEN the original account and checkout are used to resume that conversation, the pane, tab and split layout stay in place, and the old PTY is retired
+
+#### Scenario: resume is unavailable
+
+- GIVEN the pane's recorded conversation is missing, cannot be verified, or its replacement PTY cannot start
+- WHEN the user presses Resume
+- THEN the pane keeps its stopped session and shows the reason without opening a fresh conversation
+
+Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/editor/backend.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`, `crates/app-core/src/handoff.rs`, `crates/app-core/src/handoff/tests.rs`
+
 ### RNC-controls-bar
 
 The system SHALL render the controls strip only in the Terminal view while a
 daemon session is selected. It shows the breadcrumb from `SessionInfo` and
 stored `SessionMeta`, the state badge (an activity spinner while the session
-works), elapsed time, and Stop and Close pane buttons. Stop is disabled when
-the state is not controllable or the daemon is disconnected.
+works), elapsed time, and Close pane beside Stop (Resume for an ended Claude,
+Codex, Devin, OpenCode, or Antigravity preset pane). Stop is disabled when the
+state is not controllable or the daemon is disconnected.
 
 #### Scenario: session selected in Terminal view
 
@@ -425,13 +493,19 @@ The system SHALL provide a searchable, keyboard-accessible Workspace → Project
 Evidence: `apps/rune/src/project_map.rs`, `apps/rune/src/main.rs`, `apps/rune/src/sidebar.rs`, `apps/rune/src/editor/navigation.rs`
 ### RNC-project-terminals
 
-The system SHALL show only the active project's session rows and terminal tabs, including its worktrees, remember its active tab in memory, preserve other projects' running sessions and tab layouts, and apply numbered tab shortcuts to the visible tabs; without an active project the existing unfiltered view remains available.
+The system SHALL show only the active project's session rows and terminal tabs, including its worktrees, remember its active tab in memory, preserve other projects' running sessions and tab layouts, and apply numbered tab shortcuts to the visible tabs; if no project is active in the selected workspace, only its standalone terminal tabs appear, while selecting a project session from the sidebar activates its project in Terminal and focuses that session without changing the editor checkout.
 
 #### Scenario: switch projects and return
 
 - GIVEN projects A and B have open tabs and A is active
 - WHEN B is selected through the sidebar, editor picker or Project Map, then A is selected again
 - THEN each selection shows only that project's sessions and tabs and restores its remembered tab and pane without stopping or deleting other sessions
+
+#### Scenario: workspace selected without a project
+
+- GIVEN the selected workspace contains multiple projects with open tabs and a standalone shell, but none of those projects is active
+- WHEN the tab strip is shown
+- THEN only the standalone shell appears; selecting a project's session in the sidebar activates that project and focuses the same terminal
 
 #### Scenario: project with no tab
 
@@ -451,7 +525,7 @@ The system SHALL show only the active project's session rows and terminal tabs, 
 - WHEN A's launch completes
 - THEN its tab is retained for A without replacing B's selected terminal
 
-Evidence: `apps/rune/src/panes.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/sidebar.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/main.rs`
+Evidence: `apps/rune/src/panes.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/sidebar.rs`, `apps/rune/src/editor/navigation.rs`, `apps/rune/src/main.rs`, `apps/rune/src/view_tests.rs`
 
 ### RNC-project-workspaces
 
@@ -573,10 +647,13 @@ Evidence: `apps/rune/src/data.rs`, `apps/rune/src/sidebar.rs`
 
 ### RNC-session-actions
 
-The system SHALL make the controls strip's buttons drive the daemon: Stop
-ends the selected session without removing its pane; Close pane starts the
-stop-then-delete lifecycle for that pane. When the session is deleted, the
-app removes its metadata and collapses the pane or removes its now-empty tab.
+The system SHALL let the controls strip's Stop end a session without
+removing its pane, and ask for confirmation before Close pane, the sidebar
+close action, or a tab's close button would stop a live session. This
+includes idle shells, because their prompt does not prove that no commands
+are running. Cancel leaves sessions untouched. If all affected sessions
+have ended, closing needs no confirmation. Deleting a placed session clears
+its metadata and collapses its pane or removes its now-empty tab.
 
 #### Scenario: stop a running session
 
@@ -584,13 +661,13 @@ app removes its metadata and collapses the pane or removes its now-empty tab.
 - WHEN Stop is pressed
 - THEN `session.stop` is sent and the badge/elapsed update when the daemon reports the new state
 
-#### Scenario: close the selected pane
+#### Scenario: close a live shell
 
-- GIVEN the selected session is open in a terminal pane
-- WHEN Close pane is pressed
-- THEN the session is stopped if needed and deleted, its metadata is removed, and the pane disappears
+- GIVEN a live shell in a terminal pane
+- WHEN Close pane or the tab's close button is pressed
+- THEN Cancel leaves the shell running, and Stop and close starts the stop-then-delete lifecycle
 
-Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`, `crates/app-core/src/store.rs`
+Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/sidebar.rs`, `apps/rune/src/sessions.rs`, `crates/app-core/src/store.rs`
 
 ### RNC-settings-page
 
@@ -808,9 +885,9 @@ that checkout and records session metadata, and a "more actions" menu
 (Open Editor, Refresh worktrees, Create worktree, Remove worktree on
 worktree rows; Open Editor, Create worktree, Refresh worktrees, Remove
 project on project rows) routed through the editor backend's guarded lanes;
-session rows offer Stop and Close pane mapped to `session.stop` /
-`session.delete`. A custom command is split into shell words — a quoted
-argument stays one word — and an empty or unparseable command is refused
+session rows offer Stop and Close pane, with the close guard in
+[RNC-session-actions](#rnc-session-actions). A custom command is split into
+shell words — a quoted argument stays one word — and an empty or unparseable command is refused
 with a notice instead of starting a session.
 
 #### Scenario: spawn a session from a project row
@@ -934,13 +1011,14 @@ Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/data.rs`, `apps/rune/src/dae
 ### RNC-tab-close
 
 The system SHALL start the stop-then-delete lifecycle for all panes when
-the tab's close control is pressed. The tab is removed after its last pane
-is deleted; selection then follows the remaining active pane, if any.
+the tab's close is accepted under [RNC-session-actions](#rnc-session-actions).
+The tab is removed after its last pane is deleted; selection then follows
+the remaining active pane, if any.
 
 #### Scenario: close the active tab
 
 - GIVEN three open tabs with the last one active
-- WHEN its close control is pressed
+- WHEN its close proceeds after any required confirmation
 - THEN closing starts for its panes; once all are deleted, selection moves to the new last tab
 
 Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`
@@ -1126,13 +1204,19 @@ The system SHALL mark http(s) URLs, `file:///` URIs and file paths (with a `/` o
 - WHEN the user clicks the path
 - THEN the file opens as a preview tab, or a notice reports that it does not exist
 
+#### Scenario: click a local file URI
+
+- GIVEN a terminal row showing `file:///work/project/docs/plan.md`
+- WHEN the user clicks the URI
+- THEN the file opens in a read-only preview beside the live terminal, or a notice reports it is outside registered projects
+
 #### Scenario: drag across a link
 
 - GIVEN a terminal row showing a URL
 - WHEN the user drags from the link to another row and releases
 - THEN the rows are selected and nothing opens
 
-Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/main.rs`
+Evidence: `apps/rune/src/term.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/bots/links.rs`, `apps/rune/src/file_preview.rs`, `apps/rune/src/main.rs`, `apps/rune/src/view_tests.rs`
 
 ### RNC-terminal-paste
 
@@ -1219,11 +1303,23 @@ a force kill after the stop hangs.
 #### Scenario: close a pane
 
 - GIVEN a pane whose session is running
-- WHEN its Close is pressed
+- WHEN its Close is confirmed
 - THEN `session.stop` is sent, the pane collapses on delete, and a failure
   stays visible on the pane until retried or force-killed
 
 Evidence: `apps/rune/src/panes.rs`, `apps/rune/src/main.rs`, `apps/rune/src/chrome.rs`, `apps/rune/src/sessions.rs`
+
+### RNC-terminal-tab-icons
+
+The system SHALL show the focused pane's agent icon beside each terminal tab title using the sidebar's agent glyphs, without replacing the title or adding a focus target.
+
+#### Scenario: split tab changes focused agent
+
+- GIVEN a tab has a Devin pane and a shell pane
+- WHEN focus moves from the Devin pane to the shell pane
+- THEN the tab shows the shell glyph instead of the Devin mark and keeps its title
+
+Evidence: `apps/rune/src/chrome.rs`, `apps/rune/src/panes.rs`, `apps/rune/src/theme.rs`
 
 ### RNC-terminal-wheel
 
@@ -1397,7 +1493,9 @@ terminal rendering, input target, split controls and output subscriptions use
 that same scope. The sidebar keeps project navigation rows and worktrees
 visible while filtering their session lists. A pending create for another
 project retains its new tab without changing the visible project’s selection.
-With no active project, the existing unfiltered view remains available.
+With no active project, only the selected workspace’s standalone terminals show;
+opening a project’s session row makes that project Terminal’s without moving the
+editor’s checkout.
 
 Secondary-pressing a tab stores its stable ID and pointer position without
 activating it. `tab_debug::menu_layer` resolves its focused pane for session
@@ -1450,6 +1548,14 @@ project/worktree presses commit a checkout selection whose section reads run
 Git and file jobs — all on the editor backend's worker, documented in
 [Rune editor](rune-editor.md#side-effects).
 
+Stop captures provider identity on the backend worker, with a one-second
+deadline before sending Stop even if no ID was found. Resume checks the
+recorded executable, profile and checkout and reads the saved history from
+that profile. The captured identity is in memory only. OpenCode uses a
+per-launch TUI plugin under Goko's state directory and requests a fresh
+report from the TUI before Stop. A launch with an explicit
+`OPENCODE_TUI_CONFIG` keeps that setting and has no Goko route channel.
+
 Project Map delegates selected-workspace persistence to the existing worker
 `SetSetting` path and checkout reads to the existing editor refresh path. It
 sends no session create/stop/delete request and changes no workspace membership
@@ -1485,7 +1591,9 @@ inside the CLI can change them. Multiple candidate IDs disable agent copying.
 Shared session databases, directory matches and creation times alone are not
 used to guess an ID. In particular, a fresh OpenCode or Codex CLI using only a
 shared store/server may expose no attributable ID; a known explicit resume ID
-is still available. Shell has no conversation ID of its own.
+is still available to diagnostics. Stop never uses a prior launch ID in place
+of the current conversation, except for Claude's recorded-ID flow. Shell has
+no conversation ID of its own.
 
 RAM is approximate local RSS, displayed in decimal MB. Each PID is summed once
 per tab, but pages shared between different processes may still be counted
@@ -1583,6 +1691,7 @@ attributed tools without charging the shared server.
 
 - `apps/rune/src/terminal_branch.rs`
 
+- `apps/rune/src/bots/links.rs`
 - `apps/rune/src/chrome.rs`
 - `apps/rune/src/daemon.rs`
 - `apps/rune/src/data.rs`
@@ -1596,6 +1705,7 @@ attributed tools without charging the shared server.
 - `apps/rune/src/editor/state.rs`
 - `apps/rune/src/editor/workspace.rs`
 - `apps/rune/src/editor/worktree_form.rs`
+- `apps/rune/src/file_preview.rs`
 - `apps/rune/src/handoff.rs`
 - `apps/rune/src/handoff/tests.rs`
 - `apps/rune/src/main.rs`
@@ -1610,12 +1720,15 @@ attributed tools without charging the shared server.
 - `apps/rune/src/theme.rs`
 - `apps/rune/src/view_tests.rs`
 - `crates/rune-kit/src/combobox.rs`
+- `crates/rune-kit/src/markdown/autolink.rs`
 - `crates/app-core/src/accounts.rs`
 - `crates/app-core/src/acp.rs`
 - `crates/app-core/src/agents.rs`
 - `crates/app-core/src/handoff.rs`
 - `crates/app-core/src/handoff/tests.rs`
+- `crates/app-core/src/opencode.rs`
 - `crates/app-core/src/projects.rs`
+- `crates/app-core/src/git_view.rs`
 - `crates/app-core/src/session_debug.rs`
 - `crates/app-core/src/store.rs`
 - `crates/app-core/src/usage.rs`

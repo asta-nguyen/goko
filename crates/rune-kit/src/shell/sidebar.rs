@@ -210,7 +210,7 @@ impl SidebarHeader {
         self
     }
     pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.toggle = Some(Box::new(move |e: El| e.on_press_tx(f)));
+        self.toggle = Some(Box::new(move |e: El| e.on_press(f)));
         self.collapsed.get_or_insert(false);
         self
     }
@@ -467,7 +467,7 @@ impl SidebarRow {
     /// A close button in the status slot, in place of the status while the pointer is on the
     /// row. It swaps at once, with no fade.
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.close = Some(Box::new(move |e: El| e.on_press_tx(f)));
+        self.close = Some(Box::new(move |e: El| e.on_press(f)));
         self
     }
     pub fn selected(mut self, s: bool) -> Self {
@@ -481,12 +481,12 @@ impl SidebarRow {
     }
     /// Called when the row is pressed, or reached with the arrow keys.
     pub fn on_select<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.push(Box::new(move |e: El| e.on_press_tx(f)));
+        self.acts.push(Box::new(move |e: El| e.on_press(f)));
         self
     }
     /// Called on a double click (rename, open in a new window).
     pub fn on_double_click<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.push(Box::new(move |e: El| e.on_double_press_tx(f)));
+        self.acts.push(Box::new(move |e: El| e.on_double_press(f)));
         self
     }
     /// Drags the row to a new place among the list's `count` rows, of which it is row `index`.

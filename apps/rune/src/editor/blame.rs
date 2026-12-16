@@ -88,6 +88,11 @@ pub fn commit_of(blame: &Blame, number: u64) -> Option<&str> {
 /// really the active section (a draft guard may have held the switch back), or
 /// it would fire on some later visit.
 pub fn open_commit(s: &mut State, commit: &str, tx: &mut Tx) {
+    // A file scope or branch filter may exclude the blamed commit; clear both
+    // before the section switch so paging can reach it.
+    if s.editor.history.path.is_some() || s.editor.history.branch.is_some() {
+        crate::editor::history::reset_scope_for_jump(s);
+    }
     navigate(s, PendingNav::SetSection(Section::History), tx);
     if s.editor.section == Section::History {
         s.editor.history.jump_to = Some(commit.to_string());
@@ -194,7 +199,28 @@ pub fn apply_error(ed: &mut EditorState, path: &str, error: &str) {
         return;
     };
     if doc.path == path {
-        doc.code.blame_error = Some(error.to_string());
+        doc.code.blame_error = Some(friendly_error(error));
+    }
+}
+
+/// What the blame bar says for a file Git has no committed history for.
+pub const NOT_COMMITTED: &str = "No blame yet: this file has not been committed.";
+/// What the blame bar says in a repository with no commits at all.
+pub const NO_COMMITS: &str = "No blame yet: this repository has no commits.";
+
+/// Git's raw blame failures for a new or untracked file, or an unborn HEAD,
+/// read as plain sentences; any other error passes through unchanged.
+pub fn friendly_error(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("no such path") && lower.contains("in head") {
+        NOT_COMMITTED.to_string()
+    } else if lower.contains("no such ref: head")
+        || lower.contains("bad revision 'head'")
+        || lower.contains("ambiguous argument 'head'")
+    {
+        NO_COMMITS.to_string()
+    } else {
+        error.to_string()
     }
 }
 
@@ -235,6 +261,22 @@ pub fn set_enabled(ed: &mut EditorState, enabled: bool) {
 
 #[cfg(test)]
 mod tests {
+
+    /// Git's raw "no such path in HEAD" for a new file reads as a plain
+    /// sentence; other errors pass through.
+    #[test]
+    fn friendly_error_explains_files_without_history() {
+        assert_eq!(
+            friendly_error("fatal: no such path 'zz/hello.rs' in HEAD"),
+            NOT_COMMITTED
+        );
+        assert_eq!(friendly_error("fatal: no such ref: HEAD"), NO_COMMITS);
+        assert_eq!(
+            friendly_error("fatal: something else"),
+            "fatal: something else"
+        );
+    }
+
     use super::*;
     use crate::editor::draft::OpenDoc;
     use crate::editor::state::checkout_key;

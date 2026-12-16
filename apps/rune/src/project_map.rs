@@ -330,7 +330,7 @@ pub fn layers(s: &State) -> Vec<El> {
             .disabled(!enabled)
             .hover(ink.text.alpha(0.06))
             .press(ink.text.alpha(0.12))
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| activate(s, target.clone(), tx))
+            .on_press(move |s: &mut State, tx: &mut Tx| activate(s, target.clone(), tx))
             .child(theme::txt(
                 if is_project { "└" } else { "▾" },
                 theme::T12,

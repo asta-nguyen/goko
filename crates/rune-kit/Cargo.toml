@@ -6,8 +6,8 @@ license = "Apache-2.0"
 description = "Generic, themable components for Rune. Components read only semantic tokens (`Kit`); a theme crate supplies them."
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e", default-features = false }
-rune-motion = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "f0dd0ea046689de89c42e386ff693ea7ba16ffcb", default-features = false }
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "f0dd0ea046689de89c42e386ff693ea7ba16ffcb" }
 unicode-segmentation = "1.13"
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 

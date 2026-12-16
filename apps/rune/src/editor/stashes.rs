@@ -140,7 +140,7 @@ fn aside(s: &State, ink: &Ink, k: &Kit) -> El {
             .child(
                 btn_sm("Refresh", None, false, ink)
                     .label("Refresh stashes")
-                    .on_press_tx(|st: &mut State, _tx: &mut Tx| enqueue_stashes_refresh(st)),
+                    .on_press(|st: &mut State, _tx: &mut Tx| enqueue_stashes_refresh(st)),
             ),
     );
     // Desktop shows this unconditionally — the stash stack is repository-wide.
@@ -270,7 +270,7 @@ fn aside(s: &State, ink: &Ink, k: &Kit) -> El {
         };
         btn = btn
             .cursor(rune::Cursor::Pointer)
-            .on_press_tx(move |st: &mut State, _tx: &mut Tx| {
+            .on_press(move |st: &mut State, _tx: &mut Tx| {
                 if st.editor.stashes.selected.as_deref() == Some(oid.as_str()) {
                     return;
                 }
@@ -320,7 +320,7 @@ fn detail_pane(s: &State, ink: &Ink, _k: &Kit) -> El {
             .justify_center()
             .gap(8.0)
             .child(txt("Couldn't load this stash.", T12, ink.muted))
-            .child(btn_sm("Retry", None, false, ink).on_press_tx(
+            .child(btn_sm("Retry", None, false, ink).on_press(
                 move |st: &mut State, _tx: &mut Tx| {
                     st.editor.stashes.detail = None;
                     enqueue_stash_diff(st, &oid);

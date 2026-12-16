@@ -362,6 +362,7 @@ impl CodeState {
         self.vim_search = None;
         self.find.close();
         self.find.query.focused = false;
+        self.find.replacement.focused = false;
         if !self.read_only {
             self.edit.focused = true;
         }
@@ -474,6 +475,62 @@ impl CodeState {
         let r = self.find.next()?;
         self.select_match(&r, tx);
         Some(r)
+    }
+
+    /// Replace the active find match with the replacement text, then select
+    /// the next match after it. When the selection is not on the active match
+    /// yet, the first press only selects it, so nothing changes unseen.
+    /// Returns whether the text changed.
+    pub fn replace_active(&mut self, tx: &mut Tx) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some(r) = self.find.active_range() else {
+            return false;
+        };
+        if self.edit.range() != (r.start, r.end) {
+            self.select_match(&r, tx);
+            return false;
+        }
+        let with = self.find.replacement.text.clone();
+        self.edit.set_selection(r.start, r.end);
+        self.edit.insert(&with);
+        self.text_edited();
+        let after = r.start + with.len();
+        match self.find.first_from(after) {
+            Some(next) => self.select_match(&next, tx),
+            None => self.edit.set_caret(after),
+        }
+        true
+    }
+
+    /// Replace every find match with the replacement text as one undo step.
+    /// Returns how many were replaced.
+    pub fn replace_all(&mut self, tx: &mut Tx) -> usize {
+        if self.read_only || self.find.matches.is_empty() {
+            return 0;
+        }
+        let matches = self.find.matches.clone();
+        let with = self.find.replacement.text.clone();
+        self.edit.undo_group(|edit| {
+            for r in matches.iter().rev() {
+                edit.set_selection(r.start, r.end);
+                edit.insert(&with);
+            }
+        });
+        let caret = matches[0].start + with.len();
+        self.edit.set_caret(caret);
+        self.text_edited();
+        let _ = tx;
+        matches.len()
+    }
+
+    /// Open the find bar with the replace row showing.
+    pub fn open_replace(&mut self, tx: &mut Tx) {
+        self.open_find(tx);
+        if !self.read_only {
+            self.find.replace_open = true;
+        }
     }
 
     /// Go to the previous find match (wrapping), selecting and revealing it.
@@ -659,6 +716,7 @@ pub struct Code<S> {
     on_blame: Option<BlameCallback<S>>,
     on_blame_open: Option<BlameOpenCallback<S>>,
     on_send: Option<StateCallback<S>>,
+    on_history: Option<StateCallback<S>>,
     on_secondary: Option<PressCallback<S>>,
     on_vim_command: Option<VimCommandCallback<S>>,
     preempt_key: Option<KeyCallback<S>>,
@@ -677,6 +735,7 @@ impl<S: 'static> Code<S> {
             on_blame: None,
             on_blame_open: None,
             on_send: None,
+            on_history: None,
             on_secondary: None,
             on_vim_command: None,
             preempt_key: None,
@@ -729,6 +788,12 @@ impl<S: 'static> Code<S> {
         self
     }
 
+    /// Called when the History chip is pressed: show the open file's history.
+    pub fn on_history(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Code<S> {
+        self.on_history = Some(Rc::new(f));
+        self
+    }
+
     /// Called on a secondary press in the code: the host opens its own menu,
     /// which replaces the field's built-in one.
     pub fn on_secondary(mut self, f: impl Fn(&mut S, PointerPress, &mut Tx) + 'static) -> Code<S> {
@@ -769,6 +834,9 @@ impl<S: 'static> Code<S> {
         }
         if code.find.open {
             root = root.child(self.find_bar(s, ink));
+            if code.find.replace_open && !code.read_only {
+                root = root.child(self.replace_bar(s, ink));
+            }
         }
         if code.vim_cmd.is_some() {
             root = root.child(self.cmd_bar(s, ink));
@@ -849,27 +917,111 @@ impl<S: 'static> Code<S> {
         );
         bar = bar.child(theme::txt(&code.find.count_label(), T12, ink.muted).min_w(58.0));
         let case = code.find.case_sensitive;
-        bar = bar.child(
-            theme::btn_sm("Aa", None, case, ink).on_press_tx(move |st, _tx| {
+        bar = bar.child(theme::btn_sm("Aa", None, case, ink).on_press(
+            move |st: &mut S, _tx: &mut rune::Tx| {
                 let code = get_mut(st);
                 code.find.case_sensitive = !code.find.case_sensitive;
                 code.find.refresh(&code.edit.text);
-            }),
-        );
-        bar = bar.child(
-            theme::btn_sm("Prev", None, false, ink).on_press_tx(move |st, tx| {
+            },
+        ));
+        bar = bar.child(theme::btn_sm("Prev", None, false, ink).on_press(
+            move |st: &mut S, tx: &mut rune::Tx| {
                 let _ = get_mut(st).find_prev(tx);
-            }),
+            },
+        ));
+        bar = bar.child(theme::btn_sm("Next", None, false, ink).on_press(
+            move |st: &mut S, tx: &mut rune::Tx| {
+                let _ = get_mut(st).find_next(tx);
+            },
+        ));
+        // Opens the replace row; the row's own buttons take over from there
+        // (Close or Esc hides both).
+        if !code.read_only && !code.find.replace_open {
+            bar = bar.child(theme::btn_sm("Replace…", None, false, ink).on_press(
+                move |st: &mut S| {
+                    let find = &mut get_mut(st).find;
+                    find.replace_open = true;
+                    find.query.focused = false;
+                    find.replacement.focused = true;
+                },
+            ));
+        }
+        bar.child(theme::btn_sm("Close", None, false, ink).on_press(
+            move |st: &mut S, tx: &mut rune::Tx| {
+                get_mut(st).close_find(tx);
+            },
+        ))
+    }
+
+    /// Replace row under the find bar: the replacement field, Replace (one
+    /// match, then the next) and Replace all (one undo step).
+    fn replace_bar(&self, s: &S, ink: &Ink) -> El {
+        let code = (self.get)(s);
+        let get_mut = self.get_mut;
+        let changed_key = self.on_changed.clone();
+        let changed_one = self.on_changed.clone();
+        let changed_all = self.on_changed.clone();
+        let has_matches = !code.find.matches.is_empty();
+        let mut bar = row()
+            .w_full()
+            .h(34.0)
+            .px(8.0)
+            .gap(6.0)
+            .items_center()
+            .fill(ink.panel)
+            .border_sides([0.0, 0.0, 1.0, 0.0], ink.border);
+        bar = bar.child(
+            text_input(&code.find.replacement, QUERY_STYLE)
+                .single_line()
+                .label("Replace with")
+                .placeholder("Replace with", ink.muted)
+                .w(180.0)
+                .color(ink.text)
+                .caret(ink.text, ink.accent.alpha(0.3))
+                .on_edit(move |st: &mut S| -> &mut TextEdit { &mut get_mut(st).find.replacement })
+                .on_input_key(move |st: &mut S, ev: &KeyEvent, tx: &mut Tx| -> bool {
+                    match &ev.key {
+                        Key::Escape => {
+                            get_mut(st).close_find(tx);
+                            true
+                        }
+                        Key::Enter => {
+                            let code = get_mut(st);
+                            let changed = if ev.mods.cmd || ev.mods.ctrl {
+                                code.replace_all(tx) > 0
+                            } else {
+                                code.replace_active(tx)
+                            };
+                            if changed && let Some(cb) = &changed_key {
+                                cb(st, tx);
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                }),
         );
         bar = bar.child(
-            theme::btn_sm("Next", None, false, ink).on_press_tx(move |st, tx| {
-                let _ = get_mut(st).find_next(tx);
-            }),
+            theme::btn_sm("Replace", None, false, ink)
+                .disabled(!has_matches)
+                .on_press(move |st: &mut S, tx: &mut rune::Tx| {
+                    if get_mut(st).replace_active(tx)
+                        && let Some(cb) = &changed_one
+                    {
+                        cb(st, tx);
+                    }
+                }),
         );
         bar.child(
-            theme::btn_sm("Close", None, false, ink).on_press_tx(move |st, tx| {
-                get_mut(st).close_find(tx);
-            }),
+            theme::btn_sm("Replace all", None, false, ink)
+                .disabled(!has_matches)
+                .on_press(move |st: &mut S, tx: &mut rune::Tx| {
+                    if get_mut(st).replace_all(tx) > 0
+                        && let Some(cb) = &changed_all
+                    {
+                        cb(st, tx);
+                    }
+                }),
         )
     }
 
@@ -962,6 +1114,17 @@ impl<S: 'static> Code<S> {
     /// binary file, or a Git error leaves the column empty.
     fn blame_error_bar(&self, code: &CodeState, ink: &Ink) -> Option<El> {
         let error = code.blame_error.as_ref()?;
+        // A file that simply has no history yet is not a failure: say so
+        // plainly in the muted colour, and keep the warning for real errors.
+        let expected = matches!(
+            error.as_str(),
+            crate::editor::blame::NOT_COMMITTED | crate::editor::blame::NO_COMMITS
+        );
+        let (text, color) = if expected {
+            (error.clone(), ink.muted)
+        } else {
+            (format!("Blame unavailable — {error}"), ink.warning)
+        };
         Some(
             row()
                 .w_full()
@@ -969,11 +1132,7 @@ impl<S: 'static> Code<S> {
                 .px(10.0)
                 .items_center()
                 .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
-                .child(theme::txt(
-                    &format!("Blame unavailable — {error}"),
-                    T11M_LH,
-                    ink.warning,
-                )),
+                .child(theme::txt(&text, T11M_LH, color).truncate()),
         )
     }
 
@@ -1039,7 +1198,7 @@ impl<S: 'static> Code<S> {
                         .key(format!("conflict-{}-{choice:?}", block.range.start))
                         .h(CODE_STYLE.line_px())
                         .disabled(code.read_only)
-                        .on_press_tx(move |st: &mut S, tx| {
+                        .on_press(move |st: &mut S, tx: &mut rune::Tx| {
                             let code = get_mut(st);
                             if code.read_only || code.revision != revision {
                                 return;
@@ -1102,8 +1261,8 @@ impl<S: 'static> Code<S> {
         }
         for (label, previous) in [("Previous conflict", true), ("Next conflict", false)] {
             let get_mut = self.get_mut;
-            bar = bar.child(theme::btn_sm(label, None, false, ink).on_press_tx(
-                move |st: &mut S, tx| {
+            bar = bar.child(theme::btn_sm(label, None, false, ink).on_press(
+                move |st: &mut S, tx: &mut rune::Tx| {
                     let code = get_mut(st);
                     let caret = code.edit.focus;
                     let block = if previous {
@@ -1157,9 +1316,35 @@ impl<S: 'static> Code<S> {
             }
             bar = bar.child(rune::spacer());
         }
-        bar.child(self.send_chip(ink))
-            .child(self.blame_chip(s, ink))
+        bar = bar.child(self.send_chip(ink));
+        if self.on_history.is_some() {
+            bar = bar.child(self.history_chip(ink));
+        }
+        bar.child(self.blame_chip(s, ink))
             .child(self.indent_chip(s, ink))
+    }
+
+    /// The History chip: narrow History to the open file.
+    fn history_chip(&self, ink: &Ink) -> El {
+        let on_history = self.on_history.clone();
+        row()
+            .h(28.0)
+            .px(10.0)
+            .items_center()
+            .radius(8.0)
+            .child(theme::txt("History", T128, ink.text))
+            .hover(ink.text.alpha(0.08))
+            .press(ink.text.alpha(0.12))
+            .press_scale(0.97)
+            .role("button")
+            .label("Show file history")
+            .focusable(true)
+            .focus_ring(2.0, 1.0, ink.accent)
+            .on_press(move |st: &mut S, tx: &mut rune::Tx| {
+                if let Some(cb) = &on_history {
+                    cb(st, tx);
+                }
+            })
     }
 
     /// The Send chip: snapshot the selection (or the whole file) into the
@@ -1179,7 +1364,7 @@ impl<S: 'static> Code<S> {
             .label("Send snapshot to terminal")
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
-            .on_press_tx(move |st, tx| {
+            .on_press(move |st: &mut S, tx: &mut rune::Tx| {
                 if let Some(cb) = &on_send {
                     cb(st, tx);
                 }
@@ -1208,7 +1393,7 @@ impl<S: 'static> Code<S> {
             .label("Blame")
             .focusable(true)
             .focus_ring(2.0, 1.0, ink.accent)
-            .on_press_tx(move |st, tx| {
+            .on_press(move |st: &mut S, tx: &mut rune::Tx| {
                 let next = !(get)(st).blame_enabled;
                 if let Some(cb) = &on_blame {
                     cb(st, next, tx);
@@ -1228,7 +1413,7 @@ impl<S: 'static> Code<S> {
         };
         let get = self.get;
         let on_indent = self.on_indent.clone();
-        theme::btn_sm(&label, None, false, ink).on_press_tx(move |st, tx| {
+        theme::btn_sm(&label, None, false, ink).on_press(move |st: &mut S, tx: &mut rune::Tx| {
             let next = (get)(st).indent_choice.next();
             if let Some(cb) = &on_indent {
                 cb(st, next, tx);
@@ -1327,7 +1512,10 @@ impl<S: 'static> Code<S> {
     /// identical text metrics inside the same scroll container, so its shaped
     /// glyph boxes line up exactly with the field below.
     fn go_to_overlay(&self, code: &CodeState, ink: &Ink) -> Option<El> {
-        if !code.go_to_mod {
+        // A read-only document is a binary placeholder or a file cut at the
+        // 1 MiB cap: there is nothing to jump from, and a link per token over
+        // a megabyte of text stalls every frame while the modifier is held.
+        if !code.go_to_mod || code.read_only {
             return None;
         }
         let links = self.go_to_links(code, ink);
@@ -1495,6 +1683,12 @@ fn field_key<S: 'static>(
     let code = get_mut(st);
     if ev.is_command('f') {
         code.open_find(tx);
+        return true;
+    }
+    // Find and replace: Ctrl+H on Linux and Windows (⌘H hides the app on
+    // macOS, where the bar's Replace button opens it).
+    if cfg!(not(target_os = "macos")) && ev.is_command('h') && !code.read_only {
+        code.open_replace(tx);
         return true;
     }
     if ev.is_command('g') {
@@ -1972,17 +2166,33 @@ fn blame_el<S: 'static>(
             .press(ink.text.alpha(0.12))
             .role("button")
             .label("Open commit in History")
-            .on_press_tx(move |st: &mut S, tx| open(st, &commit, tx));
+            .on_press(move |st: &mut S, tx: &mut rune::Tx| open(st, &commit, tx));
     }
     Some(note)
 }
 
-/// Token hues on the editor surface: VS Code Dark+'s on a dark palette,
-/// Light+'s on a light one — the Dark+ hues were unreadable on paper.
+/// Token hues on the editor surface: a named theme's own (`syntax_hues`),
+/// else VS Code Dark+'s on a dark palette, Light+'s on a light one — the Dark+ hues were unreadable on paper.
 /// Status-ink kinds (punctuation, diffs, parameters) follow the palette.
 pub(crate) fn syntax_theme(ink: &Ink) -> SyntaxTheme {
     let theme = SyntaxTheme::neutral(ink.dark);
-    if ink.dark {
+    if let Some([keyword, string, number, comment, kind, function, property]) =
+        ink.theme.syntax_hues()
+    {
+        // A named theme's own hues, so its editor matches its chrome.
+        theme
+            .with(Syntax::Keyword, theme::c(keyword))
+            .with(Syntax::String, theme::c(string))
+            .with(Syntax::Number, theme::c(number))
+            .with(Syntax::Comment, theme::c(comment))
+            .with(Syntax::Type, theme::c(kind))
+            .with(Syntax::Function, theme::c(function))
+            .with(Syntax::Property, theme::c(property))
+            .with(Syntax::Punctuation, ink.muted)
+            .with(Syntax::Inserted, ink.success)
+            .with(Syntax::Deleted, ink.danger)
+            .with(Syntax::Parameter, ink.text)
+    } else if ink.dark {
         theme
             .with(Syntax::Keyword, theme::c("#569cd6"))
             .with(Syntax::String, theme::c("#ce9178"))
@@ -2566,6 +2776,28 @@ mod tests {
         }
     }
 
+    /// A read-only (truncated) document mounts no go-to links, even with
+    /// the modifier held: a link per token over a megabyte stalls frames.
+    #[test]
+    fn read_only_document_mounts_no_go_to_overlay() {
+        let text = "import { greet } from './greet'\nconst x = greet(1)\n";
+        let mut code = CodeState::new("a.js", text);
+        code.read_only = true;
+        code.go_to_mod = true;
+        let mut rt = Runtime::new(
+            OverlayS {
+                code,
+                hits: Vec::new(),
+            },
+            overlay_view,
+            (700.0, 500.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(link_elements(&rt).is_empty());
+    }
+
     #[test]
     fn go_to_overlay_is_glyph_accurate_and_modifier_gated() {
         let text = "import { greet } from './greet'\nconst x = greet(1)\n// greet in comment\n";
@@ -2681,6 +2913,96 @@ mod tests {
             (800.0, 600.0),
             Env::new(true, 2.0),
         )
+    }
+
+    fn press(rt: &mut Runtime<EditS>, label: &str) {
+        let b = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some(label) && !e.exiting)
+            .unwrap_or_else(|| panic!("{label} button"));
+        let [x, y, w, h] = b.rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn replace_runtime(text: &str) -> Runtime<EditS> {
+        let mut code = CodeState::new("a.txt", text);
+        code.find.open_panel();
+        code.find.set_query("cat");
+        code.find.replace_open = true;
+        code.find.replacement.replace_text("dog");
+        code.find.refresh(&code.edit.text);
+        let mut rt = Runtime::new(
+            EditS { code, changed: 0 },
+            edit_view,
+            (800.0, 600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    /// Replace selects the active match first, then swaps it and moves on;
+    /// each change reports to the parent.
+    #[test]
+    fn replace_swaps_the_active_match_and_moves_to_the_next() {
+        let mut rt = replace_runtime("cat one\ncat two\n");
+        press(&mut rt, "Replace");
+        assert_eq!(
+            rt.state.code.edit.text, "cat one\ncat two\n",
+            "first press selects"
+        );
+        assert_eq!(rt.state.code.edit.range(), (0, 3));
+        press(&mut rt, "Replace");
+        assert_eq!(rt.state.code.edit.text, "dog one\ncat two\n");
+        assert_eq!(rt.state.changed, 1);
+        assert_eq!(rt.state.code.edit.range(), (8, 11), "next match selected");
+        press(&mut rt, "Replace");
+        assert_eq!(rt.state.code.edit.text, "dog one\ndog two\n");
+        assert_eq!(rt.state.code.find.count_label(), "No results");
+    }
+
+    /// Replace all swaps every match (case-insensitive by default) as one
+    /// undo step.
+    #[test]
+    fn replace_all_is_one_undo_step() {
+        let mut rt = replace_runtime("cat Cat\nconcat\n");
+        press(&mut rt, "Replace all");
+        assert_eq!(rt.state.code.edit.text, "dog dog\ncondog\n");
+        assert_eq!(rt.state.changed, 1);
+        rt.update(|s, _| {
+            s.code.edit.undo();
+            s.code.text_edited();
+        });
+        assert_eq!(rt.state.code.edit.text, "cat Cat\nconcat\n");
+    }
+
+    /// A read-only document never shows the replace row or changes.
+    #[test]
+    fn read_only_document_has_no_replace() {
+        let mut code = CodeState::new("a.txt", "cat\n");
+        code.read_only = true;
+        code.find.open_panel();
+        code.find.set_query("cat");
+        code.find.replace_open = true;
+        code.find.refresh(&code.edit.text);
+        assert_eq!(code.replace_all(&mut Tx::default()), 0);
+        let mut rt = Runtime::new(
+            EditS { code, changed: 0 },
+            edit_view,
+            (800.0, 600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.label.as_deref() == Some("Replace all")),
+            "no replace row on a read-only document"
+        );
+        assert_eq!(rt.state.code.edit.text, "cat\n");
     }
 
     #[test]

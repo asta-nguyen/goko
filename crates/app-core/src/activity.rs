@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -204,20 +204,16 @@ pub fn compute_activity(
     let mut next = HashMap::new();
     let mut codex: Vec<SessionActivity> = Vec::new();
     for session in sessions.iter().filter(|session| session.running) {
-        if let Some(claude_id) = claude_session_id(&session.argv) {
-            let path = goko_home.join("activity/claude").join(claude_id);
-            let read = fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| parse_claude_activity(&text))
-                .map(|activity| {
-                    // A `working` file left over from before the
-                    // interrupt reads as done.
-                    if activity == Activity::Working && session.interrupted {
-                        Activity::Done
-                    } else {
-                        activity
-                    }
-                });
+        if let Some((id, resumed)) = claude_session_id(&session.argv) {
+            let read = claude_activity(session, goko_home, id, resumed).map(|activity| {
+                // A `working` file left over from before the
+                // interrupt reads as done.
+                if activity == Activity::Working && session.interrupted {
+                    Activity::Done
+                } else {
+                    activity
+                }
+            });
             if let Some(activity) = read.or_else(|| previous.get(&session.id).copied()) {
                 next.insert(session.id.clone(), activity);
             }
@@ -243,12 +239,37 @@ pub fn compute_activity(
     next
 }
 
-/// The value after `--session-id`, which `agents::argv_for` passes to
-/// Claude. A value with a path separator is not an id Goko wrote, so it
-/// never names a file.
-fn claude_session_id(argv: &[String]) -> Option<&str> {
-    let id = argv.get(argv.iter().position(|arg| arg == "--session-id")? + 1)?;
-    (!id.is_empty() && !id.contains('/')).then_some(id.as_str())
+/// The ID Goko's activity hooks write to, preferring the new ID for a fork.
+fn claude_session_id(argv: &[String]) -> Option<(&str, bool)> {
+    if let Some(at) = argv.iter().position(|arg| arg == "--session-id") {
+        let id = argv.get(at + 1)?;
+        return crate::session_debug::valid_id(id).then_some((id, false));
+    }
+    let at = argv.iter().position(|arg| arg == "--resume")?;
+    let [id, flag, ..] = &argv[at + 1..] else {
+        return None;
+    };
+    (flag == "--settings" && uuid::Uuid::parse_str(id).is_ok()).then_some((id, true))
+}
+
+fn claude_activity(
+    session: &SessionActivity,
+    goko_home: &Path,
+    id: &str,
+    resumed: bool,
+) -> Option<Activity> {
+    let mut file = File::open(goko_home.join("activity/claude").join(id)).ok()?;
+    // A resumed process uses the same conversation ID and hook path, but
+    // the old process's last waiting/working word does not describe it.
+    if resumed
+        && file.metadata().ok()?.modified().ok()?
+            < SystemTime::UNIX_EPOCH + Duration::from_millis(session.started_at_ms.max(0) as u64)
+    {
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    parse_claude_activity(&text)
 }
 
 /// Goko launches Codex as its bare resolved path, so a lone argv whose
@@ -433,12 +454,8 @@ pub fn activity_for(
     codex_home: Option<&Path>,
     previous: Option<Activity>,
 ) -> Option<Activity> {
-    if let Some(claude_id) = claude_session_id(&session.argv) {
-        let path = goko_home.join("activity/claude").join(claude_id);
-        return fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| parse_claude_activity(&text))
-            .or(previous);
+    if let Some((id, resumed)) = claude_session_id(&session.argv) {
+        return claude_activity(session, goko_home, id, resumed).or(previous);
     }
     if is_codex(&session.argv) {
         let rollouts = rollouts_since(codex_home?, Some(session.started_at_ms));
@@ -515,6 +532,35 @@ mod tests {
         let activity = compute_activity(&[session], &home, None, &HashMap::new());
         assert_eq!(activity.get("s1"), Some(&Activity::Done));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_resumed_claude_session_ignores_the_previous_process_activity() {
+        let home = crate::test_support::TempDir::new("resume-activity");
+        let id = "00000000-0000-0000-0000-0000000000aa";
+        let path = home.path().join("activity/claude").join(id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = File::create(&path).unwrap();
+        fs::write(&path, "waiting").unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let session = SessionActivity {
+            id: "new-pty".into(),
+            argv: ["claude", "--resume", id, "--settings", "{}"]
+                .map(str::to_owned)
+                .to_vec(),
+            cwd: "/tmp".into(),
+            started_at_ms: 2000,
+            running: true,
+            interrupted: false,
+        };
+        assert_eq!(activity_for(&session, home.path(), None, None), None);
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(
+            activity_for(&session, home.path(), None, None),
+            Some(Activity::Waiting)
+        );
     }
 
     #[test]

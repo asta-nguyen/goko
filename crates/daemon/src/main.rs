@@ -1,3 +1,4 @@
+use bots::service::BotService;
 use daemon::lock::{InstanceLock, LockError};
 use daemon::paths::Paths;
 use daemon::session::SessionManager;
@@ -92,10 +93,25 @@ async fn run() -> io::Result<ExitCode> {
     );
 
     let sessions = Arc::new(SessionManager::new());
+    // Bots are a second, optional service: a bot.db that cannot be opened
+    // leaves terminals working and reports bots unavailable.
+    let bots = match BotService::open(paths.dir()) {
+        Ok(service) => {
+            if let Err(error) = service.resume_requests() {
+                tracing::warn!("could not resume bot requests: {error}");
+            }
+            Some(Arc::new(service))
+        }
+        Err(error) => {
+            tracing::warn!("bots unavailable: {error}");
+            None
+        }
+    };
     server::serve(
         listener,
         token,
         Arc::clone(&sessions),
+        bots.clone(),
         paths.worktree_operations_lock(),
         shutdown_tx,
         async {
@@ -109,6 +125,9 @@ async fn run() -> io::Result<ExitCode> {
 
     tracing::info!("shutting down");
     sessions.shutdown().await;
+    if let Some(bots) = &bots {
+        bots.shutdown().await;
+    }
     // Best effort: the daemon is exiting either way.
     let _ = std::fs::remove_file(paths.socket());
     tracing::info!("gokod stopped");

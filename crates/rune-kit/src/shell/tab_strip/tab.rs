@@ -370,7 +370,7 @@ fn status_slot<S: 'static>(look: SlotLook, st: &Strip<S>, id: &str, k: &Kit) -> 
             .control_size(ControlSize::Small)
             .variant(IconButtonVariant::GhostMuted)
             .label("Close tab")
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            .on_press(move |s: &mut S, tx: &mut Tx| {
                 if let Some(a) = access.filter(|_| lock > 0.0) {
                     a(s).width_lock = Some(lock);
                 }
@@ -406,7 +406,7 @@ fn handlers<S: 'static>(mut slot: El, id: &str, at: &Place, closable: bool, st: 
     {
         let (id, select, close, reveal) =
             (id.to_owned(), h.select.clone(), h.close.clone().filter(|_| closable), reveal.clone());
-        slot = slot.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        slot = slot.on_press(move |s: &mut S, tx: &mut Tx| {
             if let Some(a) = access
                 && std::mem::take(&mut a(s).suppress_click)
             {
@@ -427,7 +427,7 @@ fn handlers<S: 'static>(mut slot: El, id: &str, at: &Place, closable: bool, st: 
     }
     if let Some(f) = h.double.clone() {
         let id = id.to_owned();
-        slot = slot.on_double_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
+        slot = slot.on_double_press(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
     }
     if access.is_some() || h.hover.is_some() {
         let (id, hover) = (id.to_owned(), h.hover.clone());

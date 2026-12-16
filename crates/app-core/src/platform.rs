@@ -7,6 +7,60 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io;
 use std::path::Path;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: Both paths are live, NUL-terminated strings.
+    let result = unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        }
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let from: Vec<_> = from.as_os_str().encode_wide().chain([0]).collect();
+    let to: Vec<_> = to.as_os_str().encode_wide().chain([0]).collect();
+    if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: The wide strings are live and NUL-terminated. No replacement or copying flags.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn rename_exclusive(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Whether `path` is an executable program.
 #[cfg(unix)]
 pub fn is_executable(path: &Path) -> bool {
@@ -110,6 +164,20 @@ pub fn configure_child(command: &mut tokio::process::Command) {
         // CREATE_NO_WINDOW: a GUI-launched agent or server gets no console.
         command.creation_flags(0x0800_0000);
     }
+}
+
+pub fn kill_child_tree(
+    child: &mut tokio::process::Child,
+    #[cfg_attr(windows, allow(unused_variables))] pid: u32,
+    job: &ChildJob,
+) {
+    #[cfg(unix)]
+    if pid > 0 {
+        // SAFETY: configure_child made this child the leader of its own group.
+        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    job.terminate();
+    let _ = child.start_kill();
 }
 
 /// The handle that owns a child's process tree. Unix: the child's own process

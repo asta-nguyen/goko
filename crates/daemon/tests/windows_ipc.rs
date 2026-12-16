@@ -64,6 +64,7 @@ impl Harness {
                 listener,
                 token,
                 sessions,
+                None,
                 operations_lock,
                 shutdown_tx,
                 std::future::pending(),

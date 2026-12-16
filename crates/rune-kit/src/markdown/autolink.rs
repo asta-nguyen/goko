@@ -1,9 +1,20 @@
-//! Bare GFM autolinks (`https://…`, `http://…`, `www.…`) found in inline text.
+//! Bare web and local-file links found in inline text.
 
 use super::*;
+use std::ops::Range;
 
-/// Scans `inl.text` outside inline code and existing links for bare GFM autolinks (`https://…`,
-/// `http://…`, `www.…`) and wires them into `inl.links` and `inl.spans`.
+/// Byte ranges of local-file URLs in plain text, for views that do not render Markdown.
+pub fn file_uris(text: &str) -> Vec<(Range<usize>, String)> {
+    let mut found = Vec::new();
+    scan_bare_urls(text, 0, text.len(), &mut found);
+    found
+        .into_iter()
+        .filter(|(_, _, dest)| dest.starts_with("file:///"))
+        .map(|(start, end, dest)| (start..end, dest))
+        .collect()
+}
+
+/// Scans outside inline code and existing links for bare web and local-file URLs.
 pub(super) fn autolink_inline(inl: &mut Inline, image_ranges: &[(usize, usize)]) {
     if !inl.text.contains("://") && !inl.text.contains("www.") {
         return;
@@ -56,12 +67,14 @@ fn scan_bare_urls(text: &str, seg_start: usize, seg_end: usize, out: &mut Vec<(u
     let mut i = seg_start;
     while i < seg_end {
         let rest = &text[i..seg_end];
-        let (prefix_len, is_www) = if rest.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
-            (8, false)
+        let (prefix_len, is_www, is_file) = if rest.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+            (8, false, false)
         } else if rest.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
-            (7, false)
+            (7, false, false)
+        } else if rest.starts_with("file:///") {
+            (8, false, true)
         } else if rest.starts_with("www.") {
-            (4, true)
+            (4, true, false)
         } else {
             i += rest.chars().next().map_or(1, char::len_utf8);
             continue;
@@ -76,15 +89,75 @@ fn scan_bare_urls(text: &str, seg_start: usize, seg_end: usize, out: &mut Vec<(u
         let raw_len =
             rest.find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>')).unwrap_or(rest.len());
         let mut end = i + raw_len;
+        let mut dest = text[i..end].to_owned();
+        if is_file {
+            // Markdown collapses a soft line break to a space. A path wrapped
+            // just after `/` is one link, without that space in its destination.
+            while dest.ends_with('/') {
+                let tail = &text[end..seg_end];
+                let skip = tail.find(|c: char| !c.is_whitespace()).unwrap_or(tail.len());
+                if skip == 0 {
+                    break;
+                }
+                let next = &tail[skip..];
+                let part_len = next
+                    .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>'))
+                    .unwrap_or(next.len());
+                let part = &next[..part_len];
+                if !part.chars().next().is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+                    || !(part.contains('/') || part.contains('.'))
+                {
+                    break;
+                }
+                dest.push_str(part);
+                end += skip + part_len;
+            }
+        }
+        let before_trim = end;
         trim_gfm_autolink(text, i, prefix_len, &mut end);
-        let matched = &text[i..end];
-        if valid_autolink_domain(&matched[prefix_len..], is_www) {
-            let dest = if is_www { format!("http://{matched}") } else { matched.to_owned() };
+        dest.truncate(dest.len() - (before_trim - end));
+        if (is_file && !dest[prefix_len..].is_empty())
+            || (!is_file && valid_autolink_domain(&dest[prefix_len..], is_www))
+        {
+            let dest = if is_www { format!("http://{dest}") } else { dest };
             out.push((i, end, dest));
             i = end;
         } else {
             i += prefix_len;
         }
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn file_uris_are_local_and_skip_surrounding_punctuation() {
+        let source = "See (file:///tmp/a%20b.md), file://remote/share and `file:///tmp/code`.";
+        let links = file_uris(source);
+        assert_eq!(links.iter().map(|(range, _)| &source[range.clone()]).collect::<Vec<_>>(), ["file:///tmp/a%20b.md"]);
+        assert!(links.iter().all(|(_, dest)| dest.starts_with("file:///")));
+    }
+
+    #[test]
+    fn markdown_file_links_skip_inline_code_and_explicit_links() {
+        let blocks = parse("file:///tmp/a.md `file:///tmp/b.md` [x](file:///tmp/c.md)");
+        let Block::Para(inline) = &blocks[0] else { panic!("expected paragraph") };
+        assert_eq!(inline.links.len(), 2);
+        assert_eq!(inline.links[0].2, "file:///tmp/a.md");
+        assert_eq!(inline.links[1].2, "file:///tmp/c.md");
+    }
+
+    #[test]
+    fn a_wrapped_file_uri_keeps_its_destination() {
+        let blocks = parse("See (file:///tmp/\n  docs/tasks.md).");
+        let Block::Para(inline) = &blocks[0] else { panic!("expected paragraph") };
+        assert_eq!(
+            inline.links.first().map(|(_, _, url)| url.as_str()),
+            Some("file:///tmp/docs/tasks.md"),
+            "{inline:?}"
+        );
     }
 }
 

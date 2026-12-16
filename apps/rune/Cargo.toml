@@ -9,15 +9,17 @@ app-core = { path = "../../crates/app-core" }
 base64 = { workspace = true }
 chrono = "0.4"
 getrandom = { workspace = true }
+goko-client = { path = "../../crates/client" }
 lsp-types = { workspace = true }
 protocol = { path = "../../crates/protocol" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "911058d72b96ae49664bee8b5afd9222012acd4e", features = ["native-file-dialog"] }
-rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "711d9574074baf69c63f4bbf36d6a843581595ce" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "f0dd0ea046689de89c42e386ff693ea7ba16ffcb", features = ["native-file-dialog"] }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "f0dd0ea046689de89c42e386ff693ea7ba16ffcb" }
 rune-kit = { path = "../../crates/rune-kit", features = ["markdown"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 vt = { path = "../../crates/vt" }
+uuid = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

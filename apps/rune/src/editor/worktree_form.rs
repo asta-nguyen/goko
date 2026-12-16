@@ -679,7 +679,7 @@ pub fn layer(s: &State, layers: &mut Vec<El>) -> Option<El> {
                 .child(
                     theme::btn_sm("Choose…", None, true, ink)
                         .disabled(busy)
-                        .on_press_tx(choose_path),
+                        .on_press(choose_path),
                 ),
         )
         .build(k);

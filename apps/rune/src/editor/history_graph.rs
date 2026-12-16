@@ -27,15 +27,18 @@ impl GraphColor {
 }
 
 /// Branch-line palette; rows and edges carry indices into this table.
+/// Lane 0 (the first-parent line every history starts on) is blue, not red:
+/// its colour also paints the hash column and the ref pills, where red read
+/// as an error. Red comes last, so it shows only on the eighth lane.
 pub const GRAPH_PALETTE: [GraphColor; 8] = [
-    GraphColor::rgb(226, 54, 54),  // hsl(0, 75%, 55%)
-    GraphColor::rgb(244, 140, 37), // hsl(30, 90%, 55%)
-    GraphColor::rgb(239, 200, 6),  // hsl(50, 95%, 48%)
-    GraphColor::rgb(46, 158, 93),  // hsl(145, 55%, 40%)
-    GraphColor::rgb(21, 164, 193), // hsl(190, 80%, 42%)
     GraphColor::rgb(57, 118, 239), // hsl(220, 85%, 58%)
+    GraphColor::rgb(21, 164, 193), // hsl(190, 80%, 42%)
+    GraphColor::rgb(46, 158, 93),  // hsl(145, 55%, 40%)
     GraphColor::rgb(160, 78, 218), // hsl(275, 65%, 58%)
+    GraphColor::rgb(244, 140, 37), // hsl(30, 90%, 55%)
     GraphColor::rgb(228, 68, 135), // hsl(335, 75%, 58%)
+    GraphColor::rgb(239, 200, 6),  // hsl(50, 95%, 48%)
+    GraphColor::rgb(226, 54, 54),  // hsl(0, 75%, 55%)
 ];
 
 static PALETTE_COLORS: LazyLock<[Color; 8]> = LazyLock::new(|| {
@@ -212,6 +215,28 @@ pub fn layout_graph(commits: &[GitViewCommit]) -> GraphLayout {
     }
 }
 
+/// One dot per row, no lanes or edges. File-scoped and search result sets
+/// omit commits from other paths, so the lane allocator would retain parents
+/// that never arrive and widen the column past its cap.
+pub fn flat_graph(commits: &[GitViewCommit]) -> GraphLayout {
+    GraphLayout {
+        rows: commits
+            .iter()
+            .map(|commit| GraphRow {
+                lane: 0,
+                color: 0,
+                head: commit.head,
+                merge: commit.parents.len() > 1,
+                incoming: false,
+                through: Vec::new(),
+                edges: Vec::new(),
+            })
+            .collect(),
+        lanes: 1,
+        head_index: commits.iter().position(|commit| commit.head),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +263,28 @@ mod tests {
     #[test]
     fn palette_has_eight_entries() {
         assert_eq!(GRAPH_PALETTE.len(), 8);
+    }
+
+    /// The main line's colour is not red: it tints hashes and ref pills.
+    #[test]
+    fn lane_zero_is_not_red() {
+        let c = GRAPH_PALETTE[0];
+        assert!(c.b > c.r, "lane 0 reads blue: {c:?}");
+    }
+
+    #[test]
+    fn flat_graph_keeps_one_lane_and_no_edges() {
+        let layout = flat_graph(&commits(&[
+            ("a", &["b", "c"], true),
+            ("b", &["c"], false),
+            ("c", &[], false),
+        ]));
+        assert_eq!(layout.lanes, 1);
+        assert_eq!(layout.head_index, Some(0));
+        assert!(layout.rows.iter().all(|row| row.lane == 0));
+        assert!(layout.rows.iter().all(|row| row.edges.is_empty()));
+        assert!(layout.rows.iter().all(|row| row.through.is_empty()));
+        assert!(layout.rows[0].merge);
     }
 
     #[test]

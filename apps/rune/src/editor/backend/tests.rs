@@ -883,6 +883,279 @@ fn external_open_refused_while_navigation_or_save_is_pending() {
     assert!(e.notice.is_some());
 }
 
+fn history_commit(id: &str) -> app_core::git_view::GitViewCommit {
+    app_core::git_view::GitViewCommit {
+        id: id.into(),
+        parents: Vec::new(),
+        refs: Vec::new(),
+        head: false,
+        author: "a".into(),
+        time: 0,
+        subject: id.into(),
+    }
+}
+
+/// A history read the test can hold: the job lands on the receiver instead of
+/// a worker, so in-flight flags stay observable.
+fn editor_with_jobs() -> (EditorState, std::sync::mpsc::Receiver<Job>) {
+    let mut e = editor();
+    let (backend, jobs) = channel_backend();
+    e.backend = backend;
+    (e, jobs)
+}
+
+/// Refresh/Retry must re-read page one even when the cached graph still
+/// belongs to this checkout: a commit made outside Goko (or a rebase) leaves
+/// the table stale otherwise. The cached rows stay visible while it flies.
+#[test]
+fn refresh_active_history_reloads_page_one_over_cached_commits() {
+    let (mut e, jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.branch = Some("refs/heads/dev".into());
+    e.history.commits = vec![history_commit("a")];
+    e.history.checkout = e.checkout_key.clone();
+    e.history.next_skip = Some(100);
+    e.history.loading_more = true;
+    e.refresh_active();
+    let job = jobs.try_recv().expect("page one queued");
+    assert!(
+        matches!(job.req, Req::History { skip: 0, ref branch, .. } if branch.as_deref() == Some("refs/heads/dev")),
+        "the current branch filter is kept"
+    );
+    assert!(e.history.loading, "the reload is in flight");
+    assert!(
+        !e.history.loading_more,
+        "a page queued against the old offsets is obsolete"
+    );
+    assert_eq!(e.history.commits.len(), 1, "cached list stays visible");
+    assert!(matches!(jobs.try_recv().unwrap().req, Req::Branches));
+    assert!(jobs.try_recv().is_err());
+}
+
+/// A successful push invalidates the cached History snapshot when the
+/// section is elsewhere; entering History then reloads it.
+#[test]
+fn push_invalidates_history_when_the_section_is_elsewhere() {
+    let (mut e, jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::Changes;
+    e.history.commits = vec![history_commit("a")];
+    e.history.checkout = e.checkout_key.clone();
+    let key = e.checkout_key.clone();
+    e.apply_reply(reply(
+        Req::Push,
+        0,
+        key,
+        Ok(ReplyData::Push(app_core::git_write::GitPushResult {
+            summary: String::new(),
+        })),
+    ));
+    assert!(e.history.checkout.is_none(), "snapshot invalidated");
+    assert!(matches!(jobs.try_recv().unwrap().req, Req::Changes));
+    assert!(
+        jobs.try_recv().is_err(),
+        "no History read while another section shows"
+    );
+}
+
+/// A push that lands while History is visible refreshes it at once, keeping
+/// the cached rows on screen.
+#[test]
+fn push_refreshes_visible_history() {
+    let (mut e, jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("a")];
+    e.history.checkout = e.checkout_key.clone();
+    e.history.branch = Some("refs/heads/dev".into());
+    let key = e.checkout_key.clone();
+    e.apply_reply(reply(
+        Req::Push,
+        0,
+        key,
+        Ok(ReplyData::Push(app_core::git_write::GitPushResult {
+            summary: String::new(),
+        })),
+    ));
+    assert!(matches!(jobs.try_recv().unwrap().req, Req::Changes));
+    let page = jobs.try_recv().unwrap();
+    assert!(
+        matches!(page.req, Req::History { skip: 0, ref branch, .. } if branch.as_deref() == Some("refs/heads/dev"))
+    );
+    assert!(matches!(jobs.try_recv().unwrap().req, Req::Branches));
+    assert!(e.history.loading);
+    assert_eq!(e.history.commits.len(), 1);
+}
+
+/// A failed refresh keeps the cached rows and says the result is stale
+/// instead of painting an error over data that is still valid.
+#[test]
+fn history_refresh_error_keeps_cached_rows_and_reports_stale() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("a")];
+    e.refresh_history();
+    let key = e.checkout_key.clone();
+    let generation = e.req_gens["history"];
+    e.apply_reply(reply(
+        Req::History {
+            skip: 0,
+            count: 0,
+            branch: None,
+            path: None,
+        },
+        generation,
+        key,
+        Err("boom".into()),
+    ));
+    assert_eq!(e.history.commits.len(), 1);
+    assert!(!e.history.loading && !e.history.loading_more);
+    assert!(e.history.error.is_none());
+    assert!(
+        e.notice
+            .as_ref()
+            .is_some_and(|n| n.stale && n.text.contains("boom")),
+        "stale failure is reported honestly: {:?}",
+        e.notice
+    );
+}
+
+/// A slower page read must never append at an offset the reloaded list no
+/// longer has: the snapshot would splice two different histories.
+#[test]
+fn history_page_at_an_obsolete_offset_is_not_appended() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("a")];
+    e.refresh_history();
+    let key = e.checkout_key.clone();
+    let generation = e.req_gens["history"];
+    e.apply_reply(reply(
+        Req::History {
+            skip: 100,
+            count: 0,
+            branch: None,
+            path: None,
+        },
+        generation,
+        key,
+        Ok(ReplyData::History(app_core::git_view::GitViewHistory {
+            commits: vec![history_commit("stale")],
+            next_skip: None,
+            empty_repo: false,
+        })),
+    ));
+    assert_eq!(e.history.commits.len(), 1, "stale page not spliced in");
+    assert!(!e.history.loading_more);
+}
+
+/// A reply from an older file scope must not replace the active scope's rows.
+#[test]
+fn history_page_for_an_old_file_scope_is_not_applied() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.path = Some("new.rs".into());
+    e.history.commits = vec![history_commit("a")];
+    e.refresh_history();
+    let key = e.checkout_key.clone();
+    let generation = e.req_gens["history"];
+    e.apply_reply(reply(
+        Req::History {
+            skip: 0,
+            count: 0,
+            branch: None,
+            path: Some("old.rs".into()),
+        },
+        generation,
+        key,
+        Ok(ReplyData::History(app_core::git_view::GitViewHistory {
+            commits: vec![history_commit("stale")],
+            next_skip: None,
+            empty_repo: false,
+        })),
+    ));
+    assert_eq!(e.history.commits.len(), 1);
+    assert_eq!(
+        e.history.commits[0].id, "a",
+        "old scope did not replace rows"
+    );
+}
+
+/// A moved tip can repeat the boundary row; an appended page drops ids
+/// already listed.
+#[test]
+fn history_page_drops_ids_already_listed() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("a"), history_commit("b")];
+    let key = e.checkout_key.clone();
+    e.apply_reply(reply(
+        Req::History {
+            skip: 2,
+            count: 0,
+            branch: None,
+            path: None,
+        },
+        0,
+        key,
+        Ok(ReplyData::History(app_core::git_view::GitViewHistory {
+            commits: vec![history_commit("b"), history_commit("c")],
+            next_skip: None,
+            empty_repo: false,
+        })),
+    ));
+    assert_eq!(
+        e.history
+            .commits
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b", "c"]
+    );
+}
+
+/// A reload may omit the selected commit while more history remains (new
+/// commits pushed it past the window): the pick stays and History pages on
+/// until it is listed, instead of the detail pane falling back to "Select a
+/// commit".
+#[test]
+fn history_reload_keeps_a_selection_beyond_page_one() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("a"), history_commit("old")];
+    e.history.selected = Some("old".into());
+    e.refresh_history();
+    let key = e.checkout_key.clone();
+    let generation = e.req_gens["history"];
+    e.apply_reply(reply(
+        Req::History {
+            skip: 0,
+            count: 0,
+            branch: None,
+            path: None,
+        },
+        generation,
+        key,
+        Ok(ReplyData::History(app_core::git_view::GitViewHistory {
+            commits: vec![history_commit("a")],
+            next_skip: Some(100),
+            empty_repo: false,
+        })),
+    ));
+    assert_eq!(e.history.selected.as_deref(), Some("old"));
+    assert_eq!(
+        e.history.jump_to.as_deref(),
+        Some("old"),
+        "pages on until the selected commit is listed again"
+    );
+}
+
 #[test]
 fn refresh_active_refusal_unwinds_every_section_flag() {
     let mut e = editor();
@@ -1505,11 +1778,9 @@ fn a_media_file_in_an_ignored_folder_opens_with_a_preview() {
     );
 }
 
-/// Opening the only ignored child of an open folder merges the two rows
-/// (`public` + `assets` → `public/assets`): the merged row opens, and a
-/// later rebuild keeps it open instead of dropping the stale id.
+/// The sole child is still a separate folder, even after loading ignored entries.
 #[test]
-fn a_folder_merged_by_opening_its_only_child_stays_open_across_rebuilds() {
+fn a_single_child_folder_keeps_its_row_and_expansion_across_rebuilds() {
     let mut e = editor();
     select(&mut e);
     let key = e.checkout_key.clone().unwrap();
@@ -1528,10 +1799,11 @@ fn a_folder_merged_by_opening_its_only_child_stays_open_across_rebuilds() {
         ])),
     ));
     let m = &e.files.model;
-    assert!(
-        m.contains("public/assets") && !m.contains("public"),
-        "merged row"
+    assert_eq!(
+        m.children(Some("public")).collect::<Vec<_>>(),
+        ["public/assets"]
     );
+    assert!(m.is_expanded("public"));
     assert!(m.is_expanded("public/assets"));
     assert_eq!(
         m.children(Some("public/assets")).collect::<Vec<_>>(),
@@ -1726,6 +1998,105 @@ fn a_rename_reply_refreshes_and_moves_a_clean_open_doc() {
         e.notice
             .as_ref()
             .is_some_and(|n| n.text.contains("lib/a.txt"))
+    );
+}
+
+#[test]
+fn a_move_refreshes_both_views_and_reveals_the_new_path_without_staging() {
+    let (_dir, root, storage, project) = concept_storage("move-refresh");
+    let destination = root.join("ignored/dest");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+    let (backend, jobs) = channel_backend();
+    let mut e = editor();
+    e.backend = backend;
+    let key = checkout_key(&project, &root);
+    e.project_id = Some(project.clone());
+    e.checkout = Some(root.clone());
+    e.checkout_key = Some(key.clone());
+    e.section = Section::Files;
+    let refresh = run_job(
+        &storage,
+        &Job::write(
+            &project,
+            root.clone(),
+            key,
+            Req::MovePath {
+                path: "a.txt".into(),
+                directory: destination,
+            },
+        ),
+    );
+    assert!(matches!(&refresh.result, Ok(ReplyData::Renamed(to)) if to == "ignored/dest/a.txt"));
+    e.apply_reply(refresh);
+    let refresh: Vec<_> = jobs.try_iter().collect();
+    assert_eq!(refresh.len(), 2);
+    assert!(refresh.iter().any(|j| matches!(j.req, Req::FileList)));
+    assert!(refresh.iter().any(|j| matches!(j.req, Req::Changes)));
+    for job in refresh {
+        e.apply_reply(run_job(&storage, &job));
+    }
+    for expected in ["ignored", "ignored/dest"] {
+        let job = jobs.try_recv().unwrap();
+        assert!(matches!(&job.req, Req::IgnoredChildren { dir } if dir == expected));
+        e.apply_reply(run_job(&storage, &job));
+    }
+    assert_eq!(e.files.model.cursor(), Some("ignored/dest/a.txt"));
+    assert!(!e.files.model.contains("a.txt"), "no ghost from the index");
+    assert!(!root.join("a.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("ignored/dest/a.txt")).unwrap(),
+        "tracked needle\n"
+    );
+    let changes = e.changes.data.unwrap();
+    assert!(changes.staged.is_empty());
+    assert!(
+        changes
+            .unstaged
+            .iter()
+            .any(|entry| entry.path == "a.txt" && entry.status == "deleted")
+    );
+}
+
+#[test]
+fn moving_the_only_child_to_the_root_keeps_the_empty_parent_in_files() {
+    let (_dir, root, storage, project) = concept_storage("move-to-root");
+    std::fs::create_dir_all(root.join("a/child")).unwrap();
+    std::fs::write(root.join("a/child/note.txt"), "move me").unwrap();
+    let (backend, jobs) = channel_backend();
+    let mut e = editor();
+    e.backend = backend;
+    let key = checkout_key(&project, &root);
+    e.project_id = Some(project.clone());
+    e.checkout = Some(root.clone());
+    e.checkout_key = Some(key.clone());
+    e.section = Section::Files;
+    e.apply_reply(run_job(
+        &storage,
+        &Job::read(&project, root.clone(), key.clone(), Req::FileList),
+    ));
+    e.apply_reply(run_job(
+        &storage,
+        &Job::write(
+            &project,
+            root.clone(),
+            key,
+            Req::MovePath {
+                path: "a/child".into(),
+                directory: root.clone(),
+            },
+        ),
+    ));
+    let read = jobs.try_recv().unwrap();
+    assert!(matches!(read.req, Req::FileList));
+    e.apply_reply(run_job(&storage, &read));
+    assert_eq!(e.files.model.cursor(), Some("child"));
+    assert!(e.files.model.contains("a"));
+    assert!(!e.files.model.contains("a/child"));
+    assert!(root.join("a").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(root.join("child/note.txt")).unwrap(),
+        "move me"
     );
 }
 
@@ -2959,8 +3330,13 @@ fn handoff_backend_launches(
         assert!(
             !argv
                 .iter()
-                .any(|word| word.contains("CONFIG_DIR=") || word.contains("CODEX_HOME="))
+                .any(|word| word.starts_with("CLAUDE_CONFIG_DIR="))
         );
+        #[cfg(not(windows))]
+        if agent == "codex" {
+            let dir = app_core::accounts::default_dir("codex").unwrap();
+            assert!(argv.contains(&format!("CODEX_HOME={}", dir.display())));
+        }
         assert_eq!(cwd, root.display().to_string());
     }
     let Ok(ReplyData::HandoffArgv { argv, .. }) = launch("claude", claude_id, None) else {
@@ -3261,4 +3637,161 @@ fn handoff_backend_refuses_unknown_accounts_and_foreign_forks() {
         }),
     );
     assert!(reply.result.is_err(), "an unregistered project is refused");
+}
+
+/// A refresh (focus regain, Refresh, push) re-reads every row "Load more"
+/// already listed, so the pages and the selection inside them survive.
+#[test]
+fn history_refresh_rereads_every_loaded_row() {
+    let (mut e, jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = (0..250).map(|i| history_commit(&format!("c{i}"))).collect();
+    e.history.selected = Some("c180".into());
+    e.refresh_history();
+    let page = jobs.try_recv().unwrap();
+    assert!(
+        matches!(
+            page.req,
+            Req::History {
+                skip: 0,
+                count: 250,
+                ..
+            }
+        ),
+        "refresh covers the loaded rows: {:?}",
+        page.req
+    );
+}
+
+/// A reload that no longer lists the selected commit (rebase, amend) drops
+/// the stale pick so `auto_select` lands on HEAD instead of leaving the
+/// detail pane on "Select a commit".
+#[test]
+fn history_reload_without_the_selected_commit_clears_the_selection() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("old")];
+    e.history.selected = Some("old".into());
+    e.refresh_history();
+    let key = e.checkout_key.clone();
+    let generation = e.req_gens["history"];
+    e.apply_reply(reply(
+        Req::History {
+            skip: 0,
+            count: 1,
+            branch: None,
+            path: None,
+        },
+        generation,
+        key,
+        Ok(ReplyData::History(app_core::git_view::GitViewHistory {
+            commits: vec![history_commit("new")],
+            next_skip: None,
+            empty_repo: false,
+        })),
+    ));
+    assert!(e.history.selected.is_none());
+    assert!(e.history.detail.is_none());
+}
+
+/// A reload that still lists the selected commit keeps it.
+#[test]
+fn history_reload_keeps_a_selection_that_is_still_listed() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("a"), history_commit("b")];
+    e.history.selected = Some("b".into());
+    e.refresh_history();
+    let key = e.checkout_key.clone();
+    let generation = e.req_gens["history"];
+    e.apply_reply(reply(
+        Req::History {
+            skip: 0,
+            count: 2,
+            branch: None,
+            path: None,
+        },
+        generation,
+        key,
+        Ok(ReplyData::History(app_core::git_view::GitViewHistory {
+            commits: vec![
+                history_commit("n"),
+                history_commit("a"),
+                history_commit("b"),
+            ],
+            next_skip: None,
+            empty_repo: false,
+        })),
+    ));
+    assert_eq!(e.history.selected.as_deref(), Some("b"));
+    assert_eq!(e.history.commits.len(), 3);
+}
+
+/// A commit patch that fails to load is kept for the selected commit, so the
+/// detail pane can say so with Retry instead of "Select a commit".
+#[test]
+fn commit_diff_error_is_kept_for_the_selected_commit() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.commits = vec![history_commit("a"), history_commit("b")];
+    e.history.selected = Some("a".into());
+    let req = || Req::Diff {
+        layer: "commit".into(),
+        path: None,
+        commit: Some("a".into()),
+    };
+    let (checkout, key) = (e.checkout.clone().unwrap(), e.checkout_key.clone());
+    assert!(e.enqueue_read(checkout, key.clone().unwrap(), req()));
+    e.history.detail_loading = true;
+    let generation = e.req_gens["commitdiff"];
+    e.apply_reply(reply(
+        req(),
+        generation,
+        key.clone(),
+        Err("bad object".into()),
+    ));
+    assert!(!e.history.detail_loading);
+    assert_eq!(
+        e.history.detail_error,
+        Some(("a".to_string(), "bad object".to_string()))
+    );
+
+    // A failure for a commit the user has moved away from is not shown.
+    e.history.detail_error = None;
+    e.history.selected = Some("b".into());
+    e.apply_reply(reply(req(), generation, key, Err("bad object".into())));
+    assert!(e.history.detail_error.is_none());
+}
+
+/// A History read that fails for a branch the list has moved on from
+/// neither paints an error over the rows nor clears the newer read's spinner.
+#[test]
+fn history_error_for_an_old_branch_is_ignored() {
+    let (mut e, _jobs) = editor_with_jobs();
+    select(&mut e);
+    e.section = Section::History;
+    e.history.branch = Some("refs/heads/new".into());
+    e.refresh_history();
+    let key = e.checkout_key.clone();
+    let generation = e.req_gens["history"];
+    e.apply_reply(reply(
+        Req::History {
+            skip: 0,
+            count: 0,
+            branch: Some("refs/heads/old".into()),
+            path: None,
+        },
+        generation,
+        key,
+        Err("unknown revision".into()),
+    ));
+    assert!(e.history.error.is_none());
+    assert!(
+        e.history.loading,
+        "the read for the new branch is still in flight"
+    );
 }
