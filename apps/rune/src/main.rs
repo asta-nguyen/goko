@@ -2215,8 +2215,16 @@ fn main() {
         askpass::run_helper();
     }
     // A Dock/Finder launch gets launchd's bare PATH, so `claude`/`codex` would not
-    // resolve; adopt the login shell's before any thread or the daemon starts.
-    app_core::agents::adopt_login_shell_path(&editor::backend::default_shell());
+    // resolve; adopt the login shell's before any thread or the daemon starts. The
+    // PATH the last launch saw is kept in GOKO_HOME, so a slow shell never holds
+    // up the window.
+    let login_path = app_core::home::home_dir()
+        .ok()
+        .map(|home| home.join("login-shell-path"));
+    app_core::agents::adopt_login_shell_path(
+        &editor::backend::default_shell(),
+        login_path.as_deref(),
+    );
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if !args.iter().any(|a| a == "--scroll-bars") {
         args.push("--scroll-bars".to_string());

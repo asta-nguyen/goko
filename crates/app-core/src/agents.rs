@@ -17,32 +17,94 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-/// A Finder-launched app gets launchd's bare `PATH`, so `claude`/`codex` are not found.
-/// Ask the user's login shell for its `PATH` and adopt it; the daemon and every
-/// session inherit it. Markers skip any noise printed by rc files.
+/// How long launch waits for the login shell when nothing is cached yet.
 #[cfg(unix)]
-pub fn adopt_login_shell_path(shell: &str) {
-    let Ok(output) = std::process::Command::new(shell)
-        .args(["-ilc", "printf '__GOKO__%s__GOKO__' \"$PATH\""])
-        .stdin(std::process::Stdio::null())
-        .output()
-    else {
-        return;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    if let Some(path) = text
-        .split("__GOKO__")
-        .nth(1)
-        .filter(|path| !path.is_empty())
-    {
+const FIRST_PROBE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long the background refresh lets a slow rc file run.
+#[cfg(unix)]
+const REFRESH_PROBE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A Finder-launched app gets launchd's bare `PATH`, so `claude`/`codex` are not found.
+/// Adopt the user's login shell `PATH`; the daemon and every session inherit it.
+///
+/// An interactive login shell can take many seconds to start (slow rc files), so launch
+/// does not wait on it when `cache` holds the `PATH` the last launch saw: that is adopted
+/// at once, and the shell is asked again in the background for the next launch. With
+/// nothing cached, launch waits at most [`FIRST_PROBE`] and keeps the inherited `PATH`
+/// past it. Call before any other thread starts: this sets an environment variable.
+#[cfg(unix)]
+pub fn adopt_login_shell_path(shell: &str, cache: Option<&Path>) {
+    let cached = cache
+        .and_then(|cache| fs::read_to_string(cache).ok())
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty());
+    let probed_now = cached.is_none();
+    let path = cached.or_else(|| login_shell_path(shell, FIRST_PROBE));
+    if let Some(path) = &path {
         std::env::set_var("PATH", path);
     }
+    let Some(cache) = cache.map(Path::to_path_buf) else {
+        return;
+    };
+    if let (true, Some(path)) = (probed_now, &path) {
+        save_login_path(&cache, path);
+        return;
+    }
+    let shell = shell.to_string();
+    let _ = std::thread::Builder::new()
+        .name("goko-login-path".into())
+        .spawn(move || {
+            if let Some(path) = login_shell_path(&shell, REFRESH_PROBE) {
+                save_login_path(&cache, &path);
+            }
+        });
 }
 
 /// A Windows GUI process already inherits the merged user `PATH` (there is no
 /// launchd-style bare environment to repair), so this is a no-op.
 #[cfg(windows)]
-pub fn adopt_login_shell_path(_shell: &str) {}
+pub fn adopt_login_shell_path(_shell: &str, _cache: Option<&Path>) {}
+
+#[cfg(unix)]
+fn save_login_path(cache: &Path, path: &str) {
+    if let Some(dir) = cache.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(cache, path);
+}
+
+/// The `PATH` an interactive login `shell` reports, or `None` when it fails or takes
+/// longer than `timeout`. Markers skip any noise printed by rc files. The shell runs
+/// in its own process group, so a timeout ends whatever its rc files started too.
+#[cfg(unix)]
+fn login_shell_path(shell: &str, timeout: std::time::Duration) -> Option<String> {
+    use std::os::unix::process::CommandExt;
+    let child = std::process::Command::new(shell)
+        .args(["-ilc", "printf '__GOKO__%s__GOKO__' \"$PATH\""])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let group = child.id() as libc::pid_t;
+    // The waiter only reads the pipe and reaps the child: it never touches the
+    // environment, so the caller may still set `PATH` while it runs.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let Ok(Ok(output)) = rx.recv_timeout(timeout) else {
+        // SAFETY: signals only the process group created for this probe.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        return None;
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .split("__GOKO__")
+        .nth(1)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AgentInfo {
@@ -554,6 +616,47 @@ mod tests {
         let resolved = resolve("codex", Some(&path)).unwrap();
 
         assert_eq!(resolved, fs::canonicalize(&exec).unwrap());
+    }
+
+    /// A fake login shell: runs the probe's command after printing rc noise.
+    #[cfg(unix)]
+    fn fake_shell(dir: &Path, body: &str) -> String {
+        let shell = dir.join("fake-sh");
+        fs::write(&shell, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        shell.display().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_login_shell_path_skips_rc_noise() {
+        let dir = TempDir::new("agents-login-path");
+        // `$2` is the probe's command (`-ilc` is `$1`); PATH is what it prints.
+        let shell = fake_shell(dir.path(), "echo welcome; PATH=/opt/a:/opt/b; eval \"$2\"");
+        let path = login_shell_path(&shell, std::time::Duration::from_secs(5));
+        assert_eq!(path.as_deref(), Some("/opt/a:/opt/b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_login_shell_times_out_and_is_ended() {
+        let dir = TempDir::new("agents-login-path-slow");
+        let marker = dir.path().join("still-running");
+        // The rc "work" is a child of the shell: the timeout must end it too.
+        let shell = fake_shell(
+            dir.path(),
+            &format!("(sleep 2; touch '{}') & sleep 30", marker.display()),
+        );
+        let started = std::time::Instant::now();
+        let path = login_shell_path(&shell, std::time::Duration::from_millis(300));
+        assert_eq!(path, None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        assert!(!marker.exists(), "the rc's child outlived the timeout");
     }
 
     #[cfg(unix)]
