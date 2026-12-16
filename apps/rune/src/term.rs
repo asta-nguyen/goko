@@ -2798,13 +2798,14 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        // Draws no further apart than the bound below put at least three in
-        // 500 ms; four is only what an unloaded machine reaches (about every
-        // 115 ms), so asking for it fails a slow runner whose draws are all
-        // still within the bound.
+        // At least three draws in 500 ms; four is only what an unloaded
+        // machine reaches (about every 115 ms), so asking for it fails a slow
+        // runner whose draws are all still within the bound. The bound leaves
+        // room for a loaded CI runner, where a draw has come 160 to 180 ms
+        // after the last one; a stream that is never drawn still fails it.
         assert!(draws >= 3, "{draws} draws in 500 ms");
         assert!(
-            worst < MAX_HOLD + Duration::from_millis(60),
+            worst < MAX_HOLD + Duration::from_millis(120),
             "{worst:?} between draws"
         );
     }
