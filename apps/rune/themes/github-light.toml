@@ -1,0 +1,36 @@
+schema_version = 1
+name = "GitHub Light"
+dark = false
+
+[ui]
+bg = "#f6f8fa"
+panel = "#ffffff"
+text = "#1f2328"
+muted = "#59636e"
+accent = "#0969da"
+primary = "#0969da"
+border = "#d1d9e0"
+success = "#1a7f37"
+warning = "#9a6700"
+danger = "#d1242f"
+on_primary = "#ffffff"
+
+[terminal]
+foreground = "#1f2328"
+background = "#f6f8fa"
+cursor = "#1f2328"
+ansi = [
+  "#24292f", "#cf222e", "#116329", "#4d2d00",
+  "#0969da", "#8250df", "#1b7c83", "#6e7781",
+  "#57606a", "#a40e26", "#1a7f37", "#633c01",
+  "#218bff", "#a475f9", "#3192aa", "#8c959f",
+]
+
+[syntax]
+keyword = "#cf222e"
+string = "#0a3069"
+number = "#0550ae"
+comment = "#6e7781"
+type = "#953800"
+function = "#8250df"
+property = "#0550ae"

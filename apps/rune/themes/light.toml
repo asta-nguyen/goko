@@ -1,0 +1,37 @@
+schema_version = 1
+name = "Light"
+dark = false
+kit = "neutral"
+
+[ui]
+bg = "#f5f7fa"
+panel = "#ffffff"
+text = "#1a2430"
+muted = "#5f6d7c"
+accent = "#116c6b"
+primary = "#116c6b"
+border = "#dce2e8"
+success = "#29784a"
+warning = "#976a13"
+danger = "#b84245"
+on_primary = "#f5f7fa"
+
+[terminal]
+foreground = "#1a2430"
+background = "#f5f7fa"
+cursor = "#1a2430"
+ansi = [
+  "#000000", "#cd3131", "#00bc00", "#949800",
+  "#0451a5", "#bc05bc", "#0598bc", "#555555",
+  "#666666", "#cd3131", "#14ce14", "#b5ba00",
+  "#0451a5", "#bc05bc", "#0598bc", "#a5a5a5",
+]
+
+[syntax]
+keyword = "#0000ff"
+string = "#a31515"
+number = "#087a51"
+comment = "#008000"
+type = "#1f6f84"
+function = "#795e26"
+property = "#001080"

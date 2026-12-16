@@ -2171,54 +2171,23 @@ fn blame_el<S: 'static>(
     Some(note)
 }
 
-/// Token hues on the editor surface: a named theme's own (`syntax_hues`),
-/// else VS Code Dark+'s on a dark palette, Light+'s on a light one — the Dark+ hues were unreadable on paper.
-/// Status-ink kinds (punctuation, diffs, parameters) follow the palette.
+/// Token hues on the editor surface: the theme's own (`Ink::syntax`; Dark+
+/// and Light carry VS Code's Dark+ and Light+ hues). Status-ink kinds
+/// (punctuation, diffs, parameters) follow the palette.
 pub(crate) fn syntax_theme(ink: &Ink) -> SyntaxTheme {
-    let theme = SyntaxTheme::neutral(ink.dark);
-    if let Some([keyword, string, number, comment, kind, function, property]) =
-        ink.theme.syntax_hues()
-    {
-        // A named theme's own hues, so its editor matches its chrome.
-        theme
-            .with(Syntax::Keyword, theme::c(keyword))
-            .with(Syntax::String, theme::c(string))
-            .with(Syntax::Number, theme::c(number))
-            .with(Syntax::Comment, theme::c(comment))
-            .with(Syntax::Type, theme::c(kind))
-            .with(Syntax::Function, theme::c(function))
-            .with(Syntax::Property, theme::c(property))
-            .with(Syntax::Punctuation, ink.muted)
-            .with(Syntax::Inserted, ink.success)
-            .with(Syntax::Deleted, ink.danger)
-            .with(Syntax::Parameter, ink.text)
-    } else if ink.dark {
-        theme
-            .with(Syntax::Keyword, theme::c("#569cd6"))
-            .with(Syntax::String, theme::c("#ce9178"))
-            .with(Syntax::Number, theme::c("#b5cea8"))
-            .with(Syntax::Comment, theme::c("#6a9955"))
-            .with(Syntax::Type, theme::c("#4ec9b0"))
-            .with(Syntax::Function, theme::c("#dcdcaa"))
-            .with(Syntax::Property, theme::c("#9cdcfe"))
-            .with(Syntax::Punctuation, ink.muted)
-            .with(Syntax::Inserted, ink.success)
-            .with(Syntax::Deleted, ink.danger)
-            .with(Syntax::Parameter, ink.text)
-    } else {
-        theme
-            .with(Syntax::Keyword, theme::c("#0000ff"))
-            .with(Syntax::String, theme::c("#a31515"))
-            .with(Syntax::Number, theme::c("#087a51"))
-            .with(Syntax::Comment, theme::c("#008000"))
-            .with(Syntax::Type, theme::c("#1f6f84"))
-            .with(Syntax::Function, theme::c("#795e26"))
-            .with(Syntax::Property, theme::c("#001080"))
-            .with(Syntax::Punctuation, ink.muted)
-            .with(Syntax::Inserted, ink.success)
-            .with(Syntax::Deleted, ink.danger)
-            .with(Syntax::Parameter, ink.text)
-    }
+    let [keyword, string, number, comment, kind, function, property] = ink.syntax;
+    SyntaxTheme::neutral(ink.dark)
+        .with(Syntax::Keyword, keyword)
+        .with(Syntax::String, string)
+        .with(Syntax::Number, number)
+        .with(Syntax::Comment, comment)
+        .with(Syntax::Type, kind)
+        .with(Syntax::Function, function)
+        .with(Syntax::Property, property)
+        .with(Syntax::Punctuation, ink.muted)
+        .with(Syntax::Inserted, ink.success)
+        .with(Syntax::Deleted, ink.danger)
+        .with(Syntax::Parameter, ink.text)
 }
 
 /// Whether a go-to token is an import target (specifier or imported name) —
@@ -2268,7 +2237,7 @@ mod tests {
 
     #[test]
     fn the_light_palette_keeps_tokens_readable() {
-        let ink = Ink::for_theme(theme::Theme::Light);
+        let ink = crate::theme_file::base_ink(false);
         let theme = syntax_theme(&ink);
         for kind in [
             Syntax::Keyword,

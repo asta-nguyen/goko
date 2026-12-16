@@ -9,13 +9,14 @@ pub fn c(hex: &str) -> Color {
     rune::color::hex(hex).expect("palette hex")
 }
 
-/// Palette — Goko default dark theme.
-#[derive(Clone, Copy)]
+/// A resolved palette: the chrome's colours (`tokens.css` mapped onto the
+/// fields the app reads: `accent` is `--accent-text`, `primary` is `--accent`,
+/// `white` is `--primary-foreground`), the terminal's, and the code hues.
+/// Every theme, bundled or the user's, comes from a file (`theme_file`).
+#[derive(Clone, Copy, PartialEq)]
 pub struct Ink {
-    /// The resolved theme: its terminal colours and code hues follow it.
-    pub theme: Theme,
-    /// Whether the resolved palette is dark — mode-sensitive surfaces
-    /// (syntax tokens, subtle alphas) follow it rather than the theme id.
+    /// Whether the palette is dark — mode-sensitive surfaces
+    /// (subtle alphas, submit ink) follow it.
     pub dark: bool,
     pub bg: Color,      // --bg #1e1e1e
     pub panel: Color,   // --panel #252526 (also --secondary)
@@ -30,86 +31,44 @@ pub struct Ink {
     pub claude: Color,  // agent mark orange, hardcoded #D97757 in AgentIcon.tsx
     pub white: Color,   // --primary-foreground #ffffff
     pub dim: Color,     // fallback for rare ANSI named colours
+    /// The terminal's default text, background and cursor.
+    pub term_fg: Color,
+    pub term_bg: Color,
+    pub cursor: Color,
+    /// The terminal's 16 ANSI colours as `0xRRGGBB`.
+    pub ansi: [u32; 16],
+    /// Code hues: keyword, string, number, comment, type, function, property.
+    pub syntax: [Color; 7],
+    /// Rune's neutral kit (Dark+, Light), or one seeded from bg, text and primary.
+    pub neutral_kit: bool,
 }
 
-/// The appearance choice in Settings — the desktop's `Theme` (`goko.theme`).
-/// `System` resolves through the OS appearance at render time.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Theme {
-    System,
-    Dark,
-    Light,
-    OneDark,
-    CatppuccinMocha,
-    Dracula,
-    GitHubDark,
-    GitHubLight,
-}
+/// The settings key the theme choice is stored under (`goko.theme`, the
+/// same name the desktop persists in local storage).
+pub const THEME_KEY: &str = "goko.theme";
 
-impl Theme {
-    /// `use-theme.ts` `THEME_OPTIONS`, in the Settings picker's order.
-    pub const OPTIONS: [Theme; 8] = [
-        Theme::System,
-        Theme::Dark,
-        Theme::Light,
-        Theme::OneDark,
-        Theme::CatppuccinMocha,
-        Theme::Dracula,
-        Theme::GitHubDark,
-        Theme::GitHubLight,
-    ];
+impl Ink {
+    /// The Dark+ palette — the shell's home theme.
+    pub fn new() -> Self {
+        crate::theme_file::base_ink(true)
+    }
 
-    /// The option's label in the picker ("Dark+" is the dark default).
-    pub fn label(self) -> &'static str {
-        match self {
-            Theme::System => "System",
-            Theme::Dark => "Dark+",
-            Theme::Light => "Light",
-            Theme::OneDark => "One Dark",
-            Theme::CatppuccinMocha => "Catppuccin Mocha",
-            Theme::Dracula => "Dracula",
-            Theme::GitHubDark => "GitHub Dark",
-            Theme::GitHubLight => "GitHub Light",
+    /// The component kit for this palette. Dark+ and Light keep Rune's
+    /// neutral kit they were drawn with; the others seed it from their own
+    /// background, text and accent, so dropdowns, segmented controls,
+    /// tooltips and the Send button stop reading as grey on a tinted theme.
+    pub fn kit(&self) -> rune_kit::Kit {
+        if self.neutral_kit {
+            return rune_kit::Kit::neutral(self.dark);
         }
-    }
-
-    /// The value stored under `goko.theme`.
-    pub fn id(self) -> &'static str {
-        match self {
-            Theme::System => "system",
-            Theme::Dark => "dark",
-            Theme::Light => "light",
-            Theme::OneDark => "one-dark",
-            Theme::CatppuccinMocha => "catppuccin-mocha",
-            Theme::Dracula => "dracula",
-            Theme::GitHubDark => "github-dark",
-            Theme::GitHubLight => "github-light",
-        }
-    }
-
-    /// `storedTheme()`: a stored value, or `dark` when missing/unknown.
-    pub fn parse(value: &str) -> Theme {
-        Theme::OPTIONS
-            .iter()
-            .copied()
-            .find(|theme| theme.id() == value)
-            .unwrap_or(Theme::Dark)
-    }
-
-    /// `resolveTheme()`: `system` becomes the OS appearance; anything else
-    /// is already concrete.
-    pub fn resolve(self, os_dark: bool) -> Theme {
-        if self == Theme::System {
-            if os_dark { Theme::Dark } else { Theme::Light }
-        } else {
-            self
-        }
-    }
-
-    /// Whether the resolved palette is a dark one — the kit palettes and
-    /// light-on-dark details (submit ink, halo alphas) follow it.
-    pub fn dark(self) -> bool {
-        !matches!(self, Theme::Light | Theme::GitHubLight)
+        rune_kit::Kit::from_palette_focus(
+            rune_kit::PaletteSeed {
+                bg: self.bg,
+                fg: self.text,
+                accent: self.primary,
+            },
+            rune_kit::PaletteFocus::Accent,
+        )
     }
 }
 
@@ -132,158 +91,6 @@ pub fn primary_chord_label(key: &str, shift: bool) -> String {
         (true, true) => format!("⇧⌘{key}"),
         (false, false) => format!("Ctrl+{key}"),
         (false, true) => format!("Ctrl+Shift+{key}"),
-    }
-}
-
-impl Theme {
-    /// The 16 ANSI colours a terminal draws in this theme, as `0xRRGGBB`:
-    /// each theme's own terminal palette, so `ls` and prompts stay readable
-    /// on it. Dark+ keeps xterm.js's Tango set, which the desktop renders.
-    pub fn ansi16(self) -> [u32; 16] {
-        match self {
-            // VS Code Light+'s terminal: Tango's white and yellow vanish on paper.
-            Theme::Light => [
-                0x000000, 0xcd3131, 0x00bc00, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555,
-                0x666666, 0xcd3131, 0x14ce14, 0xb5ba00, 0x0451a5, 0xbc05bc, 0x0598bc, 0xa5a5a5,
-            ],
-            Theme::OneDark => [
-                0x3f4451, 0xe05561, 0x8cc265, 0xd18f52, 0x4aa5f0, 0xc162de, 0x42b3c2, 0xd7dae0,
-                0x4f5666, 0xff616e, 0xa5e075, 0xf0a45d, 0x4dc4ff, 0xde73ff, 0x4cd1e0, 0xe6e6e6,
-            ],
-            Theme::CatppuccinMocha => [
-                0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
-                0x585b70, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xa6adc8,
-            ],
-            Theme::Dracula => [
-                0x21222c, 0xff5555, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xff79c6, 0x8be9fd, 0xf8f8f2,
-                0x6272a4, 0xff6e6e, 0x69ff94, 0xffffa5, 0xd6acff, 0xff92df, 0xa4ffff, 0xffffff,
-            ],
-            Theme::GitHubDark => [
-                0x484f58, 0xff7b72, 0x3fb950, 0xd29922, 0x58a6ff, 0xbc8cff, 0x39c5cf, 0xb1bac4,
-                0x6e7681, 0xffa198, 0x56d364, 0xe3b341, 0x79c0ff, 0xd2a8ff, 0x56d4dd, 0xffffff,
-            ],
-            Theme::GitHubLight => [
-                0x24292f, 0xcf222e, 0x116329, 0x4d2d00, 0x0969da, 0x8250df, 0x1b7c83, 0x6e7781,
-                0x57606a, 0xa40e26, 0x1a7f37, 0x633c01, 0x218bff, 0xa475f9, 0x3192aa, 0x8c959f,
-            ],
-            Theme::System | Theme::Dark => [
-                0x2e3436, 0xcc0000, 0x4e9a06, 0xc4a000, 0x3465a4, 0x75507b, 0x06989a, 0xd3d7cf,
-                0x555753, 0xef2929, 0x8ae234, 0xfce94f, 0x729fcf, 0xad7fa8, 0x34e2e2, 0xeeeeec,
-            ],
-        }
-    }
-
-    /// The editor's token hues in this theme: keyword, string, number,
-    /// comment, type, function, property. `None` keeps VS Code's Dark+ or
-    /// Light+ hues (the Dark+ and Light themes').
-    pub fn syntax_hues(self) -> Option<[&'static str; 7]> {
-        match self {
-            Theme::OneDark => Some([
-                "#c678dd", "#98c379", "#d19a66", "#7f848e", "#e5c07b", "#61afef", "#e06c75",
-            ]),
-            Theme::CatppuccinMocha => Some([
-                "#cba6f7", "#a6e3a1", "#fab387", "#9399b2", "#f9e2af", "#89b4fa", "#b4befe",
-            ]),
-            Theme::Dracula => Some([
-                "#ff79c6", "#f1fa8c", "#bd93f9", "#6272a4", "#8be9fd", "#50fa7b", "#ffb86c",
-            ]),
-            Theme::GitHubDark => Some([
-                "#ff7b72", "#a5d6ff", "#79c0ff", "#8b949e", "#ffa657", "#d2a8ff", "#79c0ff",
-            ]),
-            Theme::GitHubLight => Some([
-                "#cf222e", "#0a3069", "#0550ae", "#6e7781", "#953800", "#8250df", "#0550ae",
-            ]),
-            Theme::System | Theme::Dark | Theme::Light => None,
-        }
-    }
-
-    /// The component kit for this theme. Dark+ and Light keep Rune's neutral
-    /// kit they were drawn with; the others seed it from their own
-    /// background, text and accent, so dropdowns, segmented controls,
-    /// tooltips and the Send button stop reading as grey on a tinted theme.
-    pub fn kit(self) -> rune_kit::Kit {
-        match self {
-            Theme::System | Theme::Dark | Theme::Light => rune_kit::Kit::neutral(self.dark()),
-            _ => {
-                let ink = Ink::for_theme(self);
-                rune_kit::Kit::from_palette_focus(
-                    rune_kit::PaletteSeed {
-                        bg: ink.bg,
-                        fg: ink.text,
-                        accent: ink.primary,
-                    },
-                    rune_kit::PaletteFocus::Accent,
-                )
-            }
-        }
-    }
-}
-
-/// The settings key the theme choice is stored under (`goko.theme`, the
-/// same name the desktop persists in local storage).
-pub const THEME_KEY: &str = "goko.theme";
-
-impl Ink {
-    /// The Dark+ palette — the shell's home theme.
-    pub fn new() -> Self {
-        Ink::for_theme(Theme::Dark)
-    }
-
-    /// The palette for a resolved theme — `tokens.css` mapped onto the
-    /// fields the app reads (`accent` is `--accent-text`, `primary` is
-    /// `--accent`, `white` is `--primary-foreground`). `claude` keeps its
-    /// hardcoded brand orange and `dim` the ANSI fallback on every theme.
-    pub fn for_theme(theme: Theme) -> Self {
-        let (bg, panel, text, muted, accent, primary, border, success, warning, danger, fg) =
-            match theme {
-                Theme::Light => (
-                    "#f5f7fa", "#ffffff", "#1a2430", "#5f6d7c", "#116c6b", "#116c6b", "#dce2e8",
-                    "#29784a", "#976a13", "#b84245", "#f5f7fa",
-                ),
-                Theme::OneDark => (
-                    "#282c34", "#21252b", "#abb2bf", "#9da5b4", "#61afef", "#61afef", "#3e4451",
-                    "#98c379", "#e5c07b", "#e06c75", "#ffffff",
-                ),
-                Theme::CatppuccinMocha => (
-                    "#1e1e2e", "#181825", "#cdd6f4", "#a6adc8", "#89b4fa", "#cba6f7", "#45475a",
-                    "#a6e3a1", "#f9e2af", "#f38ba8", "#11111b",
-                ),
-                Theme::Dracula => (
-                    "#282a36", "#21222c", "#f8f8f2", "#9aa5ce", "#8be9fd", "#bd93f9", "#44475a",
-                    "#50fa7b", "#f1fa8c", "#ff5555", "#282a36",
-                ),
-                // GitHub's Primer tokens (github.com's dark and light defaults).
-                Theme::GitHubDark => (
-                    "#0d1117", "#161b22", "#e6edf3", "#8b949e", "#4493f8", "#1f6feb", "#30363d",
-                    "#3fb950", "#d29922", "#f85149", "#ffffff",
-                ),
-                Theme::GitHubLight => (
-                    "#f6f8fa", "#ffffff", "#1f2328", "#59636e", "#0969da", "#0969da", "#d1d9e0",
-                    "#1a7f37", "#9a6700", "#d1242f", "#ffffff",
-                ),
-                // Dark+ (and System before the OS answer is in).
-                _ => (
-                    "#1e1e1e", "#252526", "#cccccc", "#9d9d9d", "#3794ff", "#007acc", "#303031",
-                    "#6dd3a4", "#e8b86a", "#e87575", "#ffffff",
-                ),
-            };
-        Ink {
-            theme,
-            dark: theme.dark(),
-            bg: c(bg),
-            panel: c(panel),
-            text: c(text),
-            muted: c(muted),
-            accent: c(accent),
-            primary: c(primary),
-            border: c(border),
-            success: c(success),
-            warning: c(warning),
-            danger: c(danger),
-            claude: c("#D97757"),
-            white: c(fg),
-            dim: c("#9d9d9d"),
-        }
     }
 }
 

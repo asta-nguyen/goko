@@ -2406,7 +2406,7 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .fill(ink.bg)
+        .fill(ink.term_bg)
         .border(1.0, border)
         .on_press(move |s: &mut State| s.focus_pane(&tid, &pid))
         .on_drop_files(move |s: &mut State, files, _tx: &mut Tx| {

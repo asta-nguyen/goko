@@ -506,6 +506,8 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
         PendingNav::SetView(view) => {
             if view == View::Settings && s.view != View::Settings {
                 s.view_before_settings = s.view;
+                // Opening Settings picks up theme files added or edited since.
+                s.reload_themes();
             }
             s.view = view;
             // Go-to-definition belongs to the Editor view's Files surface:

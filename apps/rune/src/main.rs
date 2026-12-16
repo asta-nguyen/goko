@@ -24,6 +24,7 @@ mod tab_debug;
 mod term;
 mod terminal_branch;
 mod theme;
+mod theme_file;
 mod trace;
 mod update;
 
@@ -292,10 +293,14 @@ pub struct State {
     update_dir: Option<std::path::PathBuf>,
     /// The settings page's own state (section, forms, drafts).
     settings: settings::SettingsState,
-    /// The appearance choice restored from `goko.theme`.
-    theme_choice: theme::Theme,
+    /// The appearance choice restored from `goko.theme`: a theme id, or
+    /// `system`.
+    theme_choice: String,
+    /// The bundled themes, then the user's: read at launch and again when
+    /// Settings opens.
+    themes: Vec<theme_file::ThemeEntry>,
     /// What the OS last reported: `true` when dark. Only consulted while
-    /// `theme_choice` is `System`.
+    /// `theme_choice` is `system` (or an id that no longer resolves).
     os_dark: bool,
     /// Scroll speed multiplier for terminal and editor/diff scrolling.
     pub scroll_speed: f32,
@@ -312,6 +317,15 @@ pub struct State {
 /// backend/ACP threads need is parked here between `App::new` and `run`
 /// (init runs inside `run`, after the handle exists).
 static APP_HANDLE: OnceLock<rune::AppHandle<State>> = OnceLock::new();
+
+/// The bundled themes and the user's in `<GOKO_HOME>/themes`. Unit tests
+/// get the bundled ones only: they never read the real home.
+fn load_themes() -> Vec<theme_file::ThemeEntry> {
+    match app_core::home::home_dir() {
+        Ok(home) if !cfg!(test) => theme_file::all(&theme_file::themes_dir(&home)),
+        _ => theme_file::bundled(),
+    }
+}
 
 fn init_state() -> State {
     let handle = APP_HANDLE
@@ -453,7 +467,8 @@ impl State {
             update: update::Status::default(),
             update_dir: update::install_dir(),
             settings: settings::SettingsState::default(),
-            theme_choice: theme::Theme::Dark,
+            theme_choice: "dark".to_string(),
+            themes: load_themes(),
             os_dark: true,
             scroll_speed: 1.0,
             window_focused: true,
@@ -462,13 +477,21 @@ impl State {
         }
     }
 
+    /// Read the themes folder again, re-applying only when the active
+    /// palette changed (a file edited or removed since the last read).
+    pub(crate) fn reload_themes(&mut self) {
+        self.themes = load_themes();
+        if theme_file::resolve(&self.themes, &self.theme_choice, self.os_dark) != self.ink {
+            self.apply_theme();
+        }
+    }
+
     /// Rebuild the palette (and the kit's) for the current theme choice:
-    /// `System` resolves through the OS's last-reported appearance.
+    /// `system` resolves through the OS's last-reported appearance.
     fn apply_theme(&mut self) {
-        let resolved = self.theme_choice.resolve(self.os_dark);
-        self.ink = Ink::for_theme(resolved);
-        self.editor.kit = resolved.kit();
-        let ink = self.ink;
+        let ink = theme_file::resolve(&self.themes, &self.theme_choice, self.os_dark);
+        self.ink = ink;
+        self.editor.kit = ink.kit();
         // Every pane's terminal holds rows rendered in the old palette:
         // repaint them in the new one — parser, stream and PTY untouched.
         for (key, att) in self.attachments.iter_mut() {
@@ -1063,7 +1086,7 @@ impl State {
             }
             backend::Req::GetSetting { key } if key == theme::THEME_KEY => {
                 if let Ok(backend::ReplyData::Setting(Some(raw))) = &reply.result {
-                    self.theme_choice = theme::Theme::parse(raw);
+                    self.theme_choice = raw.clone();
                     self.apply_theme();
                 }
                 return;
