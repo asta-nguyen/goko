@@ -1,0 +1,36 @@
+schema_version = 1
+name = "Dracula"
+dark = true
+
+[ui]
+bg = "#282a36"
+panel = "#21222c"
+text = "#f8f8f2"
+muted = "#9aa5ce"
+accent = "#8be9fd"
+primary = "#bd93f9"
+border = "#44475a"
+success = "#50fa7b"
+warning = "#f1fa8c"
+danger = "#ff5555"
+on_primary = "#282a36"
+
+[terminal]
+foreground = "#f8f8f2"
+background = "#282a36"
+cursor = "#f8f8f2"
+ansi = [
+  "#21222c", "#ff5555", "#50fa7b", "#f1fa8c",
+  "#bd93f9", "#ff79c6", "#8be9fd", "#f8f8f2",
+  "#6272a4", "#ff6e6e", "#69ff94", "#ffffa5",
+  "#d6acff", "#ff92df", "#a4ffff", "#ffffff",
+]
+
+[syntax]
+keyword = "#ff79c6"
+string = "#f1fa8c"
+number = "#bd93f9"
+comment = "#6272a4"
+type = "#8be9fd"
+function = "#50fa7b"
+property = "#ffb86c"

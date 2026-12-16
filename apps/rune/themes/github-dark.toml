@@ -1,0 +1,36 @@
+schema_version = 1
+name = "GitHub Dark"
+dark = true
+
+[ui]
+bg = "#0d1117"
+panel = "#161b22"
+text = "#e6edf3"
+muted = "#8b949e"
+accent = "#4493f8"
+primary = "#1f6feb"
+border = "#30363d"
+success = "#3fb950"
+warning = "#d29922"
+danger = "#f85149"
+on_primary = "#ffffff"
+
+[terminal]
+foreground = "#e6edf3"
+background = "#0d1117"
+cursor = "#e6edf3"
+ansi = [
+  "#484f58", "#ff7b72", "#3fb950", "#d29922",
+  "#58a6ff", "#bc8cff", "#39c5cf", "#b1bac4",
+  "#6e7681", "#ffa198", "#56d364", "#e3b341",
+  "#79c0ff", "#d2a8ff", "#56d4dd", "#ffffff",
+]
+
+[syntax]
+keyword = "#ff7b72"
+string = "#a5d6ff"
+number = "#79c0ff"
+comment = "#8b949e"
+type = "#ffa657"
+function = "#d2a8ff"
+property = "#79c0ff"

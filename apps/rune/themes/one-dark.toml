@@ -1,0 +1,36 @@
+schema_version = 1
+name = "One Dark"
+dark = true
+
+[ui]
+bg = "#282c34"
+panel = "#21252b"
+text = "#abb2bf"
+muted = "#9da5b4"
+accent = "#61afef"
+primary = "#61afef"
+border = "#3e4451"
+success = "#98c379"
+warning = "#e5c07b"
+danger = "#e06c75"
+on_primary = "#ffffff"
+
+[terminal]
+foreground = "#abb2bf"
+background = "#282c34"
+cursor = "#abb2bf"
+ansi = [
+  "#3f4451", "#e05561", "#8cc265", "#d18f52",
+  "#4aa5f0", "#c162de", "#42b3c2", "#d7dae0",
+  "#4f5666", "#ff616e", "#a5e075", "#f0a45d",
+  "#4dc4ff", "#de73ff", "#4cd1e0", "#e6e6e6",
+]
+
+[syntax]
+keyword = "#c678dd"
+string = "#98c379"
+number = "#d19a66"
+comment = "#7f848e"
+type = "#e5c07b"
+function = "#61afef"
+property = "#e06c75"

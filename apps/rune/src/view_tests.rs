@@ -295,7 +295,7 @@ fn apply_theme_repaints_an_idle_terminal_without_a_resize() {
     let before = s.attachments[&key].lines.clone();
     assert!(!before.is_empty(), "the idle grid was drawn once");
 
-    s.theme_choice = theme::Theme::Light;
+    s.theme_choice = "light".to_string();
     s.apply_theme();
     let att = &s.attachments[&key];
     assert_ne!(att.lines, before, "the cached rows took the new ink");
@@ -4406,14 +4406,14 @@ fn a_sign_in_error_surfaces_as_the_notice() {
 #[test]
 fn the_stored_theme_restores_on_its_getsetting_reply() {
     let mut s = State::new(test_handle());
-    assert_eq!(s.theme_choice, crate::theme::Theme::Dark);
+    assert_eq!(s.theme_choice, "dark");
     s.apply_reply(reply(
         Req::GetSetting {
             key: crate::theme::THEME_KEY.to_string(),
         },
         Ok(ReplyData::Setting(Some("dracula".into()))),
     ));
-    assert_eq!(s.theme_choice, crate::theme::Theme::Dracula);
+    assert_eq!(s.theme_choice, "dracula");
     // A missing row leaves the default alone.
     let mut s = State::new(test_handle());
     s.apply_reply(reply(
@@ -4422,7 +4422,7 @@ fn the_stored_theme_restores_on_its_getsetting_reply() {
         },
         Ok(ReplyData::Setting(None)),
     ));
-    assert_eq!(s.theme_choice, crate::theme::Theme::Dark);
+    assert_eq!(s.theme_choice, "dark");
 }
 
 #[test]
@@ -4561,23 +4561,21 @@ fn a_running_session_does_not_keep_the_poll_redrawing() {
 }
 
 #[test]
-fn theme_parse_and_resolve_follow_the_desktop() {
-    use crate::theme::Theme;
-    assert_eq!(Theme::parse("system"), Theme::System);
-    assert_eq!(Theme::parse("one-dark"), Theme::OneDark);
-    assert_eq!(Theme::parse("catppuccin-mocha"), Theme::CatppuccinMocha);
-    assert_eq!(Theme::parse("dracula"), Theme::Dracula);
-    assert_eq!(Theme::parse("nonsense"), Theme::Dark, "unknown → Dark+");
-    assert_eq!(Theme::System.resolve(true), Theme::Dark);
-    assert_eq!(Theme::System.resolve(false), Theme::Light);
-    assert_eq!(Theme::Dracula.resolve(false), Theme::Dracula);
-    assert_eq!(Theme::parse("github-dark"), Theme::GitHubDark);
-    assert_eq!(Theme::parse("github-light"), Theme::GitHubLight);
-    assert!(Theme::GitHubDark.dark());
-    assert!(
-        !Theme::GitHubLight.dark(),
-        "GitHub Light uses the light kit"
-    );
+fn a_stored_theme_id_resolves_through_the_loaded_themes() {
+    use crate::theme_file::base_ink;
+    let mut s = State::new(test_handle());
+    s.os_dark = false;
+    s.theme_choice = "dracula".to_string();
+    s.apply_theme();
+    assert_eq!(s.ink.bg, theme::c("#282a36"));
+    // An id that no longer resolves (a deleted user theme) follows System.
+    s.theme_choice = "deleted-theme".to_string();
+    s.apply_theme();
+    assert_eq!(s.ink.bg, base_ink(false).bg);
+    s.theme_choice = "system".to_string();
+    s.os_dark = true;
+    s.apply_theme();
+    assert_eq!(s.ink.bg, base_ink(true).bg);
 }
 
 /// Every theme's secondary text stays readable on its background (WCAG AA,
@@ -4585,36 +4583,35 @@ fn theme_parse_and_resolve_follow_the_desktop() {
 /// colours rather than Dark+'s.
 #[test]
 fn every_theme_reads_and_the_named_ones_carry_their_own_colours() {
-    use crate::theme::{Ink, Theme};
+    use crate::theme_file::{base_ink, bundled};
     fn contrast(a: rune::Color, b: rune::Color) -> f32 {
         let (a, b) = (a.luminance(), b.luminance());
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
-    let dark_plus = Theme::Dark.kit();
-    for theme in Theme::OPTIONS {
-        let ink = Ink::for_theme(theme);
+    let dark_plus = base_ink(true);
+    for entry in bundled() {
+        let ink = entry.ink.unwrap();
         assert!(
             contrast(ink.muted, ink.bg) >= 4.5,
             "{}: muted text is {:.2}:1",
-            theme.label(),
+            entry.name,
             contrast(ink.muted, ink.bg)
         );
-        if matches!(theme, Theme::System | Theme::Dark | Theme::Light) {
-            assert!(theme.syntax_hues().is_none());
+        if ink.neutral_kit {
             continue;
         }
-        assert!(theme.syntax_hues().is_some(), "{}", theme.label());
-        assert_ne!(theme.ansi16(), Theme::Dark.ansi16(), "{}", theme.label());
+        let base = base_ink(ink.dark);
+        assert_ne!(ink.syntax, base.syntax, "{}", entry.name);
+        assert_ne!(ink.ansi, dark_plus.ansi, "{}", entry.name);
         assert_ne!(
-            theme.kit().c.bg_base,
-            dark_plus.c.bg_base,
+            ink.kit().c.bg_base,
+            dark_plus.kit().c.bg_base,
             "{}: the kit follows the theme",
-            theme.label()
+            entry.name
         );
     }
     // Light's terminal white and yellow are dark enough to read on paper.
-    let light = Theme::Light.ansi16();
-    assert_ne!(light[7], Theme::Dark.ansi16()[7]);
+    assert_ne!(base_ink(false).ansi[7], dark_plus.ansi[7]);
 }
 
 /// The Agents dropdown mounts only while it is open, and needs neither an
@@ -6156,17 +6153,12 @@ fn project_map_dismissal_and_editor_focus_restore() {
 
 #[test]
 fn project_map_fits_narrow_window_in_both_themes() {
-    for theme in [theme::Theme::Light, theme::Theme::Dark] {
+    for theme in ["light", "dark"] {
         let mut s = two_workspace_scene();
-        s.theme_choice = theme;
+        s.theme_choice = theme.to_string();
         s.apply_theme();
         project_map::open(&mut s, &mut Tx::default());
-        let mut rt = Runtime::new(
-            s,
-            view,
-            (760.0, 480.0),
-            Env::new(theme == theme::Theme::Dark, 2.0),
-        );
+        let mut rt = Runtime::new(s, view, (760.0, 480.0), Env::new(theme == "dark", 2.0));
         rt.frame(0.0);
         let card = els(&rt)
             .into_iter()

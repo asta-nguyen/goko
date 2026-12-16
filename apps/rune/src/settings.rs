@@ -15,7 +15,7 @@ use crate::editor::backend::{self, Job, Req};
 use crate::editor::indent::{self, UnitChoice};
 use crate::sidebar;
 use crate::theme::{self, Ink, T11, T11M, T12, T12M, T14M};
-use crate::{State, theme::Theme};
+use crate::{State, theme_file};
 
 /// The section rail's entries — SettingsPage.tsx's `SECTIONS`, in the same
 /// order.
@@ -298,11 +298,16 @@ pub fn apply_os_appearance(s: &mut State, dark: bool) -> bool {
     true
 }
 
-/// Called every poll tick: while `System` is selected, re-read the OS
-/// appearance on the same five-second cadence as the usage read and
-/// rebuild the palette when it flips. Returns whether a repaint is due.
+/// Called every poll tick, on the same five-second cadence as the usage
+/// read: a choice that follows the OS (`system`, or an id that no longer
+/// resolves) re-reads the OS appearance and rebuilds the palette when it
+/// flips, and a user theme whose file changed is read again and re-applied.
+/// Returns whether a repaint is due.
 pub fn poll_appearance(s: &mut State) -> bool {
-    if s.theme_choice != Theme::System {
+    let active = s.themes.iter().position(|e| e.id == s.theme_choice);
+    let follows_os = active.is_none_or(|i| s.themes[i].ink.is_err());
+    let user_file = active.filter(|&i| matches!(s.themes[i].source, theme_file::Source::User(_)));
+    if !follows_os && user_file.is_none() {
         return false;
     }
     if s.settings
@@ -312,7 +317,16 @@ pub fn poll_appearance(s: &mut State) -> bool {
         return false;
     }
     s.settings.appearance_at = Some(s.clock);
-    apply_os_appearance(s, os_dark_mode())
+    if let Some(i) = user_file
+        && theme_file::modified(&s.themes[i]) != s.themes[i].mtime
+    {
+        if let Some(fresh) = theme_file::reload(&s.themes[i]) {
+            s.themes[i] = fresh;
+        }
+        s.apply_theme();
+        return true;
+    }
+    follows_os && apply_os_appearance(s, os_dark_mode())
 }
 
 // ---------------------------------------------------------------------------
@@ -792,40 +806,62 @@ pub const SCROLL_SPEED_OPTIONS: [(f32, &str); 6] = [
 // Appearance — `goko.theme`, persisted through the settings lane.
 // ---------------------------------------------------------------------------
 
+/// The Theme picker's rows: System, then every theme by id. A file that
+/// failed to parse is listed with its error and cannot be picked.
+fn theme_options(s: &State) -> Vec<rune_kit::ComboboxOption> {
+    let mut options = vec![rune_kit::ComboboxOption::new(theme_file::SYSTEM, "System")];
+    options.extend(s.themes.iter().map(|entry| {
+        let mut option = rune_kit::ComboboxOption::new(entry.id.as_str(), entry.name.as_str());
+        if let Err(error) = &entry.ink {
+            option.disabled = true;
+            option.detail = error.clone();
+        }
+        option
+    }));
+    options
+}
+
 fn appearance_section(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
-    let options: Vec<String> = Theme::OPTIONS
-        .iter()
-        .map(|t| t.label().to_string())
-        .collect();
+    let options = theme_options(s);
+    let hint = match app_core::home::home_dir() {
+        Ok(home) => format!(
+            "Dark+ is the default. System follows the OS appearance. Add your own as .toml files in {}.",
+            theme_file::themes_dir(&home).display()
+        ),
+        Err(_) => "Dark+ is the default. System follows the OS appearance.".to_string(),
+    };
     col()
         .w_full()
         .gap(20.0)
         .child(field(
             "Theme",
-            "Dark+ is the default. System follows the OS appearance.",
+            &hint,
             rune_kit::Combobox::new(
                 "settings-theme",
                 &s.settings.theme_picker,
-                &crate::picker::options(&options),
+                &options,
                 |s: &mut State| &mut s.settings.theme_picker,
             )
-            .current(Some(s.theme_choice.label()))
+            .current(Some(s.theme_choice.as_str()))
             .placeholder("System")
             .label("Theme")
             .search_placeholder("Search themes")
             .width(176.0)
             .popover_width(crate::picker::list_width(176.0))
-            .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
-                if let Some(choice) = Theme::OPTIONS.iter().find(|t| t.label() == label) {
-                    s.theme_choice = *choice;
-                    // A fresh OS read keeps System honest at pick time.
-                    s.os_dark = os_dark_mode();
-                    s.apply_theme();
-                    s.account_job(Req::SetSetting {
-                        key: theme::THEME_KEY.to_string(),
-                        value: choice.id().to_string(),
-                    });
+            .on_choose(|s: &mut State, id: &str, _tx: &mut Tx| {
+                let usable = id == theme_file::SYSTEM
+                    || s.themes.iter().any(|e| e.id == id && e.ink.is_ok());
+                if !usable {
+                    return;
                 }
+                s.theme_choice = id.to_string();
+                // A fresh OS read keeps System honest at pick time.
+                s.os_dark = os_dark_mode();
+                s.apply_theme();
+                s.account_job(Req::SetSetting {
+                    key: theme::THEME_KEY.to_string(),
+                    value: id.to_string(),
+                });
             })
             .build(&s.editor.kit, layer),
             ink,
@@ -1641,10 +1677,27 @@ mod tests {
     }
 
     #[test]
-    fn theme_labels_round_trip_the_option_list() {
-        for theme in Theme::OPTIONS {
-            assert_eq!(Theme::parse(theme.id()), theme);
-        }
+    fn the_theme_picker_lists_system_bundled_then_user_themes() {
+        use crate::theme_file::{Source, parse};
+        let mut s = State::new(crate::test_handle());
+        let user = |id: &str, src: &str| parse(id, src, Source::User(format!("{id}.toml").into()));
+        s.themes.push(user(
+            "tokyo",
+            "schema_version = 1\nname = \"Tokyo\"\ndark = true\n",
+        ));
+        s.themes.push(user(
+            "bad",
+            "schema_version = 1\nname = \"Bad\"\ndark = true\n[ui]\nbg = \"x\"\n",
+        ));
+        let options = theme_options(&s);
+        let ids: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(&ids[..3], ["system", "dark", "light"]);
+        assert_eq!(&ids[ids.len() - 2..], ["tokyo", "bad"]);
+        let tokyo = &options[ids.len() - 2];
+        assert_eq!((tokyo.label.as_str(), tokyo.disabled), ("Tokyo", false));
+        let bad = &options[ids.len() - 1];
+        assert!(bad.disabled);
+        assert_eq!(bad.detail, "ui.bg: expected #rrggbb, got \"x\"");
     }
 
     #[test]
@@ -1663,7 +1716,7 @@ mod tests {
     #[test]
     fn a_system_appearance_flip_repaints_only_on_change() {
         let mut s = State::new(crate::test_handle());
-        s.theme_choice = Theme::System;
+        s.theme_choice = theme_file::SYSTEM.to_string();
         s.os_dark = true;
         assert!(
             !apply_os_appearance(&mut s, true),
@@ -1671,7 +1724,7 @@ mod tests {
         );
         assert!(apply_os_appearance(&mut s, false), "a flip repaints");
         assert!(!s.os_dark);
-        assert_eq!(s.ink.bg, Ink::for_theme(Theme::Light).bg);
+        assert_eq!(s.ink.bg, theme_file::base_ink(false).bg);
         assert!(
             !apply_os_appearance(&mut s, false),
             "settled again: no repaint"
@@ -1681,14 +1734,47 @@ mod tests {
     #[test]
     fn poll_appearance_stays_off_the_os_unless_system_is_due() {
         let mut s = State::new(crate::test_handle());
-        // A fixed theme never asks the OS at all.
-        s.theme_choice = Theme::Dark;
+        // A fixed bundled theme never asks the OS (or the disk) at all.
+        s.theme_choice = "dark".to_string();
         assert!(!poll_appearance(&mut s));
         // And inside the cadence window a System choice doesn't either.
-        s.theme_choice = Theme::System;
+        s.theme_choice = theme_file::SYSTEM.to_string();
         s.settings.appearance_at = Some(s.clock);
         assert!(!poll_appearance(&mut s), "inside the five-second window");
         assert_eq!(s.settings.appearance_at, Some(s.clock));
+    }
+
+    #[test]
+    fn poll_appearance_reapplies_an_edited_user_theme() {
+        let dir = std::env::temp_dir().join(format!("goko-poll-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mine.toml");
+        let write = |bg: &str| {
+            let src =
+                format!("schema_version = 1\nname = \"Mine\"\ndark = true\n[ui]\nbg = \"{bg}\"\n");
+            std::fs::write(&path, src).unwrap();
+        };
+        write("#111111");
+        let mut s = State::new(crate::test_handle());
+        s.themes.extend(theme_file::load_user(&dir));
+        s.theme_choice = "mine".to_string();
+        s.apply_theme();
+        assert_eq!(s.ink.bg, theme::c("#111111"));
+
+        write("#222222");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        s.settings.appearance_at = Some(s.clock - 6.0);
+        assert!(poll_appearance(&mut s), "the edited file repaints");
+        assert_eq!(s.ink.bg, theme::c("#222222"));
+        s.settings.appearance_at = Some(s.clock - 6.0);
+        assert!(!poll_appearance(&mut s), "unchanged since: no repaint");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // -- accounts: the drafts survive a refused or failed submission -------

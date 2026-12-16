@@ -895,10 +895,10 @@ impl Terminal {
     }
 }
 
-/// ANSI colour `i` in `theme`'s terminal palette (`Theme::ansi16`). Dark+
+/// ANSI colour `i` in the ink's terminal palette (`Ink::ansi`). Dark+
 /// keeps the Tango set xterm.js ships, which the desktop renders on #1e1e1e.
-fn ansi16(theme: crate::theme::Theme, i: u8) -> Color {
-    let v = theme.ansi16()[(i & 15) as usize];
+fn ansi16(ink: &Ink, i: u8) -> Color {
+    let v = ink.ansi[(i & 15) as usize];
     Color {
         r: rune::color::srgb_decode(((v >> 16) & 0xff) as f32 / 255.0),
         g: rune::color::srgb_decode(((v >> 8) & 0xff) as f32 / 255.0),
@@ -923,16 +923,16 @@ fn ink_rgb(c: Color) -> vt::Rgb {
     vt::Rgb(v(c.r), v(c.g), v(c.b))
 }
 
-/// The engine's theme for an ink: the theme's ansi16 set `ansi16` draws
-/// with, the pane's default text and background, the cursor in the text
-/// colour, and the wash the renderer paints under selected cells.
+/// The engine's theme for an ink: its terminal palette (`ansi16` draws
+/// with it), the default text, background and cursor colours, and the
+/// wash the renderer paints under selected cells.
 fn vt_theme(ink: &Ink) -> vt::Theme {
     vt::Theme {
-        fg: ink_rgb(ink.text),
-        bg: ink_rgb(ink.bg),
-        cursor: ink_rgb(ink.text),
-        selection_bg: ink_rgb(ink.bg.mix(ink.accent, 0.35)),
-        palette16: std::array::from_fn(|i| ink_rgb(ansi16(ink.theme, i as u8))),
+        fg: ink_rgb(ink.term_fg),
+        bg: ink_rgb(ink.term_bg),
+        cursor: ink_rgb(ink.cursor),
+        selection_bg: ink_rgb(ink.term_bg.mix(ink.accent, 0.35)),
+        palette16: std::array::from_fn(|i| ink_rgb(ansi16(ink, i as u8))),
     }
 }
 
@@ -1037,7 +1037,7 @@ fn render_row(
         if cell.faint {
             // xterm.js draws faint text as the colour at 50% opacity
             // over the background (.xterm-dim { color: multiplyOpacity(.5) }).
-            fg = fg.mix(ink.bg, 0.5);
+            fg = fg.mix(ink.term_bg, 0.5);
         }
         let mut bg = cell.bg.map(rgb_color);
         if cursor_here.is_some_and(|(at, ..)| at == col) {
@@ -1048,7 +1048,7 @@ fn render_row(
         if cursor_here.is_some_and(|(at, span, shape, _)| {
             shape == CursorShape::Block && (at..at + span).contains(&col)
         }) {
-            let inked = bg.unwrap_or(ink.bg);
+            let inked = bg.unwrap_or(ink.term_bg);
             bg = Some(fg);
             fg = inked;
         }
@@ -3017,9 +3017,9 @@ mod tests {
         let backs = &lines[0].backs;
         assert_eq!(backs.len(), 2, "one span per colour run: {backs:?}");
         assert_eq!((backs[0].start, backs[0].end), (0, 3));
-        assert_eq!(backs[0].color, ansi16(crate::theme::Theme::Dark, 1));
+        assert_eq!(backs[0].color, ansi16(&ink(), 1));
         assert_eq!((backs[1].start, backs[1].end), (3, 6));
-        assert_eq!(backs[1].color, ansi16(crate::theme::Theme::Dark, 2));
+        assert_eq!(backs[1].color, ansi16(&ink(), 2));
         // " plain" has the default background: no span covers it.
         assert!(backs.iter().all(|b| b.end <= 6));
     }
@@ -3129,7 +3129,7 @@ mod tests {
         term.feed();
         let dark = ink();
         let before = settled_lines(&mut term, &dark);
-        let light = Ink::for_theme(crate::theme::Theme::Light);
+        let light = crate::theme_file::base_ink(false);
         // Without a theme refresh the cached rows keep the old ink.
         {
             let stale = term.lines(&light);
@@ -3140,10 +3140,7 @@ mod tests {
         assert_eq!(after[0].text(), before[0].text(), "same grid, new ink");
         // The resolved fg and the ANSI bg both followed the palette.
         assert_eq!(after[0].runs[0].color, light.text);
-        assert_eq!(
-            after[0].backs[0].color,
-            ansi16(crate::theme::Theme::Light, 1)
-        );
+        assert_eq!(after[0].backs[0].color, ansi16(&light, 1));
         // The stream offsets and the parser did not move.
         assert_eq!(term.next_seq, 12);
     }
