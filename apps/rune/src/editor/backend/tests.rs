@@ -1570,6 +1570,34 @@ fn a_binary_image_gets_a_preview_and_a_binary_blob_does_not() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_preview_inside_a_checkout_is_not_read_once_it_resolves_outside() {
+    let dir = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("rune-preview-contained-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("repo")).unwrap();
+    std::fs::write(dir.join("repo/inside.txt"), "in\n").unwrap();
+    std::fs::write(dir.join("outside.txt"), "out\n").unwrap();
+    let link = dir.join("repo/link.txt");
+    std::os::unix::fs::symlink(dir.join("repo/inside.txt"), &link).unwrap();
+    let at = PreviewCheckout {
+        project_id: "p1".into(),
+        checkout: dir.join("repo").to_string_lossy().into_owned(),
+        relative: "link.txt".into(),
+    };
+    assert!(preview_contained(&link, Some(&at)).is_ok());
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(dir.join("outside.txt"), &link).unwrap();
+    assert!(preview_contained(&link, Some(&at)).is_err());
+    assert!(
+        preview_contained(&link, None).is_ok(),
+        "a file outside any project"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn preview_path_reads_any_regular_file_with_the_checkout_bounds() {
     let dir = std::fs::canonicalize(std::env::temp_dir())

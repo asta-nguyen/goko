@@ -741,29 +741,14 @@ const TAB: TextStyle = T12M.lh(16.0);
 pub fn tab_bar(s: &State, ink: &Ink) -> El {
     let mut tabs = row().grow(1.0).min_w(0.0).items_center().gap(4.0);
     let count = s.visible_tabs().count();
-    let mut placed_previews = false;
     for (pos, (i, tab)) in s.visible_tabs().enumerate() {
         tabs = tabs.child(tab_el(tab, i, pos, count, s, ink));
-        if i == s.active_tab {
-            for file in &s.preview.tabs {
-                tabs = tabs.child(crate::file_preview::tab_el(file, s, ink));
-            }
-            placed_previews = true;
-        }
-    }
-    if !placed_previews {
-        for file in &s.preview.tabs {
-            tabs = tabs.child(crate::file_preview::tab_el(file, s, ink));
-        }
-    }
-    if !s.preview.tabs.is_empty() {
-        tabs = tabs.scroll_x();
     }
     // A border is drawn inside the box without shrinking the space children are
     // centred in, so a 40 pt bar with a bottom line centred its 32 pt tabs in 40 and
     // left them 4 pt below the top edge but 3 pt above the line. 41 pt with the line's
     // pt taken back as bottom padding centres them in the 40 pt that's actually visible.
-    row()
+    let bar = row()
         .key("tabbar")
         .w_full()
         .h(41.0)
@@ -804,7 +789,13 @@ pub fn tab_bar(s: &State, ink: &Ink) -> El {
             panes::Direction::Stacked,
             !matches!(s.view, View::Preview | View::Bots) && s.can_split(),
             ink,
-        ))
+        ));
+    // File tabs get a row of their own under the terminal and agent tabs, so
+    // the two kinds never mix; it shows only while the project has files open.
+    match crate::file_preview::strip(s, ink) {
+        Some(files) => col().key("tab-rows").w_full().child(bar).child(files),
+        None => bar,
+    }
 }
 
 /// The chevron beside New tab: the sidebar's New session menu for the active
