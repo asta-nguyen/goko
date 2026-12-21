@@ -1906,7 +1906,8 @@ fn rewritten_on_checkout(checkout: &Path, rel: &str) -> Result<bool, BridgeError
 fn filter_driver_configured(checkout: &Path, name: &str) -> Result<bool, BridgeError> {
     let pattern = format!("^filter\\.{name}\\.(smudge|process)$");
     let out = worktrees::run_bounded(checkout, &["config", "--get-regexp", &pattern], 4096)?;
-    Ok(out.status.success() && !out.stdout.is_empty())
+    // A truncated listing still found the driver; only its command was long.
+    Ok(out.truncated || (out.status.success() && !out.stdout.is_empty()))
 }
 
 /// Parse the `@@ -old[,n] +new[,n] @@` headers of a zero-context diff.
@@ -3651,7 +3652,9 @@ mod tests {
         // never runs (it would sleep for 20 s).
         git_ok(&root, &["config", "filter.slow.smudge", "sleep 20; cat"]);
         git_ok(&root, &["config", "filter.slow.clean", "cat"]);
-        git_ok(&root, &["config", "filter.unset.smudge", "cat"]);
+        // A command longer than the lookup's output cap still counts.
+        let long = format!("cat #{}", "x".repeat(8192));
+        git_ok(&root, &["config", "filter.unset.smudge", &long]);
         fs::write(
             root.join(".gitattributes"),
             "*.slow filter=slow\n*.id ident\n*.named filter=unset\n",
