@@ -1881,10 +1881,32 @@ fn rewritten_on_checkout(checkout: &Path, rel: &str) -> Result<bool, BridgeError
             rel,
         ],
     )?;
-    Ok(lossy(&out).lines().any(|line| {
-        line.rsplit_once(": ")
-            .is_some_and(|(_, value)| value != "unspecified" && value != "unset")
-    }))
+    for line in lossy(&out).lines() {
+        let Some((rest, value)) = line.rsplit_once(": ") else {
+            continue;
+        };
+        let attr = rest.rsplit_once(": ").map_or(rest, |(_, attr)| attr);
+        match value {
+            "unspecified" => {}
+            // `-filter` and `filter=unset` print the same; only a driver
+            // configured under that name tells the second apart.
+            "unset" if attr == "filter" => {
+                if filter_driver_configured(checkout, value)? {
+                    return Ok(true);
+                }
+            }
+            "unset" => {}
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a smudge or process command is configured for filter `name`.
+fn filter_driver_configured(checkout: &Path, name: &str) -> Result<bool, BridgeError> {
+    let pattern = format!("^filter\\.{name}\\.(smudge|process)$");
+    let out = worktrees::run_bounded(checkout, &["config", "--get-regexp", &pattern], 4096)?;
+    Ok(out.status.success() && !out.stdout.is_empty())
 }
 
 /// Parse the `@@ -old[,n] +new[,n] @@` headers of a zero-context diff.
@@ -3629,19 +3651,26 @@ mod tests {
         // never runs (it would sleep for 20 s).
         git_ok(&root, &["config", "filter.slow.smudge", "sleep 20; cat"]);
         git_ok(&root, &["config", "filter.slow.clean", "cat"]);
+        git_ok(&root, &["config", "filter.unset.smudge", "cat"]);
         fs::write(
             root.join(".gitattributes"),
-            "*.slow filter=slow\n*.id ident\n",
+            "*.slow filter=slow\n*.id ident\n*.named filter=unset\n",
         )
         .unwrap();
         fs::write(root.join("f.slow"), "x\n").unwrap();
         fs::write(root.join("f.id"), "$Id$\n").unwrap();
-        git_ok(&root, &["add", ".gitattributes", "f.slow", "f.id"]);
+        fs::write(root.join("f.named"), "x\n").unwrap();
+        git_ok(
+            &root,
+            &["add", ".gitattributes", "f.slow", "f.id", "f.named"],
+        );
         git_ok(&root, &["commit", "-qm", "rewritten"]);
         let started = std::time::Instant::now();
         assert_eq!(head_text(&root, "f.slow").unwrap(), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         assert_eq!(head_text(&root, "f.id").unwrap(), None);
+        // `filter=unset` prints like `-filter`, but its driver is configured.
+        assert_eq!(head_text(&root, "f.named").unwrap(), None);
         fs::write(root.join("tracked.txt"), "a\nb\n").unwrap();
         git_ok(&root, &["add", "tracked.txt"]);
         git_ok(&root, &["commit", "-qm", "base"]);
