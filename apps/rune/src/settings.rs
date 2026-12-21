@@ -962,7 +962,19 @@ fn agent_accounts<'a>(s: &'a State, agent: &str) -> Option<&'a AgentView> {
 }
 
 fn accounts_section(s: &State, ink: &Ink) -> El {
-    let mut body = col().w_full().gap(20.0);
+    let note = if cfg!(windows) {
+        "Named accounts are not supported on Windows yet: every tab uses each agent's \
+         Default sign-in."
+    } else {
+        "Each account signs in once and keeps its own login. Claude Code accounts share \
+         Default's settings, CLAUDE.md, skills, commands, agents, plugins, hooks, output \
+         styles and chat history, and get Default's MCP servers when a tab starts. Pick \
+         the account for a tab from the New tab menu; the active one is used otherwise."
+    };
+    let mut body = col()
+        .w_full()
+        .gap(20.0)
+        .child(theme::txt(note, T12.lh(18.0), ink.muted).w_full().wrap());
     for (agent, title) in [("claude", "Claude Code"), ("codex", "Codex")] {
         body = body.child(agent_card(s, ink, agent, title));
     }
@@ -1066,19 +1078,21 @@ fn agent_card(s: &State, ink: &Ink, agent: &str, title: &str) -> El {
                 .items_center()
                 .justify_between()
                 .child(theme::txt(title, T12M, ink.text))
-                .child(if s.settings.add_open.as_deref() == Some(agent) {
-                    el().size(0.0, 0.0)
-                } else {
-                    ghost("Add account", ink).on_press({
-                        let agent = agent.to_string();
-                        move |s: &mut State, _tx: &mut Tx| {
-                            s.settings.add_open = Some(agent.clone());
-                            s.settings.add_name = rune::edit::TextEdit::new("");
-                            s.settings.add_dir = rune::edit::TextEdit::new("");
-                            s.settings.add_error = None;
-                        }
-                    })
-                }),
+                .child(
+                    if cfg!(windows) || s.settings.add_open.as_deref() == Some(agent) {
+                        el().size(0.0, 0.0)
+                    } else {
+                        ghost("Add account", ink).on_press({
+                            let agent = agent.to_string();
+                            move |s: &mut State, _tx: &mut Tx| {
+                                s.settings.add_open = Some(agent.clone());
+                                s.settings.add_name = rune::edit::TextEdit::new("");
+                                s.settings.add_dir = rune::edit::TextEdit::new("");
+                                s.settings.add_error = None;
+                            }
+                        })
+                    },
+                ),
         );
     let view = agent_accounts(s, agent);
     match view {
@@ -1119,10 +1133,17 @@ fn account_row(
                 .grow(1.0)
                 .min_w(0.0)
                 .child({
-                    theme::txt(&item.name, T12M, ink.text)
+                    // Claude Code names the e-mail it is signed in as; the
+                    // other agents keep no readable identity beside the login.
+                    let label = match (&item.login, agent) {
+                        (Some(email), _) => format!("{} · {email}", item.name),
+                        (None, "claude") => format!("{} · not signed in", item.name),
+                        (None, _) => item.name.clone(),
+                    };
+                    theme::txt(&label, T12M, ink.text)
                         .min_w(0.0)
                         .truncate_middle()
-                        .help_when_truncated(item.name.clone())
+                        .help_when_truncated(label.clone())
                 })
                 .child({
                     theme::txt(&item.dir, T11M.lh(16.0), ink.muted)
@@ -1702,6 +1723,7 @@ mod tests {
                     name: "Default".into(),
                     dir: "/me/.claude".into(),
                     is_default: true,
+                    login: None,
                 }],
             },
             codex: app_core::accounts::AgentView {
@@ -1711,6 +1733,7 @@ mod tests {
                     name: "Default".into(),
                     dir: "/me/.codex".into(),
                     is_default: true,
+                    login: None,
                 }],
             },
             ..app_core::accounts::view_with(&Default::default(), None, None, None)

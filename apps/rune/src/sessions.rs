@@ -1458,13 +1458,29 @@ impl State {
         agent: String,
         show: bool,
     ) {
+        self.request_session_argv_on(target, agent, None, show);
+    }
+
+    /// `request_session_argv_with` on one account: `Some(id)` launches
+    /// exactly that account (Default included) whatever is active, `None`
+    /// the agent's active account.
+    pub fn request_session_argv_on(
+        &mut self,
+        target: crate::sidebar::RowTarget,
+        agent: String,
+        account: Option<String>,
+        show: bool,
+    ) {
         self.argv_token = self.argv_token.wrapping_add(1);
         let token = self.argv_token;
+        let (cwd, _) = self.checkout_of(&target);
         let reply = crate::editor::backend::enqueue(
             &mut self.editor.backend,
             crate::editor::backend::Job::project(crate::editor::backend::Req::AgentArgv {
                 agent: agent.clone(),
                 token,
+                account,
+                cwd: (!cwd.is_empty()).then_some(cwd),
             }),
         );
         if !reply {

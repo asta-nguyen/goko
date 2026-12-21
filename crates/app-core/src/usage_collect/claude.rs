@@ -73,22 +73,43 @@ fn default_dir(env: &Env) -> Option<PathBuf> {
 }
 
 /// The `claudeAiOauth` object of the sign-in: the credentials file where
-/// there is one, else macOS's Keychain for the default account.
+/// there is one, else the macOS Keychain item Claude Code keeps for this
+/// folder ([`keychain_service`]).
 fn login(env: &Env, dir: &Path, outside: &dyn Outside) -> Option<Value> {
     let stored = read_json(&dir.join(".credentials.json")).or_else(|| {
-        if !cfg!(target_os = "macos") || Some(dir) != default_dir(env).as_deref() {
+        if !cfg!(target_os = "macos") {
             return None;
         }
-        let found = outside.run(
-            "security",
-            &["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
-        )?;
+        let service = keychain_service(env, dir);
+        let found = outside.run("security", &["find-generic-password", "-s", &service, "-w"])?;
         serde_json::from_str(&found).ok()
     })?;
     stored
         .get("claudeAiOauth")
         .filter(|v| v.is_object())
         .cloned()
+}
+
+/// The Keychain item Claude Code stores a folder's sign-in under on macOS:
+/// the plain name for `~/.claude` reached without `CLAUDE_CONFIG_DIR`, and
+/// for any folder `CLAUDE_CONFIG_DIR` names — every named account — the name
+/// plus `-` and the first 8 hex digits of the SHA-256 of that folder path,
+/// so each account keeps its own sign-in.
+fn keychain_service(env: &Env, dir: &Path) -> String {
+    let pointed = env
+        .path_var("CLAUDE_CONFIG_DIR")
+        .filter(|path| !path.as_os_str().is_empty());
+    if pointed.is_none() && Some(dir) == default_dir(env).as_deref() {
+        return KEYCHAIN_SERVICE.to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
+    let hex: String = digest
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{KEYCHAIN_SERVICE}-{hex}")
 }
 
 /// The rate-limit tier. The credentials carry the tier their token was minted
@@ -274,6 +295,26 @@ mod tests {
              "scope": {"model": {"id": "claude-opus-5"}}}
         ]
     }"#;
+
+    #[test]
+    fn the_keychain_item_is_plain_for_default_and_hashed_for_a_named_folder() {
+        let home = TempDir::new("claude-keychain");
+        let env = env(home.path());
+        assert_eq!(
+            keychain_service(&env, &home.path().join(".claude")),
+            "Claude Code-credentials"
+        );
+        // SHA-256("/Users/me/.claude-work") starts with these 8 hex digits.
+        use sha2::{Digest, Sha256};
+        let work = Path::new("/Users/me/.claude-work");
+        let digest = Sha256::digest(b"/Users/me/.claude-work");
+        let expected = format!(
+            "Claude Code-credentials-{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        );
+        assert_eq!(keychain_service(&env, work), expected);
+        assert_eq!(expected.len(), "Claude Code-credentials-".len() + 8);
+    }
 
     fn signed_in(home: &Path) {
         write(

@@ -92,6 +92,8 @@ fn claude_resume_keeps_the_profile_and_resumes_the_fork_itself() {
         ID.into(),
         "--settings".into(),
         "{}".into(),
+        "--mcp-config".into(),
+        "/goko/mcp/claude/a1.json".into(),
         "--resume".into(),
         "00000000-0000-0000-0000-0000000000bb".into(),
         "--fork-session".into(),
@@ -108,7 +110,19 @@ fn claude_resume_keeps_the_profile_and_resumes_the_fork_itself() {
 
     let resumed = claude_resume_argv(&argv, &f.checkout, &folders).unwrap();
     assert_eq!(&resumed[..3], &argv[..3]);
-    assert_eq!(&resumed[3..], ["--resume", ID, "--settings", "{}"]);
+    // Goko's settings and the MCP servers shared from Default stay; the
+    // fork's own --resume and --fork-session do not.
+    assert_eq!(
+        &resumed[3..],
+        [
+            "--resume",
+            ID,
+            "--settings",
+            "{}",
+            "--mcp-config",
+            "/goko/mcp/claude/a1.json"
+        ]
+    );
     assert_eq!(
         claude_resume_argv(&resumed, &f.checkout, &folders).unwrap(),
         resumed
