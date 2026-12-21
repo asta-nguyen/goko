@@ -1358,13 +1358,17 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
                 line: *line,
             })
         }),
-        Req::PreviewPath { path, checkout, .. } => preview_path(Path::new(path)).map(|file| {
-            let base = checkout
-                .as_ref()
-                .filter(|_| file.kind == "text" && !file.truncated)
-                .and_then(|at| preview_baseline(storage, at));
-            ReplyData::Preview(PreviewRead { file, base })
-        }),
+        Req::PreviewPath { path, checkout, .. } => {
+            preview_contained(Path::new(path), checkout.as_ref())
+                .and_then(|_| preview_path(Path::new(path)))
+                .map(|file| {
+                    let base = checkout
+                        .as_ref()
+                        .filter(|_| file.kind == "text" && !file.truncated)
+                        .and_then(|at| preview_baseline(storage, at));
+                    ReplyData::Preview(PreviewRead { file, base })
+                })
+        }
         Req::Highlight {
             path,
             revision,
@@ -2053,6 +2057,24 @@ fn preview_path(path: &Path) -> Result<GitViewFile, String> {
         return Err(format!("{}: not a readable path", path.display()));
     };
     git_view::file(dir, name).map_err(|e| e.to_string())
+}
+
+/// A tab opened inside a registered checkout stays inside it: a re-read of a
+/// path that now resolves elsewhere (a symlink retargeted since the click)
+/// is refused, so a later read never shows more than the first click allowed.
+fn preview_contained(path: &Path, checkout: Option<&PreviewCheckout>) -> Result<(), String> {
+    let Some(at) = checkout else {
+        return Ok(());
+    };
+    let inside = std::fs::canonicalize(&at.checkout)
+        .ok()
+        .zip(std::fs::canonicalize(path).ok())
+        .is_some_and(|(root, file)| file.starts_with(root));
+    if inside {
+        Ok(())
+    } else {
+        Err(format!("{}: no longer inside its project", path.display()))
+    }
 }
 
 /// The `HEAD` text of a previewed file in a registered Git checkout,
