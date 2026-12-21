@@ -807,10 +807,11 @@ impl State {
         // A preview tab's text belongs to the tab, not to the editor.
         if let backend::Req::PreviewPath { token, .. } = &reply.req {
             let result = reply.result.and_then(|data| match data {
-                backend::ReplyData::File(file) => Ok(file),
+                backend::ReplyData::Preview(read) => Ok(read),
                 _ => Err("unexpected file preview response".into()),
             });
-            self.preview.apply(*token, result);
+            let viewing = self.view == View::Preview;
+            self.preview.apply(*token, result, viewing);
             return;
         }
         if let backend::Req::WorktreeBranches { project_id } = &reply.req {
@@ -1765,6 +1766,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= terminal_branch::poll(s, now, tx);
+    // File tabs follow the shown project and re-read files changed on disk.
+    changed |= file_preview::poll(s, now, tx);
     changed |= editor::branch::poll(&mut s.editor, s.view == View::Editor, now, tx);
     changed |= editor::autorefresh::poll(
         &mut s.editor,

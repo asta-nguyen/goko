@@ -272,7 +272,7 @@ Evidence: `apps/rune/src/panes.rs`, `apps/rune/src/sessions.rs`
 
 ### RNC-file-preview
 
-The system SHALL open a read-only file tab beside the terminal tabs when a `file:///` URI, or a file path without a line suffix, is clicked in terminal output — showing numbered selectable text (read on the backend worker, cut at 1 MiB with a notice) or the image, video or audio the Editor's media pane shows, for any regular file on disk including one outside every registered project — keeping terminal sessions, Editor drafts and Editor tabs untouched, raising no draft guard to open, select or close a tab from the Terminal or another preview (leaving the Editor for a preview still asks about an unsaved draft), holding at most eight tabs, and offering Open in Editor and Copy Relative Path only for a file inside a registered project root or listed worktree.
+The system SHALL open a read-only file tab, on its own row under the terminal and agent tabs, when a `file:///` URI, or a file path without a line suffix, is clicked in terminal output — showing numbered selectable text (read on the backend worker, cut at 1 MiB with a notice) or the image, video or audio the Editor's media pane shows, for any regular file on disk including one outside every registered project — keeping terminal sessions, Editor drafts and Editor tabs untouched, raising no draft guard to open, select or close a tab from the Terminal or another preview (leaving the Editor for a preview still asks about an unsaved draft), keeping each file tab with the project (or the workspace's loose terminals) whose view opened it and showing only the shown project's row, holding at most eight tabs per project (a ninth closes the one shown longest ago), re-reading a shown project's files when they change on disk and when a tab is picked, marking a tab whose file changed since it was last shown, offering File and Changes (the file against `HEAD`, with change bars beside the line numbers) for a text file in a registered Git checkout, and offering Open in Editor and Copy Relative Path only for a file inside a registered project root or listed worktree.
 
 #### Scenario: Click a path outside any project
 
@@ -300,9 +300,27 @@ The system SHALL open a read-only file tab beside the terminal tabs when a `file
 
 #### Scenario: Tab limit and close
 
-- GIVEN eight preview tabs are open
+- GIVEN eight preview tabs of one project are open
 - WHEN a ninth distinct file is clicked, or the only open preview is closed
-- THEN a notice asks for a tab to be closed first, or the terminal view returns
+- THEN the tab shown longest ago closes and the new one opens, or the terminal view returns
+
+#### Scenario: Tabs follow the project
+
+- GIVEN project A has a file tab open and project B has another
+- WHEN Terminal shows project B, then project A again
+- THEN only B's file is on the file row, then only A's, and A's shown file comes back; Close all closes only the shown project's file tabs
+
+#### Scenario: A file changes on disk
+
+- GIVEN a file tab of a file an agent then rewrites
+- WHEN the window is focused and a few seconds pass, or the tab is picked
+- THEN the tab shows the new text; if it was not being looked at, a dot marks it until it is shown
+
+#### Scenario: Changes against HEAD
+
+- GIVEN a tracked text file in a registered Git checkout that differs from `HEAD`
+- WHEN its tab opens
+- THEN it shows Changes (the diff against `HEAD` with added and removed counts), File shows the text with bars for added, modified and removed lines, and the user's pick holds across re-reads
 
 #### Scenario: File menu
 

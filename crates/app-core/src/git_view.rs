@@ -1841,6 +1841,20 @@ pub fn line_changes(checkout: &Path, path: &str) -> Result<Vec<GitViewLineChange
     Ok(parse_line_changes(&lossy(&out)))
 }
 
+/// The text `path` has at `HEAD`, as it would be checked out (line endings
+/// and filters applied), for a diff against the working tree. `None` when the
+/// file is not in `HEAD` (untracked, or no commit yet), is binary, is not
+/// UTF-8 or exceeds the 1 MiB cap: there is no text baseline to compare.
+pub fn head_text(checkout: &Path, path: &str) -> Result<Option<String>, BridgeError> {
+    let rel = relative_path(path)?;
+    let spec = format!("HEAD:{}", rel.to_string_lossy().replace('\\', "/"));
+    let out = worktrees::run_bounded(checkout, &["cat-file", "--filters", &spec], CAP)?;
+    if out.truncated || !out.status.success() || out.stdout.contains(&0) {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(out.stdout).ok())
+}
+
 /// Parse the `@@ -old[,n] +new[,n] @@` headers of a zero-context diff.
 fn parse_line_changes(patch: &str) -> Vec<GitViewLineChange> {
     // `a` or `a,n`; a missing count means 1.
@@ -3572,6 +3586,27 @@ mod tests {
         fs::write(root.join("new.txt"), "x\n").unwrap();
         assert!(line_changes(&root, "new.txt").unwrap().is_empty());
         assert!(line_changes(&root, "../escape.txt").is_err());
+    }
+
+    #[test]
+    fn head_text_is_the_committed_text_or_nothing() {
+        let (_t, root) = repository("head-text");
+        fs::write(root.join("tracked.txt"), "a\nb\n").unwrap();
+        git_ok(&root, &["add", "tracked.txt"]);
+        git_ok(&root, &["commit", "-qm", "base"]);
+        fs::write(root.join("tracked.txt"), "a\nB\nc\n").unwrap();
+        assert_eq!(
+            head_text(&root, "tracked.txt").unwrap().as_deref(),
+            Some("a\nb\n")
+        );
+        // No baseline: an untracked file, or a binary one.
+        fs::write(root.join("new.txt"), "x\n").unwrap();
+        assert_eq!(head_text(&root, "new.txt").unwrap(), None);
+        fs::write(root.join("bin.dat"), b"a\0b").unwrap();
+        git_ok(&root, &["add", "bin.dat"]);
+        git_ok(&root, &["commit", "-qm", "bin"]);
+        assert_eq!(head_text(&root, "bin.dat").unwrap(), None);
+        assert!(head_text(&root, "../escape.txt").is_err());
     }
 
     #[test]

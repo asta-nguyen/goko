@@ -11022,15 +11022,20 @@ fn preview_reply(path: &std::path::Path, token: u64, text: &str) -> backend::Rep
         req: backend::Req::PreviewPath {
             path: path.to_string_lossy().into_owned(),
             token,
+            checkout: None,
         },
         generation: 0,
         checkout_key: None,
-        result: Ok(backend::ReplyData::File(GitViewFile {
-            path: "notes.txt".into(),
-            kind: "text",
-            text: Some(text.into()),
-            truncated: false,
-            size: text.len() as u64,
+        result: Ok(backend::ReplyData::Preview(backend::PreviewRead {
+            file: GitViewFile {
+                path: "notes.txt".into(),
+                kind: "text",
+                text: Some(text.into()),
+                truncated: false,
+                size: text.len() as u64,
+            },
+            base: None,
+            line_changes: Vec::new(),
         })),
     }
 }
@@ -11190,6 +11195,63 @@ fn a_path_with_a_line_in_the_session_checkout_still_opens_the_editor_at_that_lin
         rt.state.preview.active.as_deref(),
         Some(dir.join("main.rs").as_path())
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn file_tabs_sit_on_their_own_row_and_follow_the_shown_project() {
+    let dir = scratch_dir("rows");
+    let (one, two) = (dir.join("one"), dir.join("two"));
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    let (a, b) = (one.join("a.txt"), two.join("b.txt"));
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    let mut s = State::new(test_handle());
+    s.editor.projects = vec![
+        project("p1", "one", &one.to_string_lossy()),
+        project("p2", "two", &two.to_string_lossy()),
+    ];
+    let mut tx = rune::Tx::default();
+    s.terminal_project = Some("p1".into());
+    crate::file_preview::show(&mut s, a.clone(), &mut tx);
+    s.terminal_project = Some("p2".into());
+    crate::file_preview::show(&mut s, b.clone(), &mut tx);
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    rt.poll = Some(poll);
+    rt.frame(1.0 / 60.0);
+    let rect = |rt: &Runtime<State>, key: &str| {
+        els(rt)
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.rect)
+    };
+    let (key_a, key_b) = (
+        format!("preview:{}", a.display()),
+        format!("preview:{}", b.display()),
+    );
+    // p2 is shown: its file sits in the row under the terminal tabs, alone.
+    let bar = rect(&rt, "tabbar").expect("the terminal tab row");
+    let files = rect(&rt, "file-tabs").expect("the file tab row");
+    assert!(files[1] >= bar[1] + bar[3] - 1.0, "{files:?} under {bar:?}");
+    assert!(rect(&rt, &key_b).is_some());
+    assert!(rect(&rt, &key_a).is_none(), "p1's file is not shown in p2");
+    assert_eq!(rt.state.view, View::Preview);
+
+    // Back in p1: its own file and shown tab come back.
+    rt.update(|s, _| s.terminal_project = Some("p1".into()));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0);
+    assert!(rect(&rt, &key_a).is_some());
+    assert!(rect(&rt, &key_b).is_none());
+    assert_eq!(rt.state.preview.active.as_deref(), Some(a.as_path()));
+
+    // Close all empties p1's row and leaves p2's file alone.
+    click_key(&mut rt, "close-all-previews");
+    rt.frame(1.0);
+    assert!(rect(&rt, "file-tabs").is_none());
+    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(rt.state.preview.tabs.len(), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
 
