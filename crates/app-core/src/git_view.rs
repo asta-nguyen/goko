@@ -3591,6 +3591,9 @@ mod tests {
     #[test]
     fn head_text_is_the_committed_text_or_nothing() {
         let (_t, root) = repository("head-text");
+        // `--filters` checks text out as the working tree would; Windows
+        // runners set `core.autocrlf`, which would turn the blob's LF into CRLF.
+        git_ok(&root, &["config", "core.autocrlf", "false"]);
         fs::write(root.join("tracked.txt"), "a\nb\n").unwrap();
         git_ok(&root, &["add", "tracked.txt"]);
         git_ok(&root, &["commit", "-qm", "base"]);
