@@ -524,7 +524,7 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
         }
         PendingNav::SelectPreview { path } => {
             if s.preview.tabs.iter().any(|tab| tab.absolute == path) {
-                s.preview.active = Some(path);
+                crate::file_preview::select(s, &path);
                 apply(s, PendingNav::SetView(View::Preview), tx);
             }
         }

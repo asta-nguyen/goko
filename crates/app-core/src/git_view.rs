@@ -1841,6 +1841,75 @@ pub fn line_changes(checkout: &Path, path: &str) -> Result<Vec<GitViewLineChange
     Ok(parse_line_changes(&lossy(&out)))
 }
 
+/// The text `path` has at `HEAD`, for a diff against the working tree: the
+/// committed blob as stored, so no checkout filter (smudge, LFS) ever runs and
+/// the read cannot hang on one. Line endings may differ from the working tree
+/// (`core.autocrlf`); compare line by line. `None` when the file is not in
+/// `HEAD` (untracked, or no commit yet), is binary, is not UTF-8, exceeds the
+/// 1 MiB cap, or has an attribute that rewrites its content on checkout
+/// (`filter`, `ident`, `working-tree-encoding`): the stored blob would not be
+/// a fair baseline, so there is none to compare.
+pub fn head_text(checkout: &Path, path: &str) -> Result<Option<String>, BridgeError> {
+    let rel = relative_path(path)?;
+    let mut rel = rel_str(&rel)?.to_owned();
+    if cfg!(windows) {
+        // Only Windows' separator becomes Git's; on Unix `\` is a filename byte.
+        rel = rel.replace('\\', "/");
+    }
+    if rewritten_on_checkout(checkout, &rel)? {
+        return Ok(None);
+    }
+    let spec = format!("HEAD:{rel}");
+    let out = worktrees::run_bounded(checkout, &["cat-file", "blob", &spec], CAP)?;
+    if out.truncated || !out.status.success() || out.stdout.contains(&0) {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(out.stdout).ok())
+}
+
+/// Whether `rel` has an attribute whose checkout rewrites its content beyond
+/// line endings. `git check-attr` only reads attributes; it runs no driver.
+fn rewritten_on_checkout(checkout: &Path, rel: &str) -> Result<bool, BridgeError> {
+    let out = worktrees::git(
+        checkout,
+        &[
+            "check-attr",
+            "filter",
+            "ident",
+            "working-tree-encoding",
+            "--",
+            rel,
+        ],
+    )?;
+    for line in lossy(&out).lines() {
+        let Some((rest, value)) = line.rsplit_once(": ") else {
+            continue;
+        };
+        let attr = rest.rsplit_once(": ").map_or(rest, |(_, attr)| attr);
+        match value {
+            "unspecified" => {}
+            // `-filter` and `filter=unset` print the same; only a driver
+            // configured under that name tells the second apart.
+            "unset" if attr == "filter" => {
+                if filter_driver_configured(checkout, value)? {
+                    return Ok(true);
+                }
+            }
+            "unset" => {}
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a smudge or process command is configured for filter `name`.
+fn filter_driver_configured(checkout: &Path, name: &str) -> Result<bool, BridgeError> {
+    let pattern = format!("^filter\\.{name}\\.(smudge|process)$");
+    let out = worktrees::run_bounded(checkout, &["config", "--get-regexp", &pattern], 4096)?;
+    // A truncated listing still found the driver; only its command was long.
+    Ok(out.truncated || (out.status.success() && !out.stdout.is_empty()))
+}
+
 /// Parse the `@@ -old[,n] +new[,n] @@` headers of a zero-context diff.
 fn parse_line_changes(patch: &str) -> Vec<GitViewLineChange> {
     // `a` or `a,n`; a missing count means 1.
@@ -3572,6 +3641,70 @@ mod tests {
         fs::write(root.join("new.txt"), "x\n").unwrap();
         assert!(line_changes(&root, "new.txt").unwrap().is_empty());
         assert!(line_changes(&root, "../escape.txt").is_err());
+    }
+
+    #[test]
+    fn head_text_is_the_committed_text_or_nothing() {
+        let (_t, root) = repository("head-text");
+        // The stored blob, whatever `core.autocrlf` says (Windows runners set it).
+        git_ok(&root, &["config", "core.autocrlf", "true"]);
+        // A file whose checkout rewrites it has no baseline, and its filter
+        // never runs (it would sleep for 20 s).
+        git_ok(&root, &["config", "filter.slow.smudge", "sleep 20; cat"]);
+        git_ok(&root, &["config", "filter.slow.clean", "cat"]);
+        // A command longer than the lookup's output cap still counts.
+        let long = format!("cat #{}", "x".repeat(8192));
+        git_ok(&root, &["config", "filter.unset.smudge", &long]);
+        fs::write(
+            root.join(".gitattributes"),
+            "*.slow filter=slow\n*.id ident\n*.named filter=unset\n",
+        )
+        .unwrap();
+        fs::write(root.join("f.slow"), "x\n").unwrap();
+        fs::write(root.join("f.id"), "$Id$\n").unwrap();
+        fs::write(root.join("f.named"), "x\n").unwrap();
+        git_ok(
+            &root,
+            &["add", ".gitattributes", "f.slow", "f.id", "f.named"],
+        );
+        git_ok(&root, &["commit", "-qm", "rewritten"]);
+        let started = std::time::Instant::now();
+        assert_eq!(head_text(&root, "f.slow").unwrap(), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(head_text(&root, "f.id").unwrap(), None);
+        // `filter=unset` prints like `-filter`, but its driver is configured.
+        assert_eq!(head_text(&root, "f.named").unwrap(), None);
+        fs::write(root.join("tracked.txt"), "a\nb\n").unwrap();
+        git_ok(&root, &["add", "tracked.txt"]);
+        git_ok(&root, &["commit", "-qm", "base"]);
+        fs::write(root.join("tracked.txt"), "a\nB\nc\n").unwrap();
+        assert_eq!(
+            head_text(&root, "tracked.txt").unwrap().as_deref(),
+            Some("a\nb\n")
+        );
+        // No baseline: an untracked file, or a binary one.
+        fs::write(root.join("new.txt"), "x\n").unwrap();
+        assert_eq!(head_text(&root, "new.txt").unwrap(), None);
+        fs::write(root.join("bin.dat"), b"a\0b").unwrap();
+        git_ok(&root, &["add", "bin.dat"]);
+        git_ok(&root, &["commit", "-qm", "bin"]);
+        assert_eq!(head_text(&root, "bin.dat").unwrap(), None);
+        assert!(head_text(&root, "../escape.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn head_text_keeps_a_backslash_in_a_unix_filename() {
+        let (_t, root) = repository("head-text-backslash");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/b.txt"), "slash\n").unwrap();
+        fs::write(root.join("a\\b.txt"), "backslash\n").unwrap();
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "-qm", "base"]);
+        assert_eq!(
+            head_text(&root, "a\\b.txt").unwrap().as_deref(),
+            Some("backslash\n")
+        );
     }
 
     #[test]

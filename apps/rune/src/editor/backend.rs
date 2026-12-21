@@ -386,6 +386,10 @@ pub enum Req {
     PreviewPath {
         path: String,
         token: u64,
+        /// The registered checkout holding the file, when it has one: the
+        /// read then also takes its `HEAD` text, for the tab's Changes view
+        /// and change bars.
+        checkout: Option<PreviewCheckout>,
     },
     // writes (serialized on the same lane)
     SaveFile {
@@ -543,6 +547,9 @@ pub enum ReplyData {
     FileList(Vec<String>, Vec<String>, bool),
     Search(GitViewSearch),
     File(GitViewFile),
+    /// A file tab's read: the file, plus its `HEAD` text when it lies in a
+    /// registered Git checkout.
+    Preview(PreviewRead),
     Highlight(crate::editor::syntax::HighlightResult),
     Stashes(Vec<GitViewStash>),
     StashDiff(GitViewDiff),
@@ -580,6 +587,22 @@ pub enum ReplyData {
 pub struct WorktreeCreated {
     pub info: app_core::worktrees::WorktreeInfo,
     pub env: Option<Result<app_core::worktrees::EnvCopyReport, String>>,
+}
+
+/// Where a previewed file sits in a registered checkout, for its baseline.
+#[derive(Clone, Debug)]
+pub struct PreviewCheckout {
+    pub project_id: String,
+    pub checkout: String,
+    pub relative: String,
+}
+
+/// `Req::PreviewPath`'s reply. `base` is `None` when the file has no text in
+/// `HEAD` (outside Git, untracked, binary or too large to compare).
+#[derive(Debug)]
+pub struct PreviewRead {
+    pub file: GitViewFile,
+    pub base: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1335,7 +1358,17 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
                 line: *line,
             })
         }),
-        Req::PreviewPath { path, .. } => preview_path(Path::new(path)).map(ReplyData::File),
+        Req::PreviewPath { path, checkout, .. } => {
+            preview_contained(Path::new(path), checkout.as_ref())
+                .and_then(|_| preview_path(Path::new(path)))
+                .map(|file| {
+                    let base = checkout
+                        .as_ref()
+                        .filter(|_| file.kind == "text" && !file.truncated)
+                        .and_then(|at| preview_baseline(storage, at));
+                    ReplyData::Preview(PreviewRead { file, base })
+                })
+        }
         Req::Highlight {
             path,
             revision,
@@ -2024,6 +2057,37 @@ fn preview_path(path: &Path) -> Result<GitViewFile, String> {
         return Err(format!("{}: not a readable path", path.display()));
     };
     git_view::file(dir, name).map_err(|e| e.to_string())
+}
+
+/// A tab opened inside a registered checkout stays inside it: a re-read of a
+/// path that now resolves elsewhere (a symlink retargeted since the click)
+/// is refused, so a later read never shows more than the first click allowed.
+fn preview_contained(path: &Path, checkout: Option<&PreviewCheckout>) -> Result<(), String> {
+    let Some(at) = checkout else {
+        return Ok(());
+    };
+    let inside = std::fs::canonicalize(&at.checkout)
+        .ok()
+        .zip(std::fs::canonicalize(path).ok())
+        .is_some_and(|(root, file)| file.starts_with(root));
+    if inside {
+        Ok(())
+    } else {
+        Err(format!("{}: no longer inside its project", path.display()))
+    }
+}
+
+/// The `HEAD` text of a previewed file in a registered Git checkout,
+/// revalidated like every checkout job. Anything that fails (a folder
+/// project, a removed checkout, an untracked file) has no baseline. The
+/// change bars come from the same two texts the Changes view diffs, so they
+/// always line up with the text shown.
+fn preview_baseline(storage: &Option<Storage>, at: &PreviewCheckout) -> Option<String> {
+    let checkout = storage_req(storage, |store| {
+        projects::git_checkout(store, &at.project_id, &at.checkout)
+    })
+    .ok()?;
+    git_view::head_text(&checkout, &at.relative).ok()?
 }
 
 /// The desktop `loadAliases` scan, worker-side: walk the ordered candidates
