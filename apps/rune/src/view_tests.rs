@@ -2542,6 +2542,7 @@ fn usage_view() -> app_core::accounts::AccountsView {
                     name: name.to_string(),
                     dir: dir.to_string(),
                     is_default: *is_default,
+                    login: None,
                 },
             )
             .collect(),
@@ -3979,6 +3980,31 @@ fn choosing_an_agent_in_the_new_tab_menu_requests_it_for_the_active_checkout() {
 }
 
 #[test]
+fn the_new_tab_menu_lists_each_account_and_launches_the_picked_one() {
+    let mut s = start_scene();
+    s.editor.project_id = Some("p1".into());
+    s.editor.checkout = Some(PathBuf::from("/work/a/web"));
+    s.data.accounts = Some(usage_view());
+    let (backend, rx) = crate::editor::backend::channel_backend();
+    s.editor.backend = backend;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_key(&mut rt, "new-tab-menu");
+    settle(&mut rt);
+    // Default is active, so the plain row starts it and "work" has its own.
+    click_role(&mut rt, "option", "Claude Code · work");
+    let jobs = workspace_jobs(&rx);
+    assert!(
+        matches!(
+            jobs.as_slice(),
+            [Req::AgentArgv { agent, account: Some(account), cwd: Some(cwd), .. }]
+                if agent == "claude" && account == "aa11bb22" && cwd == "/work/a/web"
+        ),
+        "{jobs:?}"
+    );
+}
+
+#[test]
 fn a_second_create_while_one_is_pending_enqueues_once() {
     let mut s = State::new(test_handle());
     let (backend, rx) = crate::editor::backend::channel_backend();
@@ -4177,6 +4203,7 @@ fn devin_account_view() -> app_core::accounts::AccountsView {
         name: "Work".into(),
         dir: "/accts/devin work".into(),
         is_default: false,
+        login: None,
     });
     view
 }
@@ -4351,6 +4378,8 @@ fn a_failed_agent_argv_surfaces_the_error_and_keeps_the_other_launch() {
         Req::AgentArgv {
             agent: "claude".into(),
             token: claude_token,
+            account: None,
+            cwd: None,
         },
         Err("the account folder /accts/work no longer exists".into()),
     ));

@@ -121,6 +121,12 @@ pub enum Req {
         /// token — not the latest pending request — decides which one
         /// starts.
         token: u64,
+        /// The account the user picked for this launch; `None` launches
+        /// under the agent's active account.
+        account: Option<String>,
+        /// The folder the session will start in, so a named Claude account
+        /// also gets Default's local-scope MCP servers for it.
+        cwd: Option<String>,
     },
     /// Check the exact saved conversation a stopped pane showed, then build
     /// the launch words that reopen it in the same profile and checkout.
@@ -1131,7 +1137,17 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
             std::env::var_os("PATH").as_deref(),
             &default_shell(),
         ))),
-        Req::AgentArgv { agent, .. } => agent_argv(storage, agent),
+        Req::AgentArgv {
+            agent,
+            account,
+            cwd,
+            ..
+        } => agent_argv(
+            storage,
+            agent,
+            account.as_deref(),
+            cwd.as_deref().map(Path::new),
+        ),
         Req::AgentResume {
             agent,
             argv,
@@ -1522,7 +1538,7 @@ fn handoff_argv(
             app_core::accounts::resolve_id(agent, account, storage)
                 .map_err(|error| error.to_string())
         })?;
-    let mut argv = account_argv(agent, &account)?;
+    let mut argv = account_argv(agent, &account, Some(checkout.as_path()))?;
     if let Some(fork) = fork {
         argv.extend(app_core::handoff::validate_fork(
             fork,
@@ -1671,25 +1687,44 @@ fn agent_home() -> PathBuf {
 /// and Claude captures usage under its id. A named account whose folder
 /// vanished is refused, and the original statusline is read from the
 /// account's own settings, never always Default's.
-fn agent_argv(storage: &Option<Storage>, agent: &str) -> Result<ReplyData, String> {
-    let account = match (agent, storage.as_ref()) {
-        (_, Some(storage))
-            if matches!(agent, "claude" | "codex")
-                || (agent == "devin" && app_core::accounts::DEVIN_ACCOUNTS_SUPPORTED) =>
-        {
+///
+/// `picked` launches exactly that account instead of the active one (the
+/// New session menu lists each named account), refusing a removed one.
+fn agent_argv(
+    storage: &Option<Storage>,
+    agent: &str,
+    picked: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<ReplyData, String> {
+    let has_accounts = matches!(agent, "claude" | "codex")
+        || (agent == "devin" && app_core::accounts::DEVIN_ACCOUNTS_SUPPORTED);
+    let account = match (storage.as_ref(), picked) {
+        (Some(storage), Some(id)) if has_accounts => {
+            app_core::accounts::resolve_id(agent, id, storage).map_err(|error| error.to_string())?
+        }
+        (None, Some(id)) if id != app_core::accounts::DEFAULT_ID => {
+            return Err("storage is unavailable, so the picked account cannot be read".into());
+        }
+        (Some(storage), None) if has_accounts => {
             app_core::accounts::resolve(agent, storage).map_err(|error| error.to_string())?
         }
         _ => app_core::accounts::LaunchAccount::default(),
     };
-    account_argv(agent, &account).map(ReplyData::AgentArgv)
+    account_argv(agent, &account, cwd).map(ReplyData::AgentArgv)
 }
 
 /// The launch argv for `agent` on `account`: a named account whose folder
 /// vanished is refused, and Claude's original statusline is read from the
 /// account's own settings.
+///
+/// A named account first links again whatever Default gained since it was
+/// added, and a named Claude account also gets Default's MCP servers (user
+/// scope, plus local scope for `cwd`) through `--mcp-config`, since its own
+/// profile — which also holds its sign-in identity — is never shared.
 fn account_argv(
     agent: &str,
     account: &app_core::accounts::LaunchAccount,
+    cwd: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     if let Some(dir) = &account.dir
         && !dir.is_dir()
@@ -1699,6 +1734,7 @@ fn account_argv(
             dir.display()
         ));
     }
+    app_core::accounts::relink(agent, account);
     let (goko_home, original_statusline) = if agent == "claude" {
         let config_dir = account
             .dir
@@ -1712,7 +1748,7 @@ fn account_argv(
     } else {
         (PathBuf::new(), None)
     };
-    agents::argv_for_account(
+    let mut argv = agents::argv_for_account(
         agent,
         std::env::var_os("PATH").as_deref(),
         &default_shell(),
@@ -1720,7 +1756,35 @@ fn account_argv(
         original_statusline.as_deref(),
         account,
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    if agent == "claude"
+        && let Some(dir) = &account.dir
+        && let Some(path) = shared_mcp_config(&goko_home, account, dir, cwd)
+    {
+        argv.extend(["--mcp-config".to_owned(), path.display().to_string()]);
+    }
+    Ok(argv)
+}
+
+/// The `--mcp-config` file carrying Default's MCP servers to a named Claude
+/// account, or `None` when there is nothing to share. A file that cannot be
+/// written only costs the shared servers, never the launch.
+fn shared_mcp_config(
+    goko_home: &Path,
+    account: &app_core::accounts::LaunchAccount,
+    dir: &Path,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    use app_core::claude_profile;
+    let default_profile = claude_profile::default_profile()?;
+    let servers = claude_profile::shared_mcp(
+        &default_profile,
+        &claude_profile::profile_path_from_env(dir),
+        cwd,
+    );
+    claude_profile::write_mcp_config(goko_home, &account.id, cwd, servers)
+        .ok()
+        .flatten()
 }
 
 /// One usage/accounts read for the quota chips and the per-session account

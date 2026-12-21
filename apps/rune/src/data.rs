@@ -535,6 +535,7 @@ mod tests {
                         name: name.to_string(),
                         dir: dir.to_string(),
                         is_default: *is_default,
+                        login: None,
                     },
                 )
                 .collect(),
@@ -627,12 +628,14 @@ mod tests {
                         name: "Default".into(),
                         dir: "/me/.codex".into(),
                         is_default: true,
+                        login: None,
                     },
                     app_core::accounts::AccountView {
                         id: "a1".into(),
                         name: "side".into(),
                         dir: "/accts/side".into(),
                         is_default: false,
+                        login: None,
                     },
                 ],
             },

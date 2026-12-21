@@ -974,6 +974,9 @@ const PROJECTS_HEADER_KEY: &str = "sidebar-projects-header";
 /// The new-session picker's option for a custom command; agent ids never
 /// start with `:`.
 const PICK_CUSTOM: &str = ":custom";
+/// Joins an agent and one of its accounts in a New session option's id:
+/// `claude:account:work1` starts Claude Code on that account.
+const PICK_ACCOUNT: &str = ":account:";
 /// The workspace picker's one extra option; workspace ids never start with `:`.
 const PICK_NEW_WORKSPACE: &str = ":new";
 /// The buttons on a workspace's own row.
@@ -1016,19 +1019,52 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
     }
     let mut agents: Vec<&data::AgentInfo> = s.data.agents.iter().collect();
     agents.sort_by_key(|agent| agent.id != "shell");
-    let mut options: Vec<rune_kit::ComboboxOption> = agents
-        .into_iter()
-        .map(|agent| {
-            let mut option = rune_kit::ComboboxOption::new(&agent.id, &agent.label);
-            if !agent.available {
-                option.disabled = true;
-                if let Some(binary) = &agent.binary {
-                    option.detail = format!("{binary} not found on PATH");
-                }
+    let mut options: Vec<rune_kit::ComboboxOption> = Vec::new();
+    for agent in agents {
+        let mut option = rune_kit::ComboboxOption::new(&agent.id, &agent.label);
+        if !agent.available {
+            option.disabled = true;
+            if let Some(binary) = &agent.binary {
+                option.detail = format!("{binary} not found on PATH");
             }
-            option
-        })
-        .collect();
+            options.push(option);
+            continue;
+        }
+        let accounts = s
+            .data
+            .accounts
+            .as_ref()
+            .and_then(|view| view.agent(&agent.id))
+            .filter(|view| view.items.len() > 1 && !cfg!(windows));
+        let Some(accounts) = accounts else {
+            options.push(option);
+            continue;
+        };
+        // With named accounts, the plain row starts the active one and every
+        // other account gets its own row, so two tabs can run two accounts
+        // without switching the active one in between.
+        let active = accounts
+            .items
+            .iter()
+            .find(|item| item.id == accounts.active)
+            .or_else(|| accounts.items.iter().find(|item| item.is_default));
+        if let Some(active) = active {
+            option.label = format!("{} · {}", agent.label, active.name);
+            option.detail = account_detail(active, true);
+        }
+        options.push(option);
+        for item in &accounts.items {
+            if active.is_some_and(|active| active.id == item.id) {
+                continue;
+            }
+            let mut row = rune_kit::ComboboxOption::new(
+                format!("{}{PICK_ACCOUNT}{}", agent.id, item.id),
+                format!("{} · {}", agent.label, item.name),
+            );
+            row.detail = account_detail(item, false);
+            options.push(row);
+        }
+    }
     options.push(rune_kit::ComboboxOption::new(
         PICK_CUSTOM,
         "Custom command…",
@@ -1048,6 +1084,20 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
     .build(&s.editor.kit, layer);
 }
 
+/// The New session row's second line for an account: who it is signed in
+/// as, and whether it is the active one.
+fn account_detail(item: &app_core::accounts::AccountView, active: bool) -> String {
+    let who = item
+        .login
+        .clone()
+        .unwrap_or_else(|| "not signed in".to_string());
+    if active {
+        format!("active · {who}")
+    } else {
+        who
+    }
+}
+
 /// Start what the new-session picker chose. From a row: in that row's
 /// checkout. Otherwise where the app is looking: in the active project when
 /// it is in the selected workspace, else as a terminal of the selected
@@ -1065,7 +1115,15 @@ fn start_picked_session(s: &mut State, id: &str) {
         "shell" if in_view => {
             s.new_shell_tab_with(true);
         }
-        agent => s.request_session_argv_with(target, agent.to_string(), true),
+        id => match id.split_once(PICK_ACCOUNT) {
+            Some((agent, account)) => s.request_session_argv_on(
+                target,
+                agent.to_string(),
+                Some(account.to_string()),
+                true,
+            ),
+            None => s.request_session_argv_with(target, id.to_string(), true),
+        },
     }
 }
 
@@ -2619,6 +2677,7 @@ mod tests {
                     name: "Default".into(),
                     dir: "/home/user/.claude".into(),
                     is_default: true,
+                    login: None,
                 }],
             },
             codex: app_core::accounts::AgentView {

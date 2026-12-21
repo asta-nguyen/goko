@@ -1125,13 +1125,16 @@ pub fn claude_resume_argv(
 
     let mut resumed = argv[..at].to_vec();
     resumed.extend(["--resume".into(), id.clone()]);
-    // Keep Goko's usage/activity settings. In a fork launch the first ID is
-    // the fork's own; the trailing --resume and --fork-session are not reused.
-    match &argv[at + 2..] {
-        [flag, settings, ..] if flag == "--settings" => {
-            resumed.extend([flag.clone(), settings.clone()]);
+    // Keep Goko's usage/activity settings and the MCP servers a named
+    // account shares from Default. In a fork launch the first ID is the
+    // fork's own; the trailing --resume and --fork-session are not reused.
+    let mut rest = &argv[at + 2..];
+    while let [flag, value, tail @ ..] = rest {
+        if !matches!(flag.as_str(), "--settings" | "--mcp-config") {
+            break;
         }
-        _ => {}
+        resumed.extend([flag.clone(), value.clone()]);
+        rest = tail;
     }
     Ok(resumed)
 }

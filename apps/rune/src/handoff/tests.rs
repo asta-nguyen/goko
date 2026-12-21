@@ -24,12 +24,14 @@ fn agent_view(named: &[(&str, &str, &str)]) -> AgentView {
         name: "Default".into(),
         dir: "/home/.claude".into(),
         is_default: true,
+        login: None,
     }];
     items.extend(named.iter().map(|(id, name, dir)| AccountView {
         id: (*id).into(),
         name: (*name).into(),
         dir: (*dir).into(),
         is_default: false,
+        login: None,
     }));
     AgentView {
         active: DEFAULT_ID.into(),

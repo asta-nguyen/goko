@@ -136,6 +136,9 @@ pub struct AccountView {
     pub name: String,
     pub dir: String,
     pub is_default: bool,
+    /// The e-mail the account is signed in as, when the agent's profile
+    /// names one (Claude Code only); `None` when signed out or unknown.
+    pub login: Option<String>,
 }
 
 /// The `accounts_sign_in` payload: the login command as one shell-quoted
@@ -220,6 +223,12 @@ pub fn resolve(agent: &str, storage: &Storage) -> Result<LaunchAccount, BridgeEr
             .find(|item| item.id == agent_accounts.active)
         {
             Some(item) => {
+                // Windows launches have no way to set the account's folder
+                // variable, so a named account would silently run as Default.
+                if cfg!(windows) {
+                    return Err(invalid("named accounts are not supported on Windows")
+                        .with_hint("pick Default in Settings › Accounts"));
+                }
                 if agent == "devin" {
                     validate_selected_devin_profile(agent_accounts, item)?;
                 }
@@ -361,6 +370,9 @@ pub fn add(
     default_dir: Option<&Path>,
     home: Option<&OsStr>,
 ) -> Result<Accounts, BridgeError> {
+    if cfg!(windows) {
+        return Err(invalid("named accounts are not supported on Windows"));
+    }
     let mut accounts = load(store)?;
     let agent_accounts = accounts
         .agent_mut(agent)
@@ -473,6 +485,19 @@ pub fn link_shared(agent: &str, default_dir: &Path, dir: &Path) -> Vec<String> {
     linked
 }
 
+/// Link the shared entries of a named account again before a launch, so an
+/// entry that appeared in the Default folder after the account was added
+/// (a first `skills` or `agents` folder, say) reaches it too. Like
+/// [`link_shared`] it never overwrites what the account already has, and a
+/// failure only means that entry stays unshared. Default and accounts of
+/// agents without shared entries are left alone.
+pub fn relink(agent: &str, account: &LaunchAccount) -> Vec<String> {
+    match (&account.dir, default_dir(agent)) {
+        (Some(dir), Some(default_dir)) if dir.is_dir() => link_shared(agent, &default_dir, dir),
+        _ => Vec::new(),
+    }
+}
+
 /// The view for `accounts`: Default first in
 /// each item list, with each Default row's folder resolved from the process
 /// environment. For explicit environment values use [`view_with`].
@@ -494,25 +519,39 @@ pub fn view_with(
     devin_default: Option<&Path>,
 ) -> AccountsView {
     AccountsView {
-        claude: agent_view(&accounts.claude, claude_default),
-        codex: agent_view(&accounts.codex, codex_default),
-        devin: agent_view(&accounts.devin, devin_default),
+        claude: agent_view("claude", &accounts.claude, claude_default),
+        codex: agent_view("codex", &accounts.codex, codex_default),
+        devin: agent_view("devin", &accounts.devin, devin_default),
     }
 }
 
-fn agent_view(agent_accounts: &AgentAccounts, default_dir: Option<&Path>) -> AgentView {
+fn agent_view(
+    agent: &str,
+    agent_accounts: &AgentAccounts,
+    default_dir: Option<&Path>,
+) -> AgentView {
+    // Only Claude Code keeps a readable, non-secret e-mail beside its sign-in.
+    let login = |dir: &Path| {
+        (agent == "claude").then(|| {
+            crate::claude_profile::signed_in_email(&crate::claude_profile::profile_path_from_env(
+                dir,
+            ))
+        })?
+    };
     let mut items = Vec::with_capacity(agent_accounts.items.len() + 1);
     items.push(AccountView {
         id: DEFAULT_ID.to_owned(),
         name: "Default".to_owned(),
         dir: default_dir.map_or_else(String::new, |dir| dir.display().to_string()),
         is_default: true,
+        login: default_dir.and_then(login),
     });
     items.extend(agent_accounts.items.iter().map(|item| AccountView {
         id: item.id.clone(),
         name: item.name.clone(),
         dir: item.dir.display().to_string(),
         is_default: false,
+        login: login(&item.dir),
     }));
     AgentView {
         active: agent_accounts.active.clone(),
@@ -803,6 +842,7 @@ fn shared_entries(agent: &str) -> &'static [&'static str] {
             "agents",
             "plugins",
             "hooks",
+            "output-styles",
         ],
         "codex" => &["config.toml", "AGENTS.md", "skills", "prompts"],
         _ => &[],
