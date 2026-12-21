@@ -1845,8 +1845,10 @@ pub fn line_changes(checkout: &Path, path: &str) -> Result<Vec<GitViewLineChange
 /// committed blob as stored, so no checkout filter (smudge, LFS) ever runs and
 /// the read cannot hang on one. Line endings may differ from the working tree
 /// (`core.autocrlf`); compare line by line. `None` when the file is not in
-/// `HEAD` (untracked, or no commit yet), is binary, is not UTF-8 or exceeds
-/// the 1 MiB cap: there is no text baseline to compare.
+/// `HEAD` (untracked, or no commit yet), is binary, is not UTF-8, exceeds the
+/// 1 MiB cap, or has an attribute that rewrites its content on checkout
+/// (`filter`, `ident`, `working-tree-encoding`): the stored blob would not be
+/// a fair baseline, so there is none to compare.
 pub fn head_text(checkout: &Path, path: &str) -> Result<Option<String>, BridgeError> {
     let rel = relative_path(path)?;
     let mut rel = rel_str(&rel)?.to_owned();
@@ -1854,12 +1856,35 @@ pub fn head_text(checkout: &Path, path: &str) -> Result<Option<String>, BridgeEr
         // Only Windows' separator becomes Git's; on Unix `\` is a filename byte.
         rel = rel.replace('\\', "/");
     }
+    if rewritten_on_checkout(checkout, &rel)? {
+        return Ok(None);
+    }
     let spec = format!("HEAD:{rel}");
     let out = worktrees::run_bounded(checkout, &["cat-file", "blob", &spec], CAP)?;
     if out.truncated || !out.status.success() || out.stdout.contains(&0) {
         return Ok(None);
     }
     Ok(String::from_utf8(out.stdout).ok())
+}
+
+/// Whether `rel` has an attribute whose checkout rewrites its content beyond
+/// line endings. `git check-attr` only reads attributes; it runs no driver.
+fn rewritten_on_checkout(checkout: &Path, rel: &str) -> Result<bool, BridgeError> {
+    let out = worktrees::git(
+        checkout,
+        &[
+            "check-attr",
+            "filter",
+            "ident",
+            "working-tree-encoding",
+            "--",
+            rel,
+        ],
+    )?;
+    Ok(lossy(&out).lines().any(|line| {
+        line.rsplit_once(": ")
+            .is_some_and(|(_, value)| value != "unspecified" && value != "unset")
+    }))
 }
 
 /// Parse the `@@ -old[,n] +new[,n] @@` headers of a zero-context diff.
@@ -3598,11 +3623,25 @@ mod tests {
     #[test]
     fn head_text_is_the_committed_text_or_nothing() {
         let (_t, root) = repository("head-text");
-        // The stored blob, whatever the checkout settings: Windows runners
-        // set `core.autocrlf`, and a smudge filter is never run.
+        // The stored blob, whatever `core.autocrlf` says (Windows runners set it).
         git_ok(&root, &["config", "core.autocrlf", "true"]);
+        // A file whose checkout rewrites it has no baseline, and its filter
+        // never runs (it would sleep for 20 s).
         git_ok(&root, &["config", "filter.slow.smudge", "sleep 20; cat"]);
-        fs::write(root.join(".gitattributes"), "*.txt filter=slow\n").unwrap();
+        git_ok(&root, &["config", "filter.slow.clean", "cat"]);
+        fs::write(
+            root.join(".gitattributes"),
+            "*.slow filter=slow\n*.id ident\n",
+        )
+        .unwrap();
+        fs::write(root.join("f.slow"), "x\n").unwrap();
+        fs::write(root.join("f.id"), "$Id$\n").unwrap();
+        git_ok(&root, &["add", ".gitattributes", "f.slow", "f.id"]);
+        git_ok(&root, &["commit", "-qm", "rewritten"]);
+        let started = std::time::Instant::now();
+        assert_eq!(head_text(&root, "f.slow").unwrap(), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(head_text(&root, "f.id").unwrap(), None);
         fs::write(root.join("tracked.txt"), "a\nb\n").unwrap();
         git_ok(&root, &["add", "tracked.txt"]);
         git_ok(&root, &["commit", "-qm", "base"]);
