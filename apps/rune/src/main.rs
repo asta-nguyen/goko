@@ -810,7 +810,7 @@ impl State {
                 backend::ReplyData::Preview(read) => Ok(read),
                 _ => Err("unexpected file preview response".into()),
             });
-            let viewing = self.view == View::Preview;
+            let viewing = file_preview::viewing(self);
             self.preview.apply(*token, result, viewing);
             return;
         }

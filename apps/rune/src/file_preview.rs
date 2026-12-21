@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use app_core::git_view::{GitViewFile, GitViewLineChange};
+use app_core::git_view::GitViewFile;
 use rune::{El, GrowthSpec, PointerPress, Tx, col, el, row};
-use rune_kit::diff::{DiffState, DiffView, FileDiff};
+use rune_kit::diff::{DiffState, DiffView, FileDiff, LineKind};
 use rune_kit::syntax::Highlight;
 use rune_kit::{Kit, Menu, MenuItem, ScrollBar, context_menu};
 
@@ -160,8 +160,9 @@ impl PreviewState {
     /// Open or focus `absolute` in `scope`. An open file is focused and
     /// re-read (it may have changed); a file another scope holds moves here.
     /// A new tab gets a unique token so an old reply cannot fill a reopened
-    /// tab, and a full scope closes its tab shown longest ago. `media` is a
-    /// ready image or player, which needs no read.
+    /// tab. `media` is a ready image or player, which needs no read. The
+    /// caller [`trim`](Self::trim)s the scope once the tab's read is queued,
+    /// so a refused read never costs an existing tab.
     pub fn open(
         &mut self,
         scope: &str,
@@ -181,14 +182,6 @@ impl PreviewState {
                 read: self.recheck(&absolute),
                 new: false,
             };
-        }
-        if self.in_scope(scope).count() >= MAX_TABS
-            && let Some(oldest) = self
-                .in_scope(scope)
-                .min_by_key(|tab| tab.viewed)
-                .map(|tab| tab.absolute.clone())
-        {
-            self.close(&oldest);
         }
         let token = self.token();
         let reads = media.is_none();
@@ -219,6 +212,22 @@ impl PreviewState {
         Opened {
             read: reads.then_some(token),
             new: true,
+        }
+    }
+
+    /// Close the tabs of `scope` shown longest ago, never `keep`, until it
+    /// holds at most [`MAX_TABS`].
+    pub fn trim(&mut self, scope: &str, keep: &Path) {
+        while self.in_scope(scope).count() > MAX_TABS {
+            let Some(oldest) = self
+                .in_scope(scope)
+                .filter(|tab| tab.absolute != keep)
+                .min_by_key(|tab| tab.viewed)
+                .map(|tab| tab.absolute.clone())
+            else {
+                return;
+            };
+            self.close(&oldest);
         }
     }
 
@@ -254,8 +263,10 @@ impl PreviewState {
     }
 
     /// Re-reads for the tabs of `scope` whose file changed on disk (by its
-    /// modified time and size) since it was last read.
-    pub fn stale(&mut self, scope: &str) -> Vec<(PathBuf, u64)> {
+    /// modified time and size) since it was last read, and for `shown`, the
+    /// tab on screen, when it has a `HEAD` baseline: a commit moves `HEAD`
+    /// without touching the file, and the Changes view must follow it.
+    pub fn stale(&mut self, scope: &str, shown: Option<&Path>) -> Vec<(PathBuf, u64)> {
         let mut due = Vec::new();
         for index in 0..self.tabs.len() {
             let tab = &self.tabs[index];
@@ -263,7 +274,8 @@ impl PreviewState {
                 continue;
             }
             let stamp = stamp_of(&tab.absolute);
-            if stamp == tab.stamp {
+            let baseline = tab.located.is_some() && shown == Some(tab.absolute.as_path());
+            if stamp == tab.stamp && !baseline {
                 continue;
             }
             let token = self.token();
@@ -316,12 +328,14 @@ impl PreviewState {
                 return;
             }
         };
-        let old_text = match &tab.content {
-            Content::Ready(old) => Some((old.kind, old.text.clone())),
-            _ => None,
+        let (same_text, same_file) = match &tab.content {
+            Content::Ready(old) => {
+                let text = old.kind == read.file.kind && old.text == read.file.text;
+                (text, text && old.truncated == read.file.truncated)
+            }
+            _ => (false, false),
         };
-        let same_text = old_text.as_ref() == Some(&(read.file.kind, read.file.text.clone()));
-        if same_text && tab.base == read.base {
+        if same_file && tab.base == read.base {
             return;
         }
         if !same_text {
@@ -341,7 +355,6 @@ impl PreviewState {
                 tab.changed = true;
             }
         }
-        tab.marks = marks(&read.line_changes, tab.line_starts.len());
         let name = tab
             .located
             .as_ref()
@@ -349,13 +362,16 @@ impl PreviewState {
             .unwrap_or_else(|| tab.absolute.to_string_lossy().into_owned());
         // shortcut: the diff runs on the UI thread, only when the text differs
         // from HEAD; both sides are capped at 1 MiB.
-        let files = match (&read.base, read.file.text.as_deref()) {
+        let diff = match (&read.base, read.file.text.as_deref()) {
             (Some(base), Some(text)) if base != text => {
-                vec![FileDiff::from_texts(name, base, text)]
+                Some(FileDiff::from_texts(name, base, text))
             }
-            _ => Vec::new(),
-        };
-        tab.diff.set_files(files);
+            _ => None,
+        }
+        // Texts that differ only in line endings compare equal line by line.
+        .filter(|diff| diff.additions() + diff.deletions() > 0);
+        tab.marks = marks(diff.as_ref(), tab.line_starts.len());
+        tab.diff.set_files(diff.into_iter().collect());
         tab.base = read.base;
         if !tab.mode_chosen {
             tab.mode = if tab.diff.files().is_empty() {
@@ -432,26 +448,51 @@ impl PreviewState {
     }
 }
 
-/// Each line's mark from the working tree's changed spans against `HEAD`.
-fn marks(changes: &[GitViewLineChange], lines: usize) -> Vec<Option<Mark>> {
+/// Each line's mark (by 0-based line of the new text) from the diff against
+/// `HEAD`: a run of added lines is Added, or Modified when the run also
+/// removed lines; a run that only removed lines marks the line after it.
+fn marks(diff: Option<&FileDiff>, lines: usize) -> Vec<Option<Mark>> {
     let mut out = vec![None; lines];
-    for change in changes {
-        let start = change.start.saturating_sub(1) as usize;
-        match change.kind {
-            "deleted" => {
-                if let Some(slot) = out.get_mut(start.min(lines.saturating_sub(1))) {
-                    slot.get_or_insert(Mark::RemovedAbove);
-                }
+    let Some(diff) = diff else {
+        return out;
+    };
+    let mut put = |line: u32, mark: Mark, keep: bool| {
+        if lines == 0 {
+            return;
+        }
+        let index = (line.saturating_sub(1) as usize).min(lines - 1);
+        if !keep || out[index].is_none() {
+            out[index] = Some(mark);
+        }
+    };
+    for hunk in &diff.hunks {
+        let mut last_new = hunk.new_start.saturating_sub(1);
+        let mut at = 0;
+        while at < hunk.lines.len() {
+            let line = &hunk.lines[at];
+            if line.kind == LineKind::Context {
+                last_new = line.new.unwrap_or(last_new);
+                at += 1;
+                continue;
             }
-            kind => {
-                let mark = if kind == "added" {
-                    Mark::Added
-                } else {
-                    Mark::Modified
-                };
-                for slot in out.iter_mut().skip(start).take(change.count as usize) {
-                    *slot = Some(mark);
-                }
+            let run_start = at;
+            while at < hunk.lines.len() && hunk.lines[at].kind != LineKind::Context {
+                at += 1;
+            }
+            let run = &hunk.lines[run_start..at];
+            let removed = run.iter().any(|line| line.kind == LineKind::Removed);
+            let added: Vec<u32> = run
+                .iter()
+                .filter(|line| line.kind == LineKind::Added)
+                .filter_map(|line| line.new)
+                .collect();
+            if added.is_empty() {
+                put(last_new + 1, Mark::RemovedAbove, true);
+            }
+            for line in added {
+                let mark = if removed { Mark::Modified } else { Mark::Added };
+                put(line, mark, false);
+                last_new = line;
             }
         }
     }
@@ -465,6 +506,16 @@ pub fn scope(s: &State) -> String {
         Some(project) => format!("project:{project}"),
         None => format!("workspace:{}", s.workspace_id()),
     }
+}
+
+/// Whether the preview on screen is `s.preview.active`: the Preview view is
+/// shown and the active tab belongs to the shown project (a project switch
+/// leaves the old one active until the next poll).
+pub fn viewing(s: &State) -> bool {
+    s.view == View::Preview
+        && s.preview
+            .active_tab()
+            .is_some_and(|tab| tab.scope == scope(s))
 }
 
 /// Send the read for `absolute` under `token`, with its checkout when it has
@@ -508,9 +559,16 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let before = s.preview.active.clone();
     s.preview.sync_scope(&scope);
     let mut changed = before != s.preview.active;
-    if s.view == View::Preview && s.preview.active_tab().is_none() {
-        s.view = View::Terminal;
-        changed = true;
+    if s.view == View::Preview {
+        match s.preview.active.clone() {
+            // The project's shown tab came back on screen: it is seen.
+            Some(path) if changed => s.preview.mark_viewed(&path),
+            Some(_) => {}
+            None => {
+                s.view = View::Terminal;
+                changed = true;
+            }
+        }
     }
     if s.preview.in_scope(&scope).next().is_none() || s.view == View::Settings || !s.window_focused
     {
@@ -522,7 +580,8 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.preview.next_check = now + REFRESH_SECS;
     tx.wake_after(Duration::from_secs_f64(REFRESH_SECS));
-    for (path, token) in s.preview.stale(&scope) {
+    let shown = s.preview.active.clone().filter(|_| s.view == View::Preview);
+    for (path, token) in s.preview.stale(&scope, shown.as_deref()) {
         if !request(s, &path, token) {
             s.preview.cancel_refresh(&path);
         }
@@ -695,6 +754,8 @@ pub fn show(s: &mut State, absolute: PathBuf, tx: &mut Tx) {
         }
         s.preview.cancel_refresh(&absolute);
     }
+    // Only now that the tab is here to stay does a full project give one up.
+    s.preview.trim(&scope, &absolute);
     navigation::navigate(s, PendingNav::SelectPreview { path: absolute }, tx);
     if s.view != View::Preview {
         s.preview.active = previous;
@@ -816,8 +877,11 @@ pub fn tab_el(tab: &Tab, s: &State, ink: &Ink) -> El {
             .child(theme::ic(&theme::X, 11.0, ink.muted))
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 s.preview.close(&close_path);
-                if s.preview.active.is_none() && s.view == View::Preview {
-                    s.view = View::Terminal;
+                if s.view == View::Preview {
+                    match s.preview.active.clone() {
+                        Some(next) => s.preview.mark_viewed(&next),
+                        None => s.view = View::Terminal,
+                    }
                 }
                 crate::yield_focus(s, tx);
             }),
@@ -1184,6 +1248,13 @@ mod tests {
         open_in(state, "project:p1", path).read
     }
 
+    /// What `show` does: open, then trim the project once the read is sent.
+    fn open_and_trim(state: &mut PreviewState, scope: &str, path: &str) -> Opened {
+        let opened = open_in(state, scope, path);
+        state.trim(scope, Path::new(path));
+        opened
+    }
+
     fn text(text: &str) -> GitViewFile {
         GitViewFile {
             path: "a".into(),
@@ -1194,11 +1265,10 @@ mod tests {
         }
     }
 
-    fn read(text_now: &str, base: Option<&str>, lines: Vec<GitViewLineChange>) -> PreviewRead {
+    fn read(text_now: &str, base: Option<&str>) -> PreviewRead {
         PreviewRead {
             file: text(text_now),
             base: base.map(str::to_owned),
-            line_changes: lines,
         }
     }
 
@@ -1223,15 +1293,21 @@ mod tests {
     fn a_full_project_closes_its_tab_shown_longest_ago() {
         let mut state = PreviewState::default();
         for i in 0..MAX_TABS {
-            open(&mut state, &format!("/tmp/{i}.txt")).unwrap();
+            open_and_trim(&mut state, "project:p1", &format!("/tmp/{i}.txt"));
         }
         // Showing 0 again makes 1 the oldest.
-        let again = open_in(&mut state, "project:p1", "/tmp/0.txt");
+        let again = open_and_trim(&mut state, "project:p1", "/tmp/0.txt");
         assert!(
             !again.new && again.read.is_none(),
             "a loading tab is not read twice"
         );
-        assert!(open(&mut state, "/tmp/other.txt").is_some());
+        // A read that could not be queued is rolled back before any trim.
+        let refused = open_in(&mut state, "project:p1", "/tmp/refused.txt");
+        state.close(Path::new("/tmp/refused.txt"));
+        assert!(refused.new);
+        assert_eq!(state.tabs.len(), MAX_TABS, "nothing was lost");
+        let other = open_and_trim(&mut state, "project:p1", "/tmp/other.txt");
+        assert!(other.read.is_some());
         assert_eq!(state.tabs.len(), MAX_TABS);
         assert!(
             state
@@ -1240,9 +1316,17 @@ mod tests {
                 .all(|tab| tab.absolute != Path::new("/tmp/1.txt"))
         );
         // Another project has its own eight.
-        open_in(&mut state, "project:p2", "/tmp/p2.txt");
+        open_and_trim(&mut state, "project:p2", "/tmp/p2.txt");
         assert_eq!(state.in_scope("project:p1").count(), MAX_TABS);
         assert_eq!(state.in_scope("project:p2").count(), 1);
+        // A tab moved into a full project trims it too.
+        open_and_trim(&mut state, "project:p1", "/tmp/p2.txt");
+        assert_eq!(state.in_scope("project:p1").count(), MAX_TABS);
+        assert!(
+            state
+                .in_scope("project:p1")
+                .any(|tab| tab.absolute == Path::new("/tmp/p2.txt"))
+        );
     }
 
     #[test]
@@ -1292,22 +1376,21 @@ mod tests {
         let path = file.to_string_lossy().into_owned();
         let mut state = PreviewState::default();
         let token = open(&mut state, &path).unwrap();
-        state.apply(token, Ok(read("one\n", None, Vec::new())), true);
+        state.apply(token, Ok(read("one\n", None)), true);
         assert!(
-            state.stale("project:p1").is_empty(),
+            state.stale("project:p1", Some(&file)).is_empty(),
             "nothing changed on disk"
         );
 
         std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
-        let due = state.stale("project:p1");
+        let due = state.stale("project:p1", None);
         assert_eq!(due.len(), 1);
-        assert!(state.stale("project:p1").is_empty(), "one read at a time");
-        // Read while the terminal is shown: the tab is marked.
-        state.apply(
-            due[0].1,
-            Ok(read("one\ntwo\nthree\n", None, Vec::new())),
-            false,
+        assert!(
+            state.stale("project:p1", None).is_empty(),
+            "one read at a time"
         );
+        // Read while the terminal is shown: the tab is marked.
+        state.apply(due[0].1, Ok(read("one\ntwo\nthree\n", None)), false);
         let tab = state.active_tab().unwrap();
         assert!(tab.changed);
         assert_eq!(tab.line_starts.len(), 4);
@@ -1316,8 +1399,34 @@ mod tests {
 
         // Picking the tab re-reads it even when the stamp looks the same.
         let again = state.recheck(&file).unwrap();
-        state.apply(again, Ok(read("one\ntwo\nthree\n", None, Vec::new())), true);
+        state.apply(again, Ok(read("one\ntwo\nthree\n", None)), true);
         assert!(!state.active_tab().unwrap().changed, "same text, no mark");
+
+        // Only the cap's flag changed: the tab still takes the new file.
+        let again = state.recheck(&file).unwrap();
+        let mut cut = text("one\ntwo\nthree\n");
+        cut.truncated = true;
+        state.apply(
+            again,
+            Ok(PreviewRead {
+                file: cut,
+                base: None,
+            }),
+            true,
+        );
+        assert!(matches!(
+            &state.active_tab().unwrap().content,
+            Content::Ready(file) if file.truncated
+        ));
+
+        // A shown tab in a checkout is re-read every round: HEAD may move.
+        state.tabs[0].located = Some(Located {
+            project_id: "p1".into(),
+            checkout: dir.clone(),
+            relative: "a.txt".into(),
+        });
+        assert!(state.stale("project:p1", None).is_empty());
+        assert_eq!(state.stale("project:p1", Some(&file)).len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1325,48 +1434,46 @@ mod tests {
     fn a_file_changed_against_head_opens_on_its_changes() {
         let mut state = PreviewState::default();
         let token = open(&mut state, "/tmp/c.txt").unwrap();
-        let lines = vec![
-            GitViewLineChange {
-                start: 2,
-                count: 1,
-                kind: "modified",
-            },
-            GitViewLineChange {
-                start: 3,
-                count: 0,
-                kind: "deleted",
-            },
-        ];
-        state.apply(
-            token,
-            Ok(read("a\nB\nc\n", Some("a\nb\nx\nc\n"), lines)),
-            true,
-        );
+        // b became B and x went; g went before h; e was added at the end.
+        let base = "a\nb\nx\nc\nd\nf\ng\nh\n";
+        let now = "a\nB\nc\nd\nf\nh\ne\n";
+        state.apply(token, Ok(read(now, Some(base))), true);
         let tab = state.active_tab().unwrap();
         assert_eq!(tab.mode, Mode::Changes);
         let diff = &tab.diff.files()[0];
-        assert_eq!((diff.additions(), diff.deletions()), (1, 2));
+        assert_eq!((diff.additions(), diff.deletions()), (2, 3));
         assert_eq!(
-            tab.marks[..3],
-            [None, Some(Mark::Modified), Some(Mark::RemovedAbove)]
+            tab.marks[..7],
+            [
+                None,
+                Some(Mark::Modified),
+                None,
+                None,
+                None,
+                Some(Mark::RemovedAbove),
+                Some(Mark::Added),
+            ]
         );
         // The user's choice holds across reads.
         state.set_mode(Path::new("/tmp/c.txt"), Mode::File);
         let again = state.recheck(Path::new("/tmp/c.txt")).unwrap();
-        state.apply(
-            again,
-            Ok(read("a\nB\nc\nd\n", Some("a\nb\nx\nc\n"), Vec::new())),
-            true,
-        );
+        state.apply(again, Ok(read("a\nB\nc\nd\n", Some(base))), true);
         assert_eq!(state.active_tab().unwrap().mode, Mode::File);
 
-        // A file that matches HEAD opens on the file; one without a baseline
-        // has no Changes view at all.
+        // A file that matches HEAD opens on the file.
         let token = open(&mut state, "/tmp/same.txt").unwrap();
-        state.apply(token, Ok(read("a\n", Some("a\n"), Vec::new())), true);
+        state.apply(token, Ok(read("a\n", Some("a\n"))), true);
         let tab = state.active_tab().unwrap();
         assert_eq!(tab.mode, Mode::File);
         assert!(tab.diff.files().is_empty() && tab.base.is_some());
+
+        // Line endings alone are no change (an autocrlf checkout).
+        let token = open(&mut state, "/tmp/crlf.txt").unwrap();
+        state.apply(token, Ok(read("a\r\nb\r\n", Some("a\nb\n"))), true);
+        let tab = state.active_tab().unwrap();
+        assert!(tab.diff.files().is_empty());
+        assert!(tab.marks.iter().all(Option::is_none));
+        assert_eq!(tab.mode, Mode::File);
     }
 
     #[test]
@@ -1395,7 +1502,7 @@ mod tests {
         let token = open(&mut state, "/tmp/a.ts").unwrap();
         state.apply(
             token,
-            Ok(read("const a = 1;\n/* x\ny */ let b;\n", None, Vec::new())),
+            Ok(read("const a = 1;\n/* x\ny */ let b;\n", None)),
             true,
         );
         let tab = state.active_tab().unwrap();
@@ -1406,7 +1513,7 @@ mod tests {
         assert!(other.iter().all(|(r, _)| r.end <= 12));
         let mut plain = PreviewState::default();
         let token = open(&mut plain, "/tmp/a.unknown").unwrap();
-        plain.apply(token, Ok(read("const a = 1;\n", None, Vec::new())), true);
+        plain.apply(token, Ok(read("const a = 1;\n", None)), true);
         assert!(plain.active_tab().unwrap().highlights.is_empty());
     }
 }

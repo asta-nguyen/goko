@@ -1841,14 +1841,21 @@ pub fn line_changes(checkout: &Path, path: &str) -> Result<Vec<GitViewLineChange
     Ok(parse_line_changes(&lossy(&out)))
 }
 
-/// The text `path` has at `HEAD`, as it would be checked out (line endings
-/// and filters applied), for a diff against the working tree. `None` when the
-/// file is not in `HEAD` (untracked, or no commit yet), is binary, is not
-/// UTF-8 or exceeds the 1 MiB cap: there is no text baseline to compare.
+/// The text `path` has at `HEAD`, for a diff against the working tree: the
+/// committed blob as stored, so no checkout filter (smudge, LFS) ever runs and
+/// the read cannot hang on one. Line endings may differ from the working tree
+/// (`core.autocrlf`); compare line by line. `None` when the file is not in
+/// `HEAD` (untracked, or no commit yet), is binary, is not UTF-8 or exceeds
+/// the 1 MiB cap: there is no text baseline to compare.
 pub fn head_text(checkout: &Path, path: &str) -> Result<Option<String>, BridgeError> {
     let rel = relative_path(path)?;
-    let spec = format!("HEAD:{}", rel.to_string_lossy().replace('\\', "/"));
-    let out = worktrees::run_bounded(checkout, &["cat-file", "--filters", &spec], CAP)?;
+    let mut rel = rel_str(&rel)?.to_owned();
+    if cfg!(windows) {
+        // Only Windows' separator becomes Git's; on Unix `\` is a filename byte.
+        rel = rel.replace('\\', "/");
+    }
+    let spec = format!("HEAD:{rel}");
+    let out = worktrees::run_bounded(checkout, &["cat-file", "blob", &spec], CAP)?;
     if out.truncated || !out.status.success() || out.stdout.contains(&0) {
         return Ok(None);
     }
@@ -3591,9 +3598,11 @@ mod tests {
     #[test]
     fn head_text_is_the_committed_text_or_nothing() {
         let (_t, root) = repository("head-text");
-        // `--filters` checks text out as the working tree would; Windows
-        // runners set `core.autocrlf`, which would turn the blob's LF into CRLF.
-        git_ok(&root, &["config", "core.autocrlf", "false"]);
+        // The stored blob, whatever the checkout settings: Windows runners
+        // set `core.autocrlf`, and a smudge filter is never run.
+        git_ok(&root, &["config", "core.autocrlf", "true"]);
+        git_ok(&root, &["config", "filter.slow.smudge", "sleep 20; cat"]);
+        fs::write(root.join(".gitattributes"), "*.txt filter=slow\n").unwrap();
         fs::write(root.join("tracked.txt"), "a\nb\n").unwrap();
         git_ok(&root, &["add", "tracked.txt"]);
         git_ok(&root, &["commit", "-qm", "base"]);
@@ -3610,6 +3619,21 @@ mod tests {
         git_ok(&root, &["commit", "-qm", "bin"]);
         assert_eq!(head_text(&root, "bin.dat").unwrap(), None);
         assert!(head_text(&root, "../escape.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn head_text_keeps_a_backslash_in_a_unix_filename() {
+        let (_t, root) = repository("head-text-backslash");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/b.txt"), "slash\n").unwrap();
+        fs::write(root.join("a\\b.txt"), "backslash\n").unwrap();
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "-qm", "base"]);
+        assert_eq!(
+            head_text(&root, "a\\b.txt").unwrap().as_deref(),
+            Some("backslash\n")
+        );
     }
 
     #[test]

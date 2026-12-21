@@ -11035,7 +11035,6 @@ fn preview_reply(path: &std::path::Path, token: u64, text: &str) -> backend::Rep
                 size: text.len() as u64,
             },
             base: None,
-            line_changes: Vec::new(),
         })),
     }
 }

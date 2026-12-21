@@ -387,8 +387,8 @@ pub enum Req {
         path: String,
         token: u64,
         /// The registered checkout holding the file, when it has one: the
-        /// read then also takes its `HEAD` text and changed lines, for the
-        /// tab's Changes view and change bars.
+        /// read then also takes its `HEAD` text, for the tab's Changes view
+        /// and change bars.
         checkout: Option<PreviewCheckout>,
     },
     // writes (serialized on the same lane)
@@ -547,8 +547,8 @@ pub enum ReplyData {
     FileList(Vec<String>, Vec<String>, bool),
     Search(GitViewSearch),
     File(GitViewFile),
-    /// A file tab's read: the file, plus its `HEAD` text and changed lines
-    /// when it lies in a registered Git checkout.
+    /// A file tab's read: the file, plus its `HEAD` text when it lies in a
+    /// registered Git checkout.
     Preview(PreviewRead),
     Highlight(crate::editor::syntax::HighlightResult),
     Stashes(Vec<GitViewStash>),
@@ -603,7 +603,6 @@ pub struct PreviewCheckout {
 pub struct PreviewRead {
     pub file: GitViewFile,
     pub base: Option<String>,
-    pub line_changes: Vec<app_core::git_view::GitViewLineChange>,
 }
 
 #[derive(Debug)]
@@ -1360,16 +1359,11 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
             })
         }),
         Req::PreviewPath { path, checkout, .. } => preview_path(Path::new(path)).map(|file| {
-            let (base, line_changes) = checkout
+            let base = checkout
                 .as_ref()
                 .filter(|_| file.kind == "text" && !file.truncated)
-                .and_then(|at| preview_baseline(storage, at))
-                .unwrap_or_default();
-            ReplyData::Preview(PreviewRead {
-                file,
-                base,
-                line_changes,
-            })
+                .and_then(|at| preview_baseline(storage, at));
+            ReplyData::Preview(PreviewRead { file, base })
         }),
         Req::Highlight {
             path,
@@ -2061,20 +2055,17 @@ fn preview_path(path: &Path) -> Result<GitViewFile, String> {
     git_view::file(dir, name).map_err(|e| e.to_string())
 }
 
-/// The `HEAD` text and changed lines of a previewed file in a registered Git
-/// checkout, revalidated like every checkout job. Anything that fails (a
-/// folder project, a removed checkout, an untracked file) has no baseline.
-fn preview_baseline(
-    storage: &Option<Storage>,
-    at: &PreviewCheckout,
-) -> Option<(Option<String>, Vec<app_core::git_view::GitViewLineChange>)> {
+/// The `HEAD` text of a previewed file in a registered Git checkout,
+/// revalidated like every checkout job. Anything that fails (a folder
+/// project, a removed checkout, an untracked file) has no baseline. The
+/// change bars come from the same two texts the Changes view diffs, so they
+/// always line up with the text shown.
+fn preview_baseline(storage: &Option<Storage>, at: &PreviewCheckout) -> Option<String> {
     let checkout = storage_req(storage, |store| {
         projects::git_checkout(store, &at.project_id, &at.checkout)
     })
     .ok()?;
-    let base = git_view::head_text(&checkout, &at.relative).ok()??;
-    let lines = git_view::line_changes(&checkout, &at.relative).unwrap_or_default();
-    Some((Some(base), lines))
+    git_view::head_text(&checkout, &at.relative).ok()?
 }
 
 /// The desktop `loadAliases` scan, worker-side: walk the ordered candidates
