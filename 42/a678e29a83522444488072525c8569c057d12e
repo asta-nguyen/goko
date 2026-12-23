@@ -1,0 +1,124 @@
+crates/cli/src/main.rs
+  s_16cdbb3db99739::t_a8b3737b887935 8
+apps/rune/src/sessions.rs
+  s_16cdbb3db99739::t_1f199fc93822ed 1543-1545,1551,1597-1599,1602-1606
+apps/rune/src/panes.rs
+  s_16cdbb3db99739::t_325f10dca4b4b1 1602-1603,1605-1615
+  s_16cdbb3db99739::t_dde43c204d8e0e 3794-3809
+  s_16cdbb3db99739::t_1f1a3128248dc5 287,3788-3793,3810-3816
+docs/llm/domains/goko-bots.md
+  s_16cdbb3db99739::t_8a066a03366019 124,132,134,138-143,472
+  s_16cdbb3db99739::t_529aa085f42ba5 76
+crates/bots/src/chat.rs
+  s_16cdbb3db99739::t_f2ee25cd438515 52-56,1083-1104,3074-3076,3078-3081,3088,3096,3099,3106,3111-3118,3251-3262,3264-3286
+  s_16cdbb3db99739::t_6eca7d96457dcc 31,2421,2426
+  s_16cdbb3db99739::t_d7b8973a9e95e9 58
+  s_16cdbb3db99739::t_8c51dbf454f448 51,59,951,954-957,974-977,1719-1723,1762-1765,1834-1837,1897-1900,1903-1908,2213,2419-2420,2422
+  s_16cdbb3db99739::t_1ee13e2c460740 57,2899-2905,3077,3263,3287
+crates/daemon/tests/bots_ipc.rs
+  s_16cdbb3db99739::t_38e9bb4e02ae7d 731-778
+crates/app-core/src/agents.rs
+  s_16cdbb3db99739::t_9064a10f65128c 131-132
+  s_16cdbb3db99739::t_4d4df85f280b37 133
+crates/app-core/src/activity.rs
+  s_16cdbb3db99739::t_f2ee25cd438515 22,26,89,128-129,131-152,470,549-559,562,660,735-760,772,808
+  s_16cdbb3db99739::t_1c5772d3769cd0 699-701
+  s_16cdbb3db99739::t_9064a10f65128c 9
+docs/llm/domains/gokod-daemon.md
+  s_16cdbb3db99739::t_d08ef2a008e844 98-105
+  s_16cdbb3db99739::t_eee3e6ee7e4994 116-117
+crates/app-core/src/usage.rs
+  s_16cdbb3db99739::t_f2ee25cd438515 12
+  s_16cdbb3db99739::t_ef0dfe5adeae6a 20
+apps/rune/src/daemon/tests.rs
+  s_16cdbb3db99739::t_51455701d98eb2 450-465,468-490
+  s_16cdbb3db99739::t_a9abf1c86905c2 449,466-467
+crates/app-core/src/lsp.rs
+  s_16cdbb3db99739::t_1b880d56c27860 935-946,948
+  s_16cdbb3db99739::t_6b38ce0ebcad35 1993-2004
+crates/rune-kit/README.md
+  s_16cdbb3db99739::t_b510c4320e73f9 135,137-139,339-340,343
+  s_16cdbb3db99739::t_26a06663804424 117,133
+crates/app-core/src/claude_profile.rs
+  s_16cdbb3db99739::t_dbb09dc98d3cfc 166-167,170-173
+crates/daemon/src/server.rs
+  s_16cdbb3db99739::t_b5d12d90ab31e5 58-59,182,204-205,219,292-308,334,436,443,447-455,473,489-498,522,528-536,542-548,1264,1270-1278,1395,1397,1539,1748-1769
+  s_16cdbb3db99739::t_177735d6b02bdc 291,1552-1555
+  s_16cdbb3db99739::t_171742a27a69bc 1013-1022
+  s_16cdbb3db99739::t_5a4d2ccbb97250 1770
+crates/bots/src/store.rs
+  s_16cdbb3db99739::t_6eca7d96457dcc 529-535
+  s_16cdbb3db99739::t_2098fa8b71bb99 21-23
+  s_16cdbb3db99739::t_e70d5eef260578 526-527,536-544
+  s_16cdbb3db99739::t_a0ae8ef122a255 1407-1433
+  s_16cdbb3db99739::t_d97d79582261ca 1406
+crates/app-core/src/usage_collect/mod.rs
+  s_16cdbb3db99739::t_5ad62e60e8aa2d 183,202,205,218-219,507-513,520,522-526,528,530
+  s_16cdbb3db99739::t_4df2500213df96 203-204,206-217,519,521
+  s_16cdbb3db99739::t_ca4d5bb90f9e09 514-518,527,529,531
+crates/rune-kit/src/feedback.rs
+  s_16cdbb3db99739::t_bee06989970d8c 6
+  s_16cdbb3db99739::t_b3c74014481414 1
+docs/agent-devkit/INDEX.md
+  s_16cdbb3db99739::t_d91d1b67ef683c 35
+.github/workflows/release.yml
+  s_16cdbb3db99739::t_ca59b8c9a1b41f 115-116
+  s_16cdbb3db99739::t_bcadab53f2b475 13
+crates/bots/src/service.rs
+  s_16cdbb3db99739::t_d92ad0f1547c84 283-297
+  s_16cdbb3db99739::t_f179e08c94a9f1 1396-1416
+  s_16cdbb3db99739::t_ab69cfd788a8b3 1395
+crates/daemon/src/session.rs
+  s_16cdbb3db99739::t_177735d6b02bdc 347,357
+crates/app-core/src/worktrees.rs
+  s_16cdbb3db99739::t_2086ec5ed1ee3e 280-285,346,351,353,437,439,449,455,517,852,854,856,861
+  s_16cdbb3db99739::t_1c5772d3769cd0 1117-1138
+  s_16cdbb3db99739::t_2853f1eb692e08 1116
+apps/rune/src/editor/backend.rs
+  s_16cdbb3db99739::t_1f199fc93822ed 254-255,1332-1336,1338
+crates/daemon/tests/session_ipc.rs
+  s_16cdbb3db99739::t_f611cdd87510a5 5
+apps/rune/src/main.rs
+  s_16cdbb3db99739::t_325f10dca4b4b1 109-110,364,1308-1314,1603
+docs/llm/domains/rune-chrome.md
+  s_16cdbb3db99739::t_73a1c633955288 621-627
+  s_16cdbb3db99739::t_8a066a03366019 1076
+crates/rune-kit/src/shell/mod.rs
+  s_16cdbb3db99739::t_90f291bbbc42d7 1
+apps/rune/src/view_tests.rs
+  s_16cdbb3db99739::t_1f199fc93822ed 2709,3058,3087
+  s_16cdbb3db99739::t_95604cb38c8efc 3025-3049
+  s_16cdbb3db99739::t_b0773d3e58f165 3024
+distribution/install.sh
+  s_16cdbb3db99739::t_f611cdd87510a5 6-9,72-75,77
+ARCHITECTURE.md
+  s_16cdbb3db99739::t_eee3e6ee7e4994 101-106
+  s_16cdbb3db99739::t_8a066a03366019 146-148,243-244
+apps/rune/src/daemon.rs
+  s_16cdbb3db99739::t_c4e2896be0e82e 604-605,615
+  s_16cdbb3db99739::t_72aff121f13a67 49-54,603,616,621,677-678,692,717
+  s_16cdbb3db99739::t_177735d6b02bdc 636,697,704,718-721,723
+docs/agent-devkit/changes/archive/2026-12-23-audit-fixes/tasks.md
+  s_16cdbb3db99739::t_111795a808fed0 65-76
+  s_16cdbb3db99739::t_d91d1b67ef683c 1-64
+crates/app-core/src/usage_collect/claude.rs
+  s_16cdbb3db99739::t_7b9c2bf0fc7820 64
+crates/bots/src/home.rs
+  s_16cdbb3db99739::t_b98a7c8be36e5e 171-181
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "42a678e29a83522444488072525c8569c057d12e",
+  "prompts": {},
+  "sessions": {
+    "s_16cdbb3db99739": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "87ad821c-660d-4dad-a15d-b00f5157f254",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
