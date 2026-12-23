@@ -932,11 +932,20 @@ async fn read_stderr(weak: Weak<Inner>, mut stderr: ChildStderr) {
             return;
         };
         let mut tail = inner.stderr_tail.lock().unwrap();
-        tail.push_str(&String::from_utf8_lossy(&buffer[..read]));
-        if tail.len() > MAX_STDERR_BYTES {
-            let excess = tail.len() - MAX_STDERR_BYTES;
-            tail.replace_range(..excess, "");
+        push_tail(&mut tail, &String::from_utf8_lossy(&buffer[..read]));
+    }
+}
+
+/// Appends `chunk` and trims the front to [`MAX_STDERR_BYTES`] on a char boundary.
+fn push_tail(tail: &mut String, chunk: &str) {
+    tail.push_str(chunk);
+    if tail.len() > MAX_STDERR_BYTES {
+        let mut excess = tail.len() - MAX_STDERR_BYTES;
+        // Trimming mid-character would panic while the mutex is held.
+        while !tail.is_char_boundary(excess) {
+            excess += 1;
         }
+        tail.replace_range(..excess, "");
     }
 }
 
@@ -1979,6 +1988,18 @@ mod tests {
         assert!(tail.len() <= MAX_STDERR_BYTES);
         assert!(tail.contains("fake stderr"));
         conn.shutdown().await;
+    }
+
+    #[test]
+    fn push_tail_trims_multibyte_text_on_a_char_boundary() {
+        let mut tail = String::new();
+        let text = "é…đ".repeat(4000);
+        for (i, chunk) in text.as_bytes().chunks(4093).enumerate() {
+            // Odd chunk sizes leave partial characters, as the reader does.
+            push_tail(&mut tail, &String::from_utf8_lossy(chunk));
+            assert!(tail.len() <= MAX_STDERR_BYTES, "chunk {i}");
+        }
+        assert!(tail.ends_with("é…đ"));
     }
 
     #[cfg(unix)]

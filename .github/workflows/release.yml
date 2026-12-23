@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   ZIG_VERSION: 0.16.0
@@ -112,6 +112,8 @@ jobs:
   publish:
     if: github.ref_type == 'tag'
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

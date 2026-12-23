@@ -32,6 +32,7 @@
 
 ## Archived changes
 
+- [Audit fixes (2026-12-23)](changes/archive/2026-12-23-audit-fixes/tasks.md)
 - [Confirm closing live terminals](changes/archive/2026-12-14-confirm-terminal-close/delta.md)
 
 - [Bot team chat](changes/archive/bot-team-chat/design.md) ([tasks](changes/archive/bot-team-chat/tasks.md), [delta](changes/archive/bot-team-chat/delta.md))

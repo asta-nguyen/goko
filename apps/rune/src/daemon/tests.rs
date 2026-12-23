@@ -447,6 +447,48 @@ fn a_request_made_while_the_daemon_is_gone_fails_instead_of_hanging() {
 }
 
 #[test]
+fn a_daemon_that_stops_reading_is_treated_as_a_lost_connection() {
+    let home = TempHome::new("stalled");
+    let release = Arc::new(AtomicBool::new(false));
+    let hold = Arc::clone(&release);
+    let inner = default_handler(vec![]);
+    // The fake stops reading after the bootstrap, so its socket buffer and
+    // the client's write queue fill up.
+    let handler: Handler = Arc::new(move |message: Value, stream: &mut UnixStream| {
+        if message["type"] == "session.create" {
+            while !hold.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        inner(message, stream);
+    });
+    let _fake = FakeDaemon::start(home.path(), handler);
+    let mut events = Events::default();
+    let daemon = Daemon::spawn_connect_only(home.path(), || {});
+    events.wait_for(&daemon, |event| matches!(event, UiEvent::Connected { .. }));
+
+    let replies: Vec<_> = (0..300)
+        .filter_map(|_| {
+            daemon.call(|id| Request::SessionCreate {
+                id,
+                argv: vec![],
+                cwd: "x".repeat(200_000),
+                cols: 80,
+                rows: 24,
+                title: String::new(),
+            })
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let lost = replies.iter().any(|reply| {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        matches!(reply.recv_timeout(wait), Ok(Err(error)) if error.code == Code::Disconnected)
+    });
+    release.store(true, Ordering::SeqCst);
+    assert!(lost, "a full write queue should end the connection");
+}
+
+#[test]
 fn the_connect_only_mode_never_starts_a_daemon() {
     let home = TempHome::new("nospawn");
     let daemon = Daemon::spawn_connect_only(home.path(), || {});

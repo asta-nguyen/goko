@@ -251,6 +251,8 @@ pub enum Req {
     RemoveWorktree {
         project_id: String,
         path: String,
+        /// Whether Git may discard the checkout's uncommitted files.
+        force: bool,
     },
     /// Drop Git's records of worktrees whose folder is gone
     /// (`git worktree prune`; no folder is touched).
@@ -1327,11 +1329,13 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
             worktrees::env_copy(std::path::Path::new(&root), source_path, target_path)
                 .map(ReplyData::EnvCopy)
         }),
-        Req::RemoveWorktree { project_id, path } => storage_req(storage, |store| {
+        Req::RemoveWorktree {
+            project_id,
+            path,
+            force,
+        } => storage_req(storage, |store| {
             let root = projects::project_root(store, project_id)?;
-            // A dirty checkout would refuse the removal; the user asked for
-            // it explicitly, so the force flag is the caller's choice.
-            worktrees::remove(std::path::Path::new(&root), path, true).map(|_| ReplyData::Ok)
+            worktrees::remove(std::path::Path::new(&root), path, *force).map(|_| ReplyData::Ok)
         }),
         Req::PruneWorktrees { project_id } => storage_req(storage, |store| {
             let root = projects::project_root(store, project_id)?;

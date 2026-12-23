@@ -18,6 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// How long SQLite waits for a concurrent writer before returning SQLITE_BUSY.
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
+/// Body bytes one history page may carry, so it fits the app's 1 MiB frame.
+const MESSAGE_PAGE_BYTES: usize = 512 * 1024;
+
 /// A bot row plus the agent command it runs with (not part of the wire view).
 #[derive(Clone, Debug)]
 pub struct BotRecord {
@@ -520,11 +523,26 @@ impl BotStore {
         )?;
         let rows = statement.query_map(params![chat_id, before_seq, limit + 1], row_to_message)?;
         let mut messages = Vec::new();
+        let mut bytes = 0;
+        let mut has_more = false;
         for row in rows {
-            messages.push(row?);
+            let mut message = row?;
+            let mut size = serde_json::to_string(&message.body).map_or(0, |body| body.len());
+            // A row stored before bodies were capped may not fit a frame at all.
+            if size > MESSAGE_PAGE_BYTES {
+                message.body = serde_json::json!({ "truncated": true });
+                size = 0;
+            }
+            // The first row always goes in, so a single huge message still pages.
+            if messages.len() as i64 == limit
+                || (!messages.is_empty() && bytes + size > MESSAGE_PAGE_BYTES)
+            {
+                has_more = true;
+                break;
+            }
+            bytes += size;
+            messages.push(message);
         }
-        let has_more = messages.len() as i64 > limit;
-        messages.truncate(limit as usize);
         messages.reverse();
         Ok((messages, has_more))
     }
@@ -1383,6 +1401,34 @@ mod tests {
         assert!(!more);
         assert_eq!(older[0].seq, 1);
         assert!(store.last_message_at(&bot.chat_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn message_pages_stop_at_the_byte_budget_and_keep_paging() {
+        let temp = TempDir::new("bot-store-page-bytes");
+        let store = BotStore::open(temp.path()).unwrap();
+        let bot = store.create_bot(new_bot("scout")).unwrap();
+        let large = "x".repeat(200 * 1024);
+        for index in 0..4 {
+            store
+                .append_message(
+                    &bot.chat_id,
+                    MessageRole::User,
+                    MessageKind::Text,
+                    &json!({ "text": format!("{index}{large}") }),
+                )
+                .unwrap();
+        }
+        let (page, more) = store.messages(&bot.chat_id, None, 500).unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(more);
+        assert_eq!(page[1].seq, 4);
+        let (older, more) = store
+            .messages(&bot.chat_id, Some(page[0].seq), 500)
+            .unwrap();
+        assert_eq!(older.len(), 2);
+        assert!(!more);
+        assert_eq!(older[0].seq, 1);
     }
 
     #[test]

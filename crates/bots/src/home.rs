@@ -168,6 +168,17 @@ impl BotsHome {
         self.write_private(&self.soul_path()?, &format!("# {name}\n\n{purpose}\n"))
     }
 
+    /// Replace only the `SOUL.md` heading with `# <name>`, keeping the body
+    /// as it is, since the body may hold several paragraphs.
+    pub fn rename_soul(&self, name: &str) -> Result<(), BotError> {
+        validate_name(name)?;
+        let soul = self.read_soul()?;
+        let Some((_, body)) = soul.split_once('\n') else {
+            return self.write_soul(name, "");
+        };
+        self.write_private(&self.soul_path()?, &format!("# {name}\n{body}"))
+    }
+
     pub fn read_memory(&self) -> Result<String, BotError> {
         let path = self.memory_path()?;
         match fs::read_to_string(&path) {

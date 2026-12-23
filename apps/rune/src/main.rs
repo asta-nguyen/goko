@@ -106,6 +106,8 @@ pub struct State {
     tabs_saved: Option<String>,
     tabs_save_pending: Option<String>,
     tabs_save_retry_at: f64,
+    /// The startup read of the saved layout failed or was refused and is due again.
+    tabs_read_due: bool,
     /// The tab bar's drag to reorder, in positions among the visible tabs.
     tab_reorder: rune_kit::shell::Reorder,
     /// A pane has the pointer pressed in a drag: its program hears the drag's own
@@ -359,6 +361,7 @@ impl State {
             tabs_saved: None,
             tabs_save_pending: None,
             tabs_save_retry_at: 0.0,
+            tabs_read_due: false,
             tab_reorder: rune_kit::shell::Reorder::new().gap(4.0),
             pane_drag_held: false,
             #[cfg(test)]
@@ -1302,10 +1305,13 @@ impl State {
                 return;
             }
             backend::Req::GetSetting { key } if key == panes::TABS_KEY => {
-                self.tabs_pending = Some(match &reply.result {
-                    Ok(backend::ReplyData::Setting(raw)) => raw.clone(),
-                    _ => None,
-                });
+                // A failed read is not "nothing saved": ask again, save nothing meanwhile.
+                let Ok(backend::ReplyData::Setting(raw)) = &reply.result else {
+                    self.tabs_read_due = true;
+                    self.tabs_save_retry_at = self.clock + panes::TABS_SAVE_RETRY_SECS;
+                    return;
+                };
+                self.tabs_pending = Some(raw.clone());
                 self.restore_tabs();
                 return;
             }
@@ -1594,7 +1600,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
         }),
     );
     // The tabs' layout comes back once the daemon's session list is in too.
-    let _ = backend::enqueue(
+    s.tabs_read_due = !backend::enqueue(
         &mut s.editor.backend,
         backend::Job::project(backend::Req::GetSetting {
             key: panes::TABS_KEY.to_string(),

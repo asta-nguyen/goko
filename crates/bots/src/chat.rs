@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// A message body is capped here; a larger one is stored with `truncated`.
-pub const MESSAGE_CAP: usize = 1 << 20;
+pub const MESSAGE_CAP: usize = 1 << 19;
 /// A user's turn text is capped here.
 pub const TEXT_CAP: usize = 64 * 1024;
 /// An idle chat closes its ACP session after this long without a turn.
@@ -48,7 +48,15 @@ const RESTART_ERROR: &str = "the daemon restarted before the bot answered";
 const EMPTY_ANSWER: &str = "The bot finished without an answer.";
 
 /// Tool kinds and command text the owner allowed for a worker's chat.
-type AllowanceRules = Mutex<HashMap<String, Vec<(String, String)>>>;
+/// How long an agent gets to confirm a cancel before it is killed.
+const CANCEL_GRACE: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(30)
+};
+
+/// Remembered allows per chat: (kind, title, rawInput).
+type AllowanceRules = Mutex<HashMap<String, Vec<(String, String, Value)>>>;
 
 #[derive(Clone, Debug)]
 enum TurnOrigin {
@@ -940,13 +948,13 @@ impl ChatManager {
         if title.is_empty() {
             return;
         }
+        let input = card.tool_call["rawInput"].clone();
         let mut allowances = allowances.lock().unwrap();
         let rules = allowances.entry(chat_id.to_owned()).or_default();
-        if !rules
-            .iter()
-            .any(|(known_kind, known_title)| *known_kind == kind && *known_title == title)
-        {
-            rules.push((kind, title));
+        if !rules.iter().any(|(known_kind, known_title, known_input)| {
+            *known_kind == kind && *known_title == title && *known_input == input
+        }) {
+            rules.push((kind, title, input));
         }
     }
 
@@ -963,10 +971,10 @@ impl ChatManager {
         }
         let allowances = allowances.lock().unwrap();
         let rules = allowances.get(chat_id)?;
-        if !rules
-            .iter()
-            .any(|(known_kind, known_title)| known_kind == kind && known_title == title)
-        {
+        let input = &request.tool_call["rawInput"];
+        if !rules.iter().any(|(known_kind, known_title, known_input)| {
+            known_kind == kind && known_title == title && known_input == input
+        }) {
             return None;
         }
         request
@@ -1072,9 +1080,28 @@ impl ChatManager {
     pub async fn shutdown(&self) {
         let chat_ids: Vec<String> = {
             let mut chats = self.chats.lock().unwrap();
-            // Queued requests stay `queued` in bot.db and resume on the next open.
-            for slot in chats.values_mut() {
-                slot.queued.clear();
+            // Queued bot requests stay `queued` in bot.db and resume on the next open;
+            // queued owner messages live only here, so they are kept as interrupted turns.
+            for (chat_id, slot) in chats.iter_mut() {
+                for queued in slot.queued.drain(..) {
+                    if matches!(queued.origin, TurnOrigin::Owner) {
+                        let _ = self.runtime().persist(
+                            chat_id,
+                            MessageRole::User,
+                            MessageKind::Text,
+                            json!({ "text": queued.text }),
+                        );
+                        let _ = self.store.append_message(
+                            chat_id,
+                            MessageRole::System,
+                            MessageKind::Turn,
+                            &json!({
+                                "turn_id": queued.turn_id,
+                                "status": TurnStatus::Interrupted.as_str(),
+                            }),
+                        );
+                    }
+                }
                 slot.shutting_down = true;
             }
             chats.keys().cloned().collect()
@@ -1689,15 +1716,11 @@ async fn execute_turn(
             env,
             native,
         );
-        let (started, is_fresh) = if team_worker.is_some() {
-            tokio::select! {
-                _ = cancel.recv() => return Err(TurnFailure::Cancelled),
-                started = tokio::time::timeout(Duration::from_secs(90), startup) => {
-                    started.map_err(|_| BotError::internal("Team agent setup timed out."))??
-                },
-            }
-        } else {
-            startup.await?
+        let (started, is_fresh) = tokio::select! {
+            _ = cancel.recv() => return Err(TurnFailure::Cancelled),
+            started = tokio::time::timeout(Duration::from_secs(90), startup) => {
+                started.map_err(|_| BotError::internal("Agent setup timed out."))??
+            },
         };
         job.store
             .set_chat_session(&job.chat_id, Some(started.session.session_id()))?;
@@ -1736,15 +1759,11 @@ async fn execute_turn(
         )?;
         Ok(())
     });
-    if team_worker.is_some() {
-        tokio::select! {
-            _ = cancel.recv() => return Err(TurnFailure::Cancelled),
-            result = tokio::time::timeout(Duration::from_secs(30), configure) => {
-                result.map_err(|_| BotError::internal("Team agent configuration timed out."))??;
-            }
+    tokio::select! {
+        _ = cancel.recv() => return Err(TurnFailure::Cancelled),
+        result = tokio::time::timeout(Duration::from_secs(30), configure) => {
+            result.map_err(|_| BotError::internal("Agent configuration timed out."))??;
         }
-    } else {
-        configure.await?;
     }
     // A live session already holds the skills index it was given; it is sent
     // again only when it changed, the session is new, or the agent compacted.
@@ -1812,6 +1831,10 @@ async fn execute_turn(
         return Err(TurnFailure::Cancelled);
     }
     let mut cancel_open = true;
+    // After a cancel, a non-team agent gets this long to finish before it is killed.
+    let mut cancelling = false;
+    let grace = tokio::time::sleep(Duration::MAX);
+    tokio::pin!(grace);
     let mut turn = session.prompt(&prompt)?;
     let mut awaiting_worker = project_worker;
     let mut awaiting_team = team_worker;
@@ -1871,7 +1894,17 @@ async fn execute_turn(
                     if team_worker.is_some() {
                         return Err(TurnFailure::Cancelled);
                     }
+                    if !cancelling {
+                        cancelling = true;
+                        grace.as_mut().reset(tokio::time::Instant::now() + CANCEL_GRACE);
+                    }
                 }
+            }
+            _ = &mut grace, if cancelling => {
+                // The agent never confirmed the cancel; killing it keeps the session out of reuse.
+                current.connection.shutdown().await;
+                *assistant = Some((assistant_id, text));
+                return Err(TurnFailure::Cancelled);
             }
         }
     };
@@ -2177,7 +2210,7 @@ async fn finish_turn(
                 &job.chat_id,
                 MessageRole::Assistant,
                 MessageKind::Text,
-                &json!({ "text": text }),
+                &cap_body(json!({ "text": text })),
             ) {
                 job.emit(Event::BotChatMessage {
                     chat_id: job.chat_id.clone(),
@@ -2383,16 +2416,14 @@ fn cap_body(value: Value) -> Value {
                     return Value::Object(map);
                 }
             }
-            map.insert("truncated".to_owned(), Value::Bool(true));
-            map.insert(
-                "body".to_owned(),
-                Value::String(truncate(&serialized, MESSAGE_CAP - 64).to_owned()),
-            );
-            Value::Object(map)
+            json!({
+                "truncated": true,
+                "body": truncate(&serialized, MESSAGE_CAP / 2),
+            })
         }
         other => json!({
             "truncated": true,
-            "body": truncate(&serde_json::to_string(&other).unwrap_or_default(), MESSAGE_CAP - 64),
+            "body": truncate(&serde_json::to_string(&other).unwrap_or_default(), MESSAGE_CAP / 2),
         }),
     }
 }
@@ -2865,7 +2896,13 @@ mod tests {
     }
 
     fn messages(store: &BotStore, chat_id: &str) -> Vec<protocol::bot::BotMessage> {
-        store.messages(chat_id, None, 500).unwrap().0
+        let (mut all, mut more) = store.messages(chat_id, None, 500).unwrap();
+        while more {
+            let (older, next) = store.messages(chat_id, Some(all[0].seq), 500).unwrap();
+            all.splice(0..0, older);
+            more = next;
+        }
+        all
     }
 
     fn log_events(path: &Path) -> Vec<Value> {
@@ -3035,12 +3072,20 @@ mod tests {
     }
 
     #[test]
+    fn cap_body_bounds_an_object_with_a_non_string_content() {
+        let big = "x".repeat(MESSAGE_CAP + 10);
+        let capped = super::cap_body(json!({"content": [{"text": big}], "kind": "execute"}));
+        assert_eq!(capped["truncated"], true);
+        assert!(serde_json::to_string(&capped).unwrap().len() <= MESSAGE_CAP);
+    }
+
+    #[test]
     fn a_remembered_allowance_matches_only_the_identical_request() {
         let allowances = Mutex::new(HashMap::new());
         let card = BotPermission {
             request_id: "p1".into(),
             chat_id: "c1".into(),
-            tool_call: json!({"kind": "edit", "title": "Edit src/main.rs"}),
+            tool_call: json!({"kind": "edit", "title": "Edit src/main.rs", "rawInput": {"c": 1}}),
             options: vec![BotPermissionOption {
                 option_id: "allow".into(),
                 name: "Allow".into(),
@@ -3048,19 +3093,28 @@ mod tests {
             }],
         };
         ChatManager::remember_allowance(&allowances, "c1", &card);
-        let request = |kind: &str, title: &str| PermissionRequest {
+        let request_with = |kind: &str, title: &str, input: i32| PermissionRequest {
             session_id: "s1".into(),
             request_id: json!(1),
-            tool_call: json!({"kind": kind, "title": title}),
+            tool_call: json!({"kind": kind, "title": title, "rawInput": {"c": input}}),
             options: vec![app_core::acp::PermissionOption {
                 option_id: "allow".into(),
                 name: "Allow".into(),
                 kind: "allow_once".into(),
             }],
         };
+        let request = |kind: &str, title: &str| request_with(kind, title, 1);
         assert_eq!(
             ChatManager::remembered_allow(&allowances, "c1", &request("edit", "Edit src/main.rs")),
             Some("allow".into())
+        );
+        assert_eq!(
+            ChatManager::remembered_allow(
+                &allowances,
+                "c1",
+                &request_with("edit", "Edit src/main.rs", 2)
+            ),
+            None
         );
         assert_eq!(
             ChatManager::remembered_allow(&allowances, "c1", &request("edit", "Edit src/lib.rs")),
@@ -3190,6 +3244,43 @@ mod tests {
         assert_eq!(
             wait_status(&h.store, &h.chat(), &second).await,
             TurnStatus::Done
+        );
+        h.manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_keeps_a_queued_owner_message_as_an_interrupted_turn() {
+        let h = Harness::new(
+            "hang_prompt",
+            PermissionMode::Ask,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        h.send("one");
+        wait_log(&h.log, "prompt").await;
+        let second = h.send("two");
+        h.manager.shutdown().await;
+        let messages = messages(&h.store, &h.chat());
+        assert!(messages.iter().any(|m| m.body["text"] == "two"));
+        assert!(messages
+            .iter()
+            .any(|m| m.body["turn_id"] == second.as_str() && m.body["status"] == "interrupted"));
+    }
+
+    #[tokio::test]
+    async fn a_home_turn_cancel_ends_even_if_the_agent_never_answers() {
+        let h = Harness::new(
+            "hang_prompt",
+            PermissionMode::Ask,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let first = h.send("one");
+        wait_log(&h.log, "prompt").await;
+        h.manager.cancel(&h.bot, &h.chat()).unwrap();
+        assert_eq!(
+            wait_status(&h.store, &h.chat(), &first).await,
+            TurnStatus::Cancelled
         );
         h.manager.shutdown().await;
     }

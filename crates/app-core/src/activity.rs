@@ -6,7 +6,7 @@
 //! done. Two sources answer that, both read from files the agent itself
 //! writes:
 //!
-//! - **Claude**: the hooks `agents::argv_for` installs write
+//! - **Claude**: the hooks `agents::argv_for_account` installs write
 //!   `GOKO_HOME/activity/claude/<session-id>` with `working`, `waiting` or
 //!   `done`.
 //! - **Codex**: the rollout file's tail carries `task_started` /
@@ -19,10 +19,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// How much of a rollout's tail is read: the last task event is near the
 /// end.
@@ -85,6 +86,7 @@ pub fn codex_activity(path: &Path) -> Option<Activity> {
 /// The `session_meta` line that opens a rollout file. `read_line` grows
 /// its buffer, so a `base_instructions` field of tens of KB still reads as
 /// one line without touching the rest.
+#[derive(Clone)]
 pub struct RolloutMeta {
     pub path: PathBuf,
     pub cwd: String,
@@ -111,13 +113,6 @@ pub fn rollout_meta(path: &Path) -> Option<RolloutMeta> {
     })
 }
 
-/// Rollout metas from the two newest day directories under
-/// `<codex_home>/sessions`, so a rollout that crossed midnight still shows
-/// up.
-pub fn recent_rollouts(codex_home: &Path) -> Vec<RolloutMeta> {
-    rollouts_since(codex_home, None)
-}
-
 /// The most day directories one scan reads, however old the session is.
 const MAX_ROLLOUT_DAYS: usize = 31;
 
@@ -130,9 +125,31 @@ pub fn rollouts_since(codex_home: &Path, since_ms: Option<i64>) -> Vec<RolloutMe
     let since_day = since_ms.map(|ms| ms.div_euclid(86_400_000) - 1);
     let mut days = Vec::new();
     collect_days(&codex_home.join("sessions"), since_day, &mut days);
-    days.iter()
+    let paths: Vec<PathBuf> = days
+        .iter()
         .flat_map(|day| rollouts_in(day))
-        .filter_map(|(path, _)| rollout_meta(&path))
+        .map(|(path, _)| path)
+        .collect();
+    // A rollout's first line never changes, so each file is read once.
+    static METAS: OnceLock<Mutex<HashMap<PathBuf, RolloutMeta>>> = OnceLock::new();
+    let mut cache = METAS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|lock| lock.into_inner());
+    let sessions = codex_home.join("sessions");
+    let listed: HashSet<&PathBuf> = paths.iter().collect();
+    cache.retain(|path, _| !path.starts_with(&sessions) || listed.contains(path));
+    paths
+        .iter()
+        .filter_map(|path| {
+            if let Some(meta) = cache.get(path) {
+                return Some(meta.clone());
+            }
+            // Unreadable now may only be unfinished, so it is not remembered.
+            let meta = rollout_meta(path)?;
+            cache.insert(path.clone(), meta.clone());
+            Some(meta)
+        })
         .collect()
 }
 
@@ -447,35 +464,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-/// The activity of one session, for the shell's own use.
-pub fn activity_for(
-    session: &SessionActivity,
-    goko_home: &Path,
-    codex_home: Option<&Path>,
-    previous: Option<Activity>,
-) -> Option<Activity> {
-    if let Some((id, resumed)) = claude_session_id(&session.argv) {
-        return claude_activity(session, goko_home, id, resumed).or(previous);
-    }
-    if is_codex(&session.argv) {
-        let rollouts = rollouts_since(codex_home?, Some(session.started_at_ms));
-        let matched = match_codex_rollouts(std::slice::from_ref(session), &rollouts);
-        return matched
-            .get(&session.id)
-            .and_then(|path| codex_activity(path))
-            .or(previous);
-    }
-    previous
-}
-
-/// The activity map the shells read, as JSON.
-pub fn activity_json(activity: &HashMap<String, Activity>) -> Value {
-    json!(activity)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::fs;
     use std::time::{Duration, SystemTime};
 
@@ -554,13 +546,20 @@ mod tests {
             running: true,
             interrupted: false,
         };
-        assert_eq!(activity_for(&session, home.path(), None, None), None);
+        let read = |session: &SessionActivity| {
+            compute_activity(
+                std::slice::from_ref(session),
+                home.path(),
+                None,
+                &HashMap::new(),
+            )
+            .get("new-pty")
+            .copied()
+        };
+        assert_eq!(read(&session), None);
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(3))
             .unwrap();
-        assert_eq!(
-            activity_for(&session, home.path(), None, None),
-            Some(Activity::Waiting)
-        );
+        assert_eq!(read(&session), Some(Activity::Waiting));
     }
 
     #[test]
@@ -658,7 +657,7 @@ mod tests {
             "payload": { "cwd": "/work/app", "timestamp": "2026-11-10T10:00:00.000Z" }
         });
         fs::write(&path, format!("{meta}\n")).unwrap();
-        let rollouts = recent_rollouts(&dir);
+        let rollouts = rollouts_since(&dir, None);
         assert_eq!(rollouts.len(), 1);
         assert_eq!(rollouts[0].cwd, "/work/app");
 
@@ -697,7 +696,9 @@ mod tests {
         write("2026/11/13", "rollout-3.jsonl", "/work/other");
 
         // The two newest days alone miss it.
-        assert!(recent_rollouts(&dir).iter().all(|meta| meta.path != own));
+        assert!(rollouts_since(&dir, None)
+            .iter()
+            .all(|meta| meta.path != own));
 
         let started = timestamp_ms("2026-11-10T09:59:58.000Z").unwrap();
         let found = rollouts_since(&dir, Some(started));
@@ -732,6 +733,32 @@ mod tests {
     }
 
     #[test]
+    fn a_rollout_is_read_once_and_a_half_written_one_is_retried() {
+        let dir = temp_dir("meta-cache");
+        let day = dir.join("sessions/2026/11/10");
+        fs::create_dir_all(&day).unwrap();
+        let path = day.join("rollout-1.jsonl");
+        let meta = |cwd: &str| {
+            let line = json!({
+                "type": "session_meta",
+                "payload": { "cwd": cwd, "timestamp": "2026-11-10T10:00:00.000Z" }
+            });
+            format!("{line}\n")
+        };
+        fs::write(&path, "{\"type\":\"sess").unwrap();
+        assert!(rollouts_since(&dir, None).is_empty());
+        fs::write(&path, meta("/first")).unwrap();
+        assert_eq!(rollouts_since(&dir, None)[0].cwd, "/first");
+        fs::write(&path, meta("/second")).unwrap();
+        assert_eq!(rollouts_since(&dir, None)[0].cwd, "/first");
+        fs::remove_file(&path).unwrap();
+        assert!(rollouts_since(&dir, None).is_empty());
+        fs::write(&path, meta("/third")).unwrap();
+        assert_eq!(rollouts_since(&dir, None)[0].cwd, "/third");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_rollout_of_another_directory_is_not_matched() {
         let dir = temp_dir("other");
         let day = dir.join("sessions/2026/11/10");
@@ -742,7 +769,7 @@ mod tests {
             "payload": { "cwd": "/somewhere/else", "timestamp": "2026-11-10T10:00:00.000Z" }
         });
         fs::write(&path, format!("{meta}\n")).unwrap();
-        let rollouts = recent_rollouts(&dir);
+        let rollouts = rollouts_since(&dir, None);
         let session = SessionActivity {
             id: "s1".into(),
             argv: vec!["/opt/codex".into()],
@@ -778,7 +805,7 @@ mod tests {
         fs::write(new.join("rollout-3.jsonl"), format!("{meta}\n")).unwrap();
         fs::write(old.join("rollout-2.jsonl"), format!("{meta}\n")).unwrap();
         fs::write(older.join("rollout-1.jsonl"), format!("{meta}\n")).unwrap();
-        let rollouts = recent_rollouts(&dir);
+        let rollouts = rollouts_since(&dir, None);
         assert_eq!(rollouts.len(), 2, "only the two newest days are scanned");
         // Touch it so the file system is happy with the clock.
         let _ = fs::OpenOptions::new()

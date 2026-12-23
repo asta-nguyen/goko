@@ -61,7 +61,7 @@ pub(super) fn collect(env: &Env, outside: &dyn Outside) -> Outcome {
 }
 
 /// The config folder of the account in use.
-fn config_dir(env: &Env) -> Option<PathBuf> {
+pub(super) fn config_dir(env: &Env) -> Option<PathBuf> {
     env.claude_dir
         .clone()
         .or_else(|| env.path_var("CLAUDE_CONFIG_DIR"))

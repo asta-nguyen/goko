@@ -128,12 +128,9 @@ pub fn resumable(agent: &str) -> bool {
     matches!(agent, "claude" | "codex" | "devin" | "opencode" | "agy")
 }
 
-/// Launch argv for `agent` resolved to the implicit Default account — the
-/// pre-accounts behavior. Equivalent to [`argv_for_account`] with
-/// [`LaunchAccount::default`]; kept so existing callers need no account
-/// plumbing. New code that resolves accounts should call
-/// [`argv_for_account`] with [`crate::accounts::resolve`]'s result.
-pub fn argv_for(
+/// [`argv_for_account`] for the implicit Default account; accounts' tests call it.
+#[cfg(test)]
+pub(crate) fn argv_for(
     agent: &str,
     path_var: Option<&OsStr>,
     default_shell: &str,

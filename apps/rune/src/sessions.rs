@@ -1540,13 +1540,15 @@ impl State {
         ))
     }
 
-    /// Remove a linked worktree through the worker lane.
-    pub fn remove_worktree(&mut self, project_id: &str, path: &str) {
+    /// Remove a linked worktree through the worker lane. `force` lets Git
+    /// discard its uncommitted files.
+    pub fn remove_worktree(&mut self, project_id: &str, path: &str, force: bool) {
         if !crate::editor::backend::enqueue(
             &mut self.editor.backend,
             crate::editor::backend::Job::project(crate::editor::backend::Req::RemoveWorktree {
                 project_id: project_id.to_string(),
                 path: path.to_string(),
+                force,
             }),
         ) {
             self.notice = Some("the editor queue is full; try again".into());
@@ -1592,16 +1594,16 @@ impl State {
                     .editor
                     .sidebar_worktrees
                     .get(&project_id)
-                    .is_some_and(|e| {
-                        e.list
-                            .as_ref()
-                            .is_some_and(|l| l.worktrees.iter().any(|w| w.path == path))
-                    });
-                if !listed {
+                    .and_then(|e| e.list.as_ref())
+                    .and_then(|l| l.worktrees.iter().find(|w| w.path == path));
+                let Some(listed) = listed else {
                     self.notice = Some("That item no longer exists".into());
                     return;
-                }
-                self.remove_worktree(&project_id, &path);
+                };
+                // Only a checkout the confirmation called clean is removed without
+                // force, so Git refuses when a file was written since that reading.
+                let force = listed.dirty != Some(false);
+                self.remove_worktree(&project_id, &path, force);
             }
             SidebarConfirm::RemoveProject { project_id, .. } => {
                 if !self

@@ -44,10 +44,8 @@ use protocol::PROTOCOL_VERSION;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -57,6 +55,8 @@ use tracing::{debug, warn};
 
 /// Encoded frames waiting for a connection's writer task.
 const OUTGOING_QUEUE: usize = 64;
+/// Queued writes per session; a child that stops reading must not grow memory without bound.
+const INPUT_QUEUE: usize = 256;
 /// Retained output goes out in frames of at most this many bytes.
 const SNAPSHOT_PIECE: usize = 64 * 1024;
 /// How long a new connection has to send its hello before it is closed, so a
@@ -69,7 +69,6 @@ struct State {
     sessions: Arc<SessionManager>,
     /// The bot service, or `None` when `bot.db` could not be opened.
     bots: Option<Arc<BotService>>,
-    worktree_operations_lock: PathBuf,
     shutdown: mpsc::UnboundedSender<()>,
 }
 
@@ -87,7 +86,6 @@ pub async fn serve(
     token: Token,
     sessions: Arc<SessionManager>,
     bots: Option<Arc<BotService>>,
-    worktree_operations_lock: PathBuf,
     shutdown_tx: mpsc::UnboundedSender<()>,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
@@ -96,7 +94,6 @@ pub async fn serve(
         started: Instant::now(),
         sessions,
         bots,
-        worktree_operations_lock,
         shutdown: shutdown_tx,
     });
     let mut connections = JoinSet::new();
@@ -117,71 +114,6 @@ pub async fn serve(
             Some(_) = connections.join_next() => {}
         }
     }
-}
-
-/// Take the shared session-launch lock a worktree removal takes exclusively.
-/// Unix keeps the `flock`; Windows uses the std shared file lock, which the
-/// worktree-removal side takes exclusively.
-async fn acquire_session_launch_lock(path: PathBuf) -> Result<File, ProtoError> {
-    let file = tokio::task::spawn_blocking(move || -> io::Result<File> {
-        let file = open_launch_lock(&path)?;
-        lock_shared(&file)?;
-        Ok(file)
-    })
-    .await
-    .map_err(|error| ProtoError {
-        code: ErrorCode::Internal,
-        message: format!("cannot acquire the session launch lock: {error}"),
-        hint: None,
-    })?
-    .map_err(|error| ProtoError {
-        code: ErrorCode::Internal,
-        message: format!("cannot acquire the session launch lock: {error}"),
-        hint: None,
-    })?;
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn open_launch_lock(path: &std::path::Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut options = OpenOptions::new();
-    options
-        .create(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW);
-    options.open(path)
-}
-
-#[cfg(unix)]
-fn lock_shared(file: &File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: `file` stays open while the shared lock protects PTY creation.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn open_launch_lock(path: &std::path::Path) -> io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-}
-
-#[cfg(windows)]
-fn lock_shared(file: &File) -> io::Result<()> {
-    use std::fs::TryLockError;
-    file.try_lock_shared().map_err(|error| match error {
-        TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
-        TryLockError::Error(error) => error,
-    })
 }
 
 async fn handle(stream: net::Stream, state: Arc<State>) {
@@ -247,6 +179,7 @@ async fn connection(mut stream: net::Stream, state: &State) -> io::Result<()> {
     let mut client = Client {
         state,
         caller,
+        bot_token: hello.token.clone(),
         outgoing,
         events: None,
         bot_events: None,
@@ -268,6 +201,8 @@ async fn connection(mut stream: net::Stream, state: &State) -> io::Result<()> {
 struct Client<'a> {
     state: &'a State,
     caller: Caller,
+    /// The hello token, re-checked on every request of a bot connection.
+    bot_token: String,
     outgoing: mpsc::Sender<Vec<u8>>,
     events: Option<JoinHandle<()>>,
     /// Bot events, subscribed only when `events.subscribe` asked for `"bots"`.
@@ -281,7 +216,7 @@ struct Client<'a> {
 
 /// The queue of `(request id, bytes)` one session's writer task answers.
 struct InputWriter {
-    queue: mpsc::UnboundedSender<(u64, Vec<u8>)>,
+    queue: mpsc::Sender<(u64, Vec<u8>)>,
     task: JoinHandle<()>,
 }
 
@@ -353,6 +288,24 @@ impl Client<'_> {
                 return Ok(false);
             }
         };
+        if !self.caller.is_owner() {
+            // A capability can expire or be revoked while the connection is held.
+            let fresh = self
+                .state
+                .bots
+                .as_ref()
+                .and_then(|bots| bots.authenticate(&self.bot_token));
+            let Some(caller) = fresh else {
+                self.send(&error_response(
+                    id,
+                    ErrorCode::AuthFailed,
+                    "the bot capability is no longer valid",
+                ))
+                .await?;
+                return Ok(false);
+            };
+            self.caller = Caller::Bot(caller);
+        }
         if let Caller::Bot(caller) = &self.caller {
             let refusal = if !scope_allows(&caller.scope, &request) {
                 Some("the bot capability cannot send this request")
@@ -378,7 +331,7 @@ impl Client<'_> {
                 Ok(result) => ResponseOutcome::Result { result },
                 Err(error) => ResponseOutcome::Error { error },
             };
-            self.send(&Response { id, outcome }).await?;
+            send_queued(&self.outgoing, response_frame(id, outcome)).await?;
         }
         // The response goes first: the client learns `next_seq` before any frame arrives.
         if let Some(output) = output {
@@ -480,24 +433,26 @@ impl Client<'_> {
                                 error: error.into(),
                             },
                         };
-                        if let Ok(frame) = encode_control(&Response { id, outcome }) {
-                            let _ = send_queued(&outgoing, frame).await;
-                        }
+                        let _ = send_queued(&outgoing, response_frame(id, outcome)).await;
                     });
                     return (None, None, false);
                 }
                 Err(error) => Err(error),
             },
             Request::BotDelete {
+                id,
                 bot_id,
                 delete_home,
-                ..
             } => match self.bots() {
-                Ok(bots) => bots
-                    .delete(&bot_id, delete_home)
-                    .await
-                    .map(|()| json!({}))
-                    .map_err(Into::into),
+                Ok(bots) => {
+                    spawn_reply(self.outgoing.clone(), id, async move {
+                        bots.delete(&bot_id, delete_home)
+                            .await
+                            .map(|()| json!({}))
+                            .map_err(Into::into)
+                    });
+                    return (None, None, false);
+                }
                 Err(error) => Err(error),
             },
             Request::BotChatOpen { bot_id, .. } => self.bots().and_then(|bots| {
@@ -515,9 +470,7 @@ impl Client<'_> {
                                 error: error.into(),
                             },
                         };
-                        if let Ok(frame) = encode_control(&Response { id, outcome }) {
-                            let _ = send_queued(&outgoing, frame).await;
-                        }
+                        let _ = send_queued(&outgoing, response_frame(id, outcome)).await;
                     });
                     return (None, None, false);
                 }
@@ -533,12 +486,16 @@ impl Client<'_> {
                     .map(|detail| json!(detail))
                     .map_err(Into::into)
             }),
-            Request::BotTeamRunStart { input, .. } => match self.bots() {
-                Ok(bots) => bots
-                    .start_team_run(input)
-                    .await
-                    .map(|run| json!(run))
-                    .map_err(Into::into),
+            Request::BotTeamRunStart { id, input } => match self.bots() {
+                Ok(bots) => {
+                    spawn_reply(self.outgoing.clone(), id, async move {
+                        bots.start_team_run(input)
+                            .await
+                            .map(|run| json!(run))
+                            .map_err(Into::into)
+                    });
+                    return (None, None, false);
+                }
                 Err(error) => Err(error),
             },
             Request::BotTeamRunList { before, .. } => self
@@ -562,24 +519,33 @@ impl Client<'_> {
                 .map_err(Into::into)
             }),
             Request::BotTeamRunAct {
+                id,
                 request_id,
                 run_id,
                 revision,
                 action,
-                ..
             } => match self.bots() {
-                Ok(bots) => bots
-                    .act_on_team_run(request_id, run_id, revision, action)
-                    .await
-                    .map(|run| json!(run))
-                    .map_err(Into::into),
+                Ok(bots) => {
+                    spawn_reply(self.outgoing.clone(), id, async move {
+                        bots.act_on_team_run(request_id, run_id, revision, action)
+                            .await
+                            .map(|run| json!(run))
+                            .map_err(Into::into)
+                    });
+                    return (None, None, false);
+                }
                 Err(error) => Err(error),
             },
             Request::BotTeamPresetList { before, .. } => self
                 .bots()
                 .and_then(|bots| bots.team_presets(before).map_err(Into::into)),
-            Request::BotTeamPresetAct { action, .. } => match self.bots() {
-                Ok(bots) => bots.act_on_team_preset(*action).await.map_err(Into::into),
+            Request::BotTeamPresetAct { id, action } => match self.bots() {
+                Ok(bots) => {
+                    spawn_reply(self.outgoing.clone(), id, async move {
+                        bots.act_on_team_preset(*action).await.map_err(Into::into)
+                    });
+                    return (None, None, false);
+                }
                 Err(error) => Err(error),
             },
             Request::BotTeamThreadList {
@@ -1044,21 +1010,16 @@ impl Client<'_> {
                 rows,
                 title,
                 ..
-            } => match acquire_session_launch_lock(self.state.worktree_operations_lock.clone())
-                .await
-            {
-                Ok(_lock) => sessions
-                    .create(CreateSpec {
-                        argv,
-                        cwd,
-                        cols,
-                        rows,
-                        title,
-                    })
-                    .map(|info| json!(info))
-                    .map_err(session_error),
-                Err(error) => Err(error),
-            },
+            } => sessions
+                .create(CreateSpec {
+                    argv,
+                    cwd,
+                    cols,
+                    rows,
+                    title,
+                })
+                .map(|info| json!(info))
+                .map_err(session_error),
             Request::SessionList { .. } => Ok(json!({ "sessions": sessions.list() })),
             Request::SessionOutput { .. } => Ok(json!({ "sessions": sessions.output() })),
             Request::SessionGet { session_id, .. } => sessions
@@ -1300,14 +1261,21 @@ impl Client<'_> {
         let pty = self.live_pty(session_id)?;
         let outgoing = self.outgoing.clone();
         let writer = self.writers.entry(session_id).or_insert_with(|| {
-            let (queue, jobs) = mpsc::unbounded_channel();
+            let (queue, jobs) = mpsc::channel(INPUT_QUEUE);
             let task = tokio::spawn(write_input(outgoing, pty, jobs));
             InputWriter { queue, task }
         });
         writer
             .queue
-            .send((id, bytes))
-            .map_err(|_| proto_error(ErrorCode::Internal, "the session's input queue closed"))
+            .try_send((id, bytes))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    proto_error(ErrorCode::Internal, "the session's input queue is full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    proto_error(ErrorCode::Internal, "the session's input queue closed")
+                }
+            })
     }
 
     async fn terminal_subscribe(
@@ -1424,8 +1392,9 @@ async fn forward_bot_events(
             _ => None,
         };
         for event in std::iter::once(event).chain(thread) {
+            // An event too large to frame is skipped; the rest still flow.
             let Ok(frame) = encode_control(&event) else {
-                return;
+                continue;
             };
             if send_queued(&outgoing, frame).await.is_err() {
                 return;
@@ -1567,7 +1536,7 @@ fn request_bot_id(request: &Request) -> Option<&str> {
 async fn write_input(
     outgoing: mpsc::Sender<Vec<u8>>,
     pty: Arc<PtyProcess>,
-    mut jobs: mpsc::UnboundedReceiver<(u64, Vec<u8>)>,
+    mut jobs: mpsc::Receiver<(u64, Vec<u8>)>,
 ) {
     while let Some((id, bytes)) = jobs.recv().await {
         let pty = Arc::clone(&pty);
@@ -1580,10 +1549,10 @@ async fn write_input(
                 error: proto_error(ErrorCode::Internal, error.to_string()),
             },
         };
-        let Ok(frame) = encode_control(&Response { id, outcome }) else {
-            return;
-        };
-        if send_queued(&outgoing, frame).await.is_err() {
+        if send_queued(&outgoing, response_frame(id, outcome))
+            .await
+            .is_err()
+        {
             return;
         }
     }
@@ -1774,6 +1743,29 @@ async fn read_exact(reader: &mut (impl AsyncRead + Unpin), buffer: &mut [u8]) ->
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// The response as a frame; one too large to frame becomes a `frame_too_large` error.
+fn response_frame(id: u64, outcome: ResponseOutcome) -> Vec<u8> {
+    encode_control(&Response { id, outcome }).unwrap_or_else(|error| {
+        let reply = error_response(id, ErrorCode::FrameTooLarge, error.to_string());
+        encode_control(&reply).expect("a short error response always fits a frame")
+    })
+}
+
+/// Answer request `id` from a task, so a slow request does not hold up the connection.
+fn spawn_reply(
+    outgoing: mpsc::Sender<Vec<u8>>,
+    id: u64,
+    work: impl std::future::Future<Output = Result<Value, ProtoError>> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        let outcome = match work.await {
+            Ok(result) => ResponseOutcome::Result { result },
+            Err(error) => ResponseOutcome::Error { error },
+        };
+        let _ = send_queued(&outgoing, response_frame(id, outcome)).await;
+    });
 }
 
 fn encode_control(message: &impl Serialize) -> io::Result<Vec<u8>> {

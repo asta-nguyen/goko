@@ -2706,7 +2706,7 @@ fn remove_worktree_waits_for_confirm_then_enqueues_once() {
     assert_eq!(reqs.len(), 1, "Confirm enqueues the removal once");
     assert!(matches!(
         &reqs[0],
-        Req::RemoveWorktree { project_id, path }
+        Req::RemoveWorktree { project_id, path, .. }
             if project_id == "p1" && path == "/work/a/feat-a"
     ));
     assert!(rt.state.sidebar_confirm.is_none());
@@ -3022,6 +3022,32 @@ fn a_vanished_project_shows_the_notice_and_enqueues_nothing() {
 }
 
 #[test]
+fn only_a_checkout_shown_as_clean_is_removed_without_force() {
+    for (dirty, forced) in [(Some(false), false), (Some(true), true), (None, true)] {
+        let mut s = sidebar_scene();
+        let (backend, rx) = crate::editor::backend::channel_backend();
+        s.editor.backend = backend;
+        let list = s.editor.sidebar_worktrees.get_mut("p1").unwrap();
+        let worktrees = &mut list.list.as_mut().unwrap().worktrees;
+        let row = worktrees.iter_mut().find(|w| w.path == "/work/a/feat-a");
+        row.unwrap().dirty = dirty;
+        s.sidebar_confirm = Some(sidebar::SidebarConfirm::RemoveWorktree {
+            project_id: "p1".into(),
+            path: "/work/a/feat-a".into(),
+            name: "feat-a".into(),
+            dirty,
+            sessions: 0,
+        });
+        s.confirm_sidebar_removal();
+        let sent = workspace_jobs(&rx).into_iter().find_map(|req| match req {
+            Req::RemoveWorktree { force, .. } => Some(force),
+            _ => None,
+        });
+        assert_eq!(sent, Some(forced), "dirty {dirty:?}");
+    }
+}
+
+#[test]
 fn a_failed_worktree_removal_sets_the_notice_and_keeps_the_list() {
     let mut s = sidebar_scene();
     let before = s.editor.sidebar_worktrees.get("p1").unwrap().list.clone();
@@ -3029,6 +3055,7 @@ fn a_failed_worktree_removal_sets_the_notice_and_keeps_the_list() {
         Req::RemoveWorktree {
             project_id: "p1".into(),
             path: "/work/a/feat-a".into(),
+            force: false,
         },
         Err("worktree has local changes".into()),
     ));
@@ -3057,7 +3084,7 @@ fn a_refused_worktree_removal_sets_the_notice() {
     let (backend, rx) = crate::editor::backend::channel_backend();
     drop(rx);
     s.editor.backend = backend;
-    s.remove_worktree("p1", "/work/a/feat-a");
+    s.remove_worktree("p1", "/work/a/feat-a", false);
 
     assert_eq!(
         s.notice.as_deref(),

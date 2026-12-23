@@ -2,11 +2,8 @@
 
 mod common;
 
-use common::{connect, Client, Daemon, Incoming, TempDir, TestServer};
+use common::{Client, Incoming, TestServer};
 use serde_json::{json, Value};
-use std::fs::OpenOptions;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
 fn create(argv: &[&str]) -> Value {
@@ -68,44 +65,6 @@ async fn create_list_get_and_stop_work_over_the_socket() {
         .request(json!({"type": "session.stop", "session_id": session["id"], "force": true}))
         .await;
     assert_eq!(again["result"]["state"], "exited", "stopping twice is fine");
-}
-
-#[tokio::test]
-async fn session_create_waits_for_the_shared_worktree_operation_lock() {
-    let home = TempDir::new("session-worktree-lock");
-    let paths = daemon::paths::Paths::at(home.path()).unwrap();
-    let mut daemon = Daemon::start(&home);
-    let mut options = OpenOptions::new();
-    options.create(true).read(true).write(true).mode(0o600);
-    let lock = options.open(paths.worktree_operations_lock()).unwrap();
-    // SAFETY: the file remains open until after the session-create response.
-    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
-
-    let mut client = connect(&paths).await;
-    let mut request = create(&["cat"]);
-    request["id"] = json!(1);
-    client.send(&request).await;
-    let premature = client.next_within(Duration::from_millis(75)).await;
-    assert!(
-        premature.is_none(),
-        "session creation bypassed its lock: {premature:?}"
-    );
-
-    drop(lock);
-    let created = client.recv().await.unwrap();
-    assert_eq!(created["result"]["state"], "running");
-    let id = created["result"]["id"].clone();
-    client
-        .request(json!({"type": "session.stop", "session_id": id, "force": true}))
-        .await;
-    wait_for_state(&mut client, &id, "exited").await;
-    // SAFETY: `daemon.pid()` is the live child `gokod` process spawned by this test.
-    assert_eq!(unsafe { libc::kill(daemon.pid(), libc::SIGTERM) }, 0);
-    assert!(daemon
-        .exited_within(Duration::from_secs(5))
-        .await
-        .unwrap()
-        .success());
 }
 
 #[tokio::test]

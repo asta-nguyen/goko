@@ -163,13 +163,14 @@ pub fn write_mcp_config(
     let folder = cwd
         .map(|cwd| cwd.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let path = dir.join(format!(
-        "{account_id}-{:016x}.json",
-        fnv1a(folder.as_bytes())
-    ));
+    let hash = fnv1a(folder.as_bytes());
+    let path = dir.join(format!("{account_id}-{hash:016x}.json"));
     let body = serde_json::to_vec_pretty(&serde_json::json!({ "mcpServers": servers }))
         .map_err(std::io::Error::other)?;
-    let temp = dir.join(format!(".{}.{}.tmp", account_id, std::process::id()));
+    let temp = dir.join(format!(
+        ".{account_id}-{hash:016x}.{}.tmp",
+        std::process::id()
+    ));
     {
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);

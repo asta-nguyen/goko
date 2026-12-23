@@ -277,13 +277,12 @@ pub fn list(root: &Path) -> Result<WorktreeList, BridgeError> {
             item.dirty = None;
             item.changed = None;
         } else {
-            let status = git(
-                &path,
-                &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-            )?;
-            let changed = status_count(&status);
-            item.dirty = Some(changed > 0);
-            item.changed = Some(changed);
+            // One checkout whose status fails stays listed, as unknown.
+            let changed = git(&path, &crate::git_view::STATUS_ARGS)
+                .ok()
+                .map(|status| status_count(&status));
+            item.dirty = changed.map(|changed| changed > 0);
+            item.changed = changed;
         }
     }
     Ok(WorktreeList {
@@ -344,15 +343,14 @@ fn listed_worktrees(root: &Path) -> Result<Option<(PathBuf, Vec<WorktreeInfo>)>,
 }
 
 pub fn branches(root: &Path) -> Result<WorktreeBranches, BridgeError> {
-    let listed = list(root)?;
-    if !listed.repo {
+    let Some((_, worktrees)) = listed_worktrees(root)? else {
         return Ok(WorktreeBranches {
             branches: Vec::new(),
             bases: Vec::new(),
         });
-    }
+    };
     let mut checked_out = std::collections::HashMap::new();
-    for worktree in &listed.worktrees {
+    for worktree in &worktrees {
         if let Some(branch) = &worktree.branch {
             checked_out.insert(branch.clone(), worktree.path.clone());
         }
@@ -436,10 +434,9 @@ fn create_inner(
     base: Option<&str>,
     hooks: Option<&str>,
 ) -> Result<WorktreeInfo, BridgeError> {
-    let listed = list(root)?;
-    if !listed.repo {
+    let Some((_, worktrees)) = listed_worktrees(root)? else {
         return Err(invalid("the project root is not a Git worktree"));
-    }
+    };
     let root = fs::canonicalize(root).map_err(|error| invalid(error.to_string()))?;
     let target = lexical_absolute(&root, Path::new(path));
     let name = target
@@ -449,17 +446,13 @@ fn create_inner(
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         return Err(invalid("the worktree name must be a single path component"));
     }
-    if listed
-        .worktrees
-        .iter()
-        .any(|worktree| worktree.name == name)
-    {
+    if worktrees.iter().any(|worktree| worktree.name == name) {
         return Err(invalid(format!("a checkout named '{name}' already exists")));
     }
 
     validate_target(&target)?;
     let normalized_target = normalize_path(&target)?;
-    check_no_overlap(&listed.worktrees, &normalized_target)?;
+    check_no_overlap(&worktrees, &normalized_target)?;
 
     let refs = branches(&root)?;
     let local_names: Vec<&str> = refs
@@ -521,7 +514,7 @@ fn create_inner(
     })?;
     let target = canonical_parent.join(name);
     validate_target(&target)?;
-    check_no_overlap(&listed.worktrees, &target)?;
+    check_no_overlap(&worktrees, &target)?;
 
     let target_arg = target
         .to_str()
@@ -856,18 +849,16 @@ fn copy_env_file(source: &Path, target: &Path) -> io::Result<bool> {
 }
 
 fn listed_checkout(root: &Path, path: &str) -> Result<WorktreeInfo, BridgeError> {
-    let listed = list(root)?;
-    if !listed.repo {
+    let Some((_, worktrees)) = listed_worktrees(root)? else {
         return Err(invalid("the project root is not a Git worktree"));
-    }
+    };
     let wanted = normalize_path(&lexical_absolute(root, Path::new(path)))?;
-    listed
-        .worktrees
+    worktrees
         .into_iter()
         .find(|worktree| {
             normalize_path(Path::new(&worktree.path)).ok().as_deref() == Some(wanted.as_path())
         })
-        .filter(|worktree| !worktree.missing)
+        .filter(|worktree| Path::new(&worktree.path).is_dir())
         .ok_or_else(|| {
             BridgeError::new(
                 Code::Daemon(ErrorCode::NotFound),
@@ -1120,6 +1111,29 @@ mod tests {
         assert!(missing.missing);
         assert_eq!(missing.dirty, None);
         assert_eq!(missing.changed, None);
+    }
+
+    #[test]
+    fn a_checkout_whose_status_fails_does_not_fail_the_list() {
+        let (_dir, root) = repository("wt-broken");
+        let broken = root.parent().unwrap().join("broken");
+        git_ok(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/broken",
+                broken.to_str().unwrap(),
+            ],
+        );
+        fs::remove_file(broken.join(".git")).unwrap();
+
+        let listed = list(&root).unwrap();
+        let row = listed.worktrees.iter().find(|item| item.name == "broken");
+        let row = row.unwrap();
+        assert_eq!((row.dirty, row.changed), (None, None));
+        assert!(listed.worktrees.iter().any(|item| item.is_root));
     }
 
     #[test]

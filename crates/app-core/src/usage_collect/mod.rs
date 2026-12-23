@@ -180,6 +180,7 @@ impl Collector {
             return false;
         }
         let dir = env.goko_home.join(COLLECTED_DIR);
+        self.forget_other_account(env, &dir);
         for provider in &PROVIDERS {
             if !self.due(provider, force) {
                 continue;
@@ -196,6 +197,24 @@ impl Collector {
         }
         self.running.store(false, Ordering::Release);
         true
+    }
+
+    /// Drops the Claude record of another account, so its limits are never
+    /// shown for this one and this one is asked at once. The account is kept
+    /// beside the record, so a restart under another account drops it too.
+    fn forget_other_account(&self, env: &Env, dir: &Path) {
+        let now = claude::config_dir(env)
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let marker = dir.join("claude.account");
+        if fs::read_to_string(&marker).ok().as_deref() == Some(now.as_str()) {
+            return;
+        }
+        let _ = fs::remove_file(dir.join("claude.json"));
+        let mut asked = self.asked.lock().unwrap_or_else(|l| l.into_inner());
+        asked.remove("claude");
+        let _ = fs::create_dir_all(dir);
+        let _ = fs::write(marker, now);
     }
 
     /// Whether `provider` may be asked now, noting that it was.
@@ -484,6 +503,31 @@ mod tests {
     use super::testing::{env, write, Scripted};
     use super::*;
     use crate::test_support::TempDir;
+
+    #[test]
+    fn another_claude_account_never_shows_the_old_numbers_and_is_asked_at_once() {
+        let temp = TempDir::new("collect-switch");
+        let mut env = env(temp.path());
+        let stored = env.goko_home.join(COLLECTED_DIR).join("claude.json");
+        let collector = Collector::default();
+        let down = Scripted::answering(&[]);
+        for account in ["a", "b"] {
+            write(
+                &temp.path().join(account).join(".credentials.json"),
+                r#"{"claudeAiOauth":{"accessToken":"tok"}}"#,
+            );
+        }
+        env.claude_dir = Some(temp.path().join("a"));
+        collector.collect(&env, &down, false);
+        write(&stored, "{}");
+        collector.collect(&env, &down, false);
+        assert!(stored.exists(), "same account keeps its record");
+        env.claude_dir = Some(temp.path().join("b"));
+        collector.collect(&env, &down, false);
+        // The request failed, yet the other account's record is gone.
+        assert!(!stored.exists());
+        assert_eq!(down.requests().len(), 2, "asked again at once");
+    }
 
     #[test]
     fn epoch_seconds_format_as_rfc3339() {

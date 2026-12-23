@@ -344,7 +344,7 @@ impl SessionManager {
         Ok(())
     }
 
-    /// SIGTERM every live process, wait up to two seconds, then SIGKILL the rest. Returns
+    /// Hang up and SIGTERM every live process, wait up to two seconds, then SIGKILL the rest. Returns
     /// once every process has exited.
     pub async fn shutdown(&self) {
         let live: Vec<Arc<PtyProcess>> = lock(&self.sessions)
@@ -354,6 +354,7 @@ impl SessionManager {
             .collect();
 
         for pty in &live {
+            let _ = pty.hangup();
             let _ = pty.terminate();
         }
         let deadline = Instant::now() + SHUTDOWN_GRACE;

@@ -5,7 +5,7 @@
 mod args;
 mod commands;
 
-use args::{Command, USAGE};
+use args::USAGE;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -58,16 +58,4 @@ fn env_nonempty(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
         .map(OsString::into_string)
         .and_then(Result::ok)
-}
-
-/// The usage text, for the tests.
-#[allow(dead_code)]
-pub fn usage() -> &'static str {
-    USAGE
-}
-
-/// The command type, for the tests.
-#[allow(dead_code)]
-pub fn command_parse(args: &[String]) -> Result<Command, String> {
-    args::parse(args)
 }
