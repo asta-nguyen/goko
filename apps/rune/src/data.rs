@@ -536,6 +536,7 @@ mod tests {
                         dir: dir.to_string(),
                         is_default: *is_default,
                         login: None,
+                        unshared: Vec::new(),
                     },
                 )
                 .collect(),
@@ -629,6 +630,7 @@ mod tests {
                         dir: "/me/.codex".into(),
                         is_default: true,
                         login: None,
+                        unshared: Vec::new(),
                     },
                     app_core::accounts::AccountView {
                         id: "a1".into(),
@@ -636,6 +638,7 @@ mod tests {
                         dir: "/accts/side".into(),
                         is_default: false,
                         login: None,
+                        unshared: Vec::new(),
                     },
                 ],
             },
