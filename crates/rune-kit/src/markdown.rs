@@ -1,4 +1,4 @@
-//! Markdown (pulldown-cmark): headings, paragraphs, emphasis, inline code, code blocks, lists
+//! Markdown (Rune's pulldown-cmark-compatible `rune-markdown`): headings, paragraphs, emphasis, inline code, code blocks, lists
 //! (with GFM task checkboxes; see [`Markdown::on_task`]), block quotes, rules, links, GFM tables,
 //! ```` ```diff ```` fences and (with the `mermaid` feature) ```` ```mermaid ```` diagrams,
 //! rendered from a [`MarkdownStyle`]. Fences in rust,
@@ -44,11 +44,11 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use rune::{
     Align, Color, Cursor, El, Family, Link, LinkPaint, Span, TextHighlight, TextStyle, Tx, col, el, icon, rich, row,
     text,
 };
+use rune_markdown::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::Kit;
 
@@ -248,7 +248,7 @@ impl Markdown {
     }
     /// Highlight UTF-8 byte ranges of the Markdown source string (see [`find`]).
     ///
-    /// Ranges refer to the source passed to [`Markdown::new`] (as `pulldown_cmark`'s offset
+    /// Ranges refer to the source passed to [`Markdown::new`] (as `rune_markdown`'s offset
     /// iterator reports them) and map across inline formatting, code blocks, headings, lists,
     /// blockquotes and tables without reshaping text or shifting layout. Each highlight is
     /// reachable by [`Tx::scroll_into_view`](rune::Tx::scroll_into_view) and

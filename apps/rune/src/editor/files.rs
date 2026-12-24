@@ -1266,7 +1266,6 @@ pub fn save_active_doc(s: &mut State) {
         }
         // A failed validation counts as a failed save: resume nothing.
         s.editor.save_resume = None;
-        s.editor.sync_quit_dirty();
         return;
     }
     navigation::enqueue_save(s);
@@ -1564,11 +1563,10 @@ fn doc_bar(s: &State, ink: &Ink) -> El {
                 .on_press(|st: &mut State| {
                     // Same guard as Save: no discard while a save reply is
                     // in flight — `mark_saved` would race the restored text.
-                    if st.editor.doc.as_ref().is_some_and(|d| !d.saving) {
-                        if let Some(doc) = st.editor.doc.as_mut() {
-                            doc.discard();
-                        }
-                        st.editor.sync_quit_dirty();
+                    if let Some(doc) = st.editor.doc.as_mut()
+                        && !doc.saving
+                    {
+                        doc.discard();
                     }
                 }),
         );
@@ -1954,10 +1952,8 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
 /// The bookkeeping after the open code changed, whether through the field or
 /// a menu's Cut or Paste.
 fn code_changed(st: &mut State, tx: &mut Tx) {
-    // CodeState::text_edited already ran (revision/find/gutter); the
-    // draft flag only needs the OS-quit mirror refreshed, plus the
-    // syntax-highlight debounce armed for the new revision.
-    st.editor.sync_quit_dirty();
+    // CodeState::text_edited already ran (revision/find/gutter); arm the
+    // syntax-highlight debounce for the new revision.
     crate::editor::highlight::mark_edit(&mut st.editor);
     // The blame annotations describe the file on disk — a dirty
     // buffer hides the column until the save lands.

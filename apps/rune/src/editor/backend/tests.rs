@@ -1958,6 +1958,22 @@ fn a_created_folder_shows_as_an_empty_row_and_a_created_file_opens() {
     );
 }
 
+/// A checked `src` trash that Rune then moved.
+fn trash_done(e: &mut EditorState, key: &str) {
+    e.apply_reply(reply(
+        Req::TrashPath { path: "src".into() },
+        0,
+        Some(key.to_string()),
+        Ok(ReplyData::TrashEntry("/c/src".into())),
+    ));
+    let queued = e
+        .trash_queue
+        .pop()
+        .expect("the worker's answer waits for Rune");
+    assert_eq!(queued.entry, std::path::Path::new("/c/src"));
+    e.trash_finished(&queued.path, queued.checkout_key.as_deref(), Ok(()));
+}
+
 #[test]
 fn a_trash_reply_refreshes_and_closes_a_clean_open_doc_but_keeps_a_draft() {
     let (backend, jobs) = channel_backend();
@@ -1967,18 +1983,18 @@ fn a_trash_reply_refreshes_and_closes_a_clean_open_doc_but_keeps_a_draft() {
     let key = e.checkout_key.clone().unwrap();
     let req = || Req::TrashPath { path: "src".into() };
     e.doc = Some(OpenDoc::new("src/a.txt", &text_file("x")));
-    e.apply_reply(reply(req(), 0, Some(key.clone()), Ok(ReplyData::Ok)));
+    trash_done(&mut e, &key);
     assert!(e.doc.is_none(), "the clean doc closed with its folder");
     assert!(
         jobs.try_iter().any(|j| matches!(j.req, Req::FileList)),
         "the tree re-reads"
     );
     e.doc = Some(OpenDoc::new("other.txt", &text_file("x")));
-    e.apply_reply(reply(req(), 0, Some(key.clone()), Ok(ReplyData::Ok)));
+    trash_done(&mut e, &key);
     assert!(e.doc.is_some(), "an unrelated doc stays");
     e.doc = Some(OpenDoc::new("src/a.txt", &text_file("x")));
     e.doc.as_mut().unwrap().code.edit.text = "edited".into();
-    e.apply_reply(reply(req(), 0, Some(key.clone()), Ok(ReplyData::Ok)));
+    trash_done(&mut e, &key);
     assert!(e.doc.is_some(), "a draft is kept");
     assert!(e.notice.as_ref().is_some_and(|n| n.text.contains("Trash")));
     e.notice = None;

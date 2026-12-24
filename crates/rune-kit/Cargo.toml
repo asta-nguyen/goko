@@ -6,11 +6,16 @@ license = "Apache-2.0"
 description = "Generic, themable components for Rune. Components read only semantic tokens (`Kit`); a theme crate supplies them."
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["text-edit"] }
 rune-motion = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
-unicode-segmentation = "1.13"
-pulldown-cmark = { version = "0.13", default-features = false, optional = true }
+rune-unicode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", optional = true }
 
 [features]
-markdown = ["dep:pulldown-cmark"]
+markdown = ["dep:rune-markdown"]
 mermaid = []
+
+# The tests run against the Rune the app builds (its default features, which
+# include the devtools motion gate they read), also under `cargo test -p rune-kit`.
+[dev-dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }

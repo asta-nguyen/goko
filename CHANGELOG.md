@@ -32,6 +32,11 @@ same entry. Keep each link on one line: What's new shows it as its text. The
   typed in; on Linux high-resolution mouse wheels scroll smoothly; on Windows
   input methods place their caret and reconvert text correctly. By
   [@asta-nguyen](https://github.com/asta-nguyen) in #54.
+- Quitting with unsaved files now asks to save them on Windows and Linux too,
+  not only on macOS, and Move to Trash works on Windows (Recycle Bin) and
+  Linux instead of refusing. The System theme follows the OS as soon as it
+  changes, on Linux too, where it used to stay dark. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #54.
 
 ### Fixed
 

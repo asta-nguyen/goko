@@ -211,9 +211,8 @@ component crate. Build and launch it with `apps/rune/run-macos.sh` (see the [REA
   plaintext hover card, and go-to-definition requests that fall back to the heuristic path;
   diagnostics and completion are deferred.
 - A dirty draft guards every navigation (file, checkout, project, section, view, window
-  close, quit) with Save/Discard/Cancel; the macOS `applicationShouldTerminate:` swizzle
-  vetoes OS-level quits while a draft is dirty (other platforms can only cancel window
-  close — an honest gap).
+  close, quit) with Save/Discard/Cancel; Rune's `App::on_quit_request` defers OS-level
+  quits (⌘Q, Dock Quit, logout) while a draft is dirty, on every desktop platform.
 - ACP commit-message generation runs on its own Tokio runtime thread with an isolated temp
   directory, denied permissions, and a timeout; the reply fills the draft only when
   unchanged.

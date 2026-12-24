@@ -594,6 +594,9 @@ pub enum ReplyData {
     /// the nearest `tsconfig`/`jsconfig` candidate that defined any
     /// (empty when none did).
     ConfigAliases(Vec<crate::editor::go_to_definition::PathAlias>),
+    /// The checked absolute path a `TrashPath` names; the UI hands it to
+    /// Rune's `Tx::trash_paths`.
+    TrashEntry(std::path::PathBuf),
     Ok,
     Commit(GitCommitResult),
     Push(GitPushResult),
@@ -834,8 +837,9 @@ fn worker(rx: std::sync::mpsc::Receiver<Job>, handle: AppHandle<State>, shutdown
         &shutdown,
         move |reply| {
             let h = handle.clone();
-            handle.update(move |s: &mut State, _tx| {
+            handle.update(move |s: &mut State, tx| {
                 s.apply_reply(reply);
+                crate::editor::trash::run_queued(s, tx);
                 crate::editor::worktree_form::after_reply(s);
                 // The Changes section keeps its patch-pane selection valid —
                 // the desktop's "select first change" effect, run where a
@@ -2057,9 +2061,8 @@ fn run_checkout(
                 .map_err(|e| e.to_string())
         }
         Req::TrashPath { path } => git_view::entry_path(checkout, path)
-            .map_err(|e| e.to_string())
-            .and_then(|entry| crate::editor::trash::move_to_trash(&entry))
-            .map(|_| ReplyData::Ok),
+            .map(ReplyData::TrashEntry)
+            .map_err(|e| e.to_string()),
         Req::RenamePath { path, .. } | Req::MovePath { path, .. } => {
             storage_req(storage, |store| {
                 let change = match req {
@@ -2494,7 +2497,6 @@ impl EditorState {
             };
             self.autorefresh.check_pending = self.enqueue_read(checkout, key, req);
         }
-        self.sync_quit_dirty();
     }
 
     /// `Req::ReloadFile` reply — the guard dialog's "Reload from disk":
@@ -2535,7 +2537,6 @@ impl EditorState {
             doc.highlight_dirty_at = Some(std::time::Instant::now());
             self.doc = Some(doc);
         }
-        self.sync_quit_dirty();
         // The reloaded file changed on disk: its blame must be re-read.
         crate::editor::blame::sync_visibility(self);
         crate::editor::blame::request(self);
@@ -2600,7 +2601,6 @@ impl EditorState {
                     .set_selection(anchor.min(len), focus.min(len));
                 new_doc.code.edit.focused = focused;
                 self.doc = Some(new_doc);
-                self.sync_quit_dirty();
                 // The file changed on disk: its blame and bars describe
                 // the new text.
                 crate::editor::blame::sync_visibility(self);
