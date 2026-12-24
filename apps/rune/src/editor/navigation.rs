@@ -296,7 +296,6 @@ pub fn navigate(s: &mut State, pending: PendingNav, tx: &mut Tx) {
                     queue: Vec::new(),
                     quitting: false,
                 });
-                s.editor.sync_quit_dirty();
                 return;
             }
             _ => apply(s, pending, tx),
@@ -355,7 +354,6 @@ fn raise_dirty_guard(s: &mut State, pending: PendingNav, quitting: bool) {
         doc_path,
         quitting,
     });
-    s.editor.sync_quit_dirty();
 }
 
 /// Revert every dirty tab — the active document and each parked one.
@@ -506,6 +504,12 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
         PendingNav::SetView(view) => {
             if view == View::Settings && s.view != View::Settings {
                 s.view_before_settings = s.view;
+                // Read every account's login again, so the Accounts page
+                // says who each one is signed in as without a button.
+                s.request_usage();
+            }
+            if view != View::Settings {
+                s.settings.account_menu = None;
             }
             s.view = view;
             // Go-to-definition belongs to the Editor view's Files surface:
@@ -524,7 +528,7 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
         }
         PendingNav::SelectPreview { path } => {
             if s.preview.tabs.iter().any(|tab| tab.absolute == path) {
-                s.preview.active = Some(path);
+                crate::file_preview::select(s, &path);
                 apply(s, PendingNav::SetView(View::Preview), tx);
             }
         }
@@ -667,7 +671,6 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     s.editor.commit.error = None;
     s.editor.notice = None;
     crate::editor::search::reset(s);
-    s.editor.sync_quit_dirty();
     refresh_checkout_data(s);
     crate::editor::session::advance_restore(&mut s.editor);
     s.sync_selection();
@@ -775,7 +778,6 @@ fn clear_checkout(s: &mut State) {
     s.editor.notice = None;
     crate::editor::search::reset(s);
     s.editor.section = Section::Changes;
-    s.editor.sync_quit_dirty();
 }
 
 /// Enqueue the reads the active section needs for the current checkout.
@@ -796,21 +798,18 @@ pub fn resolve_guard(s: &mut State, action: GuardAction, tx: &mut Tx) {
         && !crate::editor::session::still_registered(s, project_id, checkout)
     {
         s.notice = Some("Terminal checkout is no longer registered".into());
-        s.editor.sync_quit_dirty();
         return;
     }
     match action {
         GuardAction::Cancel => {
             // Nothing changes; draft and pending navigation are dropped.
             // A quit veto is consumed either way: staying is the answer.
-            s.editor.quit_vetoed = false;
-            s.editor.sync_quit_dirty();
+            cancel_deferred_quit(s);
         }
         GuardAction::Discard => {
             // Discard All: every dirty tab reverts, then the navigation
             // proceeds.
             discard_dirty_tabs(s);
-            s.editor.sync_quit_dirty();
             apply(s, guard.pending, tx);
         }
         GuardAction::Save => {
@@ -832,6 +831,16 @@ pub fn resolve_guard(s: &mut State, action: GuardAction, tx: &mut Tx) {
     }
 }
 
+/// Staying is the answer to a deferred quit: hand Rune's quit consent back to
+/// idle so a pending logout or update handoff does not wait on it.
+fn cancel_deferred_quit(s: &mut State) {
+    if std::mem::take(&mut s.editor.quit_vetoed)
+        && let Some(app) = &s.editor.app
+    {
+        app.cancel_quit();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuardAction {
     Save,
@@ -845,8 +854,7 @@ pub enum GuardAction {
 /// the draft stays, and a quit veto is consumed.
 pub fn cancel_guard(s: &mut State) {
     if s.editor.guard.take().is_some() {
-        s.editor.quit_vetoed = false;
-        s.editor.sync_quit_dirty();
+        cancel_deferred_quit(s);
     }
 }
 
@@ -856,7 +864,6 @@ pub fn cancel_guard(s: &mut State) {
 pub fn on_window_close(s: &mut State, tx: &mut Tx) {
     crate::project_map::close(s);
     let dirty = s.editor.has_dirty_doc();
-    s.editor.sync_quit_dirty();
     if !dirty {
         // Clean: also flush an in-flight save's resume? Nothing pending — let
         // the close proceed; workers finish their writes.
@@ -890,8 +897,8 @@ pub fn reopen_if_cancelled(s: &mut State) {
     }
 }
 
-/// The OS quit veto (macOS `applicationShouldTerminate` swizzle, see
-/// quit_guard) landed: surface the guard as a Quit prompt.
+/// Rune's `on_quit_request` deferred a quit for dirty drafts: surface the
+/// guard as a Quit prompt.
 pub fn on_quit_vetoed(s: &mut State) {
     crate::project_map::close(s);
     if !s.editor.has_dirty_doc() {
@@ -915,7 +922,6 @@ pub fn on_quit_vetoed(s: &mut State) {
 pub fn quit_discard(s: &mut State) {
     s.editor.guard = None;
     discard_dirty_tabs(s);
-    s.editor.sync_quit_dirty();
     s.editor.quit_vetoed = false;
     if let Some(app) = &s.editor.app {
         app.quit();
@@ -923,8 +929,7 @@ pub fn quit_discard(s: &mut State) {
 }
 
 /// Save chosen for a quit: the save reply sees `PendingNav::Quit` and calls
-/// `handle.quit()` once the queue of dirty tabs drained — `should_terminate`
-/// then finds no dirty flag and lets Rune's original hook terminate.
+/// `handle.quit()` once the queue of dirty tabs drained.
 pub fn quit_after_save(s: &mut State) {
     match s.editor.guard.take() {
         Some(mut guard) => {
@@ -1098,7 +1103,6 @@ pub(crate) fn enqueue_save_ed(ed: &mut EditorState) {
             doc.save_error = Some("the file exceeds the 1 MiB save limit".into());
         }
         ed.save_resume = None;
-        ed.sync_quit_dirty();
         return;
     }
     if new_text.contains('\0') {
@@ -1106,7 +1110,6 @@ pub(crate) fn enqueue_save_ed(ed: &mut EditorState) {
             doc.save_error = Some("the file contains a NUL byte".into());
         }
         ed.save_resume = None;
-        ed.sync_quit_dirty();
         return;
     }
     let ok = backend::enqueue(
@@ -1143,7 +1146,6 @@ pub(crate) fn enqueue_save_ed(ed: &mut EditorState) {
         // reply that will never come.
         ed.save_resume = None;
     }
-    ed.sync_quit_dirty();
 }
 
 /// The "File changed on disk" row's Overwrite: the same guarded save as
@@ -1157,7 +1159,6 @@ pub fn enqueue_overwrite(s: &mut State) {
             doc.save_error = Some(err);
         }
         s.editor.save_resume = None;
-        s.editor.sync_quit_dirty();
         return;
     }
     let Some(doc) = s.editor.doc.as_ref() else {
@@ -1204,7 +1205,6 @@ pub fn enqueue_overwrite(s: &mut State) {
     if !ok {
         s.editor.save_resume = None;
     }
-    s.editor.sync_quit_dirty();
 }
 
 // ---------------------------------------------------------------------------
@@ -3284,14 +3284,8 @@ mod tests {
         open_tab(&mut s, "a.txt", "orig");
         open_tab(&mut s, "b.txt", "two");
         make_dirty(&mut s, "a.txt", "edited");
-        s.editor.sync_quit_dirty();
-        // Only the parked tab is dirty — the flag and both guards see it.
+        // Only the parked tab is dirty — both guards see it.
         assert!(s.editor.has_dirty_doc());
-        assert!(
-            s.editor
-                .quit_dirty
-                .load(std::sync::atomic::Ordering::Acquire)
-        );
 
         let mut tx = Tx::default();
         on_window_close(&mut s, &mut tx);
@@ -3350,10 +3344,8 @@ mod tests {
         // Both saves landed → the quit resumes.
         assert!(matches!(s.editor.pending_apply, Some(PendingNav::Quit)));
         assert!(
-            !s.editor
-                .quit_dirty
-                .load(std::sync::atomic::Ordering::Acquire),
-            "all tabs clean → the OS quit flag is clear"
+            !s.editor.has_dirty_doc(),
+            "all tabs clean → the next quit request goes through"
         );
     }
 
@@ -3394,11 +3386,25 @@ mod tests {
         quit_discard(&mut s);
         assert!(s.editor.guard.is_none());
         assert!(!s.editor.quit_vetoed);
-        assert!(
-            !s.editor
-                .quit_dirty
-                .load(std::sync::atomic::Ordering::Acquire),
-            "every dirty tab reverted"
+        assert!(!s.editor.has_dirty_doc(), "every dirty tab reverted");
+    }
+
+    #[test]
+    fn a_quit_request_defers_only_while_a_tab_is_dirty() {
+        let mut s = two_dirty_tabs();
+        let mut tx = Tx::default();
+        assert_eq!(
+            crate::on_quit_request(&mut s, &mut tx),
+            rune::QuitResponse::Defer
+        );
+        let guard = s.editor.guard.as_ref().expect("the quit guard is up");
+        assert!(guard.quitting);
+        assert!(s.editor.quit_vetoed);
+        quit_discard(&mut s);
+        assert_eq!(
+            crate::on_quit_request(&mut s, &mut tx),
+            rune::QuitResponse::Quit,
+            "nothing dirty, nothing to ask"
         );
     }
 

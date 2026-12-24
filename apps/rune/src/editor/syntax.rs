@@ -25,11 +25,20 @@ pub const MAX_RANGES: usize = 128 * 1024;
 pub fn language_for_path(path: &str) -> Option<&'static str> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
-    language_for_ext(&ext)
+    language_for_ext(&ext).or_else(|| language_for_alias(&ext))
+}
+
+/// An extension that is itself one of Highlights' language names or aliases
+/// (`cob`, `elm`, `ml`, `vim`), for the languages the table below leaves out.
+/// Plain text (`txt`) stays plain.
+fn language_for_alias(ext: &str) -> Option<&'static str> {
+    Lang::from_name(ext)
+        .filter(|&lang| lang != Lang::PLAIN)
+        .map(Lang::name)
 }
 
 fn language_for_ext(ext: &str) -> Option<&'static str> {
-    // Every name here is one `Lang::from_name` accepts (its 211 aliases).
+    // Every name here is one `Lang::from_name` accepts.
     Some(match ext {
         "rs" => "rust",
         "js" | "mjs" | "cjs" => "js",
@@ -921,6 +930,29 @@ mod tests {
     }
 
     #[test]
+    fn language_for_path_falls_back_to_highlights_aliases() {
+        for path in [
+            "legacy/PAYROLL.cob",
+            "src/Main.elm",
+            "lib/parser.ml",
+            "init.vim",
+        ] {
+            let lang = language_for_path(path).unwrap_or_else(|| panic!("{path} has a lexer"));
+            assert_ne!(
+                Lang::from_name(lang),
+                None,
+                "{path} -> {lang} is a name Lang::from_name accepts"
+            );
+            let src = "x = 1 -- a comment";
+            assert_eq!(
+                highlight_revision(1, Some(lang), src).language.as_deref(),
+                Some(lang)
+            );
+        }
+        assert_eq!(language_for_path("notes.txt"), None);
+    }
+
+    #[test]
     fn highlight_covers_small_files() {
         let src = "fn main() { let s = \"hi\"; /* c */ }";
         let r = highlight_revision(7, Some("rust"), src);
@@ -1005,7 +1037,7 @@ mod tests {
         assert!(r.ranges.is_empty());
         assert!(!r.token_capped);
         assert_eq!(r.language, None);
-        let r = highlight_revision(3, Some("cobol"), "anything at all");
+        let r = highlight_revision(3, Some("not-a-language"), "anything at all");
         assert!(
             r.ranges.is_empty(),
             "an unrecognised language scans to nothing"

@@ -73,7 +73,6 @@ impl TestServer {
         let sessions = Arc::new(SessionManager::new());
         let bots = with_bots
             .then(|| Arc::new(BotService::open(home.path()).expect("open the bot service")));
-        let worktree_operations_lock = paths.worktree_operations_lock();
         let shutdown_sessions = Arc::clone(&sessions);
         let shutdown_bots = bots.clone();
         tokio::spawn(async move {
@@ -82,7 +81,6 @@ impl TestServer {
                 token,
                 Arc::clone(&shutdown_sessions),
                 shutdown_bots.clone(),
-                worktree_operations_lock,
                 shutdown_tx,
                 async {
                     tokio::select! {

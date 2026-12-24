@@ -88,10 +88,10 @@ pub struct SettingsState {
     rename_error: Option<String>,
     /// The account awaiting remove confirmation: `(agent, id, name)`.
     remove_confirm: Option<(String, String, String)>,
+    /// The account whose "More" menu is open: `(agent, id)`.
+    pub account_menu: Option<(String, String)>,
     /// ACP drafts keyed by agent id.
     acp_drafts: HashMap<String, AcpDraft>,
-    /// When the OS appearance was last checked while `System` is selected.
-    pub appearance_at: Option<f64>,
     /// The next account submission token — monotonic, so every reply
     /// names exactly one submission.
     account_token: u64,
@@ -233,59 +233,6 @@ pub fn sync_acp_drafts(s: &mut State) {
     s.settings.acp_drafts.retain(|id, _| ids.contains(id));
 }
 
-/// What the OS reports right now: the appearance AppKit already resolved
-/// for the app — `System` included. A dark appearance's name contains
-/// "Dark" (DarkAqua, VibrantDark, the high-contrast variants) — the same
-/// check the old `defaults read` ran on its output, but a pure read of the
-/// running app's state: no subprocess on the UI thread.
-#[cfg(target_os = "macos")]
-fn os_dark_mode() -> bool {
-    use objc2_app_kit::NSAppearance;
-    use objc2_foundation::NSString;
-    // SAFETY: property reads on the app's own appearance objects;
-    // `currentDrawingAppearance` is callable off-main and, with nothing
-    // drawing, answers the app's effective appearance.
-    let appearance = unsafe { NSAppearance::currentDrawingAppearance() };
-    let name = unsafe { appearance.name() };
-    let dark = NSString::from_str("Dark");
-    unsafe { name.containsString(&dark) }
-}
-
-/// Windows: the user's app-theme preference
-/// (`HKCU\...\Themes\Personalize\AppsUseLightTheme`); 0 means dark.
-#[cfg(windows)]
-fn os_dark_mode() -> bool {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-
-    fn wide(value: &str) -> Vec<u16> {
-        value.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let name = wide("AppsUseLightTheme");
-    let mut light: u32 = 1;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    // SAFETY: the strings are NUL-terminated and the out-buffer has `size`.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&mut light as *mut u32).cast(),
-            &mut size,
-        )
-    };
-    status == ERROR_SUCCESS && light == 0
-}
-
-#[cfg(all(not(target_os = "macos"), not(windows)))]
-fn os_dark_mode() -> bool {
-    true
-}
-
 /// The OS appearance answer landed while `System` is selected: remember it
 /// and rebuild the palette when it actually flipped. Returns whether a
 /// repaint is due — the poll has to know even when nothing else changed.
@@ -298,21 +245,21 @@ pub fn apply_os_appearance(s: &mut State, dark: bool) -> bool {
     true
 }
 
-/// Called every poll tick: while `System` is selected, re-read the OS
-/// appearance on the same five-second cadence as the usage read and
-/// rebuild the palette when it flips. Returns whether a repaint is due.
-pub fn poll_appearance(s: &mut State) -> bool {
-    if s.theme_choice != Theme::System {
-        return false;
+/// `view` hook: Rune keeps `Cx::system_dark` in step with the OS (it rereads
+/// the appearance when macOS or Windows says it changed, and asks the desktop
+/// portal on Linux). When it differs from `os_dark`, ask once for an update
+/// that rebuilds the palette.
+pub fn follow_os_appearance(s: &State, dark: bool) {
+    if dark == s.os_dark || s.os_dark_asked.get() == Some(dark) {
+        return;
     }
-    if s.settings
-        .appearance_at
-        .is_some_and(|at| s.clock - at < 5.0)
-    {
-        return false;
+    s.os_dark_asked.set(Some(dark));
+    if let Some(app) = crate::APP_HANDLE.get() {
+        app.update(move |s: &mut State, _tx| {
+            s.os_dark_asked.set(None);
+            apply_os_appearance(s, dark);
+        });
     }
-    s.settings.appearance_at = Some(s.clock);
-    apply_os_appearance(s, os_dark_mode())
 }
 
 // ---------------------------------------------------------------------------
@@ -818,8 +765,6 @@ fn appearance_section(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
             .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
                 if let Some(choice) = Theme::OPTIONS.iter().find(|t| t.label() == label) {
                     s.theme_choice = *choice;
-                    // A fresh OS read keeps System honest at pick time.
-                    s.os_dark = os_dark_mode();
                     s.apply_theme();
                     s.account_job(Req::SetSetting {
                         key: theme::THEME_KEY.to_string(),
@@ -962,7 +907,18 @@ fn agent_accounts<'a>(s: &'a State, agent: &str) -> Option<&'a AgentView> {
 }
 
 fn accounts_section(s: &State, ink: &Ink) -> El {
-    let mut body = col().w_full().gap(20.0);
+    let note = if cfg!(windows) {
+        "Named accounts are not supported on Windows yet: every tab uses each agent's \
+         Default sign-in."
+    } else {
+        "Sign in once per account and Goko keeps the login for later. Start a tab on any \
+         account from the New tab menu. The green dot marks the account an agent's own \
+         start buttons use; click another dot to switch."
+    };
+    let mut body = col()
+        .w_full()
+        .gap(20.0)
+        .child(theme::txt(note, T12.lh(18.0), ink.muted).w_full().wrap());
     for (agent, title) in [("claude", "Claude Code"), ("codex", "Codex")] {
         body = body.child(agent_card(s, ink, agent, title));
     }
@@ -1052,6 +1008,22 @@ fn suggested_account_folder(agent: &str, name: &str) -> Option<String> {
     (!slug.is_empty()).then(|| format!("~/.{agent}-{slug}"))
 }
 
+/// What every account of `agent` shares with Default, and what stays its own.
+fn shared_note(agent: &str) -> &'static str {
+    match agent {
+        "claude" => {
+            "Shared with Default: settings, CLAUDE.md, skills, commands, agents, plugins, \
+             hooks, output styles, chat history and MCP servers. Each account keeps its own \
+             login."
+        }
+        "codex" => {
+            "Shared with Default: config.toml (models and MCP servers), AGENTS.md, skills, \
+             prompts and prompt history. Each account keeps its own login and conversations."
+        }
+        _ => "Each account keeps its own login and data.",
+    }
+}
+
 fn agent_card(s: &State, ink: &Ink, agent: &str, title: &str) -> El {
     let mut card = col()
         .w_full()
@@ -1065,20 +1037,33 @@ fn agent_card(s: &State, ink: &Ink, agent: &str, title: &str) -> El {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(theme::txt(title, T12M, ink.text))
-                .child(if s.settings.add_open.as_deref() == Some(agent) {
-                    el().size(0.0, 0.0)
-                } else {
-                    ghost("Add account", ink).on_press({
-                        let agent = agent.to_string();
-                        move |s: &mut State, _tx: &mut Tx| {
-                            s.settings.add_open = Some(agent.clone());
-                            s.settings.add_name = rune::edit::TextEdit::new("");
-                            s.settings.add_dir = rune::edit::TextEdit::new("");
-                            s.settings.add_error = None;
-                        }
-                    })
-                }),
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(theme::txt(title, T12M, ink.text))
+                        .child(
+                            theme::txt(shared_note(agent), T11M.lh(16.0), ink.muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    if cfg!(windows) || s.settings.add_open.as_deref() == Some(agent) {
+                        el().size(0.0, 0.0)
+                    } else {
+                        ghost("Add account", ink).on_press({
+                            let agent = agent.to_string();
+                            move |s: &mut State, _tx: &mut Tx| {
+                                s.settings.add_open = Some(agent.clone());
+                                s.settings.add_name = rune::edit::TextEdit::new("");
+                                s.settings.add_dir = rune::edit::TextEdit::new("");
+                                s.settings.add_error = None;
+                            }
+                        })
+                    },
+                ),
         );
     let view = agent_accounts(s, agent);
     match view {
@@ -1097,6 +1082,146 @@ fn agent_card(s: &State, ink: &Ink, agent: &str, title: &str) -> El {
     card
 }
 
+/// Shown for an account's login when it has none.
+const NOT_SIGNED_IN: &str = "not signed in";
+
+/// Whether the row offers Sign in: a named account with no login, or one
+/// whose login Goko cannot read. Default signs in from a terminal —
+/// `accounts::sign_in_launch` refuses it.
+fn needs_sign_in(item: &app_core::accounts::AccountView) -> bool {
+    !item.is_default
+        && item
+            .login
+            .as_deref()
+            .is_none_or(|login| login == NOT_SIGNED_IN)
+}
+
+/// What an account's "More" menu holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccountMenuItem {
+    /// Open the agent's own status command: only where Goko cannot read the
+    /// login itself, since the row already says who it is signed in as.
+    CheckLogin,
+    /// Log out and sign in again with another login.
+    Reauth,
+    Rename,
+    Remove,
+}
+
+fn account_menu_items(item: &app_core::accounts::AccountView) -> Vec<AccountMenuItem> {
+    let mut items = Vec::new();
+    if item.login.is_none() {
+        items.push(AccountMenuItem::CheckLogin);
+    }
+    if !item.is_default
+        && item
+            .login
+            .as_deref()
+            .is_some_and(|login| login != NOT_SIGNED_IN)
+    {
+        items.push(AccountMenuItem::Reauth);
+    }
+    if !item.is_default {
+        items.push(AccountMenuItem::Rename);
+        items.push(AccountMenuItem::Remove);
+    }
+    items
+}
+
+fn account_menu_anchor(agent: &str, id: &str) -> String {
+    format!("settings-account-more:{agent}:{id}")
+}
+
+/// The dot before an account's name: green for the account new tabs use,
+/// and a button on any other row that makes it that account.
+fn active_dot(ink: &Ink, agent: &str, item: &app_core::accounts::AccountView, active: bool) -> El {
+    let dot = el().size(8.0, 8.0).radius(4.0).fill(if active {
+        ink.success
+    } else {
+        ink.muted.alpha(0.35)
+    });
+    let target = el()
+        .key(format!("settings-account-use:{agent}:{}", item.id))
+        .size(20.0, 20.0)
+        .center()
+        .radius(10.0)
+        .child(dot);
+    if active {
+        return target.help("New tabs use this account");
+    }
+    let agent = agent.to_string();
+    let id = item.id.clone();
+    target
+        .role("button")
+        .label(format!("Use {} for new tabs", item.name))
+        .help("Use for new tabs")
+        .focusable(true)
+        .hover(ink.text.alpha(0.10))
+        .press(ink.text.alpha(0.16))
+        .on_press(move |s: &mut State| {
+            s.account_job(Req::AccountSetActive {
+                agent: agent.clone(),
+                id: id.clone(),
+            });
+        })
+}
+
+/// The open account's "More" menu, as a kit layer. `None` when closed, or
+/// when the account it was opened for is gone.
+pub fn account_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
+    let (agent, id) = s.settings.account_menu.clone()?;
+    let item = s
+        .data
+        .accounts
+        .as_ref()?
+        .agent(&agent)?
+        .items
+        .iter()
+        .find(|item| item.id == id)?
+        .clone();
+    let mut menu = rune_kit::Menu::new("settings-account-menu")
+        .anchor(account_menu_anchor(&agent, &id))
+        .placement(rune_kit::Placement::BottomEnd)
+        .min_width(200.0)
+        .open(true);
+    for entry in account_menu_items(&item) {
+        let agent = agent.clone();
+        let item = item.clone();
+        if entry == AccountMenuItem::Remove {
+            menu = menu.separator();
+        }
+        let label = match entry {
+            AccountMenuItem::CheckLogin => "Check login",
+            AccountMenuItem::Reauth => "Switch login",
+            AccountMenuItem::Rename => "Rename",
+            AccountMenuItem::Remove => "Remove…",
+        };
+        let entry_item = rune_kit::MenuItem::new(label).danger(entry == AccountMenuItem::Remove);
+        menu = menu.item(entry_item.on_select(move |s: &mut State| {
+            s.settings.account_menu = None;
+            match entry {
+                AccountMenuItem::CheckLogin => {
+                    s.check_account(&agent, &item.dir, &item.name, item.is_default);
+                }
+                AccountMenuItem::Reauth => s.reauth_account(&agent, &item.dir, &item.name),
+                AccountMenuItem::Rename => {
+                    s.settings.rename_open = Some((agent.clone(), item.id.clone()));
+                    s.settings.rename_text = rune::edit::TextEdit::new(&item.name);
+                    s.settings.rename_error = None;
+                }
+                AccountMenuItem::Remove => {
+                    s.settings.remove_confirm =
+                        Some((agent.clone(), item.id.clone(), item.name.clone()));
+                }
+            }
+        }));
+    }
+    Some(
+        menu.on_close(|s: &mut State| s.settings.account_menu = None)
+            .build(&s.editor.kit, layer),
+    )
+}
+
 fn account_row(
     s: &State,
     ink: &Ink,
@@ -1108,21 +1233,34 @@ fn account_row(
     let row_el = row()
         .w_full()
         .items_center()
-        .gap(8.0)
-        .child(el().size(6.0, 6.0).radius(3.0).fill(if active {
-            ink.success
-        } else {
-            ink.muted.alpha(0.3)
-        }))
+        .gap(6.0)
+        .child(active_dot(ink, agent, item, active))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
                 .child({
-                    theme::txt(&item.name, T12M, ink.text)
+                    // The name, then who it is signed in as when the agent
+                    // keeps a readable identity; signed out reads as a warning.
+                    let mut line = row()
                         .min_w(0.0)
-                        .truncate_middle()
-                        .help_when_truncated(item.name.clone())
+                        .gap(6.0)
+                        .items_center()
+                        .child(theme::txt(&item.name, T12M, ink.text));
+                    if let Some(login) = &item.login {
+                        let tone = if login == NOT_SIGNED_IN {
+                            ink.warning
+                        } else {
+                            ink.muted
+                        };
+                        line = line.child(
+                            theme::txt(login, T12, tone)
+                                .min_w(0.0)
+                                .truncate_middle()
+                                .help_when_truncated(login.clone()),
+                        );
+                    }
+                    line
                 })
                 .child({
                     theme::txt(&item.dir, T11M.lh(16.0), ink.muted)
@@ -1188,64 +1326,87 @@ fn account_row(
                 })),
         );
     }
+    // At most one button per row: Sign in while the account has no login
+    // (or Goko cannot read it). Everything else waits in the row's menu, and
+    // the dot picks the account for new tabs.
     let mut actions = row().gap(4.0).items_center();
-    {
-        let agent = agent.to_string();
-        let dir = item.dir.clone();
-        let name = item.name.clone();
-        let is_default = item.is_default;
-        actions = actions.child(ghost("Check login", ink).on_press(move |s: &mut State| {
-            s.check_account(&agent, &dir, &name, is_default);
-        }));
-    }
-    if !item.is_default {
-        let agent = agent.to_string();
-        let dir = item.dir.clone();
-        let name = item.name.clone();
-        actions = actions.child(ghost("Re-auth", ink).on_press(move |s: &mut State| {
-            s.reauth_account(&agent, &dir, &name);
-        }));
-    }
-    if !active {
-        let agent = agent.to_string();
-        let id = item.id.clone();
-        actions = actions.child(ghost("Set active", ink).on_press(move |s: &mut State| {
-            s.account_job(Req::AccountSetActive {
-                agent: agent.clone(),
-                id: id.clone(),
-            });
-        }));
-    }
-    // Default has no sign-in of its own — `accounts::sign_in_launch`
-    // refuses it; the user signs in from a terminal.
-    if !item.is_default {
+    if needs_sign_in(item) {
         let agent = agent.to_string();
         let id = item.id.clone();
         actions = actions.child(ghost("Sign in", ink).on_press(move |s: &mut State| {
             s.request_sign_in(&agent, &id);
         }));
     }
-    if !item.is_default {
-        actions = actions.child(ghost("Rename", ink).on_press({
-            let agent = agent.to_string();
-            let id = item.id.clone();
-            let current = item.name.clone();
-            move |s: &mut State| {
-                s.settings.rename_open = Some((agent.clone(), id.clone()));
-                s.settings.rename_text = rune::edit::TextEdit::new(&current);
-                s.settings.rename_error = None;
-            }
-        }));
-        actions = actions.child(ghost("Remove", ink).on_press({
-            let agent = agent.to_string();
-            let id = item.id.clone();
-            let name = item.name.clone();
-            move |s: &mut State| {
-                s.settings.remove_confirm = Some((agent.clone(), id.clone(), name.clone()));
-            }
-        }));
+    if !account_menu_items(item).is_empty() {
+        let agent = agent.to_string();
+        let id = item.id.clone();
+        let open = s.settings.account_menu.as_ref() == Some(&(agent.clone(), id.clone()));
+        actions = actions.child(
+            el().key(account_menu_anchor(&agent, &id))
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .fill(if open {
+                    ink.text.alpha(0.10)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover(ink.text.alpha(0.10))
+                .press(ink.text.alpha(0.16))
+                .role("button")
+                .label(format!("More for {}", item.name))
+                .help("More")
+                .expanded(open)
+                .focusable(true)
+                .child(theme::ic(&theme::MORE, 14.0, ink.muted))
+                .on_press(move |s: &mut State| {
+                    s.settings.account_menu = Some((agent.clone(), id.clone()));
+                }),
+        );
     }
-    row_el.child(actions)
+    let row_el = row_el.child(actions);
+    if item.unshared.is_empty() {
+        return row_el;
+    }
+    // Something this account should share with Default became its own copy
+    // (the agent rewrote a linked file, or the folder had one before): say
+    // what, and offer to share Default's again without losing the copy.
+    let agent = agent.to_string();
+    let id = item.id.clone();
+    col().w_full().gap(4.0).child(row_el).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .padding(6.0)
+            .radius(6.0)
+            .fill(ink.warning.alpha(0.08))
+            .child(
+                theme::txt(
+                    &format!(
+                        "Not shared with Default: {}. This account uses its own copy.",
+                        item.unshared.join(", ")
+                    ),
+                    T11M.lh(16.0),
+                    ink.warning,
+                )
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+            )
+            .child(
+                ghost("Share Default's", ink)
+                    .help(
+                        "Link Default's again; this account's copy is kept as a .goko-backup file",
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.account_job(Req::AccountReshare {
+                            agent: agent.clone(),
+                            id: id.clone(),
+                        });
+                    }),
+            ),
+    )
 }
 
 /// The add-account form: name, folder (typed or picked), Add/Cancel. The
@@ -1678,19 +1839,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn poll_appearance_stays_off_the_os_unless_system_is_due() {
-        let mut s = State::new(crate::test_handle());
-        // A fixed theme never asks the OS at all.
-        s.theme_choice = Theme::Dark;
-        assert!(!poll_appearance(&mut s));
-        // And inside the cadence window a System choice doesn't either.
-        s.theme_choice = Theme::System;
-        s.settings.appearance_at = Some(s.clock);
-        assert!(!poll_appearance(&mut s), "inside the five-second window");
-        assert_eq!(s.settings.appearance_at, Some(s.clock));
-    }
-
     // -- accounts: the drafts survive a refused or failed submission -------
 
     fn accounts_view() -> app_core::accounts::AccountsView {
@@ -1702,6 +1850,8 @@ mod tests {
                     name: "Default".into(),
                     dir: "/me/.claude".into(),
                     is_default: true,
+                    login: None,
+                    unshared: Vec::new(),
                 }],
             },
             codex: app_core::accounts::AgentView {
@@ -1711,6 +1861,8 @@ mod tests {
                     name: "Default".into(),
                     dir: "/me/.codex".into(),
                     is_default: true,
+                    login: None,
+                    unshared: Vec::new(),
                 }],
             },
             ..app_core::accounts::view_with(&Default::default(), None, None, None)

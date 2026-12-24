@@ -161,7 +161,7 @@ Changes the user sees:
 
 ## Related context
 
-- [rune-chrome](../../../llm/domains/rune-chrome.md): `RNC-terminal-attach`,
+- [rune-chrome](../../../../llm/domains/rune-chrome.md): `RNC-terminal-attach`,
   `RNC-terminal-splits`.
-- [gokod-daemon](../../../llm/domains/gokod-daemon.md): daemon requirements and
+- [gokod-daemon](../../../../llm/domains/gokod-daemon.md): daemon requirements and
   flow.

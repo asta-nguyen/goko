@@ -73,7 +73,7 @@ target must name the thread's project.
 
 ### BOT-capability
 
-The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hello`, never the daemon token, issue it when a bot's Home chat agent process starts, for a team lead's thread turn when its team lets the lead run workers, and for a worker's turn, keep it in memory keyed to the bot, the chat, the current turn and, for a lead or a worker, the thread and, for a worker, its dispatch, re-arm it with the new turn id at each turn of that session, refuse it once 60 seconds have passed after a turn ends until the next turn, forget it when the session closes, and allow a Home chat capability only `bot.cli.status`, `bot.cli.list`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, `bot.memory.forget`, and `bot.request.send`, a team lead capability only `bot.cli.status` and the lead's `bot.team_task.create`, `bot.team_task.list`, `bot.team_task.show`, `bot.team_task.update`, `bot.team_worker.start`, `bot.team_worker.follow_up`, `bot.team_worker.send`, `bot.team_worker.list`, `bot.team_worker.show`, `bot.team_worker.read`, `bot.team_worker.stop`, `bot.team_worker.abandon`, `bot.team_worker.reply`, `bot.team_worker.verify`, `bot.team_worker.approve`, `bot.team_worker.deny`, `bot.team_gate.create` and `bot.team_gate.resolve` requests for its own thread, and a worker capability only `bot.team_dispatch.done` and `bot.team_dispatch.ask` for its own dispatch, resolving an empty `bot_id` from the capability and refusing another bot's id.
+The system SHALL authenticate `gokoc` with a 64-hex-character capability in `Hello`, never the daemon token, issue it when a bot's Home chat agent process starts, for a team lead's thread turn when its team lets the lead run workers, and for a worker's turn, keep it in memory keyed to the bot, the chat, the current turn and, for a lead or a worker, the thread and, for a worker, its dispatch, re-arm it with the new turn id at each turn of that session, refuse it once 60 seconds have passed after a turn ends until the next turn, forget it when the session closes, check it again on every request of a connection so one opened earlier is refused with `auth_failed` once the capability has expired or been forgotten, and allow a Home chat capability only `bot.cli.status`, `bot.cli.list`, `bot.item.list`, `bot.item.get`, `bot.item.add`, `bot.item.set`, `bot.item.comment`, `bot.memory.list`, `bot.memory.forget`, and `bot.request.send`, a team lead capability only `bot.cli.status` and the lead's `bot.team_task.create`, `bot.team_task.list`, `bot.team_task.show`, `bot.team_task.update`, `bot.team_worker.start`, `bot.team_worker.follow_up`, `bot.team_worker.send`, `bot.team_worker.list`, `bot.team_worker.show`, `bot.team_worker.read`, `bot.team_worker.stop`, `bot.team_worker.abandon`, `bot.team_worker.reply`, `bot.team_worker.verify`, `bot.team_worker.approve`, `bot.team_worker.deny`, `bot.team_gate.create` and `bot.team_gate.resolve` requests for its own thread, and a worker capability only `bot.team_dispatch.done` and `bot.team_dispatch.ask` for its own dispatch, resolving an empty `bot_id` from the capability and refusing another bot's id.
 
 #### Scenario: A bot capability asks for items
 
@@ -121,7 +121,7 @@ Evidence: `crates/bots/src/capability.rs`, `crates/bots/src/chat.rs`, `crates/da
 
 ### BOT-chat
 
-The system SHALL run one ACP turn at a time per chat, use the bot home for all Home chat turns, persist the user message before prompting, stream `agent_message_chunk` text as `bot.chat.delta`, persist tool calls, tool results, thoughts, and the final text, cap every message body at 1 MiB with a `truncated` marker, queue one owner send to a running Home chat and refuse a third owner send with `busy`, queue up to 16 bot requests to a Home chat in arrival order, run a request turn with its hidden request block and one marked user message, run an answer turn with its hidden answer block without appending a second user message, cancel with `session/cancel`, and close an idle session after 30 minutes without a turn or an open permission request.
+The system SHALL run one ACP turn at a time per chat, use the bot home for all Home chat turns, persist the user message before prompting, stream `agent_message_chunk` text as `bot.chat.delta`, persist tool calls, tool results, thoughts, and the final text, cap every message body at 512 KiB with a `truncated` marker so one message always fits a protocol frame, return a chat history page of at most 512 KiB of bodies and report the rest as older pages, give every turn 90 s to start its agent and 30 s to configure it, queue one owner send to a running Home chat and refuse a third owner send with `busy`, queue up to 16 bot requests to a Home chat in arrival order, run a request turn with its hidden request block and one marked user message, run an answer turn with its hidden answer block without appending a second user message, cancel with `session/cancel` and end the turn as `cancelled` after 30 s if the agent never confirms, and close an idle session after 30 minutes without a turn or an open permission request.
 
 #### Scenario: A streaming turn
 
@@ -129,11 +129,17 @@ The system SHALL run one ACP turn at a time per chat, use the bot home for all H
 - WHEN the owner sends "hello"
 - THEN the daemon persists the user message, prompts the agent in the bot home, emits deltas, and persists the final assistant text when the turn ends
 
-#### Scenario: A tool body over 1 MiB
+#### Scenario: A tool body over 512 KiB
 
-- GIVEN an agent tool call whose body exceeds 1 MiB
+- GIVEN an agent tool call whose body exceeds 512 KiB
 - WHEN the turn persists it
 - THEN the stored body carries `truncated: true` and the full output is not stored
+
+#### Scenario: An agent that never answers
+
+- GIVEN a Home chat turn whose agent ignores `session/cancel`
+- WHEN the owner cancels
+- THEN the turn ends as `cancelled` within 30 s, the agent process is stopped, and a queued message runs
 
 #### Scenario: A queued send
 
@@ -463,7 +469,7 @@ Evidence: `crates/bots/src/request.rs`, `crates/bots/src/chat.rs`, `crates/bots/
 
 ### BOT-restart
 
-The system SHALL keep `bot.db` and bot homes across app and daemon restarts, mark a Home chat turn that was running when the daemon stopped as `interrupted`, keep the user message while the partial assistant text is lost, start a new Home session on the next send, mark a running bot request `failed` with an error answer to its sender, and start the queued bot requests for unpaused targets whose Home chat is idle; a `bot.db` that cannot be opened leaves terminals working and `bot.*` returning `internal` with a hint.
+The system SHALL keep `bot.db` and bot homes across app and daemon restarts, mark a Home chat turn that was running when the daemon stopped as `interrupted`, keep the user message while the partial assistant text is lost, keep an owner message that was still queued as a user message followed by an `interrupted` turn, start a new Home session on the next send, mark a running bot request `failed` with an error answer to its sender, and start the queued bot requests for unpaused targets whose Home chat is idle; a `bot.db` that cannot be opened leaves terminals working and `bot.*` returning `internal` with a hint.
 
 #### Scenario: A daemon restart mid-turn
 

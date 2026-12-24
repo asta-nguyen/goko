@@ -974,6 +974,11 @@ const PROJECTS_HEADER_KEY: &str = "sidebar-projects-header";
 /// The new-session picker's option for a custom command; agent ids never
 /// start with `:`.
 const PICK_CUSTOM: &str = ":custom";
+/// Joins an agent and one of its accounts in a New session option's id:
+/// `claude:account:work1` starts Claude Code on that account.
+const PICK_ACCOUNT: &str = ":account:";
+/// The narrowest the New session list gets while it lists accounts.
+const ACCOUNT_LIST_WIDTH: f32 = 340.0;
 /// The workspace picker's one extra option; workspace ids never start with `:`.
 const PICK_NEW_WORKSPACE: &str = ":new";
 /// The buttons on a workspace's own row.
@@ -1016,19 +1021,52 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
     }
     let mut agents: Vec<&data::AgentInfo> = s.data.agents.iter().collect();
     agents.sort_by_key(|agent| agent.id != "shell");
-    let mut options: Vec<rune_kit::ComboboxOption> = agents
-        .into_iter()
-        .map(|agent| {
-            let mut option = rune_kit::ComboboxOption::new(&agent.id, &agent.label);
-            if !agent.available {
-                option.disabled = true;
-                if let Some(binary) = &agent.binary {
-                    option.detail = format!("{binary} not found on PATH");
-                }
+    let mut options: Vec<rune_kit::ComboboxOption> = Vec::new();
+    for agent in agents {
+        let mut option = rune_kit::ComboboxOption::new(&agent.id, &agent.label);
+        if !agent.available {
+            option.disabled = true;
+            if let Some(binary) = &agent.binary {
+                option.detail = format!("{binary} not found on PATH");
             }
-            option
-        })
-        .collect();
+            options.push(option);
+            continue;
+        }
+        let accounts = s
+            .data
+            .accounts
+            .as_ref()
+            .and_then(|view| view.agent(&agent.id))
+            .filter(|view| view.items.len() > 1 && !cfg!(windows));
+        let Some(accounts) = accounts else {
+            options.push(option);
+            continue;
+        };
+        // With named accounts, the agent's rows sit under a header naming it,
+        // one per account: name and who it is signed in as. The active
+        // account comes first and keeps the agent's own id, so it starts the
+        // way the plain row did; the others start their account, so two tabs
+        // can run two accounts without switching the active one in between.
+        let active = accounts
+            .items
+            .iter()
+            .find(|item| item.id == accounts.active)
+            .or_else(|| accounts.items.iter().find(|item| item.is_default));
+        let others = accounts
+            .items
+            .iter()
+            .filter(|item| !active.is_some_and(|active| active.id == item.id));
+        for item in active.into_iter().chain(others) {
+            let id = if active.is_some_and(|active| active.id == item.id) {
+                agent.id.clone()
+            } else {
+                format!("{}{PICK_ACCOUNT}{}", agent.id, item.id)
+            };
+            let mut row = rune_kit::ComboboxOption::new(id, &item.name).in_group(&agent.label);
+            row.detail = account_detail(item);
+            options.push(row);
+        }
+    }
     options.push(rune_kit::ComboboxOption::new(
         PICK_CUSTOM,
         "Custom command…",
@@ -1041,11 +1079,24 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
     )
     .label("New session")
     .search_placeholder("Shell, agent or command")
-    .width(from.width)
+    // Account rows show a full email beside the name: give them room.
+    .width(if options.iter().any(|option| !option.group.is_empty()) {
+        from.width.max(ACCOUNT_LIST_WIDTH)
+    } else {
+        from.width
+    })
     .placement(rune_kit::Placement::BottomEnd)
     .anchor(from.anchor.clone())
     .on_choose(|st: &mut State, id: &str, _tx: &mut Tx| start_picked_session(st, id))
     .build(&s.editor.kit, layer);
+}
+
+/// The New session row's second line for an account: who it is signed in
+/// as, and whether it is the active one.
+fn account_detail(item: &app_core::accounts::AccountView) -> String {
+    // `login` is already worded for display, and `None` when the agent keeps
+    // nothing Goko can read: then the row says nothing about the sign-in.
+    item.login.clone().unwrap_or_default()
 }
 
 /// Start what the new-session picker chose. From a row: in that row's
@@ -1065,7 +1116,15 @@ fn start_picked_session(s: &mut State, id: &str) {
         "shell" if in_view => {
             s.new_shell_tab_with(true);
         }
-        agent => s.request_session_argv_with(target, agent.to_string(), true),
+        id => match id.split_once(PICK_ACCOUNT) {
+            Some((agent, account)) => s.request_session_argv_on(
+                target,
+                agent.to_string(),
+                Some(account.to_string()),
+                true,
+            ),
+            None => s.request_session_argv_with(target, id.to_string(), true),
+        },
     }
 }
 
@@ -2497,6 +2556,28 @@ mod tests {
     use crate::test_handle;
 
     #[test]
+    fn an_account_row_says_who_it_is_signed_in_as_only_when_known() {
+        let item = |login: Option<&str>| app_core::accounts::AccountView {
+            id: "a1".into(),
+            name: "work".into(),
+            dir: "/accts/work".into(),
+            is_default: false,
+            login: login.map(str::to_owned),
+            unshared: Vec::new(),
+        };
+        assert_eq!(
+            account_detail(&item(Some("not signed in"))),
+            "not signed in"
+        );
+        assert_eq!(
+            account_detail(&item(Some("me@example.com"))),
+            "me@example.com"
+        );
+        // An agent that keeps no readable identity: say nothing about it.
+        assert_eq!(account_detail(&item(None)), "");
+    }
+
+    #[test]
     fn the_sidebar_width_is_clamped_to_its_range() {
         assert_eq!(clamp_width(219.0), MIN_SIDEBAR_W);
         assert_eq!(clamp_width(220.0), 220.0);
@@ -2619,6 +2700,8 @@ mod tests {
                     name: "Default".into(),
                     dir: "/home/user/.claude".into(),
                     is_default: true,
+                    login: None,
+                    unshared: Vec::new(),
                 }],
             },
             codex: app_core::accounts::AgentView {

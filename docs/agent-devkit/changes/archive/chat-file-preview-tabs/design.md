@@ -43,6 +43,6 @@ Clicking a local file link in Goko chat or terminal output opens a read-only fil
 
 ## Related context
 
-- [Goko bots](../../../llm/domains/goko-bots.md)
-- [Rune chrome](../../../llm/domains/rune-chrome.md)
-- [Rune editor](../../../llm/domains/rune-editor.md)
+- [Goko bots](../../../../llm/domains/goko-bots.md)
+- [Rune chrome](../../../../llm/domains/rune-chrome.md)
+- [Rune editor](../../../../llm/domains/rune-editor.md)

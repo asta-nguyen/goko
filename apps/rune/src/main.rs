@@ -106,6 +106,8 @@ pub struct State {
     tabs_saved: Option<String>,
     tabs_save_pending: Option<String>,
     tabs_save_retry_at: f64,
+    /// The startup read of the saved layout failed or was refused and is due again.
+    tabs_read_due: bool,
     /// The tab bar's drag to reorder, in positions among the visible tabs.
     tab_reorder: rune_kit::shell::Reorder,
     /// A pane has the pointer pressed in a drag: its program hears the drag's own
@@ -297,6 +299,9 @@ pub struct State {
     /// What the OS last reported: `true` when dark. Only consulted while
     /// `theme_choice` is `System`.
     os_dark: bool,
+    /// The appearance `settings::follow_os_appearance` already asked to
+    /// apply, so a view that runs again before it lands asks once.
+    os_dark_asked: std::cell::Cell<Option<bool>>,
     /// Scroll speed multiplier for terminal and editor/diff scrolling.
     pub scroll_speed: f32,
     /// Whether the OS reports the window focused; done sounds stay silent
@@ -359,6 +364,7 @@ impl State {
             tabs_saved: None,
             tabs_save_pending: None,
             tabs_save_retry_at: 0.0,
+            tabs_read_due: false,
             tab_reorder: rune_kit::shell::Reorder::new().gap(4.0),
             pane_drag_held: false,
             #[cfg(test)]
@@ -455,6 +461,7 @@ impl State {
             settings: settings::SettingsState::default(),
             theme_choice: theme::Theme::Dark,
             os_dark: true,
+            os_dark_asked: std::cell::Cell::new(None),
             scroll_speed: 1.0,
             window_focused: true,
             sound_done: true,
@@ -807,10 +814,11 @@ impl State {
         // A preview tab's text belongs to the tab, not to the editor.
         if let backend::Req::PreviewPath { token, .. } = &reply.req {
             let result = reply.result.and_then(|data| match data {
-                backend::ReplyData::File(file) => Ok(file),
+                backend::ReplyData::Preview(read) => Ok(read),
                 _ => Err("unexpected file preview response".into()),
             });
-            self.preview.apply(*token, result);
+            let viewing = file_preview::viewing(self);
+            self.preview.apply(*token, result, viewing);
             return;
         }
         if let backend::Req::WorktreeBranches { project_id } = &reply.req {
@@ -1041,6 +1049,26 @@ impl State {
                     self.request_usage();
                 } else if let Err(error) = &reply.result {
                     self.notice = Some(error.clone());
+                }
+                return;
+            }
+            backend::Req::AccountReshare { .. } => {
+                match reply.result {
+                    Ok(backend::ReplyData::Reshared { accounts, shared }) => {
+                        self.data.accounts = Some(accounts);
+                        self.notice = Some(if shared.is_empty() {
+                            "Nothing could be shared again; the account keeps its own copies"
+                                .to_string()
+                        } else {
+                            format!(
+                                "Shared with Default again: {}. The account's own copies \
+                                 are kept beside them as .goko-backup files.",
+                                shared.join(", ")
+                            )
+                        });
+                    }
+                    Err(error) => self.notice = Some(error),
+                    _ => {}
                 }
                 return;
             }
@@ -1301,10 +1329,13 @@ impl State {
                 return;
             }
             backend::Req::GetSetting { key } if key == panes::TABS_KEY => {
-                self.tabs_pending = Some(match &reply.result {
-                    Ok(backend::ReplyData::Setting(raw)) => raw.clone(),
-                    _ => None,
-                });
+                // A failed read is not "nothing saved": ask again, save nothing meanwhile.
+                let Ok(backend::ReplyData::Setting(raw)) = &reply.result else {
+                    self.tabs_read_due = true;
+                    self.tabs_save_retry_at = self.clock + panes::TABS_SAVE_RETRY_SECS;
+                    return;
+                };
+                self.tabs_pending = Some(raw.clone());
                 self.restore_tabs();
                 return;
             }
@@ -1379,6 +1410,7 @@ pub(crate) fn test_handle() -> rune::AppHandle<State> {
 /// Settings replaces the whole column like App.tsx's settingsMode;
 /// Editor/Terminal keep the tab strip + controls and swap only the content.
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    settings::follow_os_appearance(s, cx.system_dark());
     let ink = &s.ink;
     let workspace = if s.view == View::Settings {
         col()
@@ -1492,6 +1524,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(menu) = file_preview::menu_layer(s, &mut layer) {
         root = root.child(menu);
     }
+    if s.view == View::Settings
+        && let Some(menu) = settings::account_menu_layer(s, &mut layer)
+    {
+        root = root.child(menu);
+    }
     // The New-worktree form is a modal layer too: it mounts above the app
     // while `sidebar_input` shields the keyboard for it.
     if let Some(form) = editor::worktree_form::layer(s, &mut layer) {
@@ -1593,7 +1630,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
         }),
     );
     // The tabs' layout comes back once the daemon's session list is in too.
-    let _ = backend::enqueue(
+    s.tabs_read_due = !backend::enqueue(
         &mut s.editor.backend,
         backend::Job::project(backend::Req::GetSetting {
             key: panes::TABS_KEY.to_string(),
@@ -1673,8 +1710,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
 }
 
 /// `AppSpec::poll`: drain the daemon's events and the session replies it
-/// is waiting for, then the editor housekeeping — quit-guard swizzle
-/// install, cancelled-close reopen, search debounce, save-resume
+/// is waiting for, then the editor housekeeping — cancelled-close reopen, search debounce, save-resume
 /// navigation, queued external opens, and pending line reveals.
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
@@ -1755,7 +1791,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(remaining) = s.capture_remaining(now) {
         tx.wake_after(std::time::Duration::from_secs_f64(remaining.max(0.01)));
     }
-    editor::quit_guard::poll_install();
     editor::navigation::reopen_if_cancelled(s);
     changed |= editor::search::poll(s, now, tx);
     if let Some(pending) = s.editor.pending_apply.take() {
@@ -1765,6 +1800,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= terminal_branch::poll(s, now, tx);
+    // File tabs follow the shown project and re-read files changed on disk.
+    changed |= file_preview::poll(s, now, tx);
     changed |= editor::branch::poll(&mut s.editor, s.view == View::Editor, now, tx);
     changed |= editor::autorefresh::poll(
         &mut s.editor,
@@ -1832,7 +1869,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // the `System` theme checks the OS appearance on the same tick.
     changed |= s.poll_usage(now);
     s.idle_wake.arm(tx, 5.0);
-    changed |= settings::poll_appearance(s);
     settings::sync_acp_drafts(s);
     if let Some(doc) = s.editor.doc.as_mut()
         && let Some(line) = doc.reveal_line.take()
@@ -1852,6 +1888,18 @@ fn on_close(s: &mut State, tx: &mut Tx) {
     editor::navigation::on_window_close(s, tx);
 }
 
+/// Rune's quit consent hook (⌘Q, Dock Quit, logout, `request_quit` on every
+/// desktop OS): dirty drafts defer the quit and raise the Save/Discard/Cancel
+/// guard; the guard's Save or Discard then quits with `AppHandle::quit`.
+fn on_quit_request(s: &mut State, _tx: &mut Tx) -> rune::QuitResponse {
+    if s.editor.has_dirty_doc() {
+        editor::navigation::on_quit_vetoed(s);
+        rune::QuitResponse::Defer
+    } else {
+        rune::QuitResponse::Quit
+    }
+}
+
 /// Real quit (post-veto or clean): shut the backend, ACP and daemon
 /// runtimes down with the app — `Backend::shutdown` refuses new jobs, lets
 /// accepted mutating jobs finish, then joins; `Acp::shutdown` joins its
@@ -1866,7 +1914,6 @@ fn on_quit(s: &mut State, _tx: &mut Tx) {
     s.editor.acp.shutdown();
     s.editor.lsp.shutdown();
     s.daemon.shutdown();
-    s.editor.sync_quit_dirty();
 }
 
 /// Unhandled keys: the Terminal view hands them to the attached session's
@@ -1991,6 +2038,7 @@ fn shortcut_owned(s: &State) -> bool {
         || s.handoff.open
         || s.editor.guard.is_some()
         || s.preview.menu.is_some()
+        || s.settings.account_menu.is_some()
         || s.askpass.is_some()
         || s.editor.quick_open.open
         || s.editor.project_picker.open
@@ -2235,6 +2283,7 @@ fn main() {
     .titlebar(rune::Titlebar::new(48.0))
     .keep_running()
     .on_close(on_close)
+    .on_quit_request(on_quit_request)
     .on_quit(on_quit)
     .on_modifiers(on_modifiers)
     .on_ime(on_ime)

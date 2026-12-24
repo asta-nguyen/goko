@@ -2,36 +2,27 @@
 
 ## Changes
 
-- [History refresh and branch pills](changes/history-refresh-branch-pills/delta.md)
-
-- [Needs you: jump to a waiting terminal](changes/needs-you/delta.md)
-
-- [Current branch in Terminal](changes/terminal-current-branch/delta.md)
-
-- [Daemon-owned terminal state: first paint on attach](changes/daemon-terminal-state/design.md) ([tasks](changes/daemon-terminal-state/tasks.md), [delta](changes/daemon-terminal-state/delta.md))
-
-- [Native Rune language servers](changes/rune-native-lsp/design.md) ([tasks](changes/rune-native-lsp/tasks.md))
-
-- [Native Rune editor](changes/rune-native-editor/design.md) ([tasks](changes/rune-native-editor/tasks.md), [delta](changes/rune-native-editor/delta.md))
-
-- [Terminal engine: replace alacritty_terminal with libghostty-vt](changes/2026-11-20-terminal-engine-ghostty/design.md) ([tasks](changes/2026-11-20-terminal-engine-ghostty/tasks.md))
-
-- [Goko Bots](changes/2026-11-23-goko-bots/design.md) ([tasks](changes/2026-11-23-goko-bots/tasks.md))
-
-- [Bot agent launch](changes/2026-11-24-bot-agent-launch/design.md) ([tasks](changes/2026-11-24-bot-agent-launch/tasks.md), [delta](changes/2026-11-24-bot-agent-launch/delta.md))
-
-- [Bots UI/UX: tabs, Settings form, and chat](changes/bots-uiux/delta.md)
-
-- [Bot team runs and presets](changes/bot-team-runs/design.md) ([tasks](changes/bot-team-runs/tasks.md), [delta](changes/bot-team-runs/delta.md))
-
-- [Bot team coordinator](changes/bot-team-coordinator/design.md) ([tasks](changes/bot-team-coordinator/tasks.md), [delta](changes/bot-team-coordinator/delta.md))
-
-- [Chat file preview tabs](changes/chat-file-preview-tabs/design.md) ([tasks](changes/chat-file-preview-tabs/tasks.md), [delta](changes/chat-file-preview-tabs/delta.md))
-
-- [Bot project runs](changes/bot-project-runs/design.md) ([tasks](changes/bot-project-runs/tasks.md), [delta](changes/bot-project-runs/delta.md))
+- [Mobile bots](changes/2026-11-23-mobile-bots/design.md) ([tasks](changes/2026-11-23-mobile-bots/tasks.md), [delta](changes/2026-11-23-mobile-bots/delta.md), [handoff](changes/2026-11-23-mobile-bots/handoff.md)): not started, waiting on a scope refresh
+- [Bot thread debug](changes/bot-thread-debug/delta.md): the debug page exists but is not wired in, and the delta is not in the wiki
 
 ## Archived changes
 
+- [Bot project skills](changes/archive/bot-project-skills/design.md) ([tasks](changes/archive/bot-project-skills/tasks.md), [delta](changes/archive/bot-project-skills/delta.md))
+- [History refresh and branch pills](changes/archive/history-refresh-branch-pills/delta.md)
+- [Needs you: jump to a waiting terminal](changes/archive/needs-you/delta.md)
+- [Current branch in Terminal](changes/archive/terminal-current-branch/delta.md)
+- [Daemon-owned terminal state: first paint on attach](changes/archive/daemon-terminal-state/design.md) ([tasks](changes/archive/daemon-terminal-state/tasks.md), [delta](changes/archive/daemon-terminal-state/delta.md))
+- [Native Rune language servers](changes/archive/rune-native-lsp/design.md) ([tasks](changes/archive/rune-native-lsp/tasks.md))
+- [Native Rune editor](changes/archive/rune-native-editor/design.md) ([tasks](changes/archive/rune-native-editor/tasks.md), [delta](changes/archive/rune-native-editor/delta.md))
+- [Terminal engine: replace alacritty_terminal with libghostty-vt](changes/archive/2026-11-20-terminal-engine-ghostty/design.md) ([tasks](changes/archive/2026-11-20-terminal-engine-ghostty/tasks.md))
+- [Goko Bots](changes/archive/2026-11-23-goko-bots/design.md) ([tasks](changes/archive/2026-11-23-goko-bots/tasks.md))
+- [Bot agent launch](changes/archive/2026-11-24-bot-agent-launch/design.md) ([tasks](changes/archive/2026-11-24-bot-agent-launch/tasks.md), [delta](changes/archive/2026-11-24-bot-agent-launch/delta.md))
+- [Bots UI/UX: tabs, Settings form, and chat](changes/archive/bots-uiux/delta.md)
+- [Bot team runs and presets](changes/archive/bot-team-runs/design.md) ([tasks](changes/archive/bot-team-runs/tasks.md), [delta](changes/archive/bot-team-runs/delta.md))
+- [Bot team coordinator](changes/archive/bot-team-coordinator/design.md) ([tasks](changes/archive/bot-team-coordinator/tasks.md), [delta](changes/archive/bot-team-coordinator/delta.md))
+- [Chat file preview tabs](changes/archive/chat-file-preview-tabs/design.md) ([tasks](changes/archive/chat-file-preview-tabs/tasks.md), [delta](changes/archive/chat-file-preview-tabs/delta.md))
+- [Bot project runs](changes/archive/bot-project-runs/design.md) ([tasks](changes/archive/bot-project-runs/tasks.md), [delta](changes/archive/bot-project-runs/delta.md))
+- [Audit fixes (2026-12-23)](changes/archive/2026-12-23-audit-fixes/tasks.md)
 - [Confirm closing live terminals](changes/archive/2026-12-14-confirm-terminal-close/delta.md)
 
 - [Bot team chat](changes/archive/bot-team-chat/design.md) ([tasks](changes/archive/bot-team-chat/tasks.md), [delta](changes/archive/bot-team-chat/delta.md))

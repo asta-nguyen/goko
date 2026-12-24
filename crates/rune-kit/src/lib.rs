@@ -15,7 +15,6 @@
 //! and their content as a separate `El` that the view mounts at the root with [`root`], so it
 //! draws above later siblings and escapes clipping ancestors.
 
-mod accordion;
 mod actions;
 mod badge;
 mod budget;
@@ -50,7 +49,6 @@ mod scroll_bar;
 mod segmented;
 mod select;
 pub mod shell;
-mod shortcut_recorder;
 mod switch;
 pub mod syntax;
 mod table;
@@ -58,8 +56,6 @@ mod text_input;
 mod toast;
 mod tree;
 
-pub use accordion::Accordion;
-pub use accordion::AccordionItem;
 pub use actions::Button;
 #[allow(deprecated)]
 pub use actions::ButtonSize;
@@ -77,9 +73,6 @@ pub use combobox::ComboboxAction;
 pub use combobox::ComboboxOption;
 pub use combobox::ComboboxState;
 pub use dialog::Dialog;
-pub use feedback::Loader;
-pub use feedback::Progress;
-pub use feedback::ProgressCircle;
 pub use feedback::Spinner;
 pub use field::Field;
 pub use keybind::Keybind;
@@ -136,19 +129,6 @@ pub use scroll_bar::scroll_bar;
 pub use segmented::SegmentedControl;
 pub use select::Select;
 pub use select::SelectAppearance;
-pub use shell::Page;
-pub use shell::PaneState;
-pub use shell::Sidebar;
-pub use shell::SidebarHeader;
-pub use shell::SidebarRow;
-pub use shell::SidebarSection;
-pub use shell::SplitView;
-pub use shell::TabStrip;
-pub use shell::Toolbar;
-pub use shell::WindowTitlebar;
-pub use shortcut_recorder::ShortcutRecorder;
-pub use shortcut_recorder::ShortcutRecorderState;
-pub use shortcut_recorder::shortcut_error_message;
 pub use switch::Switch;
 pub use table::Cell;
 pub use table::SortDir;

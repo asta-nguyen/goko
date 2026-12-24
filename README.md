@@ -67,7 +67,7 @@ instead.
 - Rust stable, installed with [rustup](https://rustup.rs/).
 - macOS: Xcode Command Line Tools (`xcode-select --install`).
 - Linux: a C toolchain, `git`, `pkg-config`, and the font, X11/Wayland and GPU
-  libraries that `winit`/`wgpu` need. On Debian or Ubuntu:
+  libraries that Rune needs. On Debian or Ubuntu:
   `sudo apt-get install build-essential pkg-config libfontconfig1-dev libwayland-dev
   libxkbcommon-dev libx11-dev libxcb1-dev libxkbcommon-x11-dev libvulkan-dev`.
 - Windows: Rust stable with the MSVC toolchain (the default `stable-x86_64-pc-windows-msvc`

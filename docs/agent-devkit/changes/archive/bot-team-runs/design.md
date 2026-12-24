@@ -73,7 +73,7 @@ Save that team's roster and role guidance as a reusable **Team preset**. The sam
 
 ## Related context
 
-- [Goko Bots wiki](../../../llm/domains/goko-bots.md)
+- [Goko Bots wiki](../../../../llm/domains/goko-bots.md)
 
 ## Previous work
 

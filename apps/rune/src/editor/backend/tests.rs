@@ -1570,6 +1570,34 @@ fn a_binary_image_gets_a_preview_and_a_binary_blob_does_not() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_preview_inside_a_checkout_is_not_read_once_it_resolves_outside() {
+    let dir = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("rune-preview-contained-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("repo")).unwrap();
+    std::fs::write(dir.join("repo/inside.txt"), "in\n").unwrap();
+    std::fs::write(dir.join("outside.txt"), "out\n").unwrap();
+    let link = dir.join("repo/link.txt");
+    std::os::unix::fs::symlink(dir.join("repo/inside.txt"), &link).unwrap();
+    let at = PreviewCheckout {
+        project_id: "p1".into(),
+        checkout: dir.join("repo").to_string_lossy().into_owned(),
+        relative: "link.txt".into(),
+    };
+    assert!(preview_contained(&link, Some(&at)).is_ok());
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(dir.join("outside.txt"), &link).unwrap();
+    assert!(preview_contained(&link, Some(&at)).is_err());
+    assert!(
+        preview_contained(&link, None).is_ok(),
+        "a file outside any project"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn preview_path_reads_any_regular_file_with_the_checkout_bounds() {
     let dir = std::fs::canonicalize(std::env::temp_dir())
@@ -1930,6 +1958,22 @@ fn a_created_folder_shows_as_an_empty_row_and_a_created_file_opens() {
     );
 }
 
+/// A checked `src` trash that Rune then moved.
+fn trash_done(e: &mut EditorState, key: &str) {
+    e.apply_reply(reply(
+        Req::TrashPath { path: "src".into() },
+        0,
+        Some(key.to_string()),
+        Ok(ReplyData::TrashEntry("/c/src".into())),
+    ));
+    let queued = e
+        .trash_queue
+        .pop()
+        .expect("the worker's answer waits for Rune");
+    assert_eq!(queued.entry, std::path::Path::new("/c/src"));
+    e.trash_finished(&queued.path, queued.checkout_key.as_deref(), Ok(()));
+}
+
 #[test]
 fn a_trash_reply_refreshes_and_closes_a_clean_open_doc_but_keeps_a_draft() {
     let (backend, jobs) = channel_backend();
@@ -1939,18 +1983,18 @@ fn a_trash_reply_refreshes_and_closes_a_clean_open_doc_but_keeps_a_draft() {
     let key = e.checkout_key.clone().unwrap();
     let req = || Req::TrashPath { path: "src".into() };
     e.doc = Some(OpenDoc::new("src/a.txt", &text_file("x")));
-    e.apply_reply(reply(req(), 0, Some(key.clone()), Ok(ReplyData::Ok)));
+    trash_done(&mut e, &key);
     assert!(e.doc.is_none(), "the clean doc closed with its folder");
     assert!(
         jobs.try_iter().any(|j| matches!(j.req, Req::FileList)),
         "the tree re-reads"
     );
     e.doc = Some(OpenDoc::new("other.txt", &text_file("x")));
-    e.apply_reply(reply(req(), 0, Some(key.clone()), Ok(ReplyData::Ok)));
+    trash_done(&mut e, &key);
     assert!(e.doc.is_some(), "an unrelated doc stays");
     e.doc = Some(OpenDoc::new("src/a.txt", &text_file("x")));
     e.doc.as_mut().unwrap().code.edit.text = "edited".into();
-    e.apply_reply(reply(req(), 0, Some(key.clone()), Ok(ReplyData::Ok)));
+    trash_done(&mut e, &key);
     assert!(e.doc.is_some(), "a draft is kept");
     assert!(e.notice.as_ref().is_some_and(|n| n.text.contains("Trash")));
     e.notice = None;
@@ -3001,6 +3045,8 @@ fn agent_argv_serves_the_presets_without_accounts() {
         &Job::project(Req::AgentArgv {
             agent: "shell".into(),
             token: 1,
+            account: None,
+            cwd: None,
         }),
     );
     let Ok(ReplyData::AgentArgv(argv)) = &reply.result else {
@@ -3016,6 +3062,8 @@ fn agent_argv_serves_the_presets_without_accounts() {
             &Job::project(Req::AgentArgv {
                 agent: agent.into(),
                 token: 2,
+                account: None,
+                cwd: None,
             }),
         );
         if let Err(error) = &reply.result {
@@ -3050,6 +3098,8 @@ fn agent_argv_refuses_a_missing_account_folder() {
         &Job::project(Req::AgentArgv {
             agent: "claude".into(),
             token: 1,
+            account: None,
+            cwd: None,
         }),
     );
     let Err(error) = &reply.result else {
@@ -3148,6 +3198,8 @@ fn named_account_launches_and_sign_in_and_usage_read() {
         &Job::project(Req::AgentArgv {
             agent: "claude".into(),
             token: 1,
+            account: None,
+            cwd: None,
         }),
     );
     let Ok(ReplyData::AgentArgv(argv)) = &reply.result else {
@@ -3159,6 +3211,73 @@ fn named_account_launches_and_sign_in_and_usage_read() {
             .any(|arg| arg == &format!("CLAUDE_CONFIG_DIR={}", acct_dir.display())),
         "named account's env folder: {argv:?}"
     );
+    assert!(
+        !argv.iter().any(|arg| arg == "--mcp-config"),
+        "nothing to share while Default has no MCP servers: {argv:?}"
+    );
+
+    // Default's MCP servers reach the named account through --mcp-config;
+    // its own profile (and sign-in) is never touched.
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    std::fs::write(
+        home.path().join(".claude/.claude.json"),
+        r#"{"mcpServers":{"openez":{"command":"openez","args":["mcp"]}}}"#,
+    )
+    .unwrap();
+    let reply = run_job(
+        &storage,
+        &Job::project(Req::AgentArgv {
+            agent: "claude".into(),
+            token: 2,
+            account: None,
+            cwd: Some(home.path().display().to_string()),
+        }),
+    );
+    let Ok(ReplyData::AgentArgv(argv)) = &reply.result else {
+        panic!("expected AgentArgv, got {:?}", reply.result);
+    };
+    let at = argv
+        .iter()
+        .position(|arg| arg == "--mcp-config")
+        .unwrap_or_else(|| panic!("Default's MCP servers are shared: {argv:?}"));
+    let shared = std::fs::read_to_string(&argv[at + 1]).unwrap();
+    assert!(shared.contains("openez"), "{shared}");
+    assert!(!acct_dir.join(".claude.json").exists());
+
+    // A launch can pick its account: Default here while "work" is active,
+    // so two tabs can run two accounts without switching the active one.
+    let reply = run_job(
+        &storage,
+        &Job::project(Req::AgentArgv {
+            agent: "claude".into(),
+            token: 3,
+            account: Some("default".into()),
+            cwd: None,
+        }),
+    );
+    let Ok(ReplyData::AgentArgv(argv)) = &reply.result else {
+        panic!("expected AgentArgv, got {:?}", reply.result);
+    };
+    assert!(
+        !argv
+            .iter()
+            .any(|arg| arg.starts_with("CLAUDE_CONFIG_DIR=") || arg == "--mcp-config"),
+        "Default launches as before: {argv:?}"
+    );
+    let reply = run_job(
+        &storage,
+        &Job::project(Req::AgentArgv {
+            agent: "claude".into(),
+            token: 4,
+            account: Some("gone".into()),
+            cwd: None,
+        }),
+    );
+    assert!(
+        reply.result.is_err(),
+        "a removed account is refused, never swapped"
+    );
+    std::fs::remove_file(home.path().join(".claude/.claude.json")).unwrap();
 
     // The sign-in session argv: the quoted folder is one word.
     let reply = run_job(
@@ -3211,6 +3330,8 @@ fn named_account_launches_and_sign_in_and_usage_read() {
         let launch = Job::project(Req::AgentArgv {
             agent: agent.clone(),
             token: 3,
+            account: None,
+            cwd: None,
         });
         let Ok(ReplyData::AgentArgv(argv)) = run_job(&storage, &launch).result else {
             panic!("expected the Devin preset to launch");
@@ -3370,10 +3491,21 @@ fn handoff_backend_launches(
     );
     assert_eq!(&argv[argv.len() - 3..], ["--resume", id, "--fork-session"]);
     assert!(!argv.iter().any(|word| word.ends_with(".jsonl")));
+    // An account that keeps a history folder of its own is not linked over,
+    // so it cannot fork Default's conversation.
+    std::fs::create_dir_all(claude_dir.join("projects")).unwrap();
     let error = launch("claude", claude_id, Some(source.clone())).unwrap_err();
     assert!(error.contains("does not share"), "{error}");
-    std::os::unix::fs::symlink(home.join(".claude/projects"), claude_dir.join("projects")).unwrap();
+    // Without one, the launch links Default's history in first, even though
+    // it appeared after the account was added.
+    std::fs::remove_dir(claude_dir.join("projects")).unwrap();
     assert!(launch("claude", claude_id, Some(source)).is_ok());
+    assert!(
+        std::fs::symlink_metadata(claude_dir.join("projects"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     let after = app_core::accounts::read(storage.as_ref().unwrap());
     assert_eq!(after.claude.active, before.claude.active);
     assert_eq!(after.codex.active, before.codex.active);

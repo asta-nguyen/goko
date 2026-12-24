@@ -18,11 +18,35 @@ pub struct PopupItem {
     leading: Option<El>,
     trailing: Option<El>,
     disabled: bool,
+    indent: bool,
+    header: bool,
 }
 
 impl PopupItem {
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self { id: id.into(), label: label.into(), description: None, leading: None, trailing: None, disabled: false }
+        Self {
+            id: id.into(),
+            label: label.into(),
+            description: None,
+            leading: None,
+            trailing: None,
+            disabled: false,
+            indent: false,
+            header: false,
+        }
+    }
+    /// A group's header: small faint text that names the rows under it. It is not an option, so
+    /// the pointer and the keys pass over it.
+    pub fn header(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self { header: true, ..Self::new(id, label) }
+    }
+    /// Indents the row under its group's header.
+    pub fn indent(mut self, on: bool) -> Self {
+        self.indent = on;
+        self
+    }
+    pub fn is_header(&self) -> bool {
+        self.header
     }
     /// Secondary muted text shown after the label on the same row.
     pub fn description(mut self, text: impl Into<String>) -> Self {
@@ -224,21 +248,33 @@ impl<S: 'static> PopupList<S> {
     }
 
     pub(crate) fn build_list(self, k: &Kit) -> El {
-        let active = self.active.filter(|&i| self.items.get(i).is_some_and(|item| !item.disabled));
+        let active = self.active.filter(|&i| self.items.get(i).is_some_and(|item| !item.disabled && !item.header));
         let mut rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(28.0).reveal_selected(true);
+        let options = self.items.iter().filter(|item| !item.header).count();
+        let mut position = 0;
         for (i, option) in self.items.iter().enumerate() {
             let id = option.id.clone();
+            if option.header {
+                rows = rows.child(
+                    row().key(format!("{}-{}", self.key, id)).w_full().h(28.0).px(8.0).center_y().a11y_hidden().child(
+                        text(&option.label).font(k.ty.small_medium).color(k.c.text_faint).shrink().truncate_middle(),
+                    ),
+                );
+                continue;
+            }
+            position += 1;
             let is_active = active == Some(i);
             let mut item = row()
                 .key(format!("{}-option-{}", self.key, id))
                 .role("option")
                 .label(&option.label)
                 .description(option.description.clone().unwrap_or_default())
-                .position_in_set(i + 1, self.items.len())
+                .position_in_set(position, options)
                 .focus_selected(is_active)
                 .w_full()
                 .h(28.0)
                 .px(8.0)
+                .pl(if option.indent { 20.0 } else { 8.0 })
                 .gap(8.0)
                 .center_y()
                 .radius(self.row_radius)

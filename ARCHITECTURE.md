@@ -98,12 +98,12 @@ The store implementation lives in `crates/app-core`.
   copied; example/sample/template/dist suffixes and symlinks are skipped, symlinks are never
   followed, and exclusive creates mean an existing destination is not overwritten. A
   partial failure retains the new checkout and reports copied, skipped, and failed files.
-- Removal is fail-closed: the linked worktree must be clean and every daemon session must
-  be exited or failed with a known `cwd` outside the checkout. Removal is refused when the
-  connected daemon is older than 0.1.1 (it does not report live process CWD). Goko does not
-  kill sessions for removal, does not force removal, and preserves the branch.
-- Session creation shares an in-process operation gate with removal, and the daemon takes a
-  shared `flock` under `GOKO_HOME` for every `SessionCreate`; removal takes it exclusively.
+- Removal asks first: the confirmation shows the checkout's uncommitted state and how
+  many sessions run in it. A checkout shown as clean is removed with plain
+  `git worktree remove`, so Git refuses when a file was written since that reading; one
+  shown as changed, or whose state is unknown, is removed with `--force`. Goko does not
+  stop sessions for a removal, does not lock against a session being created in the
+  checkout meanwhile, and preserves the branch.
 - The daemon keeps `SessionInfo.cwd` current as a live shell changes directory. See
   [Sessions](#sessions).
 - Worktree-level fetch, checkout, merge, rebase, pull, branch deletion/renaming,
@@ -143,14 +143,16 @@ runner (`worktrees`), the ACP hub and agent configuration (`acp`, `agents`, `acc
   `GOKO_HOME/usage/claude/<session-id>.json` and forwards it to the user's own
   `statusLine.command`. Codex limits come from the latest `token_count` event in the newest
   `rollout-*.jsonl` under `$CODEX_HOME/sessions` (default `~/.codex/sessions`).
-  `usage::read_snapshot` folds both into one snapshot; `usage::spawn_poller` re-reads it
-  every five seconds and emits a change.
+  `usage::read_snapshot` folds both into one snapshot; the app's backend worker re-reads it
+  on its own cadence. The collected Claude record is kept for one account: a collect under
+  another Claude config folder drops it and asks at once.
 
 ## The Rune app
 
-`apps/rune` is built on Rune/wgpu/winit (`rune` pinned to git rev
-`911058d72b96ae49664bee8b5afd9222012acd4e`) with the local `crates/rune-kit` component
-crate. Build and launch it with `apps/rune/run-macos.sh` (see the [README](README.md)).
+`apps/rune` is built on Rune (`rune` pinned to git rev
+`fe9b5cfd5409a32d66958d3ecad4645197ae2c75`, which carries its own windowing, GPU, text and
+accessibility crates and needs no `[patch.crates-io]`) with the local `crates/rune-kit`
+component crate. Build and launch it with `apps/rune/run-macos.sh` (see the [README](README.md)).
 
 - **Terminal:** the daemon's PTY bytes are fed to a `libghostty-vt` terminal (`term.rs`,
   through the `vt` crate) and its frames rendered as styled text runs, on a clock of about
@@ -209,9 +211,8 @@ crate. Build and launch it with `apps/rune/run-macos.sh` (see the [README](READM
   plaintext hover card, and go-to-definition requests that fall back to the heuristic path;
   diagnostics and completion are deferred.
 - A dirty draft guards every navigation (file, checkout, project, section, view, window
-  close, quit) with Save/Discard/Cancel; the macOS `applicationShouldTerminate:` swizzle
-  vetoes OS-level quits while a draft is dirty (other platforms can only cancel window
-  close — an honest gap).
+  close, quit) with Save/Discard/Cancel; Rune's `App::on_quit_request` defers OS-level
+  quits (⌘Q, Dock Quit, logout) while a draft is dirty, on every desktop platform.
 - ACP commit-message generation runs on its own Tokio runtime thread with an isolated temp
   directory, denied permissions, and a timeout; the reply fills the draft only when
   unchanged.
@@ -239,7 +240,8 @@ crate. Build and launch it with `apps/rune/run-macos.sh` (see the [README](READM
    owner-only named pipe on Windows.
 3. SIGTERM or SIGINT (Unix), console close or Ctrl-C (Windows), or the authenticated
    `system.shutdown` request stops accepting, drops every connection, and calls
-   `SessionManager::shutdown()`. On Unix that SIGTERMs every session's process group, waits
+   `SessionManager::shutdown()`. On Unix that sends SIGHUP and SIGTERM to every session's
+   process group (an interactive shell ignores SIGTERM alone), waits
    up to 2 s, then SIGKILLs; on Windows it terminates each session's Job Object, which
    kills the whole tree at once. The socket file is removed on Unix; the pipe disappears
    with the process. Blocking work still running then gets at most 2 s more

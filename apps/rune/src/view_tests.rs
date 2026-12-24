@@ -2542,6 +2542,8 @@ fn usage_view() -> app_core::accounts::AccountsView {
                     name: name.to_string(),
                     dir: dir.to_string(),
                     is_default: *is_default,
+                    login: None,
+                    unshared: Vec::new(),
                 },
             )
             .collect(),
@@ -2705,7 +2707,7 @@ fn remove_worktree_waits_for_confirm_then_enqueues_once() {
     assert_eq!(reqs.len(), 1, "Confirm enqueues the removal once");
     assert!(matches!(
         &reqs[0],
-        Req::RemoveWorktree { project_id, path }
+        Req::RemoveWorktree { project_id, path, .. }
             if project_id == "p1" && path == "/work/a/feat-a"
     ));
     assert!(rt.state.sidebar_confirm.is_none());
@@ -3021,6 +3023,32 @@ fn a_vanished_project_shows_the_notice_and_enqueues_nothing() {
 }
 
 #[test]
+fn only_a_checkout_shown_as_clean_is_removed_without_force() {
+    for (dirty, forced) in [(Some(false), false), (Some(true), true), (None, true)] {
+        let mut s = sidebar_scene();
+        let (backend, rx) = crate::editor::backend::channel_backend();
+        s.editor.backend = backend;
+        let list = s.editor.sidebar_worktrees.get_mut("p1").unwrap();
+        let worktrees = &mut list.list.as_mut().unwrap().worktrees;
+        let row = worktrees.iter_mut().find(|w| w.path == "/work/a/feat-a");
+        row.unwrap().dirty = dirty;
+        s.sidebar_confirm = Some(sidebar::SidebarConfirm::RemoveWorktree {
+            project_id: "p1".into(),
+            path: "/work/a/feat-a".into(),
+            name: "feat-a".into(),
+            dirty,
+            sessions: 0,
+        });
+        s.confirm_sidebar_removal();
+        let sent = workspace_jobs(&rx).into_iter().find_map(|req| match req {
+            Req::RemoveWorktree { force, .. } => Some(force),
+            _ => None,
+        });
+        assert_eq!(sent, Some(forced), "dirty {dirty:?}");
+    }
+}
+
+#[test]
 fn a_failed_worktree_removal_sets_the_notice_and_keeps_the_list() {
     let mut s = sidebar_scene();
     let before = s.editor.sidebar_worktrees.get("p1").unwrap().list.clone();
@@ -3028,6 +3056,7 @@ fn a_failed_worktree_removal_sets_the_notice_and_keeps_the_list() {
         Req::RemoveWorktree {
             project_id: "p1".into(),
             path: "/work/a/feat-a".into(),
+            force: false,
         },
         Err("worktree has local changes".into()),
     ));
@@ -3056,7 +3085,7 @@ fn a_refused_worktree_removal_sets_the_notice() {
     let (backend, rx) = crate::editor::backend::channel_backend();
     drop(rx);
     s.editor.backend = backend;
-    s.remove_worktree("p1", "/work/a/feat-a");
+    s.remove_worktree("p1", "/work/a/feat-a", false);
 
     assert_eq!(
         s.notice.as_deref(),
@@ -3979,6 +4008,52 @@ fn choosing_an_agent_in_the_new_tab_menu_requests_it_for_the_active_checkout() {
 }
 
 #[test]
+fn the_new_tab_menu_lists_each_account_and_launches_the_picked_one() {
+    let mut s = start_scene();
+    s.editor.project_id = Some("p1".into());
+    s.editor.checkout = Some(PathBuf::from("/work/a/web"));
+    s.data.accounts = Some(usage_view());
+    let (backend, rx) = crate::editor::backend::channel_backend();
+    s.editor.backend = backend;
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_key(&mut rt, "new-tab-menu");
+    settle(&mut rt);
+    // Claude Code's accounts sit under one header, each row only its name:
+    // the header is not an option, and Default (active) comes first.
+    let options: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter(|e| e.role == "option")
+        .filter_map(|e| e.label.clone())
+        .collect();
+    let default = options.iter().position(|label| label == "Default");
+    let work = options.iter().position(|label| label == "work");
+    assert!(default.is_some() && default < work, "{options:?}");
+    assert!(
+        !options.iter().any(|label| label == "Claude Code"),
+        "{options:?}"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Claude Code")),
+        "the group header shows"
+    );
+    // Default is active, so its row starts it and "work" starts its own.
+    click_role(&mut rt, "option", "work");
+    let jobs = workspace_jobs(&rx);
+    assert!(
+        matches!(
+            jobs.as_slice(),
+            [Req::AgentArgv { agent, account: Some(account), cwd: Some(cwd), .. }]
+                if agent == "claude" && account == "aa11bb22" && cwd == "/work/a/web"
+        ),
+        "{jobs:?}"
+    );
+}
+
+#[test]
 fn a_second_create_while_one_is_pending_enqueues_once() {
     let mut s = State::new(test_handle());
     let (backend, rx) = crate::editor::backend::channel_backend();
@@ -4177,6 +4252,8 @@ fn devin_account_view() -> app_core::accounts::AccountsView {
         name: "Work".into(),
         dir: "/accts/devin work".into(),
         is_default: false,
+        login: None,
+        unshared: Vec::new(),
     });
     view
 }
@@ -4351,6 +4428,8 @@ fn a_failed_agent_argv_surfaces_the_error_and_keeps_the_other_launch() {
         Req::AgentArgv {
             agent: "claude".into(),
             token: claude_token,
+            account: None,
+            cwd: None,
         },
         Err("the account folder /accts/work no longer exists".into()),
     ));
@@ -4653,6 +4732,64 @@ fn the_default_account_has_no_sign_in_button() {
         .filter(|element| element.label.as_deref() == Some("Sign in"))
         .count();
     assert_eq!(sign_ins, 1, "only the named account can sign in");
+}
+
+/// An account row keeps one button at most: Sign in while it has no login.
+/// The dot picks the account for new tabs, and the rest waits in its menu.
+#[test]
+fn an_account_row_keeps_one_button_and_puts_the_rest_in_its_menu() {
+    let mut s = State::new(test_handle());
+    s.view = crate::View::Settings;
+    s.settings.section = crate::settings::Section::Accounts;
+    let mut accounts = usage_view();
+    accounts.claude.items[0].login = Some("me@example.com".into());
+    accounts.claude.items[1].login = Some("work@example.com".into());
+    s.data.accounts = Some(accounts);
+    let (backend, rx) = crate::editor::backend::channel_backend();
+    s.editor.backend = backend;
+    let mut rt = Runtime::new(s, view, (1512.0, 814.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    for gone in [
+        "Check login",
+        "Set active",
+        "Re-auth",
+        "Rename",
+        "Remove",
+        "Sign in",
+    ] {
+        assert!(
+            element_with(&rt, "button", gone).is_none(),
+            "{gone} left the signed-in rows"
+        );
+    }
+    // Goko reads Default's login itself, so its row has nothing to offer.
+    assert!(
+        !els(&rt)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("settings-account-more:claude:default"))
+    );
+    click_key(&mut rt, "settings-account-more:claude:aa11bb22");
+    settle(&mut rt);
+    for item in ["Switch login", "Rename", "Remove…"] {
+        assert!(
+            els(&rt).iter().any(|e| e.label.as_deref() == Some(item)),
+            "the menu offers {item}"
+        );
+    }
+    click_label(&mut rt, "Rename");
+    settle(&mut rt);
+    assert!(
+        rt.state.settings.account_menu.is_none(),
+        "a pick closes the menu"
+    );
+    // The work row's dot makes it the account new tabs use.
+    click_key(&mut rt, "settings-account-use:claude:aa11bb22");
+    assert!(
+        workspace_jobs(&rx)
+            .iter()
+            .any(|req| matches!(req, Req::AccountSetActive { agent, id } if agent == "claude" && id == "aa11bb22")),
+        "the dot sets the account active"
+    );
 }
 
 /// An open combobox reports `expanded` on its trigger — the chevron
@@ -11022,15 +11159,19 @@ fn preview_reply(path: &std::path::Path, token: u64, text: &str) -> backend::Rep
         req: backend::Req::PreviewPath {
             path: path.to_string_lossy().into_owned(),
             token,
+            checkout: None,
         },
         generation: 0,
         checkout_key: None,
-        result: Ok(backend::ReplyData::File(GitViewFile {
-            path: "notes.txt".into(),
-            kind: "text",
-            text: Some(text.into()),
-            truncated: false,
-            size: text.len() as u64,
+        result: Ok(backend::ReplyData::Preview(backend::PreviewRead {
+            file: GitViewFile {
+                path: "notes.txt".into(),
+                kind: "text",
+                text: Some(text.into()),
+                truncated: false,
+                size: text.len() as u64,
+            },
+            base: None,
         })),
     }
 }
@@ -11190,6 +11331,63 @@ fn a_path_with_a_line_in_the_session_checkout_still_opens_the_editor_at_that_lin
         rt.state.preview.active.as_deref(),
         Some(dir.join("main.rs").as_path())
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn file_tabs_sit_on_their_own_row_and_follow_the_shown_project() {
+    let dir = scratch_dir("rows");
+    let (one, two) = (dir.join("one"), dir.join("two"));
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    let (a, b) = (one.join("a.txt"), two.join("b.txt"));
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    let mut s = State::new(test_handle());
+    s.editor.projects = vec![
+        project("p1", "one", &one.to_string_lossy()),
+        project("p2", "two", &two.to_string_lossy()),
+    ];
+    let mut tx = rune::Tx::default();
+    s.terminal_project = Some("p1".into());
+    crate::file_preview::show(&mut s, a.clone(), &mut tx);
+    s.terminal_project = Some("p2".into());
+    crate::file_preview::show(&mut s, b.clone(), &mut tx);
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    rt.poll = Some(poll);
+    rt.frame(1.0 / 60.0);
+    let rect = |rt: &Runtime<State>, key: &str| {
+        els(rt)
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.rect)
+    };
+    let (key_a, key_b) = (
+        format!("preview:{}", a.display()),
+        format!("preview:{}", b.display()),
+    );
+    // p2 is shown: its file sits in the row under the terminal tabs, alone.
+    let bar = rect(&rt, "tabbar").expect("the terminal tab row");
+    let files = rect(&rt, "file-tabs").expect("the file tab row");
+    assert!(files[1] >= bar[1] + bar[3] - 1.0, "{files:?} under {bar:?}");
+    assert!(rect(&rt, &key_b).is_some());
+    assert!(rect(&rt, &key_a).is_none(), "p1's file is not shown in p2");
+    assert_eq!(rt.state.view, View::Preview);
+
+    // Back in p1: its own file and shown tab come back.
+    rt.update(|s, _| s.terminal_project = Some("p1".into()));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0);
+    assert!(rect(&rt, &key_a).is_some());
+    assert!(rect(&rt, &key_b).is_none());
+    assert_eq!(rt.state.preview.active.as_deref(), Some(a.as_path()));
+
+    // Close all empties p1's row and leaves p2's file alone.
+    click_key(&mut rt, "close-all-previews");
+    rt.frame(1.0);
+    assert!(rect(&rt, "file-tabs").is_none());
+    assert_eq!(rt.state.view, View::Terminal);
+    assert_eq!(rt.state.preview.tabs.len(), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
 

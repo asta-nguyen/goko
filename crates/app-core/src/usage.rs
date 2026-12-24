@@ -9,10 +9,7 @@
 //! limits, so a shell can show quota for Default and every added account.
 //!
 //! This is the Tauri-free core: [`read_snapshot`] is a plain function any
-//! worker thread can call, and [`spawn_poller`] drives the same 5-second
-//! poll main's desktop ran — on the ambient tokio runtime when one exists,
-//! else on a dedicated thread — emitting `usage://updated` through an
-//! [`Emit`] sink when the snapshot changes.
+//! worker thread can call.
 //!
 //! The rollout-day scan (`collect_recent_days`, `rollouts_in`,
 //! `CODEX_TAIL_BYTES`) is shared with `crate::activity` and re-exported here
@@ -20,27 +17,19 @@
 
 use crate::accounts::{is_safe_account_id, Accounts, AgentAccounts, DEFAULT_ID};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
 
 pub use crate::activity::{collect_recent_days, rollouts_in, CODEX_TAIL_BYTES};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const CLAUDE_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const CLAUDE_FIVE_HOUR_MINUTES: u64 = 300;
 const CLAUDE_SEVEN_DAY_MINUTES: u64 = 10_080;
-
-/// The event sink the poller reports `usage://updated` through — the same
-/// `Arc<dyn Fn(&str, Value) + Send + Sync>` shape the desktop's
-/// `events::Emit` uses, so a shell's emitter drops in unchanged.
-pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 pub fn prune_old(dir: &Path, max_age: Duration) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -168,137 +157,6 @@ fn codex_limit(value: Option<&Value>) -> Option<Limit> {
         resets_at: value.get("resets_at")?.as_i64()?,
         window_minutes: value.get("window_minutes")?.as_u64()?,
     })
-}
-
-#[derive(Clone)]
-pub struct UsageState {
-    snapshot: Arc<RwLock<UsageSnapshot>>,
-    /// Wakes the poller between interval ticks so `refresh` reads at once.
-    wake: Arc<Notify>,
-}
-
-impl Default for UsageState {
-    fn default() -> Self {
-        Self::new(UsageSnapshot::default())
-    }
-}
-
-impl UsageState {
-    fn new(snapshot: UsageSnapshot) -> Self {
-        Self {
-            snapshot: Arc::new(RwLock::new(snapshot)),
-            wake: Arc::new(Notify::new()),
-        }
-    }
-
-    /// The latest snapshot the poller published.
-    pub fn snapshot(&self) -> UsageSnapshot {
-        self.snapshot
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    fn replace(&self, snapshot: UsageSnapshot) {
-        *self
-            .snapshot
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot;
-    }
-
-    /// Wake the poller so it reads the sources and emits at once. Account
-    /// commands call this after a change; the poller still emits only when
-    /// the snapshot changed.
-    pub fn refresh(&self) {
-        self.wake.notify_one();
-    }
-}
-
-/// Start the usage poller. `accounts_source` is read every tick (and once at
-/// startup) so account changes take effect without a restart; it must be
-/// infallible — a broken store reads as Default-only inside `accounts::read`.
-///
-/// The loop runs on the ambient tokio runtime when the caller has one (a
-/// Rune task, a Tauri command); otherwise it gets a dedicated thread with
-/// its own current-thread runtime, so calling this from a Tauri `setup`
-/// hook — outside any runtime — is safe. Returns the [`UsageState`] whose
-/// [`UsageState::snapshot`] mirrors what was last emitted.
-pub fn spawn_poller(
-    goko_home: PathBuf,
-    emit: Emit,
-    accounts_source: Box<dyn Fn() -> Accounts + Send + Sync>,
-) -> UsageState {
-    let codex_home = codex_home_from(std::env::var_os("CODEX_HOME"), crate::home::user_home());
-    let accounts = accounts_source();
-    // The seven-day retention lives in `read_snapshot`, so the startup read —
-    // and every tick and direct call after it — prunes each owned folder.
-    let mut current = read_snapshot(
-        &goko_home,
-        codex_home.as_deref(),
-        &accounts,
-        &UsageSnapshot::default(),
-    );
-    let state = UsageState::new(current.clone());
-    let poll_state = state.clone();
-    let wake = Arc::clone(&state.wake);
-    let poll = async move {
-        let mut interval = tokio::time::interval(POLL_INTERVAL);
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {}
-                _ = wake.notified() => {}
-            }
-            let accounts = accounts_source();
-            poll_once(
-                &goko_home,
-                codex_home.as_deref(),
-                &accounts,
-                &mut current,
-                &poll_state,
-                &emit,
-            );
-        }
-    };
-    spawn_poll_task(poll);
-    state
-}
-
-/// Run `poll` on the ambient tokio runtime when one is entered, else on a
-/// dedicated `goko-usage` thread with a current-thread runtime (the loop
-/// needs only the timer driver — its reads are plain `std::fs`).
-fn spawn_poll_task(poll: impl std::future::Future<Output = ()> + Send + 'static) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        drop(handle.spawn(poll));
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("goko-usage".to_owned())
-        .spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-            else {
-                return;
-            };
-            runtime.block_on(poll);
-        });
-}
-
-fn poll_once(
-    goko_home: &Path,
-    codex_home: Option<&Path>,
-    accounts: &Accounts,
-    current: &mut UsageSnapshot,
-    state: &UsageState,
-    emit: &Emit,
-) {
-    let next = read_snapshot(goko_home, codex_home, accounts, current);
-    if next != *current {
-        state.replace(next.clone());
-        *current = next.clone();
-        emit("usage://updated", json!(next));
-    }
 }
 
 /// One full read of every usage source. Callable from any thread — the
@@ -1034,57 +892,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn poll_once_emits_only_when_the_snapshot_changes() {
-        let home = crate::test_support::TempDir::new("usage-poll");
-        let mut current = read_snapshot(
-            home.path(),
-            None,
-            &Accounts::default(),
-            &UsageSnapshot::default(),
-        );
-        let state = UsageState::new(current.clone());
-        let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let received = Arc::clone(&emitted);
-        let emit: Emit = Arc::new(move |name, payload| {
-            received.lock().unwrap().push((name.to_owned(), payload));
-        });
-
-        poll_once(
-            home.path(),
-            None,
-            &Accounts::default(),
-            &mut current,
-            &state,
-            &emit,
-        );
-        assert!(emitted.lock().unwrap().is_empty());
-
-        write_claude(home.path(), "session-one", 62.0, 42.0, recent(20));
-        poll_once(
-            home.path(),
-            None,
-            &Accounts::default(),
-            &mut current,
-            &state,
-            &emit,
-        );
-        poll_once(
-            home.path(),
-            None,
-            &Accounts::default(),
-            &mut current,
-            &state,
-            &emit,
-        );
-
-        let emitted = emitted.lock().unwrap();
-        assert_eq!(emitted.len(), 1);
-        assert_eq!(emitted[0].0, "usage://updated");
-        assert_eq!(state.snapshot(), current);
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn read_snapshot_reports_the_default_account_exactly_as_before() {
         let home = crate::test_support::TempDir::new("usage-default-account");
         write_claude(home.path(), "session-one", 62.0, 42.0, recent(20));
@@ -1336,23 +1143,6 @@ mod tests {
         assert_eq!(snapshot.claude.five_hour.as_ref().unwrap().used_pct, 11.0);
         assert!(!snapshot.claude.sessions.contains_key("gone-session"));
         assert!(snapshot.claude.sessions.contains_key("work-session"));
-    }
-
-    #[tokio::test]
-    async fn refresh_completes_a_pending_wait_on_the_poller_wake_signal() {
-        let state = UsageState::default();
-        let wake = Arc::clone(&state.wake);
-        let waiter = tokio::spawn(async move { wake.notified().await });
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished(), "the waiter finished before refresh");
-
-        state.refresh();
-
-        tokio::time::timeout(Duration::from_secs(5), waiter)
-            .await
-            .expect("refresh did not wake the poller")
-            .unwrap();
     }
 
     #[cfg(unix)]

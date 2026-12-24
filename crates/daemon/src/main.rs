@@ -112,7 +112,6 @@ async fn run() -> io::Result<ExitCode> {
         token,
         Arc::clone(&sessions),
         bots.clone(),
-        paths.worktree_operations_lock(),
         shutdown_tx,
         async {
             tokio::select! {

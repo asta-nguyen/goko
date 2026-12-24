@@ -1,4 +1,4 @@
-//! Markdown source to blocks: the pulldown-cmark event walk, code spans, GFM tables, and the
+//! Markdown source to blocks: the `rune-markdown` event walk, code spans, GFM tables, and the
 //! maps from source bytes to rendered text.
 
 use super::*;
@@ -563,11 +563,11 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool) -> (ParsedDoc, Tail) {
                 Tag::Strong => open(&mut b, Style::Strong, None),
                 Tag::Emphasis => open(&mut b, Style::Em, None),
                 Tag::Strikethrough => open(&mut b, Style::Strike, None),
-                Tag::Link { dest_url, .. } => open(&mut b, Style::Link, Some(dest_url.into_string())),
+                Tag::Link { dest_url, .. } => open(&mut b, Style::Link, Some(dest_url.into_owned())),
                 Tag::Image { dest_url, title, .. } => {
                     let start = b.inline().1.text.len();
                     b.image_starts.push(start);
-                    b.image_dests.push((dest_url.into_string(), title.into_string()));
+                    b.image_dests.push((dest_url.into_owned(), title.into_owned()));
                 }
                 _ => {}
             },

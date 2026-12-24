@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use rune::text::Run;
 use rune::{Color, Edge, El, Spring, SpringPair, TextStyle, Transition, row, text};
-use unicode_segmentation::UnicodeSegmentation;
+use rune_unicode::{grapheme_indices, graphemes};
 
 use crate::Kit;
 
@@ -194,7 +194,7 @@ impl RollingText {
         // run's kerned, fractional advances and the width of the same string set as one text.
         let run = Run::new(self.text.as_str());
         let mut rank = 0;
-        for (g, (at, _)) in glyphs.into_iter().zip(self.text.grapheme_indices(true)) {
+        for (g, (at, _)) in glyphs.into_iter().zip(grapheme_indices(&self.text)) {
             let spring = if g.entered {
                 let s = Spring::new(self.spring.duration + STAGGER * rank.min(STAGGER_CAP) as f32, self.spring.bounce);
                 rank += 1;
@@ -253,7 +253,7 @@ fn keys(key: &str, text: &str, value: Option<f64>, trailing: bool) -> (Vec<Glyph
         mem.clusters.clone_from(&previous.clusters);
         mem.next = previous.next;
         mem.value = previous.value;
-        let new: Vec<&str> = text.graphemes(true).collect();
+        let new: Vec<&str> = graphemes(text).collect();
         let old: Vec<&str> = mem.clusters.iter().map(|(c, _)| c.as_str()).collect();
         let matched = diff(&old, &new, trailing);
         let fresh = mem.clusters.is_empty() && mem.next == 0;
@@ -389,12 +389,12 @@ mod tests {
     }
 
     fn kept(old: &str, new: &str) -> String {
-        let (o, n): (Vec<&str>, Vec<&str>) = (old.graphemes(true).collect(), new.graphemes(true).collect());
+        let (o, n): (Vec<&str>, Vec<&str>) = (graphemes(old).collect(), graphemes(new).collect());
         diff(&o, &n, false).iter().zip(&n).map(|(m, c)| if m.is_some() { *c } else { "_" }).collect()
     }
 
     fn kept_end(old: &str, new: &str) -> String {
-        let (o, n): (Vec<&str>, Vec<&str>) = (old.graphemes(true).collect(), new.graphemes(true).collect());
+        let (o, n): (Vec<&str>, Vec<&str>) = (graphemes(old).collect(), graphemes(new).collect());
         diff(&o, &n, true).iter().zip(&n).map(|(m, c)| if m.is_some() { *c } else { "_" }).collect()
     }
 

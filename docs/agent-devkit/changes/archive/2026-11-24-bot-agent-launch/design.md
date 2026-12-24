@@ -195,5 +195,5 @@ What the agent is set to comes from the launch spec. What the daemon answers whe
 
 ## Related context
 
-- [Goko bots](../../../llm/domains/goko-bots.md) — the Phase 1 requirements this change modifies.
-- [Gokod daemon](../../../llm/domains/gokod-daemon.md) — transport, auth, and versioning.
+- [Goko bots](../../../../llm/domains/goko-bots.md) — the Phase 1 requirements this change modifies.
+- [Gokod daemon](../../../../llm/domains/gokod-daemon.md) — transport, auth, and versioning.

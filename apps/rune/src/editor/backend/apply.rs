@@ -26,6 +26,25 @@ impl EditorState {
                 stale: true,
             });
         }
+        // A checked trash target is moved whatever the checkout is now: the
+        // owner asked for it. `trash_finished` drops the tab and tree
+        // updates if the checkout changed meanwhile.
+        let reply = match reply {
+            Reply {
+                req: Req::TrashPath { path },
+                result: Ok(ReplyData::TrashEntry(entry)),
+                checkout_key,
+                ..
+            } => {
+                self.trash_queue.push(crate::editor::trash::Queued {
+                    path,
+                    entry,
+                    checkout_key,
+                });
+                return;
+            }
+            reply => reply,
+        };
         let current = self.checkout_key.clone();
         let scoped = reply.checkout_key.is_none() || reply.checkout_key == current;
         if !scoped {
@@ -812,7 +831,6 @@ impl EditorState {
                 self.finish_create(path, *folder);
             }
             (Req::CreateEntry { .. }, Err(e)) => self.notice = Some(err_notice(&e)),
-            (Req::TrashPath { path }, Ok(ReplyData::Ok)) => self.finish_trash(path),
             (Req::TrashPath { .. }, Err(e)) => self.notice = Some(err_notice(&e)),
             (
                 Req::StageResolved { .. }
@@ -906,7 +924,6 @@ impl EditorState {
             // the TextEdit model and its undo history were never touched.
             doc.code.read_only = !doc.kind.editable() || doc.truncated;
         }
-        self.sync_quit_dirty();
         if result.is_ok() {
             // A landed save lets the LSP mirror emit its didSave — only
             // when the saved path is still the mirrored document.
@@ -955,7 +972,6 @@ impl EditorState {
                     doc.save_error = Some(err);
                 }
                 self.save_resume = None;
-                self.sync_quit_dirty();
                 return;
             }
             self.save_resume = Some(guard);
@@ -1174,6 +1190,24 @@ impl EditorState {
     /// `close_tab` (its neighbour activates and re-requests), a parked one
     /// in place. A tab that is dirty or mid-save is kept, with a notice:
     /// nothing unsaved or in-flight silently goes away.
+    /// Rune's answer for a queued trash: on success drop the tabs under
+    /// `path` and re-read the tree, if `checkout_key` is still the open
+    /// checkout; on failure say why.
+    pub fn trash_finished(
+        &mut self,
+        path: &str,
+        checkout_key: Option<&str>,
+        result: Result<(), String>,
+    ) {
+        match result {
+            Ok(()) if checkout_key.is_none() || checkout_key == self.checkout_key.as_deref() => {
+                self.finish_trash(path)
+            }
+            Ok(()) => {}
+            Err(e) => self.notice = Some(err_notice(&e)),
+        }
+    }
+
     fn finish_trash(&mut self, path: &str) {
         let inside = format!("{path}/");
         self.files
@@ -1376,6 +1410,42 @@ mod tests {
             repo: true,
             worktrees,
         }
+    }
+
+    /// A trash the worker checked, queued for Rune and answered `Ok`.
+    fn trash(s: &mut State, path: &str) {
+        s.editor.apply_reply(reply(
+            Req::TrashPath { path: path.into() },
+            Ok(ReplyData::TrashEntry(std::path::Path::new("/c").join(path))),
+        ));
+        let queued = s.editor.trash_queue.pop().expect("queued for Rune");
+        assert!(s.editor.trash_queue.is_empty());
+        s.editor
+            .trash_finished(&queued.path, queued.checkout_key.as_deref(), Ok(()));
+    }
+
+    #[test]
+    fn a_failed_trash_says_why_and_a_late_one_leaves_another_checkout_alone() {
+        let mut s = scene();
+        let (backend, _jobs) = crate::editor::backend::channel_backend();
+        s.editor.backend = backend;
+        open_tab(&mut s, "t/a.txt", "a");
+        open_tab(&mut s, "stay.txt", "s");
+        s.editor
+            .trash_finished("t", None, Err("cannot move to the Trash: denied".into()));
+        assert!(s.editor.tabs.is_open("t/a.txt"), "nothing moved");
+        assert!(
+            s.editor
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.text.contains("denied"))
+        );
+        s.editor
+            .trash_finished("t", Some("another checkout"), Ok(()));
+        assert!(
+            s.editor.tabs.is_open("t/a.txt"),
+            "a trash that lands after a checkout switch closes nothing here"
+        );
     }
 
     fn reply(req: Req, result: Result<ReplyData, String>) -> Reply {
@@ -1771,10 +1841,7 @@ mod tests {
         open_tab(&mut s, "t/doomed.txt", "d");
         open_tab(&mut s, "stay.txt", "s"); // active
         while jobs.try_recv().is_ok() {} // drain the opens' requests
-        s.editor.apply_reply(reply(
-            Req::TrashPath { path: "t".into() },
-            Ok(ReplyData::Ok),
-        ));
+        trash(&mut s, "t");
         assert!(!s.editor.tabs.is_open("t/doomed.txt"));
         assert_eq!(s.editor.doc.as_ref().unwrap().path, "stay.txt");
         let reqs: Vec<_> = jobs.try_iter().collect();
@@ -1802,10 +1869,7 @@ mod tests {
         s.editor.activate_tab("t/doomed.txt");
         while jobs.try_recv().is_ok() {}
         s.editor.autorefresh.check_pending = false; // the probe's reply landed
-        s.editor.apply_reply(reply(
-            Req::TrashPath { path: "t".into() },
-            Ok(ReplyData::Ok),
-        ));
+        trash(&mut s, "t");
         assert!(!s.editor.tabs.is_open("t/doomed.txt"));
         assert_eq!(
             s.editor.doc.as_ref().unwrap().path,
@@ -1832,10 +1896,7 @@ mod tests {
         open_tab(&mut s, "t/dirty.txt", "d");
         s.editor.doc.as_mut().unwrap().code.edit.text = "draft".into();
         open_tab(&mut s, "stay.txt", "s");
-        s.editor.apply_reply(reply(
-            Req::TrashPath { path: "t".into() },
-            Ok(ReplyData::Ok),
-        ));
+        trash(&mut s, "t");
         assert!(s.editor.tabs.is_open("t/dirty.txt"), "the draft is kept");
         assert!(s.editor.notice.is_some(), "with a notice");
     }

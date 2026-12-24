@@ -95,7 +95,18 @@ transport (`daemon.sock` mode 0600 on Unix; the owner-only pipe on Windows),
 and accepts connections until SIGTERM/SIGINT (Unix), console close/ctrl-c
 (Windows), or an authenticated `system.shutdown`. Each connection is one
 writer task plus one reader loop over `AsyncRead + AsyncWrite`, so framing and
-ordering do not depend on the transport.
+ordering do not depend on the transport. A reply that does not fit a frame is
+answered with a `frame_too_large` error for its request id, and the connection
+stays open. A bot request that can take seconds (`bot.delete`, a team run or
+preset action) is answered from its own task, so the reader loop keeps serving
+terminals. Each session's `terminal.write` queue holds at most 256 writes; a
+write that finds it full is refused. A bot connection's capability is checked
+again on every request. At shutdown every session gets SIGHUP and SIGTERM on
+Unix, as `session.stop` sends.
+
+Each session's terminal model, in the daemon and in the app, keeps at most
+5,000 lines of history or 8 MB of it, whichever is reached first
+(`protocol::SCROLLBACK_LINES`, `SCROLLBACK_MAX_BYTES`).
 
 A `session.create` spawns through `portable-pty`: on Unix the master is
 duplicated into two non-blocking descriptors with `fcntl`, the child starts
@@ -106,9 +117,8 @@ dedicated thread) and a writer handle, and the child is assigned to a
 model feed, and subscriber fan-out in both cases; the flow window pauses the
 reader between reads on Windows, since no readiness primitive exists there.
 
-The session-launch lock is a shared `flock` on `worktree-operations.lock` on
-Unix and a shared `File` lock on Windows, so worktree removal stays mutually
-exclusive with PTY creation on both.
+`session.create` takes no lock against a worktree removal: the app removes a
+worktree without telling the daemon.
 
 ## State changes
 

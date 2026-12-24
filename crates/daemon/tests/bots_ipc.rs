@@ -729,6 +729,54 @@ async fn a_capability_is_scoped_to_its_bot_and_its_requests() {
 }
 
 #[tokio::test]
+async fn a_held_capability_connection_is_refused_once_the_capability_is_revoked() {
+    let server = TestServer::start_with_bots();
+    let mut owner = server.authenticated().await;
+    let bot = create_bot(&mut owner, "Scout").await;
+    let bots = server.bots.as_ref().unwrap();
+    let token = bots.issue_capability(
+        bot["id"].as_str().unwrap(),
+        bot["chat_id"].as_str().unwrap(),
+        "turn-3",
+    );
+    let mut held = capability_client(&server.paths.socket(), &token).await;
+    let before = held.request(json!({"type": "bot.cli.status"})).await;
+    assert!(before.get("result").is_some(), "{before}");
+    bots.revoke_capability(&token);
+    let after = held.request(json!({"type": "bot.cli.status"})).await;
+    assert_eq!(after["error"]["code"], "auth_failed");
+}
+
+#[tokio::test]
+async fn a_reply_too_large_for_a_frame_is_an_error_and_the_connection_survives() {
+    let server = TestServer::start_with_bots();
+    let mut owner = server.authenticated().await;
+    let bot = create_bot(&mut owner, "Scout").await;
+    let bot_id = bot["id"].as_str().unwrap();
+    for number in 0..4 {
+        let added = owner
+            .request(json!({
+                "type": "bot.item.add",
+                "bot_id": bot_id,
+                "title": format!("item {number}"),
+                "description": "x".repeat(300 * 1024),
+            }))
+            .await;
+        assert!(
+            added.get("result").is_some(),
+            "{}",
+            added.to_string().chars().take(200).collect::<String>()
+        );
+    }
+    let list = owner
+        .request(json!({"type": "bot.item.list", "bot_id": bot_id}))
+        .await;
+    assert_eq!(list["error"]["code"], "frame_too_large");
+    let health = owner.request(json!({"type": "system.health"})).await;
+    assert_eq!(health["result"]["status"], "ok");
+}
+
+#[tokio::test]
 async fn an_expired_capability_fails_the_handshake() {
     let server = TestServer::start_with_bots();
     let mut owner = server.authenticated().await;

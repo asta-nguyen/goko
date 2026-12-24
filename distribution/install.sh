@@ -3,8 +3,10 @@
 #
 #   curl -fsSL https://github.com/asta-nguyen/goko/releases/latest/download/install.sh | sh
 #
-# Downloads the latest release, checks its sha256 (and, on macOS, its
-# signature), and installs it: Goko.app in ~/Applications, or on Linux the
+# Downloads the latest release, checks it arrived whole (its sha256 and, on
+# macOS, that the bundle's signature is intact), and installs it. Both checks
+# come from the same place as the download, so they catch a damaged file, not
+# a replaced one. Installs Goko.app in ~/Applications, or on Linux the
 # `goko` command in ~/.local/bin and a launcher entry. Running it again updates.
 # On macOS, GOKO_APP_DIR names the folder that holds Goko.app (default
 # ~/Applications); the app sets it to update the copy that is running.
@@ -67,8 +69,12 @@ if [ "$os" = macos ]; then
   [ -x "$tmp/Goko.app/Contents/MacOS/gokoc" ] || fail "the app has no gokoc"
   /usr/bin/codesign --verify --deep --strict "$tmp/Goko.app" || fail "invalid app signature"
   mkdir -p "$apps"
+  # The copy out of the temp folder is the slow step, so it lands beside the
+  # old app first and an interrupted update leaves the old app in place.
+  rm -rf "$app.new"
+  mv "$tmp/Goko.app" "$app.new"
   rm -rf "$app"
-  mv "$tmp/Goko.app" "$app"
+  mv "$app.new" "$app"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app" 2>/dev/null || true
   say "Goko is installed in $app."
   running="$app/Contents/MacOS/goko-rune"

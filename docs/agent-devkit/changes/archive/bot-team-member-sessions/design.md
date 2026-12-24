@@ -145,6 +145,6 @@ mechanism and, for real agents, the thread Debug page before and after.
 
 - [Bot team chat](../bot-team-chat/design.md) chose a fresh session per turn
   so history was the only memory.
-- [Bot team coordinator](../../bot-team-coordinator/design.md)
-- [Bot project skills](../../bot-project-skills/design.md)
+- [Bot team coordinator](../bot-team-coordinator/design.md)
+- [Bot project skills](../bot-project-skills/design.md)
 - [Bot thread debug](../../bot-thread-debug/delta.md)

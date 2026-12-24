@@ -121,6 +121,12 @@ pub enum Req {
         /// token — not the latest pending request — decides which one
         /// starts.
         token: u64,
+        /// The account the user picked for this launch; `None` launches
+        /// under the agent's active account.
+        account: Option<String>,
+        /// The folder the session will start in, so a named Claude account
+        /// also gets Default's local-scope MCP servers for it.
+        cwd: Option<String>,
     },
     /// Check the exact saved conversation a stopped pane showed, then build
     /// the launch words that reopen it in the same profile and checkout.
@@ -197,6 +203,12 @@ pub enum Req {
         agent: String,
         id: String,
     },
+    /// Link Default's shared entries into named account `id` again where it
+    /// keeps its own copy; the copies are kept beside them as backups.
+    AccountReshare {
+        agent: String,
+        id: String,
+    },
     /// The agent's own login command for an added account, parsed into a
     /// session-ready argv on the worker.
     AccountSignIn {
@@ -245,6 +257,8 @@ pub enum Req {
     RemoveWorktree {
         project_id: String,
         path: String,
+        /// Whether Git may discard the checkout's uncommitted files.
+        force: bool,
     },
     /// Drop Git's records of worktrees whose folder is gone
     /// (`git worktree prune`; no folder is touched).
@@ -386,6 +400,10 @@ pub enum Req {
     PreviewPath {
         path: String,
         token: u64,
+        /// The registered checkout holding the file, when it has one: the
+        /// read then also takes its `HEAD` text, for the tab's Changes view
+        /// and change bars.
+        checkout: Option<PreviewCheckout>,
     },
     // writes (serialized on the same lane)
     SaveFile {
@@ -507,6 +525,11 @@ pub enum ReplyData {
     },
     /// The accounts view after an account mutation.
     Accounts(app_core::accounts::AccountsView),
+    /// The entries shared again by `AccountReshare`, with the new view.
+    Reshared {
+        accounts: app_core::accounts::AccountsView,
+        shared: Vec<String>,
+    },
     /// The sign-in session launch: parsed argv, account folder, title.
     SignIn {
         argv: Vec<String>,
@@ -543,6 +566,9 @@ pub enum ReplyData {
     FileList(Vec<String>, Vec<String>, bool),
     Search(GitViewSearch),
     File(GitViewFile),
+    /// A file tab's read: the file, plus its `HEAD` text when it lies in a
+    /// registered Git checkout.
+    Preview(PreviewRead),
     Highlight(crate::editor::syntax::HighlightResult),
     Stashes(Vec<GitViewStash>),
     StashDiff(GitViewDiff),
@@ -568,6 +594,9 @@ pub enum ReplyData {
     /// the nearest `tsconfig`/`jsconfig` candidate that defined any
     /// (empty when none did).
     ConfigAliases(Vec<crate::editor::go_to_definition::PathAlias>),
+    /// The checked absolute path a `TrashPath` names; the UI hands it to
+    /// Rune's `Tx::trash_paths`.
+    TrashEntry(std::path::PathBuf),
     Ok,
     Commit(GitCommitResult),
     Push(GitPushResult),
@@ -580,6 +609,22 @@ pub enum ReplyData {
 pub struct WorktreeCreated {
     pub info: app_core::worktrees::WorktreeInfo,
     pub env: Option<Result<app_core::worktrees::EnvCopyReport, String>>,
+}
+
+/// Where a previewed file sits in a registered checkout, for its baseline.
+#[derive(Clone, Debug)]
+pub struct PreviewCheckout {
+    pub project_id: String,
+    pub checkout: String,
+    pub relative: String,
+}
+
+/// `Req::PreviewPath`'s reply. `base` is `None` when the file has no text in
+/// `HEAD` (outside Git, untracked, binary or too large to compare).
+#[derive(Debug)]
+pub struct PreviewRead {
+    pub file: GitViewFile,
+    pub base: Option<String>,
 }
 
 #[derive(Debug)]
@@ -729,6 +774,7 @@ fn is_mutating(req: &Req) -> bool {
             | Req::AccountRename { .. }
             | Req::AccountRemove { .. }
             | Req::AccountSetActive { .. }
+            | Req::AccountReshare { .. }
             | Req::CreateWorktree { .. }
             | Req::WorktreeCreate { .. }
             | Req::EnvCopy { .. }
@@ -791,8 +837,9 @@ fn worker(rx: std::sync::mpsc::Receiver<Job>, handle: AppHandle<State>, shutdown
         &shutdown,
         move |reply| {
             let h = handle.clone();
-            handle.update(move |s: &mut State, _tx| {
+            handle.update(move |s: &mut State, tx| {
                 s.apply_reply(reply);
+                crate::editor::trash::run_queued(s, tx);
                 crate::editor::worktree_form::after_reply(s);
                 // The Changes section keeps its patch-pane selection valid —
                 // the desktop's "select first change" effect, run where a
@@ -1108,7 +1155,17 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
             std::env::var_os("PATH").as_deref(),
             &default_shell(),
         ))),
-        Req::AgentArgv { agent, .. } => agent_argv(storage, agent),
+        Req::AgentArgv {
+            agent,
+            account,
+            cwd,
+            ..
+        } => agent_argv(
+            storage,
+            agent,
+            account.as_deref(),
+            cwd.as_deref().map(Path::new),
+        ),
         Req::AgentResume {
             agent,
             argv,
@@ -1170,6 +1227,9 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
         Req::AccountAdd {
             agent, name, dir, ..
         } => storage_req(storage, |store| {
+            if !app_core::accounts::NAMED_ACCOUNTS_SUPPORTED {
+                return Err(app_core::accounts::named_accounts_unsupported());
+            }
             let default_dir = app_core::accounts::default_dir(agent);
             let accounts = app_core::accounts::add(
                 store,
@@ -1195,6 +1255,15 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
             let accounts = app_core::accounts::set_active(store, agent, id)?;
             Ok(ReplyData::Accounts(app_core::accounts::view(&accounts)))
         }),
+        Req::AccountReshare { agent, id } => match storage {
+            None => Err("storage is unavailable".into()),
+            Some(storage) => app_core::accounts::reshare(agent, id, storage)
+                .map(|shared| ReplyData::Reshared {
+                    accounts: app_core::accounts::view(&app_core::accounts::read(storage)),
+                    shared,
+                })
+                .map_err(|error| error.to_string()),
+        },
         Req::AccountSignIn { agent, id } => {
             let Some(storage) = storage else {
                 return Reply {
@@ -1288,11 +1357,13 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
             worktrees::env_copy(std::path::Path::new(&root), source_path, target_path)
                 .map(ReplyData::EnvCopy)
         }),
-        Req::RemoveWorktree { project_id, path } => storage_req(storage, |store| {
+        Req::RemoveWorktree {
+            project_id,
+            path,
+            force,
+        } => storage_req(storage, |store| {
             let root = projects::project_root(store, project_id)?;
-            // A dirty checkout would refuse the removal; the user asked for
-            // it explicitly, so the force flag is the caller's choice.
-            worktrees::remove(std::path::Path::new(&root), path, true).map(|_| ReplyData::Ok)
+            worktrees::remove(std::path::Path::new(&root), path, *force).map(|_| ReplyData::Ok)
         }),
         Req::PruneWorktrees { project_id } => storage_req(storage, |store| {
             let root = projects::project_root(store, project_id)?;
@@ -1335,7 +1406,17 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
                 line: *line,
             })
         }),
-        Req::PreviewPath { path, .. } => preview_path(Path::new(path)).map(ReplyData::File),
+        Req::PreviewPath { path, checkout, .. } => {
+            preview_contained(Path::new(path), checkout.as_ref())
+                .and_then(|_| preview_path(Path::new(path)))
+                .map(|file| {
+                    let base = checkout
+                        .as_ref()
+                        .filter(|_| file.kind == "text" && !file.truncated)
+                        .and_then(|at| preview_baseline(storage, at));
+                    ReplyData::Preview(PreviewRead { file, base })
+                })
+        }
         Req::Highlight {
             path,
             revision,
@@ -1489,7 +1570,7 @@ fn handoff_argv(
             app_core::accounts::resolve_id(agent, account, storage)
                 .map_err(|error| error.to_string())
         })?;
-    let mut argv = account_argv(agent, &account)?;
+    let mut argv = account_argv(agent, &account, Some(checkout.as_path()))?;
     if let Some(fork) = fork {
         argv.extend(app_core::handoff::validate_fork(
             fork,
@@ -1511,13 +1592,10 @@ fn add_codex_daemon_agents(
     sessions: &[protocol::session::SessionInfo],
     rows: &[app_core::subagents::ProcessRow],
 ) {
-    let codex_home = app_core::activity::codex_home_from(
+    let default_home = app_core::activity::codex_home_from(
         std::env::var("CODEX_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
     );
-    let Some(codex_home) = codex_home else {
-        return;
-    };
     let agents = app_core::subagents::codex_daemon_agents(rows, map);
     if agents.is_empty() {
         return;
@@ -1531,10 +1609,21 @@ fn add_codex_daemon_agents(
         .filter(|session| app_core::activity::is_codex(&session.argv))
         .map(|session| session.started_at)
         .min();
-    let owners = app_core::subagents::thread_owners(
-        sessions,
-        &app_core::activity::rollouts_since(&codex_home, since),
-    );
+    // Each Codex pane writes its rollouts under the home it was launched
+    // with: Default's, or a named account's own.
+    let mut homes: Vec<PathBuf> = default_home.into_iter().collect();
+    for session in sessions {
+        if let Some(home) = app_core::activity::codex_home_of(&session.argv)
+            && !homes.contains(&home)
+        {
+            homes.push(home);
+        }
+    }
+    let rollouts: Vec<_> = homes
+        .iter()
+        .flat_map(|home| app_core::activity::rollouts_since(home, since))
+        .collect();
+    let owners = app_core::subagents::thread_owners(sessions, &rollouts);
     app_core::subagents::attribute_codex(map, &agents, &threads, &owners);
 }
 
@@ -1638,25 +1727,47 @@ fn agent_home() -> PathBuf {
 /// and Claude captures usage under its id. A named account whose folder
 /// vanished is refused, and the original statusline is read from the
 /// account's own settings, never always Default's.
-fn agent_argv(storage: &Option<Storage>, agent: &str) -> Result<ReplyData, String> {
-    let account = match (agent, storage.as_ref()) {
-        (_, Some(storage))
-            if matches!(agent, "claude" | "codex")
-                || (agent == "devin" && app_core::accounts::DEVIN_ACCOUNTS_SUPPORTED) =>
-        {
+///
+/// `picked` launches exactly that account instead of the active one (the
+/// New session menu lists each named account), refusing a removed one.
+fn agent_argv(
+    storage: &Option<Storage>,
+    agent: &str,
+    picked: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<ReplyData, String> {
+    let has_accounts = matches!(agent, "claude" | "codex")
+        || (agent == "devin" && app_core::accounts::DEVIN_ACCOUNTS_SUPPORTED);
+    let account = match (storage.as_ref(), picked) {
+        (Some(storage), Some(id)) if has_accounts => {
+            app_core::accounts::resolve_id(agent, id, storage).map_err(|error| error.to_string())?
+        }
+        (None, Some(id)) if id != app_core::accounts::DEFAULT_ID => {
+            return Err("storage is unavailable, so the picked account cannot be read".into());
+        }
+        (Some(storage), None) if has_accounts => {
             app_core::accounts::resolve(agent, storage).map_err(|error| error.to_string())?
         }
         _ => app_core::accounts::LaunchAccount::default(),
     };
-    account_argv(agent, &account).map(ReplyData::AgentArgv)
+    if account.dir.is_some() && !app_core::accounts::NAMED_ACCOUNTS_SUPPORTED {
+        return Err(app_core::accounts::named_accounts_unsupported().to_string());
+    }
+    account_argv(agent, &account, cwd).map(ReplyData::AgentArgv)
 }
 
 /// The launch argv for `agent` on `account`: a named account whose folder
 /// vanished is refused, and Claude's original statusline is read from the
 /// account's own settings.
+///
+/// A named account first links again whatever Default gained since it was
+/// added, and a named Claude account also gets Default's MCP servers (user
+/// scope, plus local scope for `cwd`) through `--mcp-config`, since its own
+/// profile — which also holds its sign-in identity — is never shared.
 fn account_argv(
     agent: &str,
     account: &app_core::accounts::LaunchAccount,
+    cwd: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     if let Some(dir) = &account.dir
         && !dir.is_dir()
@@ -1666,6 +1777,7 @@ fn account_argv(
             dir.display()
         ));
     }
+    app_core::accounts::relink(agent, account);
     let (goko_home, original_statusline) = if agent == "claude" {
         let config_dir = account
             .dir
@@ -1679,7 +1791,7 @@ fn account_argv(
     } else {
         (PathBuf::new(), None)
     };
-    agents::argv_for_account(
+    let mut argv = agents::argv_for_account(
         agent,
         std::env::var_os("PATH").as_deref(),
         &default_shell(),
@@ -1687,7 +1799,35 @@ fn account_argv(
         original_statusline.as_deref(),
         account,
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    if agent == "claude"
+        && let Some(dir) = &account.dir
+        && let Some(path) = shared_mcp_config(&goko_home, account, dir, cwd)
+    {
+        argv.extend(["--mcp-config".to_owned(), path.display().to_string()]);
+    }
+    Ok(argv)
+}
+
+/// The `--mcp-config` file carrying Default's MCP servers to a named Claude
+/// account, or `None` when there is nothing to share. A file that cannot be
+/// written only costs the shared servers, never the launch.
+fn shared_mcp_config(
+    goko_home: &Path,
+    account: &app_core::accounts::LaunchAccount,
+    dir: &Path,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    use app_core::claude_profile;
+    let default_profile = claude_profile::default_profile()?;
+    let servers = claude_profile::shared_mcp(
+        &default_profile,
+        &claude_profile::profile_path_from_env(dir),
+        cwd,
+    );
+    claude_profile::write_mcp_config(goko_home, &account.id, cwd, servers)
+        .ok()
+        .flatten()
 }
 
 /// One usage/accounts read for the quota chips and the per-session account
@@ -1921,9 +2061,8 @@ fn run_checkout(
                 .map_err(|e| e.to_string())
         }
         Req::TrashPath { path } => git_view::entry_path(checkout, path)
-            .map_err(|e| e.to_string())
-            .and_then(|entry| crate::editor::trash::move_to_trash(&entry))
-            .map(|_| ReplyData::Ok),
+            .map(ReplyData::TrashEntry)
+            .map_err(|e| e.to_string()),
         Req::RenamePath { path, .. } | Req::MovePath { path, .. } => {
             storage_req(storage, |store| {
                 let change = match req {
@@ -1993,6 +2132,7 @@ fn run_checkout(
         | Req::AccountRename { .. }
         | Req::AccountRemove { .. }
         | Req::AccountSetActive { .. }
+        | Req::AccountReshare { .. }
         | Req::AccountSignIn { .. }
         | Req::CreateWorktree { .. }
         | Req::WorktreeBranches { .. }
@@ -2024,6 +2164,37 @@ fn preview_path(path: &Path) -> Result<GitViewFile, String> {
         return Err(format!("{}: not a readable path", path.display()));
     };
     git_view::file(dir, name).map_err(|e| e.to_string())
+}
+
+/// A tab opened inside a registered checkout stays inside it: a re-read of a
+/// path that now resolves elsewhere (a symlink retargeted since the click)
+/// is refused, so a later read never shows more than the first click allowed.
+fn preview_contained(path: &Path, checkout: Option<&PreviewCheckout>) -> Result<(), String> {
+    let Some(at) = checkout else {
+        return Ok(());
+    };
+    let inside = std::fs::canonicalize(&at.checkout)
+        .ok()
+        .zip(std::fs::canonicalize(path).ok())
+        .is_some_and(|(root, file)| file.starts_with(root));
+    if inside {
+        Ok(())
+    } else {
+        Err(format!("{}: no longer inside its project", path.display()))
+    }
+}
+
+/// The `HEAD` text of a previewed file in a registered Git checkout,
+/// revalidated like every checkout job. Anything that fails (a folder
+/// project, a removed checkout, an untracked file) has no baseline. The
+/// change bars come from the same two texts the Changes view diffs, so they
+/// always line up with the text shown.
+fn preview_baseline(storage: &Option<Storage>, at: &PreviewCheckout) -> Option<String> {
+    let checkout = storage_req(storage, |store| {
+        projects::git_checkout(store, &at.project_id, &at.checkout)
+    })
+    .ok()?;
+    git_view::head_text(&checkout, &at.relative).ok()?
 }
 
 /// The desktop `loadAliases` scan, worker-side: walk the ordered candidates
@@ -2326,7 +2497,6 @@ impl EditorState {
             };
             self.autorefresh.check_pending = self.enqueue_read(checkout, key, req);
         }
-        self.sync_quit_dirty();
     }
 
     /// `Req::ReloadFile` reply — the guard dialog's "Reload from disk":
@@ -2367,7 +2537,6 @@ impl EditorState {
             doc.highlight_dirty_at = Some(std::time::Instant::now());
             self.doc = Some(doc);
         }
-        self.sync_quit_dirty();
         // The reloaded file changed on disk: its blame must be re-read.
         crate::editor::blame::sync_visibility(self);
         crate::editor::blame::request(self);
@@ -2432,7 +2601,6 @@ impl EditorState {
                     .set_selection(anchor.min(len), focus.min(len));
                 new_doc.code.edit.focused = focused;
                 self.doc = Some(new_doc);
-                self.sync_quit_dirty();
                 // The file changed on disk: its blame and bars describe
                 // the new text.
                 crate::editor::blame::sync_visibility(self);

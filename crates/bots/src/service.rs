@@ -280,6 +280,21 @@ impl BotService {
         }
         validate_option("model", update.model.as_deref())?;
         validate_option("effort", update.effort.as_deref())?;
+        // Write the file first so a failed write leaves the record unchanged.
+        if update.name.is_some() || update.purpose.is_some() {
+            let bots_home = BotsHome::at(&record.home_path)?;
+            if let Some(purpose) = &update.purpose {
+                let name = update.name.as_deref().unwrap_or(&record.name);
+                let purpose = if purpose == home::NO_PURPOSE {
+                    ""
+                } else {
+                    purpose
+                };
+                bots_home.write_soul(name, purpose)?;
+            } else if let Some(name) = &update.name {
+                bots_home.rename_soul(name)?;
+            }
+        }
         let changes = BotChanges {
             name: update.name.clone(),
             agent_id: update.agent.as_ref().map(|agent| agent.id.clone()),
@@ -310,19 +325,6 @@ impl BotService {
         }
         if record.paused && !updated.paused {
             self.chats.resume_requests_for(&updated)?;
-        }
-        if update.name.is_some() || update.purpose.is_some() {
-            let bots_home = BotsHome::at(&updated.home_path)?;
-            let purpose = update
-                .purpose
-                .clone()
-                .unwrap_or_else(|| bots_home.read_purpose().unwrap_or_default());
-            let purpose = if purpose == home::NO_PURPOSE {
-                String::new()
-            } else {
-                purpose
-            };
-            bots_home.write_soul(&updated.name, &purpose)?;
         }
         let mut info = updated.info();
         info.purpose = self.purpose(&info);
@@ -1388,6 +1390,28 @@ mod tests {
             })
             .unwrap_err();
         assert!(duplicate.message.contains("already exists"));
+    }
+
+    #[test]
+    fn a_rename_keeps_a_multi_paragraph_soul_body() {
+        let temp = TempDir::new("bot-service-rename-soul");
+        let service = service(&temp);
+        let info = service.create(create("Scout")).unwrap();
+        let home = BotsHome::at(&info.home_path).unwrap();
+        let soul = format!("# Scout\n\n{}\n", "First paragraph.\n\nSecond paragraph.");
+        std::fs::write(home.soul_path().unwrap(), &soul).unwrap();
+        let renamed = service
+            .update(BotUpdate {
+                bot_id: info.id.clone(),
+                name: Some("Scout Two".into()),
+                ..BotUpdate::default()
+            })
+            .unwrap();
+        assert_eq!(renamed.name, "Scout Two");
+        assert_eq!(
+            home.read_soul().unwrap(),
+            "# Scout Two\n\nFirst paragraph.\n\nSecond paragraph.\n"
+        );
     }
 
     #[test]

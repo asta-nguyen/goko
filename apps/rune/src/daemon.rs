@@ -46,6 +46,12 @@ use tokio::time::{sleep, timeout};
 /// Cap on every request's flight time, enforced runtime-side; the drained
 /// reply carries the timeout as an error, so `poll` never waits on one.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a write may wait for room in the queue; a burst drains far sooner.
+const WRITE_STALL: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(2)
+};
 /// Pauses between redial attempts once the socket is gone, capped at the
 /// last entry so a long outage keeps probing.
 const REDIAL_BACKOFF_MS: [u64; 7] = [50, 100, 200, 400, 800, 1_600, 3_200];
@@ -594,7 +600,9 @@ async fn serve(conn: &mut Connection, cmd_rx: &mut tmpsc::UnboundedReceiver<Cmd>
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => match cmd {
-                Some(cmd) => handle_cmd(conn, cmd).await,
+                Some(cmd) => if !handle_cmd(conn, cmd).await {
+                    return ServeEnd::ConnectionLost;
+                },
                 // The UI dropped the command channel: the app is quitting.
                 None => return ServeEnd::UiGone,
             },
@@ -604,13 +612,13 @@ async fn serve(conn: &mut Connection, cmd_rx: &mut tmpsc::UnboundedReceiver<Cmd>
     }
 }
 
-/// Apply one command from the UI.
-async fn handle_cmd(conn: &mut Connection, cmd: Cmd) {
+/// Apply one command from the UI; false when the connection can no longer take writes.
+async fn handle_cmd(conn: &mut Connection, cmd: Cmd) -> bool {
     match cmd {
         Cmd::Call { build, reply } => {
             let id = conn.next_id.fetch_add(1, Ordering::Relaxed);
             let request = build(id);
-            conn.send_request(id, request, reply).await;
+            return conn.send_request(id, request, reply).await;
         }
         Cmd::SubscribeOutput { session, tx } => {
             let mut guard = conn.shared.lock().unwrap();
@@ -625,6 +633,7 @@ async fn handle_cmd(conn: &mut Connection, cmd: Cmd) {
             }
         }
     }
+    true
 }
 
 /// Answer every request the UI queued while the connection was down.
@@ -665,7 +674,8 @@ impl Connection {
             };
             routes.pending.insert(id, resolver);
         }
-        if self.writes.send(bytes).await.is_err() {
+        // A queue that stays full means the daemon stopped reading: a lost connection.
+        if self.writes.send_timeout(bytes, WRITE_STALL).await.is_err() {
             remove_pending(&self.shared, id);
             return Err(disconnected());
         }
@@ -679,19 +689,19 @@ impl Connection {
 
     /// Register the reply route, put the frame on the wire and arm the
     /// timeout that ends a request the daemon never answers.
-    async fn send_request(&self, id: u64, request: Request, reply: Resolver) {
+    async fn send_request(&self, id: u64, request: Request, reply: Resolver) -> bool {
         let bytes = match encode_control(&request) {
             Ok(bytes) => bytes,
             Err(error) => {
                 resolve(&reply, Err(error));
-                return;
+                return true;
             }
         };
         {
             let mut guard = self.shared.lock().unwrap();
             let Some(routes) = guard.as_mut() else {
                 resolve(&reply, Err(disconnected()));
-                return;
+                return false;
             };
             routes.pending.insert(id, Arc::clone(&reply));
         }
@@ -704,11 +714,13 @@ impl Connection {
                 resolve(&pending, Err(timed_out()));
             }
         });
-        if self.writes.send(bytes).await.is_err()
-            && let Some(pending) = remove_pending(&self.shared, id)
-        {
-            resolve(&pending, Err(disconnected()));
+        if self.writes.send_timeout(bytes, WRITE_STALL).await.is_err() {
+            if let Some(pending) = remove_pending(&self.shared, id) {
+                resolve(&pending, Err(disconnected()));
+            }
+            return false;
         }
+        true
     }
 }
 

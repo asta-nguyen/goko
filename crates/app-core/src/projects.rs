@@ -101,18 +101,6 @@ pub fn add_project(
     add_project_root(store, &root, &name, workspace_id)
 }
 
-/// Register `path` under an explicit name (the review dialog's group name),
-/// falling back to the folder name when `name` is blank.
-pub fn add_project_named(
-    store: &Store,
-    path: &str,
-    name: &str,
-    workspace_id: &str,
-) -> Result<ProjectView, BridgeError> {
-    let root = canonical_dir(path)?;
-    add_project_root(store, &root, name, workspace_id)
-}
-
 fn add_project_root(
     store: &Store,
     root: &Path,

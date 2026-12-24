@@ -284,7 +284,7 @@ impl Attachment {
 
 /// The settings key the open tabs' layout is stored under.
 pub const TABS_KEY: &str = "rune.tabs";
-const TABS_SAVE_RETRY_SECS: f64 = 1.0;
+pub const TABS_SAVE_RETRY_SECS: f64 = 1.0;
 
 /// A tab as saved: its title and the shape of its panes.
 #[derive(Serialize, Deserialize)]
@@ -1599,9 +1599,20 @@ impl State {
         serde_json::to_string(&tabs).unwrap_or_default()
     }
 
-    /// At most one outstanding write while polling. Failed writes retry
-    /// on a later poll, without waiting for the user to change the tabs.
+    /// At most one outstanding write while polling. A failed startup read and
+    /// failed writes retry on a later poll, without waiting for the user to change the tabs.
     pub fn save_tabs_if_changed(&mut self) {
+        if self.tabs_read_due && self.clock >= self.tabs_save_retry_at {
+            self.tabs_read_due = !backend::enqueue(
+                &mut self.editor.backend,
+                Job::project(Req::GetSetting {
+                    key: TABS_KEY.to_string(),
+                }),
+            );
+            if self.tabs_read_due {
+                self.tabs_save_retry_at = self.clock + TABS_SAVE_RETRY_SECS;
+            }
+        }
         if self.tabs_save_pending.is_none() && self.clock >= self.tabs_save_retry_at {
             self.queue_tabs_save();
         }
@@ -3772,6 +3783,35 @@ mod tests {
             jobs.try_recv().is_err(),
             "a saved layout is not queued again"
         );
+    }
+
+    #[test]
+    fn a_failed_layout_read_is_retried_and_nothing_is_saved_before_it_succeeds() {
+        let mut s = state();
+        let (backend, jobs) = backend::channel_backend();
+        s.editor.backend = backend;
+        s.sessions_loaded = true;
+        let read = || {
+            Job::project(Req::GetSetting {
+                key: TABS_KEY.to_string(),
+            })
+        };
+        let failed = backend::run_job(&None, &read());
+        assert!(failed.result.is_err());
+        s.apply_reply(failed);
+        assert!(s.tabs_saved.is_none() && s.tabs_read_due);
+
+        tabbed_session(&mut s, "shell");
+        s.save_tabs_if_changed();
+        assert!(
+            jobs.try_recv().is_err(),
+            "the retry is paced and nothing is written"
+        );
+        s.clock += 2.0;
+        s.save_tabs_if_changed();
+        let retry = jobs.try_recv().expect("the read is asked again");
+        assert!(matches!(retry.req, Req::GetSetting { .. }));
+        assert!(jobs.try_recv().is_err());
     }
 
     #[test]

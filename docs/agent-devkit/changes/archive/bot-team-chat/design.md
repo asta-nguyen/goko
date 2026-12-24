@@ -165,4 +165,4 @@ pipeline inside the same thread and ends with a review card.
 
 ## Previous work
 
-- [Bot team runs and presets](../../bot-team-runs/design.md)
+- [Bot team runs and presets](../bot-team-runs/design.md)

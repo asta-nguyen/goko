@@ -5,11 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 lsp-types = { workspace = true }
 protocol = { path = "../protocol" }
 rusqlite = { version = "=0.42.0", features = ["bundled"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = "0.10"
 shlex = "2"
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 url = "2"

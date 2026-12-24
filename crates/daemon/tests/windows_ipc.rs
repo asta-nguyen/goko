@@ -58,14 +58,12 @@ impl Harness {
         let listener = server::bind(&paths).expect("bind the pipe");
         let sessions = Arc::new(SessionManager::new());
         let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::unbounded_channel();
-        let operations_lock = paths.worktree_operations_lock();
         let serve = tokio::spawn(async move {
             let _ = server::serve(
                 listener,
                 token,
                 sessions,
                 None,
-                operations_lock,
                 shutdown_tx,
                 std::future::pending(),
             )
