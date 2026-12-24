@@ -504,6 +504,12 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
         PendingNav::SetView(view) => {
             if view == View::Settings && s.view != View::Settings {
                 s.view_before_settings = s.view;
+                // Read every account's login again, so the Accounts page
+                // says who each one is signed in as without a button.
+                s.request_usage();
+            }
+            if view != View::Settings {
+                s.settings.account_menu = None;
             }
             s.view = view;
             // Go-to-definition belongs to the Editor view's Files surface:

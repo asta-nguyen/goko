@@ -88,6 +88,8 @@ pub struct SettingsState {
     rename_error: Option<String>,
     /// The account awaiting remove confirmation: `(agent, id, name)`.
     remove_confirm: Option<(String, String, String)>,
+    /// The account whose "More" menu is open: `(agent, id)`.
+    pub account_menu: Option<(String, String)>,
     /// ACP drafts keyed by agent id.
     acp_drafts: HashMap<String, AcpDraft>,
     /// The next account submission token — monotonic, so every reply
@@ -910,8 +912,8 @@ fn accounts_section(s: &State, ink: &Ink) -> El {
          Default sign-in."
     } else {
         "Sign in once per account and Goko keeps the login for later. Start a tab on any \
-         account from the New tab menu; the green dot marks the account a plain new tab \
-         uses."
+         account from the New tab menu. The green dot marks the account an agent's own \
+         start buttons use; click another dot to switch."
     };
     let mut body = col()
         .w_full()
@@ -1080,6 +1082,146 @@ fn agent_card(s: &State, ink: &Ink, agent: &str, title: &str) -> El {
     card
 }
 
+/// Shown for an account's login when it has none.
+const NOT_SIGNED_IN: &str = "not signed in";
+
+/// Whether the row offers Sign in: a named account with no login, or one
+/// whose login Goko cannot read. Default signs in from a terminal —
+/// `accounts::sign_in_launch` refuses it.
+fn needs_sign_in(item: &app_core::accounts::AccountView) -> bool {
+    !item.is_default
+        && item
+            .login
+            .as_deref()
+            .is_none_or(|login| login == NOT_SIGNED_IN)
+}
+
+/// What an account's "More" menu holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccountMenuItem {
+    /// Open the agent's own status command: only where Goko cannot read the
+    /// login itself, since the row already says who it is signed in as.
+    CheckLogin,
+    /// Log out and sign in again with another login.
+    Reauth,
+    Rename,
+    Remove,
+}
+
+fn account_menu_items(item: &app_core::accounts::AccountView) -> Vec<AccountMenuItem> {
+    let mut items = Vec::new();
+    if item.login.is_none() {
+        items.push(AccountMenuItem::CheckLogin);
+    }
+    if !item.is_default
+        && item
+            .login
+            .as_deref()
+            .is_some_and(|login| login != NOT_SIGNED_IN)
+    {
+        items.push(AccountMenuItem::Reauth);
+    }
+    if !item.is_default {
+        items.push(AccountMenuItem::Rename);
+        items.push(AccountMenuItem::Remove);
+    }
+    items
+}
+
+fn account_menu_anchor(agent: &str, id: &str) -> String {
+    format!("settings-account-more:{agent}:{id}")
+}
+
+/// The dot before an account's name: green for the account new tabs use,
+/// and a button on any other row that makes it that account.
+fn active_dot(ink: &Ink, agent: &str, item: &app_core::accounts::AccountView, active: bool) -> El {
+    let dot = el().size(8.0, 8.0).radius(4.0).fill(if active {
+        ink.success
+    } else {
+        ink.muted.alpha(0.35)
+    });
+    let target = el()
+        .key(format!("settings-account-use:{agent}:{}", item.id))
+        .size(20.0, 20.0)
+        .center()
+        .radius(10.0)
+        .child(dot);
+    if active {
+        return target.help("New tabs use this account");
+    }
+    let agent = agent.to_string();
+    let id = item.id.clone();
+    target
+        .role("button")
+        .label(format!("Use {} for new tabs", item.name))
+        .help("Use for new tabs")
+        .focusable(true)
+        .hover(ink.text.alpha(0.10))
+        .press(ink.text.alpha(0.16))
+        .on_press(move |s: &mut State| {
+            s.account_job(Req::AccountSetActive {
+                agent: agent.clone(),
+                id: id.clone(),
+            });
+        })
+}
+
+/// The open account's "More" menu, as a kit layer. `None` when closed, or
+/// when the account it was opened for is gone.
+pub fn account_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
+    let (agent, id) = s.settings.account_menu.clone()?;
+    let item = s
+        .data
+        .accounts
+        .as_ref()?
+        .agent(&agent)?
+        .items
+        .iter()
+        .find(|item| item.id == id)?
+        .clone();
+    let mut menu = rune_kit::Menu::new("settings-account-menu")
+        .anchor(account_menu_anchor(&agent, &id))
+        .placement(rune_kit::Placement::BottomEnd)
+        .min_width(200.0)
+        .open(true);
+    for entry in account_menu_items(&item) {
+        let agent = agent.clone();
+        let item = item.clone();
+        if entry == AccountMenuItem::Remove {
+            menu = menu.separator();
+        }
+        let label = match entry {
+            AccountMenuItem::CheckLogin => "Check login",
+            AccountMenuItem::Reauth => "Switch login",
+            AccountMenuItem::Rename => "Rename",
+            AccountMenuItem::Remove => "Remove…",
+        };
+        let entry_item = rune_kit::MenuItem::new(label).danger(entry == AccountMenuItem::Remove);
+        menu = menu.item(entry_item.on_select(move |s: &mut State| {
+            s.settings.account_menu = None;
+            match entry {
+                AccountMenuItem::CheckLogin => {
+                    s.check_account(&agent, &item.dir, &item.name, item.is_default);
+                }
+                AccountMenuItem::Reauth => s.reauth_account(&agent, &item.dir, &item.name),
+                AccountMenuItem::Rename => {
+                    s.settings.rename_open = Some((agent.clone(), item.id.clone()));
+                    s.settings.rename_text = rune::edit::TextEdit::new(&item.name);
+                    s.settings.rename_error = None;
+                }
+                AccountMenuItem::Remove => {
+                    s.settings.remove_confirm =
+                        Some((agent.clone(), item.id.clone(), item.name.clone()));
+                }
+            }
+        }));
+    }
+    Some(
+        menu.on_close(|s: &mut State| s.settings.account_menu = None)
+            .build(&s.editor.kit, layer),
+    )
+}
+
 fn account_row(
     s: &State,
     ink: &Ink,
@@ -1091,12 +1233,8 @@ fn account_row(
     let row_el = row()
         .w_full()
         .items_center()
-        .gap(8.0)
-        .child(el().size(6.0, 6.0).radius(3.0).fill(if active {
-            ink.success
-        } else {
-            ink.muted.alpha(0.3)
-        }))
+        .gap(6.0)
+        .child(active_dot(ink, agent, item, active))
         .child(
             col()
                 .grow(1.0)
@@ -1110,7 +1248,7 @@ fn account_row(
                         .items_center()
                         .child(theme::txt(&item.name, T12M, ink.text));
                     if let Some(login) = &item.login {
-                        let tone = if login == "not signed in" {
+                        let tone = if login == NOT_SIGNED_IN {
                             ink.warning
                         } else {
                             ink.muted
@@ -1188,70 +1326,43 @@ fn account_row(
                 })),
         );
     }
+    // At most one button per row: Sign in while the account has no login
+    // (or Goko cannot read it). Everything else waits in the row's menu, and
+    // the dot picks the account for new tabs.
     let mut actions = row().gap(4.0).items_center();
-    {
-        let agent = agent.to_string();
-        let dir = item.dir.clone();
-        let name = item.name.clone();
-        let is_default = item.is_default;
-        actions = actions.child(ghost("Check login", ink).on_press(move |s: &mut State| {
-            s.check_account(&agent, &dir, &name, is_default);
-        }));
-    }
-    // Re-auth swaps a login for another; with none yet, Sign in below does it.
-    if !item.is_default && item.login.as_deref() != Some("not signed in") {
-        let agent = agent.to_string();
-        let dir = item.dir.clone();
-        let name = item.name.clone();
-        actions = actions.child(ghost("Re-auth", ink).on_press(move |s: &mut State| {
-            s.reauth_account(&agent, &dir, &name);
-        }));
-    }
-    if !active {
-        let agent = agent.to_string();
-        let id = item.id.clone();
-        actions = actions.child(ghost("Set active", ink).on_press(move |s: &mut State| {
-            s.account_job(Req::AccountSetActive {
-                agent: agent.clone(),
-                id: id.clone(),
-            });
-        }));
-    }
-    // Default has no sign-in of its own — `accounts::sign_in_launch`
-    // refuses it; the user signs in from a terminal.
-    // A signed-in account changes its login with Re-auth; Sign in is offered
-    // only while there is none, or while Goko cannot tell.
-    if !item.is_default
-        && item
-            .login
-            .as_deref()
-            .is_none_or(|login| login == "not signed in")
-    {
+    if needs_sign_in(item) {
         let agent = agent.to_string();
         let id = item.id.clone();
         actions = actions.child(ghost("Sign in", ink).on_press(move |s: &mut State| {
             s.request_sign_in(&agent, &id);
         }));
     }
-    if !item.is_default {
-        actions = actions.child(ghost("Rename", ink).on_press({
-            let agent = agent.to_string();
-            let id = item.id.clone();
-            let current = item.name.clone();
-            move |s: &mut State| {
-                s.settings.rename_open = Some((agent.clone(), id.clone()));
-                s.settings.rename_text = rune::edit::TextEdit::new(&current);
-                s.settings.rename_error = None;
-            }
-        }));
-        actions = actions.child(ghost("Remove", ink).on_press({
-            let agent = agent.to_string();
-            let id = item.id.clone();
-            let name = item.name.clone();
-            move |s: &mut State| {
-                s.settings.remove_confirm = Some((agent.clone(), id.clone(), name.clone()));
-            }
-        }));
+    if !account_menu_items(item).is_empty() {
+        let agent = agent.to_string();
+        let id = item.id.clone();
+        let open = s.settings.account_menu.as_ref() == Some(&(agent.clone(), id.clone()));
+        actions = actions.child(
+            el().key(account_menu_anchor(&agent, &id))
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .fill(if open {
+                    ink.text.alpha(0.10)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover(ink.text.alpha(0.10))
+                .press(ink.text.alpha(0.16))
+                .role("button")
+                .label(format!("More for {}", item.name))
+                .help("More")
+                .expanded(open)
+                .focusable(true)
+                .child(theme::ic(&theme::MORE, 14.0, ink.muted))
+                .on_press(move |s: &mut State| {
+                    s.settings.account_menu = Some((agent.clone(), id.clone()));
+                }),
+        );
     }
     let row_el = row_el.child(actions);
     if item.unshared.is_empty() {
