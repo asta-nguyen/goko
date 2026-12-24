@@ -1048,6 +1048,26 @@ impl State {
                 }
                 return;
             }
+            backend::Req::AccountReshare { .. } => {
+                match reply.result {
+                    Ok(backend::ReplyData::Reshared { accounts, shared }) => {
+                        self.data.accounts = Some(accounts);
+                        self.notice = Some(if shared.is_empty() {
+                            "Nothing could be shared again; the account keeps its own copies"
+                                .to_string()
+                        } else {
+                            format!(
+                                "Shared with Default again: {}. The account's own copies \
+                                 are kept beside them as .goko-backup files.",
+                                shared.join(", ")
+                            )
+                        });
+                    }
+                    Err(error) => self.notice = Some(error),
+                    _ => {}
+                }
+                return;
+            }
             backend::Req::AccountSignIn { .. } => {
                 if let Ok(backend::ReplyData::SignIn { argv, cwd, title }) = reply.result {
                     self.launch_session(sessions::SessionLaunch {

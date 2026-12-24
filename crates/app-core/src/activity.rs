@@ -238,13 +238,22 @@ pub fn compute_activity(
             codex.push(session.clone());
         }
     }
-    // The rollouts are read only for a Codex session, and back to the day the
-    // oldest one started.
-    let since = codex.iter().map(|session| session.started_at_ms).min();
-    let matched = codex_home
-        .filter(|_| !codex.is_empty())
-        .map(|home| match_codex_rollouts(&codex, &rollouts_since(home, since)))
-        .unwrap_or_default();
+    // The rollouts are read only for a Codex session, from the Codex home it
+    // was launched with (a named account has its own), and back to the day
+    // the oldest one there started.
+    let mut by_home: HashMap<PathBuf, Vec<SessionActivity>> = HashMap::new();
+    for session in &codex {
+        if let Some(home) =
+            codex_home_of(&session.argv).or_else(|| codex_home.map(Path::to_path_buf))
+        {
+            by_home.entry(home).or_default().push(session.clone());
+        }
+    }
+    let mut matched = HashMap::new();
+    for (home, sessions) in &by_home {
+        let since = sessions.iter().map(|session| session.started_at_ms).min();
+        matched.extend(match_codex_rollouts(sessions, &rollouts_since(home, since)));
+    }
     for session in codex {
         let read = matched
             .get(&session.id)
@@ -297,19 +306,54 @@ pub fn is_codex(argv: &[String]) -> bool {
             .file_stem()
             .is_some_and(|stem| stem == "codex")
     }
-    match argv {
-        [bin] => stem_is_codex(bin),
+    // After the binary only the words Goko itself adds may follow: the
+    // pane-local backend flag and an in-place resume. Anything else is a
+    // command the user typed, which Goko does not track.
+    fn goko_tail(tail: &[String]) -> bool {
+        match tail {
+            [] => true,
+            [flag, rest @ ..] if flag == "--no-daemon" => goko_tail(rest),
+            [word, _id, rest @ ..] if word == "resume" => goko_tail(rest),
+            _ => false,
+        }
+    }
+    let words = match argv {
         [first, rest @ ..]
             if Path::new(first)
                 .file_name()
                 .is_some_and(|name| name == "env") =>
         {
-            rest.iter()
-                .position(|arg| !arg.contains('='))
-                .is_some_and(|bin| bin == rest.len() - 1 && stem_is_codex(&rest[bin]))
+            let Some(bin) = rest.iter().position(|arg| !arg.contains('=')) else {
+                return false;
+            };
+            &rest[bin..]
         }
-        _ => false,
+        _ => argv,
+    };
+    match words {
+        [bin, tail @ ..] => stem_is_codex(bin) && goko_tail(tail),
+        [] => false,
     }
+}
+
+/// The `CODEX_HOME` a Codex pane was launched with: the folder its
+/// `env CODEX_HOME=<dir>` prefix names (a named account), else `None` for
+/// a pane that runs under the process's own Codex home (Default).
+pub fn codex_home_of(argv: &[String]) -> Option<PathBuf> {
+    let [first, rest @ ..] = argv else {
+        return None;
+    };
+    if !Path::new(first)
+        .file_name()
+        .is_some_and(|name| name == "env")
+    {
+        return None;
+    }
+    rest.iter()
+        .take_while(|arg| arg.contains('='))
+        .find_map(|arg| arg.strip_prefix("CODEX_HOME="))
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
 }
 
 /// `<codex_home>`: `$CODEX_HOME`, else `~/.codex`.
@@ -506,6 +550,84 @@ mod tests {
         ]));
         assert!(!is_codex(&["codex".into(), "--flag".into()]));
         assert!(!is_codex(&["env".into(), "CODEX_HOME=/x".into()]));
+        // The words Goko adds itself: the pane-local backend and a resume.
+        let w = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert!(is_codex(&w(&["/bin/codex", "--no-daemon"])));
+        assert!(is_codex(&w(&[
+            "/usr/bin/env",
+            "CODEX_HOME=/x",
+            "/bin/codex",
+            "--no-daemon",
+            "resume",
+            "019a-id"
+        ])));
+        assert!(!is_codex(&w(&["/bin/codex", "exec", "fix it"])));
+        assert!(!is_codex(&w(&["/bin/codex", "resume"])));
+    }
+
+    #[test]
+    fn a_codex_pane_names_its_own_codex_home() {
+        let w = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            codex_home_of(&w(&[
+                "/usr/bin/env",
+                "CODEX_HOME=/accts/work",
+                "/bin/codex"
+            ])),
+            Some(PathBuf::from("/accts/work"))
+        );
+        assert_eq!(codex_home_of(&w(&["/bin/codex", "--no-daemon"])), None);
+        assert_eq!(
+            codex_home_of(&w(&["env", "CODEX_HOME=", "/bin/codex"])),
+            None,
+            "an empty value is no folder"
+        );
+        // A word after the binary is never read as its environment.
+        assert_eq!(
+            codex_home_of(&w(&["env", "/bin/codex", "CODEX_HOME=/x"])),
+            None
+        );
+    }
+
+    /// A named Codex account writes its rollouts under its own home, not
+    /// Default's: its pane still gets its activity.
+    #[test]
+    fn a_named_codex_account_reads_activity_from_its_own_home() {
+        let default = temp_dir("codex-default-home");
+        let work = temp_dir("codex-work-home");
+        let day = work.join("sessions/2026/11/10");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(default.join("sessions")).unwrap();
+        let rollout = day.join("rollout-1.jsonl");
+        let meta = json!({
+            "type": "session_meta",
+            "payload": { "cwd": "/work/app", "timestamp": "2026-11-10T10:00:00.000Z" }
+        });
+        let turn = json!({ "type": "event_msg", "payload": { "type": "task_started" } });
+        fs::write(&rollout, format!("{meta}\n{turn}\n")).unwrap();
+        let started = timestamp_ms("2026-11-10T09:59:58.000Z").unwrap();
+        let session = SessionActivity {
+            id: "s1".into(),
+            argv: vec![
+                "/usr/bin/env".into(),
+                format!("CODEX_HOME={}", work.display()),
+                "/opt/codex".into(),
+                "--no-daemon".into(),
+            ],
+            cwd: "/work/app".into(),
+            started_at_ms: started,
+            running: true,
+            interrupted: false,
+        };
+        let activity = compute_activity(
+            std::slice::from_ref(&session),
+            &default.join("goko"),
+            Some(&default),
+            &HashMap::new(),
+        );
+        assert_eq!(activity.get("s1"), Some(&Activity::Working));
+        let _ = fs::remove_dir_all(&default);
+        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]

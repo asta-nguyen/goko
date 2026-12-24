@@ -2543,6 +2543,7 @@ fn usage_view() -> app_core::accounts::AccountsView {
                     dir: dir.to_string(),
                     is_default: *is_default,
                     login: None,
+                    unshared: Vec::new(),
                 },
             )
             .collect(),
@@ -4231,6 +4232,7 @@ fn devin_account_view() -> app_core::accounts::AccountsView {
         dir: "/accts/devin work".into(),
         is_default: false,
         login: None,
+        unshared: Vec::new(),
     });
     view
 }

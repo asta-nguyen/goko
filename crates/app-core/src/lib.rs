@@ -8,6 +8,7 @@ pub mod activity;
 pub mod agents;
 pub mod claude_profile;
 pub mod code_index;
+pub mod codex_profile;
 pub mod error;
 pub mod git_view;
 pub mod git_write;
