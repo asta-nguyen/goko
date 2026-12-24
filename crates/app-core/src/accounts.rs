@@ -148,9 +148,14 @@ pub struct AccountView {
     pub name: String,
     pub dir: String,
     pub is_default: bool,
-    /// The e-mail the account is signed in as, when the agent's profile
-    /// names one (Claude Code only); `None` when signed out or unknown.
+    /// What the account is signed in as, ready to show: an e-mail, "API
+    /// key" or "not signed in". `None` when Goko cannot tell (Devin, or a
+    /// Codex sign-in kept in the OS keyring).
     pub login: Option<String>,
+    /// Shared entries Default has that this named account keeps its own copy
+    /// of instead of the link (always empty for Default). [`reshare`] puts
+    /// the links back.
+    pub unshared: Vec<String>,
 }
 
 /// The `accounts_sign_in` payload: the login command as one shell-quoted
@@ -533,28 +538,26 @@ fn agent_view(
     agent_accounts: &AgentAccounts,
     default_dir: Option<&Path>,
 ) -> AgentView {
-    // Only Claude Code keeps a readable, non-secret e-mail beside its sign-in.
-    let login = |dir: &Path| {
-        (agent == "claude").then(|| {
-            crate::claude_profile::signed_in_email(&crate::claude_profile::profile_path_from_env(
-                dir,
-            ))
-        })?
-    };
     let mut items = Vec::with_capacity(agent_accounts.items.len() + 1);
     items.push(AccountView {
         id: DEFAULT_ID.to_owned(),
         name: "Default".to_owned(),
         dir: default_dir.map_or_else(String::new, |dir| dir.display().to_string()),
         is_default: true,
-        login: default_dir.and_then(login),
+        login: default_dir.and_then(|dir| login_label(agent, dir)),
+        unshared: Vec::new(),
     });
-    items.extend(agent_accounts.items.iter().map(|item| AccountView {
-        id: item.id.clone(),
-        name: item.name.clone(),
-        dir: item.dir.display().to_string(),
-        is_default: false,
-        login: login(&item.dir),
+    items.extend(agent_accounts.items.iter().map(|item| {
+        AccountView {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            dir: item.dir.display().to_string(),
+            is_default: false,
+            login: login_label(agent, &item.dir),
+            unshared: default_dir
+                .map(|default_dir| unshared_entries(agent, default_dir, &item.dir))
+                .unwrap_or_default(),
+        }
     }));
     AgentView {
         active: agent_accounts.active.clone(),
@@ -562,6 +565,89 @@ fn agent_view(
     }
 }
 
+/// What the account in `dir` is signed in as, for the account rows: Claude
+/// Code's profile names the e-mail, Codex's `auth.json` the e-mail or an API
+/// key. Devin keeps nothing Goko can read.
+fn login_label(agent: &str, dir: &Path) -> Option<String> {
+    match agent {
+        "claude" => Some(
+            crate::claude_profile::signed_in_email(&crate::claude_profile::profile_path_from_env(
+                dir,
+            ))
+            .unwrap_or_else(|| "not signed in".to_string()),
+        ),
+        "codex" => crate::codex_profile::login(dir).label(),
+        _ => None,
+    }
+}
+
+/// The shared entries Default has that the account in `dir` holds its own
+/// copy of (a file, a folder, or a link to somewhere else) instead of a link
+/// to Default's: settings, history or skills that silently stopped being
+/// shared, for example after the agent rewrote a linked file in place. An
+/// entry the account lacks is not listed: the next launch links it.
+pub fn unshared_entries(agent: &str, default_dir: &Path, dir: &Path) -> Vec<String> {
+    shared_entries(agent)
+        .iter()
+        .filter(|entry| {
+            let source = default_dir.join(entry);
+            let target = dir.join(entry);
+            if fs::symlink_metadata(&source).is_err() {
+                return false;
+            }
+            match fs::symlink_metadata(&target) {
+                Err(_) => false,
+                Ok(meta) => {
+                    !meta.file_type().is_symlink()
+                        || fs::canonicalize(&target).ok() != fs::canonicalize(&source).ok()
+                }
+            }
+        })
+        .map(|entry| (*entry).to_owned())
+        .collect()
+}
+
+/// Share Default's entries with named account `id` again: each entry it
+/// keeps its own copy of is renamed to `<entry>.goko-backup-<unix seconds>`
+/// beside it (never deleted) and replaced by the link. Returns the names that
+/// are shared again; an entry that cannot be moved or linked stays as it was.
+pub fn reshare(agent: &str, id: &str, storage: &Storage) -> Result<Vec<String>, BridgeError> {
+    let default_dir = default_dir(agent)
+        .ok_or_else(|| invalid(format!("{agent} has no Default folder to share")))?;
+    reshare_with(agent, id, storage, &default_dir)
+}
+
+/// [`reshare`] with the Default folder passed in.
+pub fn reshare_with(
+    agent: &str,
+    id: &str,
+    storage: &Storage,
+    default_dir: &Path,
+) -> Result<Vec<String>, BridgeError> {
+    let account = resolve_id(agent, id, storage)?;
+    let dir = account
+        .dir
+        .ok_or_else(|| invalid("the Default account shares nothing with itself"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    let mut shared = Vec::new();
+    for entry in unshared_entries(agent, default_dir, &dir) {
+        let target = dir.join(&entry);
+        let backup = dir.join(format!("{entry}.goko-backup-{stamp}"));
+        if fs::symlink_metadata(&backup).is_ok() || fs::rename(&target, &backup).is_err() {
+            continue;
+        }
+        if crate::platform::link_dir(&default_dir.join(&entry), &target).is_ok() {
+            shared.push(entry);
+        } else {
+            // Never leave the account without its copy.
+            let _ = fs::rename(&backup, &target);
+        }
+    }
+    Ok(shared)
+}
 /// The stored accounts, propagating storage errors but not malformed JSON.
 fn load(store: &Store) -> Result<Accounts, BridgeError> {
     let Some(text) = store.get_setting(ACCOUNTS_KEY)? else {
@@ -847,7 +933,16 @@ fn shared_entries(agent: &str) -> &'static [&'static str] {
             "hooks",
             "output-styles",
         ],
-        "codex" => &["config.toml", "AGENTS.md", "skills", "prompts"],
+        // `history.jsonl` is the prompt history (↑ in the composer); the
+        // conversations in `sessions` stay per account, since each account's
+        // usage is read from them.
+        "codex" => &[
+            "config.toml",
+            "AGENTS.md",
+            "skills",
+            "prompts",
+            "history.jsonl",
+        ],
         _ => &[],
     }
 }
@@ -1729,6 +1824,65 @@ mod tests {
             serde_json::json!(work.claude.items[0].dir.display().to_string())
         );
         assert_eq!(json["codex"]["items"][0]["id"], "default");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_the_account_copied_reads_as_unshared_and_reshare_keeps_a_backup() {
+        let home = TempDir::new("accounts-reshare");
+        let storage = open(&home);
+        let default = default_folder(&home, "codex");
+        fs::create_dir_all(default.join("skills")).unwrap();
+        fs::write(default.join("config.toml"), "model = \"default\"").unwrap();
+        fs::write(default.join("history.jsonl"), "{}\n").unwrap();
+        let dir = home.path().join("work");
+        let accounts = add_ok(&storage, &home, "codex", "Work", &dir);
+        let id = accounts.codex.items[0].id.clone();
+        assert!(
+            unshared_entries("codex", &default, &dir).is_empty(),
+            "everything Default has is linked at add"
+        );
+
+        // The agent rewrote config.toml in place: the link is now a file.
+        fs::remove_file(dir.join("config.toml")).unwrap();
+        fs::write(dir.join("config.toml"), "model = \"mine\"").unwrap();
+        // A link to some other folder is not Default's either.
+        fs::remove_file(dir.join("skills")).unwrap();
+        symlink(home.path(), dir.join("skills")).unwrap();
+        // A missing entry is linked by the next launch, not reported.
+        fs::remove_file(dir.join("history.jsonl")).unwrap();
+        assert_eq!(
+            unshared_entries("codex", &default, &dir),
+            ["config.toml", "skills"]
+        );
+        let view = view_with(&read(&storage), None, Some(&default), None);
+        assert_eq!(view.codex.items[1].unshared, ["config.toml", "skills"]);
+        assert!(view.codex.items[0].unshared.is_empty());
+
+        let shared = reshare_with("codex", &id, &storage, &default).unwrap();
+        assert_eq!(shared, ["config.toml", "skills"]);
+        assert!(unshared_entries("codex", &default, &dir).is_empty());
+        assert_eq!(
+            fs::read_to_string(dir.join("config.toml")).unwrap(),
+            "model = \"default\""
+        );
+        let backups: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".goko-backup-"))
+            .collect();
+        assert_eq!(backups.len(), 2, "{backups:?}");
+        let config_backup = backups
+            .iter()
+            .find(|name| name.starts_with("config.toml"))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(config_backup)).unwrap(),
+            "model = \"mine\"",
+            "the account's own copy is kept, never deleted"
+        );
+        assert!(reshare_with("codex", DEFAULT_ID, &storage, &default).is_err());
     }
 
     #[test]

@@ -966,10 +966,9 @@ fn accounts_section(s: &State, ink: &Ink) -> El {
         "Named accounts are not supported on Windows yet: every tab uses each agent's \
          Default sign-in."
     } else {
-        "Each account signs in once and keeps its own login. Claude Code accounts share \
-         Default's settings, CLAUDE.md, skills, commands, agents, plugins, hooks, output \
-         styles and chat history, and get Default's MCP servers when a tab starts. Pick \
-         the account for a tab from the New tab menu; the active one is used otherwise."
+        "Sign in once per account and Goko keeps the login for later. Start a tab on any \
+         account from the New tab menu; the green dot marks the account a plain new tab \
+         uses."
     };
     let mut body = col()
         .w_full()
@@ -1064,6 +1063,22 @@ fn suggested_account_folder(agent: &str, name: &str) -> Option<String> {
     (!slug.is_empty()).then(|| format!("~/.{agent}-{slug}"))
 }
 
+/// What every account of `agent` shares with Default, and what stays its own.
+fn shared_note(agent: &str) -> &'static str {
+    match agent {
+        "claude" => {
+            "Shared with Default: settings, CLAUDE.md, skills, commands, agents, plugins, \
+             hooks, output styles, chat history and MCP servers. Each account keeps its own \
+             login."
+        }
+        "codex" => {
+            "Shared with Default: config.toml (models and MCP servers), AGENTS.md, skills, \
+             prompts and prompt history. Each account keeps its own login and conversations."
+        }
+        _ => "Each account keeps its own login and data.",
+    }
+}
+
 fn agent_card(s: &State, ink: &Ink, agent: &str, title: &str) -> El {
     let mut card = col()
         .w_full()
@@ -1077,7 +1092,18 @@ fn agent_card(s: &State, ink: &Ink, agent: &str, title: &str) -> El {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(theme::txt(title, T12M, ink.text))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(theme::txt(title, T12M, ink.text))
+                        .child(
+                            theme::txt(shared_note(agent), T11M.lh(16.0), ink.muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
                 .child(
                     if cfg!(windows) || s.settings.add_open.as_deref() == Some(agent) {
                         el().size(0.0, 0.0)
@@ -1133,17 +1159,27 @@ fn account_row(
                 .grow(1.0)
                 .min_w(0.0)
                 .child({
-                    // Claude Code names the e-mail it is signed in as; the
-                    // other agents keep no readable identity beside the login.
-                    let label = match (&item.login, agent) {
-                        (Some(email), _) => format!("{} · {email}", item.name),
-                        (None, "claude") => format!("{} · not signed in", item.name),
-                        (None, _) => item.name.clone(),
-                    };
-                    theme::txt(&label, T12M, ink.text)
+                    // The name, then who it is signed in as when the agent
+                    // keeps a readable identity; signed out reads as a warning.
+                    let mut line = row()
                         .min_w(0.0)
-                        .truncate_middle()
-                        .help_when_truncated(label.clone())
+                        .gap(6.0)
+                        .items_center()
+                        .child(theme::txt(&item.name, T12M, ink.text));
+                    if let Some(login) = &item.login {
+                        let tone = if login == "not signed in" {
+                            ink.warning
+                        } else {
+                            ink.muted
+                        };
+                        line = line.child(
+                            theme::txt(login, T12, tone)
+                                .min_w(0.0)
+                                .truncate_middle()
+                                .help_when_truncated(login.clone()),
+                        );
+                    }
+                    line
                 })
                 .child({
                     theme::txt(&item.dir, T11M.lh(16.0), ink.muted)
@@ -1219,7 +1255,8 @@ fn account_row(
             s.check_account(&agent, &dir, &name, is_default);
         }));
     }
-    if !item.is_default {
+    // Re-auth swaps a login for another; with none yet, Sign in below does it.
+    if !item.is_default && item.login.as_deref() != Some("not signed in") {
         let agent = agent.to_string();
         let dir = item.dir.clone();
         let name = item.name.clone();
@@ -1239,7 +1276,14 @@ fn account_row(
     }
     // Default has no sign-in of its own — `accounts::sign_in_launch`
     // refuses it; the user signs in from a terminal.
-    if !item.is_default {
+    // A signed-in account changes its login with Re-auth; Sign in is offered
+    // only while there is none, or while Goko cannot tell.
+    if !item.is_default
+        && item
+            .login
+            .as_deref()
+            .is_none_or(|login| login == "not signed in")
+    {
         let agent = agent.to_string();
         let id = item.id.clone();
         actions = actions.child(ghost("Sign in", ink).on_press(move |s: &mut State| {
@@ -1266,7 +1310,49 @@ fn account_row(
             }
         }));
     }
-    row_el.child(actions)
+    let row_el = row_el.child(actions);
+    if item.unshared.is_empty() {
+        return row_el;
+    }
+    // Something this account should share with Default became its own copy
+    // (the agent rewrote a linked file, or the folder had one before): say
+    // what, and offer to share Default's again without losing the copy.
+    let agent = agent.to_string();
+    let id = item.id.clone();
+    col().w_full().gap(4.0).child(row_el).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .padding(6.0)
+            .radius(6.0)
+            .fill(ink.warning.alpha(0.08))
+            .child(
+                theme::txt(
+                    &format!(
+                        "Not shared with Default: {}. This account uses its own copy.",
+                        item.unshared.join(", ")
+                    ),
+                    T11M.lh(16.0),
+                    ink.warning,
+                )
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+            )
+            .child(
+                ghost("Share Default's", ink)
+                    .help(
+                        "Link Default's again; this account's copy is kept as a .goko-backup file",
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.account_job(Req::AccountReshare {
+                            agent: agent.clone(),
+                            id: id.clone(),
+                        });
+                    }),
+            ),
+    )
 }
 
 /// The add-account form: name, folder (typed or picked), Add/Cancel. The
@@ -1724,6 +1810,7 @@ mod tests {
                     dir: "/me/.claude".into(),
                     is_default: true,
                     login: None,
+                    unshared: Vec::new(),
                 }],
             },
             codex: app_core::accounts::AgentView {
@@ -1734,6 +1821,7 @@ mod tests {
                     dir: "/me/.codex".into(),
                     is_default: true,
                     login: None,
+                    unshared: Vec::new(),
                 }],
             },
             ..app_core::accounts::view_with(&Default::default(), None, None, None)

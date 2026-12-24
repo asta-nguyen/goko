@@ -1049,8 +1049,8 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
             .find(|item| item.id == accounts.active)
             .or_else(|| accounts.items.iter().find(|item| item.is_default));
         if let Some(active) = active {
-            option.label = format!("{} · {}", agent.label, active.name);
-            option.detail = account_detail(&agent.id, active, true);
+            option.label = format!("{} · {} (active)", agent.label, active.name);
+            option.detail = account_detail(active);
         }
         options.push(option);
         for item in &accounts.items {
@@ -1061,7 +1061,7 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
                 format!("{}{PICK_ACCOUNT}{}", agent.id, item.id),
                 format!("{} · {}", agent.label, item.name),
             );
-            row.detail = account_detail(&agent.id, item, false);
+            row.detail = account_detail(item);
             options.push(row);
         }
     }
@@ -1086,19 +1086,10 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
 
 /// The New session row's second line for an account: who it is signed in
 /// as, and whether it is the active one.
-fn account_detail(agent: &str, item: &app_core::accounts::AccountView, active: bool) -> String {
-    // Only Claude Code keeps a readable e-mail beside its sign-in; for the
-    // other agents an unknown identity says nothing about being signed out.
-    let who = match (&item.login, agent) {
-        (Some(email), _) => Some(email.clone()),
-        (None, "claude") => Some("not signed in".to_string()),
-        (None, _) => None,
-    };
-    match (active, who) {
-        (true, Some(who)) => format!("active · {who}"),
-        (true, None) => "active".to_string(),
-        (false, who) => who.unwrap_or_default(),
-    }
+fn account_detail(item: &app_core::accounts::AccountView) -> String {
+    // `login` is already worded for display, and `None` when the agent keeps
+    // nothing Goko can read: then the row says nothing about the sign-in.
+    item.login.clone().unwrap_or_default()
 }
 
 /// Start what the new-session picker chose. From a row: in that row's
@@ -2558,25 +2549,25 @@ mod tests {
     use crate::test_handle;
 
     #[test]
-    fn only_claude_accounts_are_labelled_by_their_sign_in() {
+    fn an_account_row_says_who_it_is_signed_in_as_only_when_known() {
         let item = |login: Option<&str>| app_core::accounts::AccountView {
             id: "a1".into(),
             name: "work".into(),
             dir: "/accts/work".into(),
             is_default: false,
             login: login.map(str::to_owned),
+            unshared: Vec::new(),
         };
         assert_eq!(
-            account_detail("claude", &item(None), false),
+            account_detail(&item(Some("not signed in"))),
             "not signed in"
         );
         assert_eq!(
-            account_detail("claude", &item(Some("me@example.com")), true),
-            "active · me@example.com"
+            account_detail(&item(Some("me@example.com"))),
+            "me@example.com"
         );
-        // Codex and Devin keep no readable identity: say nothing about it.
-        assert_eq!(account_detail("codex", &item(None), false), "");
-        assert_eq!(account_detail("devin", &item(None), true), "active");
+        // An agent that keeps no readable identity: say nothing about it.
+        assert_eq!(account_detail(&item(None)), "");
     }
 
     #[test]
@@ -2703,6 +2694,7 @@ mod tests {
                     dir: "/home/user/.claude".into(),
                     is_default: true,
                     login: None,
+                    unshared: Vec::new(),
                 }],
             },
             codex: app_core::accounts::AgentView {

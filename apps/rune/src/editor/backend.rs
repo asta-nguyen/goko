@@ -203,6 +203,12 @@ pub enum Req {
         agent: String,
         id: String,
     },
+    /// Link Default's shared entries into named account `id` again where it
+    /// keeps its own copy; the copies are kept beside them as backups.
+    AccountReshare {
+        agent: String,
+        id: String,
+    },
     /// The agent's own login command for an added account, parsed into a
     /// session-ready argv on the worker.
     AccountSignIn {
@@ -519,6 +525,11 @@ pub enum ReplyData {
     },
     /// The accounts view after an account mutation.
     Accounts(app_core::accounts::AccountsView),
+    /// The entries shared again by `AccountReshare`, with the new view.
+    Reshared {
+        accounts: app_core::accounts::AccountsView,
+        shared: Vec<String>,
+    },
     /// The sign-in session launch: parsed argv, account folder, title.
     SignIn {
         argv: Vec<String>,
@@ -760,6 +771,7 @@ fn is_mutating(req: &Req) -> bool {
             | Req::AccountRename { .. }
             | Req::AccountRemove { .. }
             | Req::AccountSetActive { .. }
+            | Req::AccountReshare { .. }
             | Req::CreateWorktree { .. }
             | Req::WorktreeCreate { .. }
             | Req::EnvCopy { .. }
@@ -1239,6 +1251,15 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
             let accounts = app_core::accounts::set_active(store, agent, id)?;
             Ok(ReplyData::Accounts(app_core::accounts::view(&accounts)))
         }),
+        Req::AccountReshare { agent, id } => match storage {
+            None => Err("storage is unavailable".into()),
+            Some(storage) => app_core::accounts::reshare(agent, id, storage)
+                .map(|shared| ReplyData::Reshared {
+                    accounts: app_core::accounts::view(&app_core::accounts::read(storage)),
+                    shared,
+                })
+                .map_err(|error| error.to_string()),
+        },
         Req::AccountSignIn { agent, id } => {
             let Some(storage) = storage else {
                 return Reply {
@@ -1567,13 +1588,10 @@ fn add_codex_daemon_agents(
     sessions: &[protocol::session::SessionInfo],
     rows: &[app_core::subagents::ProcessRow],
 ) {
-    let codex_home = app_core::activity::codex_home_from(
+    let default_home = app_core::activity::codex_home_from(
         std::env::var("CODEX_HOME").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
     );
-    let Some(codex_home) = codex_home else {
-        return;
-    };
     let agents = app_core::subagents::codex_daemon_agents(rows, map);
     if agents.is_empty() {
         return;
@@ -1587,10 +1605,21 @@ fn add_codex_daemon_agents(
         .filter(|session| app_core::activity::is_codex(&session.argv))
         .map(|session| session.started_at)
         .min();
-    let owners = app_core::subagents::thread_owners(
-        sessions,
-        &app_core::activity::rollouts_since(&codex_home, since),
-    );
+    // Each Codex pane writes its rollouts under the home it was launched
+    // with: Default's, or a named account's own.
+    let mut homes: Vec<PathBuf> = default_home.into_iter().collect();
+    for session in sessions {
+        if let Some(home) = app_core::activity::codex_home_of(&session.argv)
+            && !homes.contains(&home)
+        {
+            homes.push(home);
+        }
+    }
+    let rollouts: Vec<_> = homes
+        .iter()
+        .flat_map(|home| app_core::activity::rollouts_since(home, since))
+        .collect();
+    let owners = app_core::subagents::thread_owners(sessions, &rollouts);
     app_core::subagents::attribute_codex(map, &agents, &threads, &owners);
 }
 
@@ -2100,6 +2129,7 @@ fn run_checkout(
         | Req::AccountRename { .. }
         | Req::AccountRemove { .. }
         | Req::AccountSetActive { .. }
+        | Req::AccountReshare { .. }
         | Req::AccountSignIn { .. }
         | Req::CreateWorktree { .. }
         | Req::WorktreeBranches { .. }
