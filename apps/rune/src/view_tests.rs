@@ -4019,8 +4019,29 @@ fn the_new_tab_menu_lists_each_account_and_launches_the_picked_one() {
     rt.frame(0.0);
     click_key(&mut rt, "new-tab-menu");
     settle(&mut rt);
-    // Default is active, so the plain row starts it and "work" has its own.
-    click_role(&mut rt, "option", "Claude Code · work");
+    // Claude Code's accounts sit under one header, each row only its name:
+    // the header is not an option, and Default (active) comes first.
+    let options: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter(|e| e.role == "option")
+        .filter_map(|e| e.label.clone())
+        .collect();
+    let default = options.iter().position(|label| label == "Default");
+    let work = options.iter().position(|label| label == "work");
+    assert!(default.is_some() && default < work, "{options:?}");
+    assert!(
+        !options.iter().any(|label| label == "Claude Code"),
+        "{options:?}"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Claude Code")),
+        "the group header shows"
+    );
+    // Default is active, so its row starts it and "work" starts its own.
+    click_role(&mut rt, "option", "work");
     let jobs = workspace_jobs(&rx);
     assert!(
         matches!(
@@ -4711,6 +4732,64 @@ fn the_default_account_has_no_sign_in_button() {
         .filter(|element| element.label.as_deref() == Some("Sign in"))
         .count();
     assert_eq!(sign_ins, 1, "only the named account can sign in");
+}
+
+/// An account row keeps one button at most: Sign in while it has no login.
+/// The dot picks the account for new tabs, and the rest waits in its menu.
+#[test]
+fn an_account_row_keeps_one_button_and_puts_the_rest_in_its_menu() {
+    let mut s = State::new(test_handle());
+    s.view = crate::View::Settings;
+    s.settings.section = crate::settings::Section::Accounts;
+    let mut accounts = usage_view();
+    accounts.claude.items[0].login = Some("me@example.com".into());
+    accounts.claude.items[1].login = Some("work@example.com".into());
+    s.data.accounts = Some(accounts);
+    let (backend, rx) = crate::editor::backend::channel_backend();
+    s.editor.backend = backend;
+    let mut rt = Runtime::new(s, view, (1512.0, 814.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    for gone in [
+        "Check login",
+        "Set active",
+        "Re-auth",
+        "Rename",
+        "Remove",
+        "Sign in",
+    ] {
+        assert!(
+            element_with(&rt, "button", gone).is_none(),
+            "{gone} left the signed-in rows"
+        );
+    }
+    // Goko reads Default's login itself, so its row has nothing to offer.
+    assert!(
+        !els(&rt)
+            .iter()
+            .any(|e| e.key.as_deref() == Some("settings-account-more:claude:default"))
+    );
+    click_key(&mut rt, "settings-account-more:claude:aa11bb22");
+    settle(&mut rt);
+    for item in ["Switch login", "Rename", "Remove…"] {
+        assert!(
+            els(&rt).iter().any(|e| e.label.as_deref() == Some(item)),
+            "the menu offers {item}"
+        );
+    }
+    click_label(&mut rt, "Rename");
+    settle(&mut rt);
+    assert!(
+        rt.state.settings.account_menu.is_none(),
+        "a pick closes the menu"
+    );
+    // The work row's dot makes it the account new tabs use.
+    click_key(&mut rt, "settings-account-use:claude:aa11bb22");
+    assert!(
+        workspace_jobs(&rx)
+            .iter()
+            .any(|req| matches!(req, Req::AccountSetActive { agent, id } if agent == "claude" && id == "aa11bb22")),
+        "the dot sets the account active"
+    );
 }
 
 /// An open combobox reports `expanded` on its trigger — the chevron

@@ -12,10 +12,26 @@ pub struct ComboboxOption {
     pub detail: String,
     pub disabled: bool,
     pub actions: Vec<ComboboxAction>,
+    /// The group this option sits under. Neighbouring options of one group show under a small
+    /// header naming it while the search is empty; a search matches the group too
+    /// ("codex work" finds `work` in `Codex`) and lists the match as "Codex · work".
+    pub group: String,
 }
 impl ComboboxOption {
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self { id: id.into(), label: label.into(), detail: String::new(), disabled: false, actions: Vec::new() }
+        Self {
+            id: id.into(),
+            label: label.into(),
+            detail: String::new(),
+            disabled: false,
+            actions: Vec::new(),
+            group: String::new(),
+        }
+    }
+    /// Puts the option under a group header; see [`Self::group`].
+    pub fn in_group(mut self, group: impl Into<String>) -> Self {
+        self.group = group.into();
+        self
     }
     /// An icon button at the end of the row, for [`Combobox::on_action`].
     pub fn action(mut self, action: ComboboxAction) -> Self {
@@ -108,7 +124,15 @@ fn filtered(options: &[ComboboxOption], query: &str) -> Vec<usize> {
     let mut matches: Vec<_> = options
         .iter()
         .enumerate()
-        .filter_map(|(i, o)| score(&query, &o.label).into_iter().chain(score(&query, &o.detail)).max().map(|s| (i, s)))
+        .filter_map(|(i, o)| {
+            let grouped = (!o.group.is_empty()).then(|| format!("{} {}", o.group, o.label));
+            score(&query, &o.label)
+                .into_iter()
+                .chain(score(&query, &o.detail))
+                .chain(grouped.and_then(|grouped| score(&query, &grouped)))
+                .max()
+                .map(|s| (i, s))
+        })
         .collect();
     matches.sort_by_key(|(i, s)| (std::cmp::Reverse(*s), *i));
     matches.into_iter().map(|(i, _)| i).collect()
@@ -457,15 +481,28 @@ impl<S: 'static> Combobox<S> {
             })
             .build(k)
             .key("search");
-        let active_pos = active.and_then(|orig| choices.iter().position(|&c| c == orig));
-        let items: Vec<_> = choices
-            .iter()
-            .map(|&i| {
-                let option = &self.options[i];
-                let check = icon(k.glyph.check_small, 14.0)
-                    .color(k.c.icon_base)
-                    .opacity(if self.current.as_deref() == Some(option.id.as_str()) { 1.0 } else { 0.0 });
-                let trailing = match &self.act {
+        // While the search is empty the options keep their order, so a run of one group's
+        // options shows under a header naming it. A search ranks matches across groups, so each
+        // match names its group instead.
+        let grouping = self.state.search.text.trim().is_empty();
+        let mut items = Vec::with_capacity(choices.len());
+        // The list row of each choice; a header row has none.
+        let mut row_choice: Vec<Option<usize>> = Vec::with_capacity(choices.len());
+        let mut last_group = "";
+        for (n, &i) in choices.iter().enumerate() {
+            let option = &self.options[i];
+            if grouping && !option.group.is_empty() && option.group != last_group {
+                items.push(PopupItem::header(format!("group-{n}"), &option.group));
+                row_choice.push(None);
+            }
+            if grouping {
+                last_group = &option.group;
+            }
+            let check = icon(k.glyph.check_small, 14.0)
+                .color(k.c.icon_base)
+                .opacity(if self.current.as_deref() == Some(option.id.as_str()) { 1.0 } else { 0.0 });
+            let trailing =
+                match &self.act {
                     Some(act) if !option.actions.is_empty() => {
                         let shown = active == Some(i);
                         row()
@@ -478,12 +515,22 @@ impl<S: 'static> Combobox<S> {
                     }
                     _ => check,
                 };
-                PopupItem::new(&option.id, &option.label)
+            let label = if !grouping && !option.group.is_empty() {
+                format!("{} · {}", option.group, option.label)
+            } else {
+                option.label.clone()
+            };
+            items.push(
+                PopupItem::new(&option.id, label)
                     .description(&option.detail)
                     .disabled(option.disabled)
-                    .trailing(trailing)
-            })
-            .collect();
+                    .indent(grouping && !option.group.is_empty())
+                    .trailing(trailing),
+            );
+            row_choice.push(Some(n));
+        }
+        let active_pos =
+            active.and_then(|orig| row_choice.iter().position(|choice| choice.is_some_and(|n| choices[n] == orig)));
         let hover_access = self.access.clone();
         let hover_options = self.options.clone();
         let hover_choices = choices;
@@ -496,7 +543,7 @@ impl<S: 'static> Combobox<S> {
             .active(active_pos)
             .empty_message(self.empty)
             .on_active(move |s: &mut S, i| {
-                if let Some(&orig) = hover_choices.get(i) {
+                if let Some(&orig) = row_choice.get(i).copied().flatten().and_then(|n| hover_choices.get(n)) {
                     let state = hover_access(s);
                     state.active = Some(hover_options[orig].id.clone());
                     state.query = state.search.text.clone();
@@ -518,5 +565,26 @@ impl<S: 'static> Combobox<S> {
             .child(el().key("divider").w_full().h(1.0).fill(k.c.border_weak).a11y_hidden())
             .child(results);
         popover.child(body).build(k, layer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_matches_an_option_by_its_group_and_label_together() {
+        let options = vec![
+            ComboboxOption::new("shell", "Shell"),
+            ComboboxOption::new("claude", "Default").in_group("Claude Code"),
+            ComboboxOption::new("codex", "Default").in_group("Codex"),
+            ComboboxOption::new("codex:account:w", "work").in_group("Codex"),
+        ];
+        assert_eq!(filtered(&options, ""), vec![0, 1, 2, 3], "no search keeps the order");
+        assert_eq!(filtered(&options, "codex work"), vec![3]);
+        let mut codex = filtered(&options, "codex");
+        codex.sort();
+        assert_eq!(codex, vec![2, 3], "a group's name finds every option under it");
+        assert!(filtered(&options, "work").contains(&3));
     }
 }
