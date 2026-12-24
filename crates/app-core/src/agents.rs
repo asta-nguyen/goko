@@ -129,7 +129,9 @@ pub fn resumable(agent: &str) -> bool {
 }
 
 /// [`argv_for_account`] for the implicit Default account; accounts' tests call it.
+/// Every caller is a Unix-only test, so a Windows test build never uses it.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn argv_for(
     agent: &str,
     path_var: Option<&OsStr>,
