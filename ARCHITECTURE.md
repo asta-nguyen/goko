@@ -149,9 +149,10 @@ runner (`worktrees`), the ACP hub and agent configuration (`acp`, `agents`, `acc
 
 ## The Rune app
 
-`apps/rune` is built on Rune/wgpu/winit (`rune` pinned to git rev
-`911058d72b96ae49664bee8b5afd9222012acd4e`) with the local `crates/rune-kit` component
-crate. Build and launch it with `apps/rune/run-macos.sh` (see the [README](README.md)).
+`apps/rune` is built on Rune (`rune` pinned to git rev
+`fe9b5cfd5409a32d66958d3ecad4645197ae2c75`, which carries its own windowing, GPU, text and
+accessibility crates and needs no `[patch.crates-io]`) with the local `crates/rune-kit`
+component crate. Build and launch it with `apps/rune/run-macos.sh` (see the [README](README.md)).
 
 - **Terminal:** the daemon's PTY bytes are fed to a `libghostty-vt` terminal (`term.rs`,
   through the `vt` crate) and its frames rendered as styled text runs, on a clock of about

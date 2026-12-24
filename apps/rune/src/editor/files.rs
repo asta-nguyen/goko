@@ -3731,11 +3731,7 @@ mod tests {
             "drag left +80px: 280 -> {dragged}"
         );
 
-        assert!(rt.accessibility_action(
-            "files-pane-grip",
-            rune::accesskit::Action::Increment,
-            None
-        ));
+        assert!(rt.accessibility_action("files-pane-grip", rune::a11y::Action::Increment, None));
         rt.frame(1.0 / 60.0);
         let stepped = rt.state.editor.history.layout.panes.files_aside;
         assert!(
