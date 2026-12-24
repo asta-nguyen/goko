@@ -421,12 +421,14 @@ fn a_lost_connection_is_reported_and_the_client_redials() {
     });
     assert!(matches!(disconnected, UiEvent::Disconnected { .. }));
 
-    // The supervisor redials: the fake accepts the next connection.
+    // The supervisor redials: the fake accepts the next connection. It drops
+    // every connection after `session.list`, so the supervisor may already
+    // have dialed a third time by the time the count is read.
     let deadline = Instant::now() + Duration::from_secs(5);
     while fake.connections() < 2 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(fake.connections(), 2);
+    assert!(fake.connections() >= 2, "the client redials");
     // The redial reconnects and reports itself again.
     events.wait_for(&daemon, |event| matches!(event, UiEvent::Connected { .. }));
 }
