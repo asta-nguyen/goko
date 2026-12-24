@@ -4,8 +4,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use app_core::acp::AcpAgent;
 use app_core::git_view::{self, GitViewBranch, GitViewChanges, GitViewCommit, GitViewStash};
@@ -20,13 +18,13 @@ use crate::editor::acp::Acp;
 use crate::editor::backend::Backend;
 use crate::editor::code::CodeState;
 use crate::editor::draft::OpenDoc;
+use crate::editor::history_layout;
 use crate::editor::indent::UnitChoice;
 use crate::editor::lsp::Lsp;
 use crate::editor::navigation::{self, Guard};
 use crate::editor::session::SessionState;
 use crate::editor::table::TableState;
 use crate::editor::tabs::Tabs;
-use crate::editor::{history_layout, quit_guard};
 
 /// Identity of one checkout inside the editor: `project_id` + canonical path.
 pub fn checkout_key(project_id: &str, checkout: &std::path::Path) -> String {
@@ -570,6 +568,9 @@ pub struct EditorState {
     /// mounted so switching back is instant, like the desktop's visited set.
     pub visited: HashSet<Section>,
     pub notice: Option<Notice>,
+    /// Checked trash targets waiting to be handed to Rune's
+    /// `Tx::trash_paths` (see `editor::trash`).
+    pub trash_queue: Vec<crate::editor::trash::Queued>,
     pub files: FilesState,
     /// The Concept search indexer: one thread, passes and syncs.
     pub indexer: crate::editor::search::Indexer,
@@ -634,8 +635,6 @@ pub struct EditorState {
     pub acp: Acp,
     /// Language-server subsystem: runtime thread + hub + document sync.
     pub lsp: Lsp,
-    /// Dirty-draft flag mirrored for the native quit hook (see quit_guard).
-    pub quit_dirty: Arc<AtomicBool>,
     /// Set when the OS-level quit was vetoed; the guard shows Quit semantics.
     pub quit_vetoed: bool,
     /// Navigation guard awaiting Save/Discard/Cancel.
@@ -680,8 +679,6 @@ impl EditorState {
         let backend = Backend::new(app.clone());
         let indexer = crate::editor::search::Indexer::new(app.clone());
         let acp = Acp::new(app.clone());
-        let quit_dirty = Arc::new(AtomicBool::new(false));
-        quit_guard::install(quit_dirty.clone(), app.clone());
         EditorState {
             kit,
             projects: Vec::new(),
@@ -705,6 +702,7 @@ impl EditorState {
             list_view: ListView::default(),
             visited: HashSet::from([Section::Changes]),
             notice: None,
+            trash_queue: Vec::new(),
             files: FilesState {
                 paths: Vec::new(),
                 ignored: Vec::new(),
@@ -831,7 +829,6 @@ impl EditorState {
             backend,
             acp,
             lsp: Lsp::new(),
-            quit_dirty,
             quit_vetoed: false,
             guard: None,
             app: Some(app),
@@ -888,12 +885,6 @@ impl EditorState {
     }
     pub fn active_doc(&self) -> Option<&OpenDoc> {
         self.doc.as_ref()
-    }
-
-    /// Refresh the OS-quit dirty flag after any doc mutation.
-    pub fn sync_quit_dirty(&self) {
-        self.quit_dirty
-            .store(self.has_dirty_doc(), std::sync::atomic::Ordering::Release);
     }
 
     /// `App::on_modifiers` entry point: keep the raw snapshot and mirror the

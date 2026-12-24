@@ -299,6 +299,9 @@ pub struct State {
     /// What the OS last reported: `true` when dark. Only consulted while
     /// `theme_choice` is `System`.
     os_dark: bool,
+    /// The appearance `settings::follow_os_appearance` already asked to
+    /// apply, so a view that runs again before it lands asks once.
+    os_dark_asked: std::cell::Cell<Option<bool>>,
     /// Scroll speed multiplier for terminal and editor/diff scrolling.
     pub scroll_speed: f32,
     /// Whether the OS reports the window focused; done sounds stay silent
@@ -458,6 +461,7 @@ impl State {
             settings: settings::SettingsState::default(),
             theme_choice: theme::Theme::Dark,
             os_dark: true,
+            os_dark_asked: std::cell::Cell::new(None),
             scroll_speed: 1.0,
             window_focused: true,
             sound_done: true,
@@ -1406,6 +1410,7 @@ pub(crate) fn test_handle() -> rune::AppHandle<State> {
 /// Settings replaces the whole column like App.tsx's settingsMode;
 /// Editor/Terminal keep the tab strip + controls and swap only the content.
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    settings::follow_os_appearance(s, cx.system_dark());
     let ink = &s.ink;
     let workspace = if s.view == View::Settings {
         col()
@@ -1705,8 +1710,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
 }
 
 /// `AppSpec::poll`: drain the daemon's events and the session replies it
-/// is waiting for, then the editor housekeeping — quit-guard swizzle
-/// install, cancelled-close reopen, search debounce, save-resume
+/// is waiting for, then the editor housekeeping — cancelled-close reopen, search debounce, save-resume
 /// navigation, queued external opens, and pending line reveals.
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
@@ -1787,7 +1791,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(remaining) = s.capture_remaining(now) {
         tx.wake_after(std::time::Duration::from_secs_f64(remaining.max(0.01)));
     }
-    editor::quit_guard::poll_install();
     editor::navigation::reopen_if_cancelled(s);
     changed |= editor::search::poll(s, now, tx);
     if let Some(pending) = s.editor.pending_apply.take() {
@@ -1866,7 +1869,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // the `System` theme checks the OS appearance on the same tick.
     changed |= s.poll_usage(now);
     s.idle_wake.arm(tx, 5.0);
-    changed |= settings::poll_appearance(s);
     settings::sync_acp_drafts(s);
     if let Some(doc) = s.editor.doc.as_mut()
         && let Some(line) = doc.reveal_line.take()
@@ -1886,6 +1888,18 @@ fn on_close(s: &mut State, tx: &mut Tx) {
     editor::navigation::on_window_close(s, tx);
 }
 
+/// Rune's quit consent hook (⌘Q, Dock Quit, logout, `request_quit` on every
+/// desktop OS): dirty drafts defer the quit and raise the Save/Discard/Cancel
+/// guard; the guard's Save or Discard then quits with `AppHandle::quit`.
+fn on_quit_request(s: &mut State, _tx: &mut Tx) -> rune::QuitResponse {
+    if s.editor.has_dirty_doc() {
+        editor::navigation::on_quit_vetoed(s);
+        rune::QuitResponse::Defer
+    } else {
+        rune::QuitResponse::Quit
+    }
+}
+
 /// Real quit (post-veto or clean): shut the backend, ACP and daemon
 /// runtimes down with the app — `Backend::shutdown` refuses new jobs, lets
 /// accepted mutating jobs finish, then joins; `Acp::shutdown` joins its
@@ -1900,7 +1914,6 @@ fn on_quit(s: &mut State, _tx: &mut Tx) {
     s.editor.acp.shutdown();
     s.editor.lsp.shutdown();
     s.daemon.shutdown();
-    s.editor.sync_quit_dirty();
 }
 
 /// Unhandled keys: the Terminal view hands them to the attached session's
@@ -2270,6 +2283,7 @@ fn main() {
     .titlebar(rune::Titlebar::new(48.0))
     .keep_running()
     .on_close(on_close)
+    .on_quit_request(on_quit_request)
     .on_quit(on_quit)
     .on_modifiers(on_modifiers)
     .on_ime(on_ime)

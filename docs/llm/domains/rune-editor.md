@@ -466,7 +466,7 @@ The system SHALL route every navigation that would leave a dirty draft — closi
 
 - GIVEN a dirty draft
 - WHEN the user closes the window or quits the app
-- THEN the close/quit is cancelled pending the guard on every platform for window close, and on macOS an OS-level quit is vetoed via the `applicationShouldTerminate:` swizzle; on other platforms OS-level quit remains an honest gap
+- THEN the close/quit is cancelled pending the guard on every platform: window close through `keep_running` and reopen, an OS-level quit through Rune's `App::on_quit_request` returning `Defer`
 
 #### Scenario: Opening another file keeps the draft
 
@@ -486,7 +486,7 @@ The system SHALL route every navigation that would leave a dirty draft — closi
 - WHEN the user chooses Discard
 - THEN the buffer reverts to the loaded original and the pending navigation proceeds
 
-Evidence: `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/tabs.rs`, `apps/rune/src/editor/workspace.rs`, `apps/rune/src/editor/draft.rs`, `apps/rune/src/editor/quit_guard.rs`, `apps/rune/src/main.rs`
+Evidence: `apps/rune/src/editor/navigation.rs`, `apps/rune/src/editor/tabs.rs`, `apps/rune/src/editor/workspace.rs`, `apps/rune/src/editor/draft.rs`, `apps/rune/src/main.rs`
 
 ### RNE-editor-indent
 
@@ -1394,8 +1394,8 @@ Edits mark the draft dirty and arm the highlight debounce (`highlight.rs`);
 saves go through `enqueue_save` with the expected-original contract.
 `navigation.rs` funnels section, checkout, project, view, window
 and quit changes through `navigate`, raising one Save/Discard/Cancel guard
-that lists every dirty tab; `quit_guard.rs` adds the macOS `applicationShouldTerminate:`
-swizzle so OS-level quits are vetoed while any tab is dirty. `select_checkout`
+that lists every dirty tab; `main.rs`'s `on_quit_request` defers OS-level quits
+while any tab is dirty. `select_checkout`
 commits post-guard only: it records the checkout as the chrome's
 `active_workspace` highlight key (`data::checkout_key`, NUL-joined), reloads
 worktrees through the shared `request_worktrees` lane when the project
@@ -1566,9 +1566,7 @@ checkouts are rejected before any file opens. Language-server connections
 report Off/Starting/Running/Error per `(checkout, server)` with the server's
 message; hover and definition timeouts fall back to the heuristic path
 silently, and `lsp.servers` parse problems appear as a config-error line in
-the Servers section. On non-macOS platforms, OS-level quit (⌘Q equivalent,
-logout) cannot be vetoed — window close still can — and that gap is
-documented in `quit_guard.rs` rather than silently claimed.
+the Servers section.
 
 Push failures keep the commit draft: a cancelled passphrase prompt reports
 "Push cancelled", a rejected passphrase reopens the prompt, and a push that
@@ -1682,7 +1680,6 @@ outlives 120 seconds reports `Push timed out`.
 - `apps/rune/src/editor/workspace.rs`
 - `apps/rune/src/editor/navigation.rs`
 - `apps/rune/src/editor/draft.rs`
-- `apps/rune/src/editor/quit_guard.rs`
 - `apps/rune/src/editor/files.rs`
 - `apps/rune/src/editor/snapshot.rs`
 - `apps/rune/src/editor/code.rs`

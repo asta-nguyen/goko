@@ -12,8 +12,8 @@ getrandom = { workspace = true }
 goko-client = { path = "../../crates/client" }
 lsp-types = { workspace = true }
 protocol = { path = "../../crates/protocol" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "f0dd0ea046689de89c42e386ff693ea7ba16ffcb", features = ["native-file-dialog"] }
-rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "f0dd0ea046689de89c42e386ff693ea7ba16ffcb" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", features = ["native-file-dialog"] }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 rune-kit = { path = "../../crates/rune-kit", features = ["markdown"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -21,13 +21,3 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 vt = { path = "../../crates/vt" }
 uuid = { workspace = true }
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
-  "Win32_Foundation",
-  "Win32_System_Registry",
-] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.5"
-objc2-app-kit = "0.2"
-objc2-foundation = { version = "0.2", features = ["NSFileManager", "NSURL", "NSError", "NSString"] }

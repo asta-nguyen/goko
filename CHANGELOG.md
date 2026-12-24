@@ -24,6 +24,20 @@ same entry. Keep each link on one line: What's new shows it as its text. The
   menu and Settings → Accounts show the e-mail each account is signed in as.
   By [@asta-nguyen](https://github.com/asta-nguyen) in #50 (`6aa6f44`).
 
+### Changed
+
+- Rune is updated to `fe9b5cf` (from `f0dd0ea`). The editor colours more file
+  types, such as COBOL, Elm, OCaml and Vim script. On macOS a live window
+  resize no longer freezes for a second and dictated text with line breaks is
+  typed in; on Linux high-resolution mouse wheels scroll smoothly; on Windows
+  input methods place their caret and reconvert text correctly. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #54.
+- Quitting with unsaved files now asks to save them on Windows and Linux too,
+  not only on macOS, and Move to Trash works on Windows (Recycle Bin) and
+  Linux instead of refusing. The System theme follows the OS as soon as it
+  changes, on Linux too, where it used to stay dark. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #54.
+
 ### Fixed
 
 - A named Claude Code account now gets the MCP servers you added under Default,

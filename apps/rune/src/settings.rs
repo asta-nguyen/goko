@@ -92,8 +92,6 @@ pub struct SettingsState {
     pub account_menu: Option<(String, String)>,
     /// ACP drafts keyed by agent id.
     acp_drafts: HashMap<String, AcpDraft>,
-    /// When the OS appearance was last checked while `System` is selected.
-    pub appearance_at: Option<f64>,
     /// The next account submission token — monotonic, so every reply
     /// names exactly one submission.
     account_token: u64,
@@ -235,59 +233,6 @@ pub fn sync_acp_drafts(s: &mut State) {
     s.settings.acp_drafts.retain(|id, _| ids.contains(id));
 }
 
-/// What the OS reports right now: the appearance AppKit already resolved
-/// for the app — `System` included. A dark appearance's name contains
-/// "Dark" (DarkAqua, VibrantDark, the high-contrast variants) — the same
-/// check the old `defaults read` ran on its output, but a pure read of the
-/// running app's state: no subprocess on the UI thread.
-#[cfg(target_os = "macos")]
-fn os_dark_mode() -> bool {
-    use objc2_app_kit::NSAppearance;
-    use objc2_foundation::NSString;
-    // SAFETY: property reads on the app's own appearance objects;
-    // `currentDrawingAppearance` is callable off-main and, with nothing
-    // drawing, answers the app's effective appearance.
-    let appearance = unsafe { NSAppearance::currentDrawingAppearance() };
-    let name = unsafe { appearance.name() };
-    let dark = NSString::from_str("Dark");
-    unsafe { name.containsString(&dark) }
-}
-
-/// Windows: the user's app-theme preference
-/// (`HKCU\...\Themes\Personalize\AppsUseLightTheme`); 0 means dark.
-#[cfg(windows)]
-fn os_dark_mode() -> bool {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-
-    fn wide(value: &str) -> Vec<u16> {
-        value.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let name = wide("AppsUseLightTheme");
-    let mut light: u32 = 1;
-    let mut size = std::mem::size_of::<u32>() as u32;
-    // SAFETY: the strings are NUL-terminated and the out-buffer has `size`.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&mut light as *mut u32).cast(),
-            &mut size,
-        )
-    };
-    status == ERROR_SUCCESS && light == 0
-}
-
-#[cfg(all(not(target_os = "macos"), not(windows)))]
-fn os_dark_mode() -> bool {
-    true
-}
-
 /// The OS appearance answer landed while `System` is selected: remember it
 /// and rebuild the palette when it actually flipped. Returns whether a
 /// repaint is due — the poll has to know even when nothing else changed.
@@ -300,21 +245,21 @@ pub fn apply_os_appearance(s: &mut State, dark: bool) -> bool {
     true
 }
 
-/// Called every poll tick: while `System` is selected, re-read the OS
-/// appearance on the same five-second cadence as the usage read and
-/// rebuild the palette when it flips. Returns whether a repaint is due.
-pub fn poll_appearance(s: &mut State) -> bool {
-    if s.theme_choice != Theme::System {
-        return false;
+/// `view` hook: Rune keeps `Cx::system_dark` in step with the OS (it rereads
+/// the appearance when macOS or Windows says it changed, and asks the desktop
+/// portal on Linux). When it differs from `os_dark`, ask once for an update
+/// that rebuilds the palette.
+pub fn follow_os_appearance(s: &State, dark: bool) {
+    if dark == s.os_dark || s.os_dark_asked.get() == Some(dark) {
+        return;
     }
-    if s.settings
-        .appearance_at
-        .is_some_and(|at| s.clock - at < 5.0)
-    {
-        return false;
+    s.os_dark_asked.set(Some(dark));
+    if let Some(app) = crate::APP_HANDLE.get() {
+        app.update(move |s: &mut State, _tx| {
+            s.os_dark_asked.set(None);
+            apply_os_appearance(s, dark);
+        });
     }
-    s.settings.appearance_at = Some(s.clock);
-    apply_os_appearance(s, os_dark_mode())
 }
 
 // ---------------------------------------------------------------------------
@@ -820,8 +765,6 @@ fn appearance_section(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
             .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
                 if let Some(choice) = Theme::OPTIONS.iter().find(|t| t.label() == label) {
                     s.theme_choice = *choice;
-                    // A fresh OS read keeps System honest at pick time.
-                    s.os_dark = os_dark_mode();
                     s.apply_theme();
                     s.account_job(Req::SetSetting {
                         key: theme::THEME_KEY.to_string(),
@@ -1894,19 +1837,6 @@ mod tests {
             !apply_os_appearance(&mut s, false),
             "settled again: no repaint"
         );
-    }
-
-    #[test]
-    fn poll_appearance_stays_off_the_os_unless_system_is_due() {
-        let mut s = State::new(crate::test_handle());
-        // A fixed theme never asks the OS at all.
-        s.theme_choice = Theme::Dark;
-        assert!(!poll_appearance(&mut s));
-        // And inside the cadence window a System choice doesn't either.
-        s.theme_choice = Theme::System;
-        s.settings.appearance_at = Some(s.clock);
-        assert!(!poll_appearance(&mut s), "inside the five-second window");
-        assert_eq!(s.settings.appearance_at, Some(s.clock));
     }
 
     // -- accounts: the drafts survive a refused or failed submission -------

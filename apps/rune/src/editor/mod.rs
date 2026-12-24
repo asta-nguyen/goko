@@ -1,7 +1,7 @@
 //! The native editor workspace: real registered projects/checkouts, Git
 //! sections and file editing, all backed by `app-core` and rune-kit
 //! components. Draft guards, stale-result protection and lifecycle handling
-//! live in `state`/`draft`/`navigation`/`quit_guard`.
+//! live in `state`/`draft`/`navigation`.
 
 pub mod acp;
 pub mod autorefresh;
@@ -31,7 +31,6 @@ pub mod navigation;
 pub mod pane_layout;
 pub mod patch;
 pub mod quick_open;
-pub mod quit_guard;
 pub mod search;
 pub mod session;
 pub mod snapshot;
