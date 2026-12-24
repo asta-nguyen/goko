@@ -22,18 +22,18 @@ same entry. Keep each link on one line: What's new shows it as its text. The
 - Start a tab on any Claude Code account from the New tab menu, so one project
   can run several accounts side by side without switching the active one. The
   menu and Settings → Accounts show the e-mail each account is signed in as.
-  By [@asta-nguyen](https://github.com/asta-nguyen) in #50 (`408d088`).
+  By [@asta-nguyen](https://github.com/asta-nguyen) in #50 (`6aa6f44`).
 
 ### Fixed
 
 - A named Claude Code account now gets the MCP servers you added under Default,
   and picks up folders Default gained after the account was added (skills,
   agents, output styles, chat history). Its login stays its own. By
-  [@asta-nguyen](https://github.com/asta-nguyen) in #50 (`408d088`).
+  [@asta-nguyen](https://github.com/asta-nguyen) in #50 (`6aa6f44`).
 - The usage chip reads a named Claude Code account's sign-in on macOS, and
   Windows says named accounts are not supported instead of running them with
   the Default sign-in. By [@asta-nguyen](https://github.com/asta-nguyen) in
-  #50 (`408d088`).
+  #50 (`6aa6f44`).
 
 ## [0.6.0] - 2026-12-15
 

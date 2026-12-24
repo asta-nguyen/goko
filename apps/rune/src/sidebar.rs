@@ -1050,7 +1050,7 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
             .or_else(|| accounts.items.iter().find(|item| item.is_default));
         if let Some(active) = active {
             option.label = format!("{} · {}", agent.label, active.name);
-            option.detail = account_detail(active, true);
+            option.detail = account_detail(&agent.id, active, true);
         }
         options.push(option);
         for item in &accounts.items {
@@ -1061,7 +1061,7 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
                 format!("{}{PICK_ACCOUNT}{}", agent.id, item.id),
                 format!("{} · {}", agent.label, item.name),
             );
-            row.detail = account_detail(item, false);
+            row.detail = account_detail(&agent.id, item, false);
             options.push(row);
         }
     }
@@ -1086,15 +1086,18 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
 
 /// The New session row's second line for an account: who it is signed in
 /// as, and whether it is the active one.
-fn account_detail(item: &app_core::accounts::AccountView, active: bool) -> String {
-    let who = item
-        .login
-        .clone()
-        .unwrap_or_else(|| "not signed in".to_string());
-    if active {
-        format!("active · {who}")
-    } else {
-        who
+fn account_detail(agent: &str, item: &app_core::accounts::AccountView, active: bool) -> String {
+    // Only Claude Code keeps a readable e-mail beside its sign-in; for the
+    // other agents an unknown identity says nothing about being signed out.
+    let who = match (&item.login, agent) {
+        (Some(email), _) => Some(email.clone()),
+        (None, "claude") => Some("not signed in".to_string()),
+        (None, _) => None,
+    };
+    match (active, who) {
+        (true, Some(who)) => format!("active · {who}"),
+        (true, None) => "active".to_string(),
+        (false, who) => who.unwrap_or_default(),
     }
 }
 
@@ -2553,6 +2556,28 @@ pub fn activate_session(s: &mut State, session_id: &str, workspace_id: &str, tx:
 mod tests {
     use super::*;
     use crate::test_handle;
+
+    #[test]
+    fn only_claude_accounts_are_labelled_by_their_sign_in() {
+        let item = |login: Option<&str>| app_core::accounts::AccountView {
+            id: "a1".into(),
+            name: "work".into(),
+            dir: "/accts/work".into(),
+            is_default: false,
+            login: login.map(str::to_owned),
+        };
+        assert_eq!(
+            account_detail("claude", &item(None), false),
+            "not signed in"
+        );
+        assert_eq!(
+            account_detail("claude", &item(Some("me@example.com")), true),
+            "active · me@example.com"
+        );
+        // Codex and Devin keep no readable identity: say nothing about it.
+        assert_eq!(account_detail("codex", &item(None), false), "");
+        assert_eq!(account_detail("devin", &item(None), true), "active");
+    }
 
     #[test]
     fn the_sidebar_width_is_clamped_to_its_range() {

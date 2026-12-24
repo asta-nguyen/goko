@@ -1211,6 +1211,9 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
         Req::AccountAdd {
             agent, name, dir, ..
         } => storage_req(storage, |store| {
+            if !app_core::accounts::NAMED_ACCOUNTS_SUPPORTED {
+                return Err(app_core::accounts::named_accounts_unsupported());
+            }
             let default_dir = app_core::accounts::default_dir(agent);
             let accounts = app_core::accounts::add(
                 store,
@@ -1714,6 +1717,9 @@ fn agent_argv(
         }
         _ => app_core::accounts::LaunchAccount::default(),
     };
+    if account.dir.is_some() && !app_core::accounts::NAMED_ACCOUNTS_SUPPORTED {
+        return Err(app_core::accounts::named_accounts_unsupported().to_string());
+    }
     account_argv(agent, &account, cwd).map(ReplyData::AgentArgv)
 }
 
