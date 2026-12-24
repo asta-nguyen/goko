@@ -17,37 +17,67 @@ same entry. Keep each link on one line: What's new shows it as its text. The
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-24
+
 ### Added
 
 - Start a tab on any Claude Code account from the New tab menu, so one project
   can run several accounts side by side without switching the active one. The
   menu and Settings → Accounts show the e-mail each account is signed in as.
   By [@asta-nguyen](https://github.com/asta-nguyen) in #50 (`6aa6f44`).
+- Named Codex accounts work like Claude Code's: the menu and Settings →
+  Accounts show who each one is signed in as (an e-mail, an API key or not
+  signed in), its tabs get the status dot, sounds and sub-agent rows, and every
+  account shares Default's prompt history. When an account ends up with its own
+  copy of something it should share, Settings → Accounts says so and Share
+  Default's links it again, keeping the copy as a backup. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #53 (`5b01f8c`).
+- File tabs sit in their own row under the terminal and agent tabs and belong
+  to the project that opened them, up to 8 per project. An open file is re-read
+  when it changes on disk, and a File | Changes switch shows its diff against
+  HEAD with change bars beside the line numbers. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #48 (`5195017`).
 
 ### Changed
 
+- The New tab menu lists an agent's accounts under a header with the agent's
+  name, each with its name and full e-mail; search still finds "codex work".
+  In Settings → Accounts, click an account's dot to make it the one the
+  agent's start buttons use; Sign in shows only when an account has no login,
+  and Switch login, Rename and Remove sit in the row's ⋯ menu. Opening Settings
+  reads every login again. By [@asta-nguyen](https://github.com/asta-nguyen) in #51 (`5831570`) and
+  #55 (`516cfa1`).
 - Rune is updated to `fe9b5cf` (from `f0dd0ea`). The editor colours more file
   types, such as COBOL, Elm, OCaml and Vim script. On macOS a live window
   resize no longer freezes for a second and dictated text with line breaks is
   typed in; on Linux high-resolution mouse wheels scroll smoothly; on Windows
   input methods place their caret and reconvert text correctly. By
-  [@asta-nguyen](https://github.com/asta-nguyen) in #54.
+  [@asta-nguyen](https://github.com/asta-nguyen) in #54 (`4abbfa1`).
 - Quitting with unsaved files now asks to save them on Windows and Linux too,
   not only on macOS, and Move to Trash works on Windows (Recycle Bin) and
   Linux instead of refusing. The System theme follows the OS as soon as it
   changes, on Linux too, where it used to stay dark. By
-  [@asta-nguyen](https://github.com/asta-nguyen) in #54.
+  [@asta-nguyen](https://github.com/asta-nguyen) in #54 (`4abbfa1`).
 
 ### Fixed
 
 - A named Claude Code account now gets the MCP servers you added under Default,
   and picks up folders Default gained after the account was added (skills,
-  agents, output styles, chat history). Its login stays its own. By
-  [@asta-nguyen](https://github.com/asta-nguyen) in #50 (`6aa6f44`).
+  agents, output styles, chat history). Its login stays its own. A tab whose
+  project changed before it started is refused instead of starting in the old
+  folder. By [@asta-nguyen](https://github.com/asta-nguyen) in #50 (`6aa6f44`) and #51
+  (`5831570`).
 - The usage chip reads a named Claude Code account's sign-in on macOS, and
   Windows says named accounts are not supported instead of running them with
-  the Default sign-in. By [@asta-nguyen](https://github.com/asta-nguyen) in
-  #50 (`6aa6f44`).
+  the Default sign-in. By [@asta-nguyen](https://github.com/asta-nguyen) in #50 (`6aa6f44`) and
+  #51 (`5831570`).
+- A bot reply too large to send no longer drops the connection, a Home turn
+  that hangs is stopped like a team turn, a message still queued at shutdown is
+  kept, and renaming a bot keeps your edits to its SOUL.md. A daemon that stops
+  answering is treated as disconnected after 2 seconds, a failed read of the
+  saved tab layout no longer lets it be overwritten, and one checkout whose Git
+  status fails no longer hides the whole worktree list. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in `42a678e`.
 
 ## [0.6.0] - 2026-12-15
 
