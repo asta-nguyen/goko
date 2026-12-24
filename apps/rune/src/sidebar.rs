@@ -977,6 +977,8 @@ const PICK_CUSTOM: &str = ":custom";
 /// Joins an agent and one of its accounts in a New session option's id:
 /// `claude:account:work1` starts Claude Code on that account.
 const PICK_ACCOUNT: &str = ":account:";
+/// The narrowest the New session list gets while it lists accounts.
+const ACCOUNT_LIST_WIDTH: f32 = 340.0;
 /// The workspace picker's one extra option; workspace ids never start with `:`.
 const PICK_NEW_WORKSPACE: &str = ":new";
 /// The buttons on a workspace's own row.
@@ -1040,27 +1042,27 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
             options.push(option);
             continue;
         };
-        // With named accounts, the plain row starts the active one and every
-        // other account gets its own row, so two tabs can run two accounts
-        // without switching the active one in between.
+        // With named accounts, the agent's rows sit under a header naming it,
+        // one per account: name and who it is signed in as. The active
+        // account comes first and keeps the agent's own id, so it starts the
+        // way the plain row did; the others start their account, so two tabs
+        // can run two accounts without switching the active one in between.
         let active = accounts
             .items
             .iter()
             .find(|item| item.id == accounts.active)
             .or_else(|| accounts.items.iter().find(|item| item.is_default));
-        if let Some(active) = active {
-            option.label = format!("{} · {} (active)", agent.label, active.name);
-            option.detail = account_detail(active);
-        }
-        options.push(option);
-        for item in &accounts.items {
-            if active.is_some_and(|active| active.id == item.id) {
-                continue;
-            }
-            let mut row = rune_kit::ComboboxOption::new(
-                format!("{}{PICK_ACCOUNT}{}", agent.id, item.id),
-                format!("{} · {}", agent.label, item.name),
-            );
+        let others = accounts
+            .items
+            .iter()
+            .filter(|item| !active.is_some_and(|active| active.id == item.id));
+        for item in active.into_iter().chain(others) {
+            let id = if active.is_some_and(|active| active.id == item.id) {
+                agent.id.clone()
+            } else {
+                format!("{}{PICK_ACCOUNT}{}", agent.id, item.id)
+            };
+            let mut row = rune_kit::ComboboxOption::new(id, &item.name).in_group(&agent.label);
             row.detail = account_detail(item);
             options.push(row);
         }
@@ -1077,7 +1079,12 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
     )
     .label("New session")
     .search_placeholder("Shell, agent or command")
-    .width(from.width)
+    // Account rows show a full email beside the name: give them room.
+    .width(if options.iter().any(|option| !option.group.is_empty()) {
+        from.width.max(ACCOUNT_LIST_WIDTH)
+    } else {
+        from.width
+    })
     .placement(rune_kit::Placement::BottomEnd)
     .anchor(from.anchor.clone())
     .on_choose(|st: &mut State, id: &str, _tx: &mut Tx| start_picked_session(st, id))

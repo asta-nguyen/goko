@@ -1519,6 +1519,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(menu) = file_preview::menu_layer(s, &mut layer) {
         root = root.child(menu);
     }
+    if s.view == View::Settings
+        && let Some(menu) = settings::account_menu_layer(s, &mut layer)
+    {
+        root = root.child(menu);
+    }
     // The New-worktree form is a modal layer too: it mounts above the app
     // while `sidebar_input` shields the keyboard for it.
     if let Some(form) = editor::worktree_form::layer(s, &mut layer) {
@@ -2020,6 +2025,7 @@ fn shortcut_owned(s: &State) -> bool {
         || s.handoff.open
         || s.editor.guard.is_some()
         || s.preview.menu.is_some()
+        || s.settings.account_menu.is_some()
         || s.askpass.is_some()
         || s.editor.quick_open.open
         || s.editor.project_picker.open
