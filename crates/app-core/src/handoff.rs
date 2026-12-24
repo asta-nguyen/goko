@@ -1133,7 +1133,11 @@ pub fn claude_resume_argv(
         if !matches!(flag.as_str(), "--settings" | "--mcp-config") {
             break;
         }
-        resumed.extend([flag.clone(), value.clone()]);
+        // A shared-MCP file that is gone means Default shares nothing now;
+        // Claude would refuse to start on a missing --mcp-config file.
+        if flag != "--mcp-config" || Path::new(value).is_file() {
+            resumed.extend([flag.clone(), value.clone()]);
+        }
         rest = tail;
     }
     Ok(resumed)

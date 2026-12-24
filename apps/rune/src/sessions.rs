@@ -1474,13 +1474,14 @@ impl State {
         self.argv_token = self.argv_token.wrapping_add(1);
         let token = self.argv_token;
         let (cwd, _) = self.checkout_of(&target);
+        let cwd = (!cwd.is_empty()).then_some(cwd);
         let reply = crate::editor::backend::enqueue(
             &mut self.editor.backend,
             crate::editor::backend::Job::project(crate::editor::backend::Req::AgentArgv {
                 agent: agent.clone(),
                 token,
                 account,
-                cwd: (!cwd.is_empty()).then_some(cwd),
+                cwd: cwd.clone(),
             }),
         );
         if !reply {
@@ -1492,6 +1493,7 @@ impl State {
             target,
             agent,
             show,
+            cwd,
         });
     }
 
@@ -1522,6 +1524,17 @@ impl State {
         let pending = self.take_pending_argv(token)?;
         let show = pending.show;
         let (cwd, project_id) = self.checkout_of(&pending.target);
+        // The argv was built for the folder the request named (a named
+        // Claude account's shared MCP servers depend on it). If the row's
+        // folder changed meanwhile, as when its project was removed, the
+        // launch would run that argv elsewhere: refuse it instead.
+        if pending.cwd.as_ref().is_some_and(|asked| *asked != cwd) {
+            self.notice = Some(format!(
+                "{} did not start: its project changed before it launched",
+                pending.agent
+            ));
+            return None;
+        }
         // The daemon would otherwise title a preset launched through env "env".
         let title = if argv.first().is_some_and(|word| word == "/usr/bin/env") {
             pending.agent.clone()
@@ -1767,6 +1780,9 @@ pub struct PendingArgv {
     pub agent: String,
     /// Switch to the terminal once the session exists.
     pub show: bool,
+    /// The folder the argv request named; `None` for requests made before
+    /// the folder was known.
+    pub cwd: Option<String>,
 }
 
 #[cfg(test)]
@@ -1796,6 +1812,38 @@ mod tests {
 
     fn state() -> State {
         State::new(test_handle())
+    }
+
+    #[test]
+    fn a_launch_whose_folder_changed_before_its_argv_arrived_is_refused() {
+        let mut s = state();
+        s.pending_argv.push(PendingArgv {
+            token: 7,
+            target: crate::sidebar::RowTarget::Workspace,
+            agent: "claude".into(),
+            show: false,
+            // The argv was built for a project that is gone now: the row's
+            // folder is the home fallback, not this one.
+            cwd: Some("/removed/project".into()),
+        });
+        assert!(s.resolved_launch(7, vec!["claude".into()]).is_none());
+        assert!(s.pending_argv.is_empty());
+        assert!(
+            s.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("did not start"))
+        );
+
+        let (home, _) = s.checkout_of(&crate::sidebar::RowTarget::Workspace);
+        s.pending_argv.push(PendingArgv {
+            token: 8,
+            target: crate::sidebar::RowTarget::Workspace,
+            agent: "claude".into(),
+            show: false,
+            cwd: Some(home.clone()),
+        });
+        let launch = s.resolved_launch(8, vec!["claude".into()]).unwrap();
+        assert_eq!(launch.cwd, home);
     }
 
     /// A pane running `agent`, joined to its metadata and placed in a tab.

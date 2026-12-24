@@ -84,7 +84,10 @@ fn claude_resume_keeps_the_profile_and_resumes_the_fork_itself() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let argv = vec![
+    let mcp = f._root.path().join("a1.json");
+    fs::write(&mcp, r#"{"mcpServers":{}}"#).unwrap();
+    let mcp = mcp.display().to_string();
+    let argv: Vec<String> = vec![
         "/usr/bin/env".into(),
         format!("CLAUDE_CONFIG_DIR={}", f.profile.display()),
         bin.display().to_string(),
@@ -93,7 +96,7 @@ fn claude_resume_keeps_the_profile_and_resumes_the_fork_itself() {
         "--settings".into(),
         "{}".into(),
         "--mcp-config".into(),
-        "/goko/mcp/claude/a1.json".into(),
+        mcp.clone(),
         "--resume".into(),
         "00000000-0000-0000-0000-0000000000bb".into(),
         "--fork-session".into(),
@@ -120,13 +123,18 @@ fn claude_resume_keeps_the_profile_and_resumes_the_fork_itself() {
             "--settings",
             "{}",
             "--mcp-config",
-            "/goko/mcp/claude/a1.json"
+            mcp.as_str()
         ]
     );
     assert_eq!(
         claude_resume_argv(&resumed, &f.checkout, &folders).unwrap(),
         resumed
     );
+    // Once Default shares nothing its file is gone, and Resume drops the flag
+    // rather than naming a file Claude would refuse to start on.
+    fs::remove_file(&mcp).unwrap();
+    let without = claude_resume_argv(&resumed, &f.checkout, &folders).unwrap();
+    assert_eq!(&without[3..], ["--resume", ID, "--settings", "{}"]);
     assert!(claude_resume_argv(&argv, &f.other, &folders)
         .unwrap_err()
         .contains("different folder"));

@@ -150,21 +150,28 @@ pub fn write_mcp_config(
     cwd: Option<&Path>,
     servers: Map<String, Value>,
 ) -> std::io::Result<Option<PathBuf>> {
-    if servers.is_empty() {
-        return Ok(None);
-    }
     if !crate::accounts::is_safe_account_id(account_id) {
         return Err(std::io::Error::other(format!(
             "the account id '{account_id}' cannot name a file"
         )));
     }
     let dir = goko_home.join("mcp/claude");
-    fs::create_dir_all(&dir)?;
     let folder = cwd
         .map(|cwd| cwd.to_string_lossy().into_owned())
         .unwrap_or_default();
     let hash = fnv1a(folder.as_bytes());
     let path = dir.join(format!("{account_id}-{hash:016x}.json"));
+    if servers.is_empty() {
+        // Default shares nothing now: drop an older copy, so a resumed pane
+        // never replays servers (and their tokens) that were removed since.
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        return Ok(None);
+    }
+    fs::create_dir_all(&dir)?;
     let body = serde_json::to_vec_pretty(&serde_json::json!({ "mcpServers": servers }))
         .map_err(std::io::Error::other)?;
     let temp = dir.join(format!(
@@ -316,6 +323,12 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         assert!(write_mcp_config(dir.path(), "../x", Some(cwd), servers).is_err());
+        // Once Default shares nothing, the older copy goes too.
+        assert_eq!(
+            write_mcp_config(dir.path(), "a1", Some(cwd), Map::new()).unwrap(),
+            None
+        );
+        assert!(!first.exists());
     }
 
     #[test]

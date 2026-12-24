@@ -45,6 +45,18 @@ const ACCOUNTS_KEY: &str = "accounts";
 pub const DEFAULT_ID: &str = "default";
 pub const DEVIN_ACCOUNTS_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 const MAX_NAME_CHARS: usize = 40;
+/// Whether this build can launch a named Claude or Codex account. Windows
+/// launches have no way to set the account's folder variable, so a named
+/// account there would silently run with the Default sign-in; the app
+/// refuses to add or launch one instead. The store itself stays
+/// platform-neutral.
+pub const NAMED_ACCOUNTS_SUPPORTED: bool = !cfg!(windows);
+
+/// The refusal the app gives where [`NAMED_ACCOUNTS_SUPPORTED`] is false.
+pub fn named_accounts_unsupported() -> BridgeError {
+    invalid("named accounts are not supported on Windows")
+        .with_hint("pick Default in Settings › Accounts")
+}
 
 /// The account a launch resolves to. `dir` is `None` for Default, which
 /// launches exactly as before; a stored account carries its folder. The
@@ -223,12 +235,6 @@ pub fn resolve(agent: &str, storage: &Storage) -> Result<LaunchAccount, BridgeEr
             .find(|item| item.id == agent_accounts.active)
         {
             Some(item) => {
-                // Windows launches have no way to set the account's folder
-                // variable, so a named account would silently run as Default.
-                if cfg!(windows) {
-                    return Err(invalid("named accounts are not supported on Windows")
-                        .with_hint("pick Default in Settings › Accounts"));
-                }
                 if agent == "devin" {
                     validate_selected_devin_profile(agent_accounts, item)?;
                 }
@@ -370,9 +376,6 @@ pub fn add(
     default_dir: Option<&Path>,
     home: Option<&OsStr>,
 ) -> Result<Accounts, BridgeError> {
-    if cfg!(windows) {
-        return Err(invalid("named accounts are not supported on Windows"));
-    }
     let mut accounts = load(store)?;
     let agent_accounts = accounts
         .agent_mut(agent)
