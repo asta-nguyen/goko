@@ -1,0 +1,53 @@
+docs/agent-devkit/changes/archive/bot-project-runs/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 1-56
+docs/agent-devkit/changes/archive/2026-11-20-terminal-engine-ghostty/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 1-167
+docs/agent-devkit/changes/archive/chat-file-preview-tabs/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 1-48
+docs/llm/domains/gokod-daemon.md
+  s_16cdbb3db99739::t_d0d66784858b04 107-110
+docs/agent-devkit/changes/archive/2026-11-19-27-vim-mode/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 52
+docs/agent-devkit/changes/archive/2026-11-23-goko-bots/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 1-352
+docs/agent-devkit/changes/archive/bot-project-skills/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 1-257
+docs/agent-devkit/INDEX.md
+  s_16cdbb3db99739::t_39295d3679a9e3 5-6,10
+  s_16cdbb3db99739::t_becac8462659b5 11
+  s_16cdbb3db99739::t_af59c2cf19b617 12-24
+docs/agent-devkit/changes/archive/bot-team-member-sessions/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 148-149
+docs/agent-devkit/changes/archive/rune-native-lsp/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 1-331
+docs/agent-devkit/changes/archive/2026-11-24-bot-agent-launch/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 1-199
+docs/agent-devkit/changes/archive/bot-team-runs/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 1-80
+docs/agent-devkit/changes/2026-11-23-mobile-bots/tasks.md
+  s_16cdbb3db99739::t_39295d3679a9e3 95
+docs/agent-devkit/changes/archive/2026-11-24-bot-to-bot/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 12-13
+docs/agent-devkit/changes/archive/rune-native-editor/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 1-76
+docs/agent-devkit/changes/archive/bot-team-coordinator/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 1-330
+docs/agent-devkit/changes/archive/bot-team-chat/design.md
+  s_16cdbb3db99739::t_af59c2cf19b617 168
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7c8e93bec82120e7d48d913e5aa19ab173768230",
+  "prompts": {},
+  "sessions": {
+    "s_16cdbb3db99739": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "87ad821c-660d-4dad-a15d-b00f5157f254",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
