@@ -1,0 +1,26 @@
+docs/agent-devkit/changes/2026-12-23-claude-worker-rows/delta.md
+  s_00b44691a6fa74::t_090887eeadbd5e 1-42
+docs/agent-devkit/changes/2026-12-23-claude-worker-rows/tasks.md
+  s_00b44691a6fa74::t_dfefc8e820899b 134,136
+  s_00b44691a6fa74::t_ed32cdd697372f 1-129,131-133,135,137-155
+  s_00b44691a6fa74::t_c3c8b169edaa36 130
+docs/agent-devkit/changes/2026-12-23-claude-worker-rows/design.md
+  s_00b44691a6fa74::t_c8761782e0d7b0 129-131
+  s_00b44691a6fa74::t_9071c3f084bb85 1-128,132-158
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "aafb9279004ecdd50025882300e62700c959fff2",
+  "prompts": {},
+  "sessions": {
+    "s_00b44691a6fa74": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7f427b58-cea9-4cd4-b8cc-108bcd1416dd",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "asta-nguyen <asta.dev.520@gmail.com>"
+    }
+  }
+}
