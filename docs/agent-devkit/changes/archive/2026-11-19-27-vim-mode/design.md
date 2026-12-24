@@ -49,7 +49,7 @@ Out, with the reason:
 - Any Rune, dependency or protocol change.
 
 This change supersedes the Vim deferral recorded in the open
-[rune-native-editor](../../rune-native-editor/design.md) change; that change's
+[rune-native-editor](../rune-native-editor/design.md) change; that change's
 files stay as history and are not edited.
 
 ## Behavior

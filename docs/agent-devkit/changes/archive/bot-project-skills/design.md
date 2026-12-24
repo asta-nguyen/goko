@@ -249,9 +249,9 @@ replace an adapter to get native discovery.
 
 ## Related context
 
-- [Goko bots](../../../llm/domains/goko-bots.md)
+- [Goko bots](../../../../llm/domains/goko-bots.md)
 
 ## Previous work
 
-- [Bot team chat](../archive/bot-team-chat/design.md)
+- [Bot team chat](../../archive/bot-team-chat/design.md)
 - [Bot team coordinator](../bot-team-coordinator/design.md)

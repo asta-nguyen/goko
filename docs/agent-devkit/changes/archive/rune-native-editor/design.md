@@ -71,6 +71,6 @@ Update Rune chrome's view-switch requirement and add verified native editor wiki
 
 ## Related context
 
-- [Desktop Editor](../../../llm/architecture/editor.md)
-- [Rune chrome](../../../llm/domains/rune-chrome.md)
-- [Architecture overview](../../../llm/architecture/overview.md)
+- [Desktop Editor](../../../../llm/architecture/editor.md)
+- [Rune chrome](../../../../llm/domains/rune-chrome.md)
+- [Architecture overview](../../../../llm/architecture/overview.md)

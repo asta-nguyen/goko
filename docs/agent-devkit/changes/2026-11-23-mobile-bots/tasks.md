@@ -92,7 +92,7 @@ Result: none
 
 - `crates/protocol/src/bot.rs` — `BotInfo.chat_id`, `BotPermission`/`BotPermissionOption`, `BotItem` (no bot id), `BotMessage` and the event shapes the relay filters.
 - `crates/daemon/src/server.rs` — `events.subscribe` `features: ["bots"]` and the owner/bot caller split; the bridge connects as owner.
-- `docs/agent-devkit/changes/2026-11-23-goko-bots/design.md` — the request table, first-answer-wins permissions and owner item rules.
+- `docs/agent-devkit/changes/archive/2026-11-23-goko-bots/design.md` — the request table, first-answer-wins permissions and owner item rules.
 - `crates/remote/src/live.rs`, `wire.rs`, `ipc.rs`, `access.rs` — the existing terminal protocol, receipts and grant revalidation the bot relay mirrors.
 
 ## Approval Gate

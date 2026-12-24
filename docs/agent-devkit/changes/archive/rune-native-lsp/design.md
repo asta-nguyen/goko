@@ -326,6 +326,6 @@ change; this delivery never sends `textDocument/completion`.
 
 ## Related context
 
-- [Desktop Editor](../../../llm/architecture/editor.md) — the Tauri/CodeMirror
+- [Desktop Editor](../../../../llm/architecture/editor.md) — the Tauri/CodeMirror
   editor this port mirrors; its go-to-definition is heuristic/textual, which
   the LSP path augments rather than replaces.

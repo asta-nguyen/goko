@@ -9,8 +9,8 @@ answer comes back to the sender as a new turn in the sender's Home chat. The
 owner sees every request and answer in both chats.
 
 This is change 4 of the four-change bot program. It builds on Phase 1
-([Goko Bots](../../2026-11-23-goko-bots/design.md)) and on change 1
-([Bot agent launch](../../2026-11-24-bot-agent-launch/design.md)), both in this
+([Goko Bots](../2026-11-23-goko-bots/design.md)) and on change 1
+([Bot agent launch](../2026-11-24-bot-agent-launch/design.md)), both in this
 worktree and unreleased; the last release, v0.4.0, carries `gokod` 0.1.4.
 
 ## Scope

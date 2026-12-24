@@ -322,9 +322,9 @@ pipeline's exact-commit verification survives as a tool the lead calls.
 
 ## Related context
 
-- [Goko Bots wiki](../../../llm/domains/goko-bots.md)
+- [Goko Bots wiki](../../../../llm/domains/goko-bots.md)
 
 ## Previous work
 
-- [Bot team chat](../archive/bot-team-chat/design.md)
+- [Bot team chat](../../archive/bot-team-chat/design.md)
 - [Bot team runs and presets](../bot-team-runs/design.md)

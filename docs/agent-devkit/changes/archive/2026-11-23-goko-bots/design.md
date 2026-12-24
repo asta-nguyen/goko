@@ -345,8 +345,8 @@ The existing `run_session` is reimplemented on `open_session` with a permission 
 
 ## Related context
 
-- [Architecture overview](../../../llm/architecture/overview.md) — process topology and domain boundaries.
-- [Gokod daemon](../../../llm/domains/gokod-daemon.md) — transport, auth, PTY and process ownership, shutdown.
-- [Rune chrome](../../../llm/domains/rune-chrome.md) — the view switch, sidebar, tabs and input ownership.
-- [Rune editor](../../../llm/domains/rune-editor.md) — the existing ACP commit-message path that this change must not alter.
-- [Desktop settings](../../../llm/domains/desktop-settings.md) — the ACP agent settings the bot create dialog reads.
+- [Architecture overview](../../../../llm/architecture/overview.md) — process topology and domain boundaries.
+- [Gokod daemon](../../../../llm/domains/gokod-daemon.md) — transport, auth, PTY and process ownership, shutdown.
+- [Rune chrome](../../../../llm/domains/rune-chrome.md) — the view switch, sidebar, tabs and input ownership.
+- [Rune editor](../../../../llm/domains/rune-editor.md) — the existing ACP commit-message path that this change must not alter.
+- [Desktop settings](../../../../llm/domains/desktop-settings.md) — the ACP agent settings the bot create dialog reads.

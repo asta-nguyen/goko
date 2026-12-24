@@ -104,6 +104,10 @@ write that finds it full is refused. A bot connection's capability is checked
 again on every request. At shutdown every session gets SIGHUP and SIGTERM on
 Unix, as `session.stop` sends.
 
+Each session's terminal model, in the daemon and in the app, keeps at most
+5,000 lines of history or 8 MB of it, whichever is reached first
+(`protocol::SCROLLBACK_LINES`, `SCROLLBACK_MAX_BYTES`).
+
 A `session.create` spawns through `portable-pty`: on Unix the master is
 duplicated into two non-blocking descriptors with `fcntl`, the child starts
 with `setsid` (its pid is its group id), and the reader waits on `select`

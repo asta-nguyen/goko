@@ -48,9 +48,9 @@ Let the owner send one coding task to a reusable bot, select exactly which local
 
 ## Related context
 
-- [Goko bots](../../../llm/domains/goko-bots.md)
+- [Goko bots](../../../../llm/domains/goko-bots.md)
 
 ## Previous work
 
 - [Phase 1 and planned worker chats](../2026-11-23-goko-bots/design.md)
-- [Bot-to-bot messages and requests](../archive/2026-11-24-bot-to-bot/design.md)
+- [Bot-to-bot messages and requests](../../archive/2026-11-24-bot-to-bot/design.md)
