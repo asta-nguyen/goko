@@ -11547,6 +11547,34 @@ fn a_preview_menu_offers_the_editor_only_for_a_file_inside_a_project() {
 }
 
 #[test]
+fn the_edit_button_opens_a_project_file_from_its_preview_in_the_editor() {
+    let dir = scratch_dir("edit");
+    let inside = dir.join("inside.txt");
+    std::fs::write(&inside, "in\n").unwrap();
+    let root = dir.to_string_lossy().into_owned();
+    let mut s = State::new(test_handle());
+    s.editor.projects = vec![project("p1", "web", &root)];
+    let mut tx = rune::Tx::default();
+    crate::file_preview::show(&mut s, inside.clone(), &mut tx);
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    rt.frame(1.0 / 60.0);
+    let has_edit = |rt: &Runtime<State>| {
+        els(rt)
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some("file-preview-edit"))
+    };
+    assert!(!has_edit(&rt), "no Edit until the text is shown");
+    let token = tab_pending_token(&rt, &inside);
+    rt.update(|s, _| s.apply_reply(preview_reply(&inside, token, "in\n")));
+    rt.frame(1.0 / 60.0);
+    assert!(has_edit(&rt));
+    click_key(&mut rt, "file-preview-edit");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.view, View::Editor);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_png_previews_as_an_image_without_a_text_read() {
     // A 1x1 PNG.
     const PNG: &[u8] = &[

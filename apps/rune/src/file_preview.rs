@@ -1065,6 +1065,21 @@ pub fn view(s: &State, ink: &Ink, k: &Kit) -> El {
         }
         header = header.child(mode_switch(tab, ink));
     }
+    // A tab only shows the file; Edit opens it in the Editor, one press
+    // instead of the options menu.
+    if text_ready && let Some(located) = tab.located.clone() {
+        header = header.child(
+            theme::btn_sm("Edit", Some((&theme::PENCIL, 14.0)), true, ink)
+                .key("file-preview-edit")
+                .role("button")
+                .label("Edit in Editor")
+                .focusable(true)
+                .h(26.0)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    open_in_editor(s, &located, tx);
+                }),
+        );
+    }
     col()
         .key("file-preview")
         .grow(1.0)
@@ -1157,6 +1172,19 @@ fn code_row(s: &State, index: usize) -> El {
     row.child(content)
 }
 
+/// Open a previewed file in the Editor's Files section and switch to it.
+fn open_in_editor(s: &mut State, located: &Located, tx: &mut Tx) {
+    navigation::external_open(
+        s,
+        &located.project_id,
+        &located.checkout.to_string_lossy(),
+        &located.relative,
+        None,
+        tx,
+    );
+    navigation::navigate(s, PendingNav::SetView(View::Editor), tx);
+}
+
 pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
     let target = s.preview.menu.as_ref()?;
     let tab = s
@@ -1174,15 +1202,7 @@ pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
         menu = menu.item(MenuItem::new("Open in Editor").on_select_tx(
             move |s: &mut State, tx: &mut Tx| {
                 s.preview.menu = None;
-                navigation::external_open(
-                    s,
-                    &located.project_id,
-                    &located.checkout.to_string_lossy(),
-                    &located.relative,
-                    None,
-                    tx,
-                );
-                navigation::navigate(s, PendingNav::SetView(View::Editor), tx);
+                open_in_editor(s, &located, tx);
             },
         ));
         menu = menu.separator();
