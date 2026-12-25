@@ -967,15 +967,27 @@ fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &In
         // Follows the pointer exactly, above the tabs it passes.
         pill = pill.raise().offset_motion(rune::Anim::INSTANT);
     }
-    // ponytail: the target assumes every tab is as wide as the dragged one; titles vary,
-    // so a drop can land a tab off with very uneven widths. Measure neighbours if it matters.
+    // Titles vary, so each tab's laid-out width is kept: a drop lands past a neighbour
+    // once the pointer crosses that neighbour's middle, however wide it is.
+    let width_id = tab.id.clone();
     pill.child(close)
+        .on_layout(move |s: &mut State, rect: [f32; 4]| {
+            s.tab_widths.insert(width_id.clone(), rect[2]);
+        })
         .on_drag(
             move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| match d.phase {
                 rune::Phase::Down => {}
                 rune::Phase::Move => {
                     tx.animated();
-                    s.tab_reorder.follow(pos, count, d.dx, d.w);
+                    let sizes: Vec<f32> = s
+                        .visible_tabs()
+                        .map(|(_, t)| s.tab_widths.get(&t.id).copied().unwrap_or(d.w))
+                        .collect();
+                    if sizes.len() == count {
+                        s.tab_reorder.follow_sized(pos, &sizes, d.dx);
+                    } else {
+                        s.tab_reorder.follow(pos, count, d.dx, d.w);
+                    }
                 }
                 rune::Phase::Up => {
                     if let Some((from, to)) = s.tab_reorder.end(d.cancelled()) {

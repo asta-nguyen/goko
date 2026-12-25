@@ -282,6 +282,33 @@ impl Attachment {
 // The layout tree — ports of stores/ui.ts's pane helpers.
 // ---------------------------------------------------------------------------
 
+/// Where a pane and its first grid row were laid out, in window points.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PaneRects {
+    pub pane: Option<[f32; 4]>,
+    pub first_row: Option<[f32; 4]>,
+}
+
+impl PaneRects {
+    /// The grid's first cell's top-left corner in the pane's own points and
+    /// the height of a row, as laid out. `None` before both were measured.
+    fn grid(&self) -> Option<(f32, f32, f32)> {
+        let (pane, first) = (self.pane?, self.first_row?);
+        (first[3] > 0.5).then_some((first[0] - pane[0], first[1] - pane[1], first[3]))
+    }
+}
+
+/// A point in a pane's own points as a fractional (row, column) of its grid.
+/// The rows' laid-out place is used when known: a pointer is on the row it is
+/// drawn over, wherever the layout put the rows. Before the first layout the
+/// grid sits at the padding, `line_h` apart.
+fn grid_at(rects: Option<&PaneRects>, x: f32, y: f32, cell_w: f32, line_h: f32) -> (f32, f32) {
+    let (left, top, row_h) = rects
+        .and_then(PaneRects::grid)
+        .unwrap_or((PANE_PAD, PANE_PAD, line_h));
+    ((y - top) / row_h.max(1.0), (x - left) / cell_w.max(1.0))
+}
+
 /// The settings key the open tabs' layout is stored under.
 pub const TABS_KEY: &str = "rune.tabs";
 pub const TABS_SAVE_RETRY_SECS: f64 = 1.0;
@@ -710,8 +737,8 @@ impl State {
             return;
         };
         let (cols, rows) = att.term.size();
-        let row_f = (d.y - PANE_PAD) / line_h;
-        let col_f = ((d.x - PANE_PAD) / cell_w).max(0.0);
+        let (row_f, col_f) = grid_at(self.pane_rects.get(key), d.x, d.y, cell_w, line_h);
+        let col_f = col_f.max(0.0);
         let col = (col_f as usize).min(cols.saturating_sub(1));
         let side = if col_f.fract() < 0.5 {
             Side::Left
@@ -810,8 +837,8 @@ impl State {
         let Some(att) = self.attachments.get(key) else {
             return;
         };
-        let column = ((x - PANE_PAD) / cell_w).max(0.0) as usize;
-        let row = ((y - PANE_PAD) / line_h).max(0.0) as usize;
+        let (row_f, col_f) = grid_at(self.pane_rects.get(key), x, y, cell_w, line_h);
+        let (row, column) = (row_f.max(0.0) as usize, col_f.max(0.0) as usize);
         let cell = (
             row.min(att.rows.saturating_sub(1)),
             column.min(att.cols.saturating_sub(1)),
@@ -1034,6 +1061,9 @@ impl State {
                 // report a new measurement when the PTY changes.
                 if let Some(grid) = self.pane_grids.remove(&session) {
                     self.pane_grids.insert(key.to_owned(), grid);
+                }
+                if let Some(rects) = self.pane_rects.remove(&session) {
+                    self.pane_rects.insert(key.to_owned(), rects);
                 }
             }
         }
@@ -2393,8 +2423,18 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
         .map(|att| term::term_lines_el(&att.lines, &att.links, &att.marks, ink))
         .unwrap_or_default()
         .into_iter()
-        .map(|line| {
-            line.on_link(|s: &mut State, id: &str, tx: &mut Tx| s.open_terminal_link(id, tx))
+        .enumerate()
+        .map(|(i, line)| {
+            let line =
+                line.on_link(|s: &mut State, id: &str, tx: &mut Tx| s.open_terminal_link(id, tx));
+            if i > 0 {
+                return line;
+            }
+            // Where the grid's first row really is: pointer rows count from it.
+            let rects_key = key.clone();
+            line.on_layout(move |s: &mut State, rect: [f32; 4]| {
+                s.pane_rects.entry(rects_key.clone()).or_default().first_row = Some(rect);
+            })
         })
         .collect();
     // In a split the focused pane is the one Stop, Close pane and the keys
@@ -2438,8 +2478,8 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
             };
             // The cell under the pointer, for a program that asked for mouse
             // reports; the event is in the pane's own points.
-            let column = ((e.x - PANE_PAD) / cell_w).max(0.0) as usize;
-            let row = ((e.y - PANE_PAD) / line_h).max(0.0) as usize;
+            let (row_f, col_f) = grid_at(s.pane_rects.get(&wheel_key), e.x, e.y, cell_w, line_h);
+            let (row, column) = (row_f.max(0.0) as usize, col_f.max(0.0) as usize);
             let cell = (
                 row.min(att.rows.saturating_sub(1)),
                 column.min(att.cols.saturating_sub(1)),
@@ -2460,6 +2500,7 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
             true
         })
         .on_layout_tx(move |s: &mut State, rect: [f32; 4], tx: &mut Tx| {
+            s.pane_rects.entry(pane_key.clone()).or_default().pane = Some(rect);
             // A point to spare on the width: a line a hair too wide would
             // wrap, and a wrapped line is what made content jump.
             let cols = ((rect[2] - 2.0 * PANE_PAD - 1.0) / cell_w)
@@ -2530,7 +2571,8 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
                     .attachments
                     .get(&drag_key)
                     .map_or(0, |att| att.term.size().1);
-                let outside = d.y < PANE_PAD || d.y > PANE_PAD + rows as f32 * line_h;
+                let (row_f, _) = grid_at(s.pane_rects.get(&drag_key), d.x, d.y, cell_w, line_h);
+                let outside = row_f < 0.0 || row_f > rows as f32;
                 if outside && d.phase != rune::Phase::Up {
                     tx.drag_repeat_after(Duration::from_millis(50));
                 }
@@ -2608,10 +2650,12 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
         && let Some(att) = s.attachments.get(&key)
         && let Some((row, col)) = att.term.cursor_cell()
     {
-        let (x, y) = (
-            PANE_PAD + col as f32 * cell_w,
-            PANE_PAD + row as f32 * line_h,
-        );
+        let (left, top, row_h) = s
+            .pane_rects
+            .get(&key)
+            .and_then(PaneRects::grid)
+            .unwrap_or((PANE_PAD, PANE_PAD, line_h));
+        let (x, y) = (left + col as f32 * cell_w, top + row as f32 * row_h);
         cell = cell.child(el().absolute(x, y).w(cell_w).h(line_h).ime_cursor());
         if !s.preedit.is_empty() {
             cell = cell.child(preedit_el(&s.preedit, ink).absolute(x, y));
@@ -2844,6 +2888,33 @@ mod tests {
     use app_core::error::BridgeError;
     use protocol::session::{SessionInfo as DaemonInfo, SessionState as DaemonState};
     use std::sync::mpsc;
+
+    #[test]
+    fn a_pointer_maps_to_the_row_drawn_under_it() {
+        // Before the rows were laid out, the grid sits at the padding.
+        assert_eq!(grid_at(None, 8.0, 8.0 + 16.0 * 3.5, 8.0, 16.0), (3.5, 0.0));
+        // Laid out a row lower than the padding (the pane at y 100, its first
+        // row at y 124): a pointer over the third drawn row is on row 2, not 3.
+        let rects = PaneRects {
+            pane: Some([200.0, 100.0, 600.0, 400.0]),
+            first_row: Some([208.0, 124.0, 584.0, 16.0]),
+        };
+        let (row, col) = grid_at(Some(&rects), 8.0 + 8.0 * 4.5, 24.0 + 16.0 * 2.5, 8.0, 16.0);
+        assert_eq!((row.floor(), col.floor()), (2.0, 4.0));
+        // Rows drawn taller than the measured line: the drawn height wins.
+        let tall = PaneRects {
+            first_row: Some([208.0, 108.0, 584.0, 18.0]),
+            ..rects
+        };
+        let (row, _) = grid_at(Some(&tall), 20.0, 8.0 + 18.0 * 10.5, 8.0, 16.0);
+        assert_eq!(row.floor(), 10.0);
+        // Half measured is not measured.
+        let half = PaneRects {
+            first_row: None,
+            ..rects
+        };
+        assert_eq!(grid_at(Some(&half), 8.0, 24.0, 8.0, 16.0).0, 1.0);
+    }
 
     fn state() -> State {
         State::new(test_handle())

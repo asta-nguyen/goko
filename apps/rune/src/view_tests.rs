@@ -5306,6 +5306,61 @@ fn dragging_across_terminal_rows_selects_them_and_cmd_c_copies() {
     assert_eq!(rt.state.notice.as_deref(), Some("Copied to clipboard"));
 }
 
+/// A drag along one drawn row selects that row's text, not a neighbour's:
+/// the pointer's row is the row drawn under it.
+#[test]
+fn dragging_along_one_row_selects_exactly_that_row() {
+    let mut s = State::new(test_handle());
+    let key = seed_session(&mut s, "claude", "/work/repo");
+    s.focus_session_tab(&key);
+    let session = s.session_id(&key).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (_ready_tx, ready_rx) = mpsc::channel();
+    let mut terminal = term::Terminal::new(session, rx, ready_rx);
+    let data: String = (0..60).map(|n| format!("row{n}\r\n")).collect();
+    tx.send(daemon::Output {
+        seq: 0,
+        data: data.into_bytes(),
+    })
+    .unwrap();
+    terminal.feed();
+    attach(&mut s, &key, terminal);
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    rt.poll = Some(poll);
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (cell_w, _) = term::cell_metrics();
+    let rows: Vec<(String, [f32; 4])> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| {
+            let t = e.text.as_deref()?.trim_end();
+            t.starts_with("row").then(|| (t.to_string(), e.rect))
+        })
+        .collect();
+    assert!(rows.len() > 6, "terminal rows are laid out: {}", rows.len());
+    for (text, rect) in [&rows[2], &rows[rows.len() / 2], &rows[rows.len() - 2]] {
+        let y = rect[1] + rect[3] / 2.0;
+        let (x0, x1) = (rect[0] + 2.0, rect[0] + text.len() as f32 * cell_w - 2.0);
+        rt.pointer_move(x0, y);
+        rt.pointer_down(x0, y);
+        rt.pointer_move((x0 + x1) / 2.0, y);
+        rt.pointer_move(x1, y);
+        rt.pointer_up(x1, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.attachments[&key].term.selection_text().as_deref(),
+            Some(text.as_str()),
+            "the drag along {text:?} selected another row"
+        );
+        // Far enough in time that the next press starts a new click run.
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+}
+
 #[test]
 fn a_finished_selection_copies_without_cmd_c() {
     let mut s = State::new(test_handle());

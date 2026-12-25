@@ -413,9 +413,21 @@ impl Terminal {
     }
 
     fn scroll_history(&mut self, lines: i32) {
+        let before = self.vt.viewport_top();
         self.vt.scroll_viewport(lines as isize);
+        self.follow_scroll(before);
         self.dirty = true;
         self.paced = None;
+    }
+
+    /// The user moved the view: the rows on screen move with it, so a
+    /// selection dragged past the pane's edge reaches the rows the scroll
+    /// brings in, before their frame is drawn.
+    fn follow_scroll(&mut self, before: usize) {
+        if let Some(top) = self.drawn.top.as_mut() {
+            let after = self.vt.viewport_top();
+            *top = (*top + after).saturating_sub(before);
+        }
     }
 
     /// Whether the program asked for pastes wrapped in ESC[200~ … ESC[201~.
@@ -427,7 +439,9 @@ impl Terminal {
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_rem = 0.0;
         if self.vt.display_offset() != 0 {
+            let before = self.vt.viewport_top();
             self.vt.scroll_to_bottom();
+            self.follow_scroll(before);
             self.dirty = true;
             self.paced = None;
         }
@@ -460,9 +474,24 @@ impl Terminal {
     }
 
     /// A visible `row` as the engine's screen row: the scrollback comes
-    /// first, so the viewport starts at `viewport_top`.
+    /// first, so the viewport starts at `viewport_top`. A row is counted
+    /// from the top of the rows on screen, not from the live grid's: output
+    /// held back by the frame pacing or a synchronized update may already
+    /// have scrolled the grid, and the press is on the text the user sees.
     fn clamp_row(&self, row: usize) -> usize {
-        self.vt.viewport_top() + row.min(self.vt.rows as usize - 1)
+        self.shown_top() + row.min(self.vt.rows as usize - 1)
+    }
+
+    /// The screen row the rows on screen start at: the last drawn frame's
+    /// top, or the live viewport's before the first frame.
+    fn shown_top(&self) -> usize {
+        let rows = self.vt.rows as usize;
+        match self.drawn.top {
+            // A frame that no longer fits the grid (the history was cleared
+            // since) points nowhere: the live viewport is the best guess.
+            Some(top) if top + rows <= self.vt.screen_rows() => top,
+            _ => self.vt.viewport_top(),
+        }
     }
 
     fn clamp_col(&self, col: usize) -> u16 {
@@ -755,6 +784,8 @@ impl Terminal {
             cols.min(u16::MAX as usize) as u16,
             rows.min(u16::MAX as usize) as u16,
         );
+        // The reflow renumbers the rows: the drawn ones point nowhere now.
+        self.drawn.top = None;
         self.dirty = true;
         self.rev += 1;
         // A resized grid is drawn at once: no burst is settling.
@@ -945,6 +976,8 @@ struct Drawn {
     rows: Vec<Arc<Vec<vt::Cell>>>,
     wraps: Vec<bool>,
     cursor: Option<(u16, u16, vt::CursorShape, vt::Rgb)>,
+    /// The screen row those rows start at: what a pointer on a row points to.
+    top: Option<usize>,
 }
 
 /// Turn the terminal's visible grid rows into `TermLine`s, reusing the rows of
@@ -992,6 +1025,7 @@ fn render_lines(
         rows: frame.rows.clone(),
         wraps: frame.wraps.clone(),
         cursor,
+        top: Some(frame.top),
     };
     lines
 }
