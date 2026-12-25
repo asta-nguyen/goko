@@ -159,6 +159,9 @@ fn mounted_editables(s: &State) -> Vec<&TextEdit> {
         Section::Stashes => v.push(&e.stashes.filter),
         Section::Servers => {}
     }
+    if e.diff_find.pane.is_some() && e.diff_find.find.open {
+        v.push(&e.diff_find.find.query);
+    }
     if e.quick_open.open {
         v.push(&e.quick_open.query);
     }
@@ -208,6 +211,9 @@ fn mounted_editables_mut(s: &mut State) -> Vec<&mut TextEdit> {
         Section::History => v.push(&mut e.history.filter),
         Section::Stashes => v.push(&mut e.stashes.filter),
         Section::Servers => {}
+    }
+    if e.diff_find.pane.is_some() && e.diff_find.find.open {
+        v.push(&mut e.diff_find.find.query);
     }
     if e.quick_open.open {
         v.push(&mut e.quick_open.query);
@@ -344,8 +350,32 @@ fn find(s: &mut State, tx: &mut Tx) -> bool {
             return false;
         }
     }
+    // A diff on screen: ⌘F finds in it; pressed again in its bar, it moves
+    // to the section's filter.
+    if let Some(pane) = diff_pane(s) {
+        let df = &s.editor.diff_find;
+        if !(df.pane == Some(pane) && df.find.open && df.find.query.focused) {
+            clear_edit_focuses(s);
+            crate::editor::patch::open_find(s, pane);
+            return true;
+        }
+        s.editor.diff_find.find.query.focused = false;
+    }
     focus_section_filter(s);
     true
+}
+
+/// The patch pane showing a diff in the current section, if any.
+fn diff_pane(s: &State) -> Option<crate::editor::patch::Pane> {
+    use crate::editor::patch::Pane;
+    let e = &s.editor;
+    let (pane, diff) = match e.section {
+        Section::Changes => (Pane::Changes, &e.changes.diff),
+        Section::History => (Pane::History, &e.history.diff),
+        Section::Stashes => (Pane::Stashes, &e.stashes.diff),
+        _ => return None,
+    };
+    (!diff.files().is_empty()).then_some(pane)
 }
 
 /// True while the Files sidebar has the keyboard: its filter or search box

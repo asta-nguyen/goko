@@ -712,6 +712,8 @@ pub struct EditorState {
     /// A search result being opened: its path, 1-based line, and the byte
     /// column and length of its match, selected once the line is revealed.
     pub reveal_match: Option<(String, u64, u32, u32)>,
+    /// The find bar over a diff pane (boxed: the state stays small).
+    pub diff_find: Box<crate::editor::patch::DiffFind>,
     /// Token guarding an in-flight file load against stale replies, plus
     /// the path it loads — a rename that moves the target drops the
     /// pending install so its reply cannot reopen the old name.
@@ -920,6 +922,7 @@ impl EditorState {
             vim_register: crate::editor::vim::Register::default(),
             go_to: None,
             reveal_match: None,
+            diff_find: Box::default(),
             doc_load: None,
             doc_reload: None,
             save_resume: None,

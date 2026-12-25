@@ -38,7 +38,7 @@ pub struct QuickOpenState {
     /// For each of `matches`, the char indices of the path the query hit.
     pub hits: Vec<Vec<usize>>,
     /// A `:line` or `:line:col` typed after the name.
-    pub goto: Option<(u64, Option<u64>)>,
+    pub goto: GoTo,
     /// Files opened from the palette, most recent first.
     pub history: Vec<String>,
     /// `files.paths.len()` the matches were built from.
@@ -192,8 +192,11 @@ fn activate_index(s: &mut State, index: usize, tx: &mut Tx) {
     navigation::navigate(s, PendingNav::OpenDoc { path, line }, tx);
 }
 
+/// A `:line` or `:line:col` after a quick-open name.
+type GoTo = Option<(u64, Option<u64>)>;
+
 /// The query's words and a trailing `:line` or `:line:col`.
-fn parse_query(query: &str) -> (Vec<Vec<char>>, Option<(u64, Option<u64>)>) {
+fn parse_query(query: &str) -> (Vec<Vec<char>>, GoTo) {
     let mut text = query.trim();
     let mut goto = None;
     let mut parts = text.rsplitn(3, ':').collect::<Vec<_>>();
@@ -224,8 +227,9 @@ fn parse_query(query: &str) -> (Vec<Vec<char>>, Option<(u64, Option<u64>)>) {
 }
 
 /// Score `query` against `path`: a case-insensitive subsequence match.
-/// `None` when the query isn't a subsequence. Public for tests.
-pub fn score(query: &str, path: &str) -> Option<u32> {
+/// `None` when the query isn't a subsequence.
+#[cfg(test)]
+fn score(query: &str, path: &str) -> Option<u32> {
     let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     let p: Vec<char> = path.chars().flat_map(char::to_lowercase).collect();
     if q.is_empty() {

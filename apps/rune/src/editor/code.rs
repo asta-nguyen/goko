@@ -101,7 +101,7 @@ fn parse_vim_command(text: &str) -> Option<VimCommand> {
 /// Code metrics: 13 pt mono on a 19 pt line. The gutter shares the style so
 /// its line boxes track the editor's exactly.
 pub const CODE_STYLE: TextStyle = TextStyle::new(13.0, 400.0).mono().lh(19.0);
-const QUERY_STYLE: TextStyle = TextStyle::new(12.0, 400.0).mono();
+pub(crate) const QUERY_STYLE: TextStyle = TextStyle::new(12.0, 400.0).mono();
 /// Rendered match highlights are capped so huge files stay cheap; matches
 /// past the cap still navigate through `find_next`/`find_prev`.
 const MAX_MATCH_HIGHLIGHTS: usize = 512;
@@ -1191,7 +1191,8 @@ impl<S: 'static> Code<S> {
         );
         bar = bar.child(theme::txt(&code.find.count_label(), T12, ink.muted).min_w(58.0));
         let o = code.find.options;
-        let toggles: [(&str, &str, char, bool, fn(&mut CodeState, &mut Tx)); 4] = [
+        type Flip = fn(&mut CodeState, &mut Tx);
+        let toggles: [(&str, &str, char, bool, Flip); 4] = [
             ("Aa", "Match case", 'c', o.case_sensitive, |c, tx| {
                 c.find.options.case_sensitive = !c.find.options.case_sensitive;
                 c.find_query_changed(tx);

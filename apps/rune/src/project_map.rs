@@ -42,13 +42,13 @@ pub struct ProjectMapState {
 fn rows(s: &State) -> Vec<MapRow> {
     let query = s.project_map.query.text.trim().to_lowercase();
     let matches = |project: &app_core::projects::ProjectView| {
-        project.project.name.to_lowercase().contains(&query)
-            || project.project.root.to_lowercase().contains(&query)
+        let text = format!("{}\n{}", project.project.name, project.project.root);
+        app_core::text_search::filter_matches(&text, &query)
     };
     let mut rows = Vec::new();
     for workspace in &s.workspaces {
         let label = s.workspace_label(workspace);
-        let all = query.is_empty() || label.to_lowercase().contains(&query);
+        let all = query.is_empty() || app_core::text_search::filter_matches(&label, &query);
         let projects: Vec<_> = s
             .editor
             .projects

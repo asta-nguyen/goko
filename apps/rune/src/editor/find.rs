@@ -272,7 +272,8 @@ fn floor_boundary(text: &str, mut at: usize) -> usize {
 
 /// The match ranges of `query` in `text` with `options`; nothing for an
 /// empty or invalid query.
-pub fn search_with(text: &str, query: &str, options: SearchOptions) -> Vec<Range<usize>> {
+#[cfg(test)]
+fn search_with(text: &str, query: &str, options: SearchOptions) -> Vec<Range<usize>> {
     Matcher::new(query, options)
         .ok()
         .flatten()

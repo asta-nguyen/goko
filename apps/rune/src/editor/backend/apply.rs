@@ -450,6 +450,7 @@ impl EditorState {
                             )
                         };
                         self.history.diff.set_files(files);
+                        crate::editor::patch::refind(self, crate::editor::patch::Pane::History);
                         self.history.detail = Some(patch);
                         self.history.detail_loading = false;
                     }
@@ -459,6 +460,7 @@ impl EditorState {
                     self.changes
                         .diff
                         .set_files(rune_kit::diff::parse(&patch.raw));
+                    crate::editor::patch::refind(self, crate::editor::patch::Pane::Changes);
                     self.changes.patch = Some(patch);
                     self.changes.patch_loading = false;
                 }
@@ -780,6 +782,7 @@ impl EditorState {
                 self.stashes
                     .diff
                     .set_files(rune_kit::diff::parse(&patch.raw));
+                crate::editor::patch::refind(self, crate::editor::patch::Pane::Stashes);
                 self.stashes.detail = Some(patch);
                 self.stashes.detail_loading = false;
             }

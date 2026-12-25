@@ -2308,18 +2308,10 @@ impl EditorState {
     }
 
     /// Rebuild the FileTree model from `files.paths` filtered by the filter
-    /// text (substring on the basename, like the desktop's filename filter).
+    /// text: every word of it in the path, ignoring case and accents.
     pub fn rebuild_file_model(&mut self) {
-        let filter = self.files.filter.text.to_lowercase();
-        let keep = |p: &str| {
-            filter.is_empty()
-                || p.rsplit('/')
-                    .next()
-                    .unwrap_or(p)
-                    .to_lowercase()
-                    .contains(&filter)
-                || p.to_lowercase().contains(&filter)
-        };
+        let filter = self.files.filter.text.trim().to_string();
+        let keep = |p: &str| filter.is_empty() || app_core::text_search::filter_matches(p, &filter);
         let tracked = self
             .files
             .paths

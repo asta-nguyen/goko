@@ -466,11 +466,10 @@ pub fn row_kind(key: &str) -> (RowKind, bool) {
     }
 }
 
-/// Case-insensitive substring filter on the display name (desktop
-/// `matchesQuery`); an empty/blank query matches everything.
+/// Every word of the filter appears in the display name, ignoring case and,
+/// for words typed without marks, accents; a blank filter matches all.
 pub fn matches_filter(name: &str, filter: &str) -> bool {
-    let q = filter.trim().to_lowercase();
-    q.is_empty() || name.to_lowercase().contains(&q)
+    app_core::text_search::filter_matches(name, filter)
 }
 
 /// The whole-file resolve actions a conflict kind admits — `(action id,
