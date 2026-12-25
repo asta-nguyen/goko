@@ -19,7 +19,11 @@ use rune::{AppHandle, Tx};
 
 use crate::State;
 use crate::editor::backend::Req;
-use crate::editor::state::search_state::{IndexStatus, PassRecord, Search, SearchMode, SyncState};
+use crate::editor::state::search_state::{
+    IndexStatus, PassRecord, ReplacePrompt, Search, SearchMode, SyncState,
+};
+use app_core::project_search::ProjectQuery;
+use app_core::text_search::SearchOptions;
 
 /// Minimum query length before a search is issued (matches the desktop).
 pub const MIN_QUERY: usize = 2;
@@ -382,7 +386,7 @@ pub fn apply_index_event(state: &mut State, tx: &mut Tx, event: IndexEvent) {
 
 fn issue_concept(state: &mut State, query: String) {
     if state.editor.folder_project {
-        state.editor.files.search.error = Some("Content search needs a Git worktree".into());
+        state.editor.files.search.error = Some(FOLDER_CONTEXT.into());
         return;
     }
     let Some(checkout) = state.editor.checkout.clone() else {
@@ -399,6 +403,8 @@ fn issue_concept(state: &mut State, query: String) {
 }
 
 fn clear_search(search: &mut Search) {
+    search.issued = None;
+    search.replace_prompt = None;
     search.pending = None;
     search.results = None;
     search.query.clear();
@@ -484,10 +490,6 @@ pub fn ensure_index(state: &mut State, now: f64) -> bool {
 
 /// `AppSpec::poll` hook: expire a waiting sync, then issue the debounced query.
 pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
-    if state.editor.folder_project {
-        state.editor.files.search.error = Some("Content search needs a Git worktree".into());
-        return false;
-    }
     let mut changed = false;
     let expired = match &state.editor.files.search.sync {
         SyncState::Waiting { query, deadline } if now >= *deadline => Some(query.clone()),
@@ -527,6 +529,14 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     // Issuing a query makes the aside show its results (the filter hides them).
     state.editor.files.search.open = true;
+    if state.editor.files.search.mode == SearchMode::Concept && state.editor.folder_project {
+        let search = &mut state.editor.files.search;
+        search.query = query;
+        search.searching = false;
+        search.results = None;
+        search.error = Some(FOLDER_CONTEXT.into());
+        return true;
+    }
     if state.editor.files.search.mode == SearchMode::Concept {
         let has_pass = state
             .editor
@@ -561,15 +571,108 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             .enqueue_read(checkout, key, Req::ConceptSearch { query });
         return true;
     }
+    let issued = project_query(state, &query);
     let search = &mut state.editor.files.search;
-    search.query = query.clone();
+    search.query = query;
     search.searching = true;
     search.error = None;
     search.results = None;
+    search.issued = Some(Box::new(issued.clone()));
     state
         .editor
-        .enqueue_read(checkout, key, Req::Search { query });
+        .enqueue_read(checkout, key, Req::Search { query: issued });
     true
+}
+
+/// What a Context search says in a folder that is not a Git worktree.
+const FOLDER_CONTEXT: &str = "Context search needs a Git worktree. Text search works here.";
+
+/// The Text query for `query` with the pane's toggles and path filters.
+pub fn project_query(state: &State, query: &str) -> ProjectQuery {
+    let files = &state.editor.files;
+    ProjectQuery {
+        query: query.to_string(),
+        options: files.search.options,
+        include: files.search_fields.include.text.trim().to_string(),
+        exclude: files.search_fields.exclude.text.trim().to_string(),
+    }
+}
+
+/// Run the box's query again now: a toggle or a path filter changed.
+pub fn rearm(state: &mut State, tx: &mut Tx) {
+    let query = state.editor.files.search_edit.text.trim().to_string();
+    if query.chars().count() < MIN_QUERY {
+        return;
+    }
+    state.editor.files.search.pending = Some((query, state.clock + DEBOUNCE.as_secs_f64()));
+    tx.wake_after(DEBOUNCE);
+}
+
+/// Flip one of the Text toggles and search again.
+pub fn toggle(state: &mut State, tx: &mut Tx, pick: fn(&mut SearchOptions) -> &mut bool) {
+    let flag = pick(&mut state.editor.files.search.options);
+    *flag = !*flag;
+    rearm(state, tx);
+}
+
+/// Replace all: hold the files the results list for a confirmation.
+pub fn ask_replace(state: &mut State) {
+    let search = &state.editor.files.search;
+    let (Some(results), Some(issued)) = (&search.results, &search.issued) else {
+        return;
+    };
+    if search.mode != SearchMode::Content || results.matches.is_empty() || search.replacing {
+        return;
+    }
+    let mut paths: Vec<String> = Vec::new();
+    for m in &results.matches {
+        if paths.last() != Some(&m.path) && !paths.contains(&m.path) {
+            paths.push(m.path.clone());
+        }
+    }
+    let prompt = ReplacePrompt {
+        query: (**issued).clone(),
+        replacement: state.editor.files.search_fields.replace.text.clone(),
+        paths,
+        matches: results.match_count,
+        truncated: results.truncated,
+    };
+    state.editor.files.search.replace_prompt = Some(Box::new(prompt));
+}
+
+/// The confirmation's Replace: write it, unless an open file in the list
+/// has unsaved changes, which a replace on disk would leave behind.
+pub fn confirm_replace(state: &mut State) {
+    let Some(prompt) = state.editor.files.search.replace_prompt.take() else {
+        return;
+    };
+    if let Some(dirty) = state
+        .editor
+        .dirty_paths()
+        .into_iter()
+        .find(|p| prompt.paths.contains(p))
+    {
+        state.editor.notice = Some(crate::editor::state::Notice {
+            text: format!("Save or discard the changes in {dirty} before replacing."),
+            stale: false,
+        });
+        return;
+    }
+    let (Some(checkout), Some(key)) = (
+        state.editor.checkout.clone(),
+        state.editor.checkout_key.clone(),
+    ) else {
+        return;
+    };
+    let prompt = *prompt;
+    let req = Req::ReplaceInFiles {
+        query: prompt.query,
+        replacement: prompt.replacement,
+        paths: prompt.paths,
+    };
+    if state.editor.enqueue_write(checkout, key, req) {
+        state.editor.files.search.replacing = true;
+    }
 }
 
 /// Clear search state on checkout switch and show the tree again. The chosen

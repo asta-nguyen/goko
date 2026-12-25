@@ -126,6 +126,13 @@ fn mounted_editables(s: &State) -> Vec<&TextEdit> {
         Section::Files => {
             v.push(&e.files.filter);
             v.push(&e.files.search_edit);
+            if e.files.search.filters_open {
+                v.push(&e.files.search_fields.include);
+                v.push(&e.files.search_fields.exclude);
+            }
+            if e.files.search.replace_open {
+                v.push(&e.files.search_fields.replace);
+            }
             if let Some(inline) = &e.files.inline {
                 v.push(&inline.edit);
             }
@@ -165,6 +172,13 @@ fn mounted_editables_mut(s: &mut State) -> Vec<&mut TextEdit> {
         Section::Files => {
             v.push(&mut e.files.filter);
             v.push(&mut e.files.search_edit);
+            if e.files.search.filters_open {
+                v.push(&mut e.files.search_fields.include);
+                v.push(&mut e.files.search_fields.exclude);
+            }
+            if e.files.search.replace_open {
+                v.push(&mut e.files.search_fields.replace);
+            }
             if let Some(inline) = e.files.inline.as_mut() {
                 v.push(&mut inline.edit);
             }
@@ -356,6 +370,16 @@ fn open_content_search(s: &mut State, tx: &mut Tx) {
         return;
     }
     crate::editor::search::force_content(&mut s.editor.files.search);
+    // A one-line selection in the open file becomes the query, as in the
+    // editor's own find.
+    let seed = s.editor.doc.as_ref().and_then(|d| {
+        let (a, b) = d.code.edit.range();
+        let sel = d.code.edit.text.get(a..b)?;
+        (a != b && !sel.contains('\n')).then(|| sel.to_string())
+    });
+    if let Some(seed) = seed {
+        s.editor.files.search_edit.replace_text(seed);
+    }
     clear_edit_focuses(s);
     focus_text(&mut s.editor.files.search_edit);
     if s.editor.section != Section::Files {
@@ -473,9 +497,10 @@ fn nav_items(s: &State) -> Vec<NavItem> {
                     .results
                     .as_ref()
                     .map(|r| {
+                        let folded = &e.files.search.folded;
                         r.matches
                             .iter()
-                            .take(500)
+                            .filter(|m| !folded.contains(&m.path))
                             .map(|m| NavItem::SearchMatch {
                                 path: m.path.clone(),
                                 line: m.line,
@@ -691,7 +716,14 @@ fn nav_activate(s: &mut State, tx: &mut Tx) -> bool {
             }
         }
         NavItem::SearchMatch { path, line } => {
-            files::open_doc(s, &path, Some(line), tx);
+            let hit = s.editor.files.search.results.as_ref().and_then(|r| {
+                r.matches
+                    .iter()
+                    .find(|m| m.path == path && m.line == line)
+                    .map(|m| (m.column, m.len))
+            });
+            let (column, len) = hit.unwrap_or((0, 0));
+            files::open_search_match(s, &path, line, column, len, tx);
         }
         NavItem::Change { layer, path } => {
             changes::activate_entry(s, layer, &path, tx);
@@ -1112,9 +1144,11 @@ mod tests {
                     path: format!("src/f{:02}.rs", i % 3),
                     line: (i + 1) as u64,
                     text: format!("hit {i}"),
+                    ..Default::default()
                 })
                 .collect(),
             truncated: false,
+            ..Default::default()
         });
         let mut rt = section_runtime(s);
 
@@ -1189,8 +1223,10 @@ mod tests {
                 path: "src/a.rs".into(),
                 line: 1,
                 text: "hit".into(),
+                ..Default::default()
             }],
             truncated: false,
+            ..Default::default()
         });
         assert!(
             nav_items(&s)

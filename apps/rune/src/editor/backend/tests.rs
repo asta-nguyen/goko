@@ -2864,8 +2864,10 @@ fn concept_and_content_replies_are_dropped_in_the_other_mode() {
             path: "a.txt".into(),
             line: 1,
             text: "needle".into(),
+            ..Default::default()
         }],
         truncated: false,
+        ..Default::default()
     };
     e.files.search.mode = SearchMode::Content;
     e.files.search.query = "needle".into();

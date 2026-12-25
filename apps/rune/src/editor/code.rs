@@ -319,6 +319,24 @@ impl CodeState {
         tx.scroll_to_instant(self.scroll_key(), x, y);
     }
 
+    /// After [`Self::reveal`]: select `len` bytes from byte `column` of the
+    /// same 1-based `line` (a search result's match), clamped to the line.
+    pub fn select_on_line(&mut self, line: u32, column: usize, len: usize, tx: &mut Tx) {
+        let idx = self.clamp_line(line);
+        let range = self.edit.line_range(idx);
+        let text = &self.edit.text;
+        let fit = |mut at: usize| {
+            at = at.clamp(range.start, range.end.min(text.len()));
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        let start = fit(range.start + column);
+        let end = fit(start + len).max(start);
+        self.select_range(start..end, tx);
+    }
+
     /// `line` (1-based) clamped into `[0, line_count)` as a 0-based index.
     pub fn clamp_line(&self, line: u32) -> usize {
         (line.max(1) as usize - 1).min(self.line_count().saturating_sub(1))

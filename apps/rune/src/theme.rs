@@ -705,6 +705,45 @@ pub fn missing_badge(ink: &Ink) -> El {
 
 /// Button size="sm": h-7, gap-1, text-[0.8rem] font-medium, radius 8.
 /// `outline` adds border-border; icon-start buttons get pl-2 pr-2.5.
+/// A search box's option toggle (`Aa`, `ab`, `.*`): compact, filled in the
+/// accent while on, with its meaning in the tooltip and the accessible name.
+pub fn search_toggle(glyph: &str, name: &str, chord: &str, on: bool, ink: &Ink) -> El {
+    let help = if chord.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} ({chord})")
+    };
+    row()
+        .h(24.0)
+        .min_w(26.0)
+        .px(5.0)
+        .items_center()
+        .justify_center()
+        .radius(6.0)
+        .fill(if on {
+            ink.accent.alpha(0.28)
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if on {
+                ink.accent.alpha(0.8)
+            } else {
+                ink.border
+            },
+        )
+        .child(txt(glyph, T12, if on { ink.text } else { ink.muted }))
+        .hover(ink.text.alpha(0.08))
+        .press(ink.text.alpha(0.12))
+        .role("button")
+        .label(name)
+        .checked(on)
+        .help(help)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, ink.accent)
+}
+
 pub fn btn_sm(label: &str, icon: Option<(&'static Icon, f32)>, outline: bool, ink: &Ink) -> El {
     let mut b = row().h(28.0).gap(4.0).items_center().radius(8.0);
     b = if icon.is_some() {

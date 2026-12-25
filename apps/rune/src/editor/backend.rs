@@ -314,8 +314,10 @@ pub enum Req {
     },
     Branches,
     FileList,
+    /// Text search across the checkout's files (a Git worktree or a plain
+    /// folder) with the pane's toggles and path filters.
     Search {
-        query: String,
+        query: app_core::project_search::ProjectQuery,
     },
     /// Ranked Concept search over the derived index — a separate kind so it
     /// never supersedes (or is superseded by) Content search.
@@ -406,6 +408,12 @@ pub enum Req {
         checkout: Option<PreviewCheckout>,
     },
     // writes (serialized on the same lane)
+    /// Replace every match of `query` in `paths` (the files a search listed).
+    ReplaceInFiles {
+        query: app_core::project_search::ProjectQuery,
+        replacement: String,
+        paths: Vec<String>,
+    },
     SaveFile {
         path: String,
         expected: String,
@@ -572,6 +580,8 @@ pub enum ReplyData {
     /// then whether a folder list hit its cap.
     FileList(Vec<String>, Vec<String>, bool),
     Search(GitViewSearch),
+    /// What a replace across files wrote.
+    Replaced(app_core::project_search::ReplaceOutcome),
     File(GitViewFile),
     /// A file tab's read: the file, plus its `HEAD` text when it lies in a
     /// registered Git checkout.
@@ -795,6 +805,7 @@ fn is_mutating(req: &Req) -> bool {
             | Req::PruneWorktrees { .. }
             | Req::RemoveProject { .. }
             | Req::SaveFile { .. }
+            | Req::ReplaceInFiles { .. }
             | Req::OverwriteFile { .. }
             | Req::RenamePath { .. }
             | Req::MovePath { .. }
@@ -1947,7 +1958,6 @@ fn is_git_request(req: &Req) -> bool {
             | Req::History { .. }
             | Req::HistorySearch { .. }
             | Req::Branches
-            | Req::Search { .. }
             | Req::GoToSearch { .. }
             | Req::ConceptSearch { .. }
             | Req::Stashes
@@ -2041,7 +2051,10 @@ fn run_checkout(
                     .map_err(|e| e.to_string())
             }
         }
-        Req::Search { query } | Req::GoToSearch { query } => git_view::search(checkout, query)
+        Req::Search { query } => app_core::project_search::search(checkout, !is_git, query)
+            .map(ReplyData::Search)
+            .map_err(|e| e.to_string()),
+        Req::GoToSearch { query } => git_view::search(checkout, query)
             .map(ReplyData::Search)
             .map_err(|e| e.to_string()),
         Req::ConceptSearch { query } => {
@@ -2067,6 +2080,13 @@ fn run_checkout(
             .map_err(|e| e.to_string()),
         Req::LineChanges { path } => git_view::line_changes(checkout, path)
             .map(ReplyData::LineChanges)
+            .map_err(|e| e.to_string()),
+        Req::ReplaceInFiles {
+            query,
+            replacement,
+            paths,
+        } => app_core::project_search::replace(checkout, query, replacement, paths)
+            .map(ReplyData::Replaced)
             .map_err(|e| e.to_string()),
         Req::SaveFile {
             path,
@@ -3015,6 +3035,7 @@ fn kind_key(req: &Req) -> &'static str {
         Req::Branches => "branches",
         Req::FileList => "filelist",
         Req::Search { .. } => "search",
+        Req::ReplaceInFiles { .. } => "replaceinfiles",
         Req::ConceptSearch { .. } => "conceptsearch",
         Req::GoToSearch { .. } => "gotosarch",
         Req::ConfigFiles { .. } => "configfiles",
