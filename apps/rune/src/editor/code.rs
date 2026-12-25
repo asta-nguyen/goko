@@ -105,6 +105,8 @@ const QUERY_STYLE: TextStyle = TextStyle::new(12.0, 400.0).mono();
 /// Rendered match highlights are capped so huge files stay cheap; matches
 /// past the cap still navigate through `find_next`/`find_prev`.
 const MAX_MATCH_HIGHLIGHTS: usize = 512;
+/// Findings drawn as underlines; a file with more shows the first ones.
+const MAX_DIAGNOSTIC_MARKS: usize = 2000;
 
 /// A go-to-definition request: the token under the pointer or caret and its
 /// document byte range. The parent resolves it (imports via
@@ -116,6 +118,24 @@ pub struct GoToRequest {
     /// Document byte range of the token text (exclusive end).
     pub from: usize,
     pub to: usize,
+}
+
+/// How serious a language server's finding is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+}
+
+/// A language server's finding on a byte range of the document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Diagnostic {
+    pub range: Range<usize>,
+    pub severity: Severity,
+    pub message: String,
+    pub source: Option<String>,
 }
 
 /// Code-surface state owned by the parent's editor state. Generic-free: the
@@ -182,6 +202,10 @@ pub struct CodeState {
     pub vim_search: Option<(usize, bool)>,
     /// The `:` command bar while it is open.
     pub vim_cmd: Option<VimCmd>,
+    /// The language server's findings for this document, newest publish.
+    /// Edits made since keep the old ranges until the server publishes
+    /// again; drawing clamps them to the text.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 impl CodeState {
@@ -216,6 +240,7 @@ impl CodeState {
             vim_insert: None,
             vim_search: None,
             vim_cmd: None,
+            diagnostics: Vec::new(),
         };
         c.load(path, text);
         c
@@ -461,6 +486,93 @@ impl CodeState {
         let idx = self.edit.line_of_byte(at);
         let y = self.reveal_scroll_y(idx, self.scroll_size.get()[1]);
         tx.scroll_to_instant(self.scroll_key(), 0.0, y);
+    }
+
+    /// The findings drawn on the text: ranges clamped to it and widened to
+    /// one character when a server marks a point.
+    pub fn diagnostic_ranges(&self) -> Vec<(Range<usize>, Severity)> {
+        let text = &self.edit.text;
+        let fit = |mut at: usize| {
+            at = at.min(text.len());
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        self.diagnostics
+            .iter()
+            .take(MAX_DIAGNOSTIC_MARKS)
+            .filter_map(|d| {
+                let start = fit(d.range.start);
+                let mut end = fit(d.range.end).max(start);
+                if end == start {
+                    end = text[start..]
+                        .chars()
+                        .next()
+                        .filter(|c| *c != '\n')
+                        .map_or(start, |c| start + c.len_utf8());
+                }
+                (end > start).then_some((start..end, d.severity))
+            })
+            .collect()
+    }
+
+    /// The findings that cover the caret, worst first.
+    pub fn diagnostics_at_caret(&self) -> Vec<&Diagnostic> {
+        let at = self.edit.focus;
+        let mut hits: Vec<&Diagnostic> = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.range.start <= at && at <= d.range.end.max(d.range.start + 1))
+            .collect();
+        hits.sort_by_key(|d| d.severity);
+        hits
+    }
+
+    /// Counts of errors and warnings, for the status line.
+    pub fn problem_counts(&self) -> (usize, usize) {
+        let errors = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count();
+        let warnings = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .count();
+        (errors, warnings)
+    }
+
+    /// F8 / ⇧F8: put the caret on the next (or previous) finding, wrapping.
+    pub fn step_problem(&mut self, forward: bool, tx: &mut Tx) -> bool {
+        let at = self.edit.focus;
+        let mut starts: Vec<usize> = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity <= Severity::Warning)
+            .map(|d| d.range.start.min(self.edit.text.len()))
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let target = if forward {
+            starts.iter().find(|s| **s > at).or(starts.first())
+        } else {
+            starts.iter().rev().find(|s| **s < at).or(starts.last())
+        };
+        let Some(&target) = target else {
+            return false;
+        };
+        self.edit.clear_extra_carets();
+        self.edit.set_selection(target, target);
+        if !self.read_only {
+            self.edit.focused = true;
+        }
+        self.reveal_nonce += 1;
+        let idx = self.edit.line_of_byte(target);
+        let y = self.reveal_scroll_y(idx, self.scroll_size.get()[1]);
+        tx.scroll_to_instant(self.scroll_key(), self.scroll_pos.get()[0], y);
+        true
     }
 
     /// 1-based line and column of the primary caret, with the count of
@@ -1393,6 +1505,34 @@ impl<S: 'static> Code<S> {
             T128,
             ink.muted,
         ));
+        let (errors, warnings) = code.problem_counts();
+        if errors + warnings > 0 {
+            let get_mut = self.get_mut;
+            let mut problems = row()
+                .key("goko-code-problems")
+                .gap(6.0)
+                .items_center()
+                .role("button")
+                .label("Go to the next problem (F8)")
+                .hover(ink.text.alpha(0.06))
+                .radius(4.0)
+                .px(4.0)
+                .on_press(move |st: &mut S, tx: &mut Tx| {
+                    get_mut(st).step_problem(true, tx);
+                });
+            if errors > 0 {
+                problems =
+                    problems.child(theme::txt(&format!("\u{2715} {errors}"), T128, ink.danger));
+            }
+            if warnings > 0 {
+                problems = problems.child(theme::txt(
+                    &format!("\u{26A0} {warnings}"),
+                    T128,
+                    ink.warning,
+                ));
+            }
+            bar = bar.child(problems);
+        }
         if let Some(extra) = &self.status_extra {
             bar = bar.child(extra(s, ink));
         }
@@ -1538,6 +1678,7 @@ impl<S: 'static> Code<S> {
         if let Some(range) = code.vim_visual_range() {
             highlights.push(TextHighlight::new(range, ink.accent.alpha(0.25)));
         }
+        let decorations = diagnostic_decorations(code, ink);
         if code.read_only {
             return text(code.edit.text.as_str())
                 .font(CODE_STYLE)
@@ -1545,7 +1686,8 @@ impl<S: 'static> Code<S> {
                 .key(TEXT_KEY)
                 .selectable(true)
                 .spans(spans)
-                .text_highlights(highlights);
+                .text_highlights(highlights)
+                .text_decorations(decorations);
         }
         let get_mut = self.get_mut;
         let on_changed = self.on_changed.clone();
@@ -1569,6 +1711,7 @@ impl<S: 'static> Code<S> {
             .key(FIELD_KEY)
             .spans(spans)
             .text_highlights(highlights)
+            .text_decorations(decorations)
             .on_edit(move |st: &mut S| -> &mut TextEdit { &mut get_mut(st).edit })
             .on_input_change(move |st: &mut S, tx: &mut Tx| {
                 // Native input (an IME commit, a paste) must not edit outside
@@ -1806,6 +1949,23 @@ fn field_key<S: 'static>(
     false
 }
 
+/// Wavy underlines for the language server's findings: red errors, amber
+/// warnings, blue notes, dotted hints.
+fn diagnostic_decorations(code: &CodeState, ink: &Ink) -> Vec<rune::TextDecoration> {
+    code.diagnostic_ranges()
+        .into_iter()
+        .map(|(range, severity)| {
+            let d = rune::TextDecoration::underline(range);
+            match severity {
+                Severity::Error => d.wavy().color(ink.danger),
+                Severity::Warning => d.wavy().color(ink.warning),
+                Severity::Info => d.wavy().color(ink.accent),
+                Severity::Hint => d.dotted().color(ink.muted),
+            }
+        })
+        .collect()
+}
+
 /// Apply an [`edit_ops`] plan as one undo step; a plan that changes no text
 /// only moves the caret.
 fn apply_plan<S: 'static>(
@@ -1858,6 +2018,10 @@ fn edit_key<S: 'static>(
     }
     if is_go_to_line(ev, code.find.open) {
         code.open_go_to_line();
+        return true;
+    }
+    if ev.key == Key::Function(8) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+        code.step_problem(!ev.mods.shift, tx);
         return true;
     }
     let m = ev.mods;

@@ -2278,6 +2278,19 @@ fn editor_surface(s: &State, ink: &Ink, k: &Kit) -> El {
         })
         .on_secondary(|st: &mut State, p: rune::PointerPress, _tx: &mut Tx| {
             st.editor.files.code_menu = Some((p.x, p.y));
+        })
+        .status_extra(|st: &State, ink: &Ink| {
+            // The language server behind suggestions and the underlines.
+            let Some((server, state)) = st.editor.lsp_status_label() else {
+                return rune::el();
+            };
+            let (label, tone) = match state {
+                app_core::lsp::LspState::Running => (server, ink.muted),
+                app_core::lsp::LspState::Starting => (format!("{server} starting…"), ink.muted),
+                app_core::lsp::LspState::Error => (format!("{server} stopped"), ink.warning),
+                app_core::lsp::LspState::Off => (format!("{server} off"), ink.muted),
+            };
+            theme::txt(&label, theme::T128, tone).key("goko-code-lsp")
         });
     let code = if s.editor.folder_project {
         code
@@ -2378,7 +2391,7 @@ pub fn code_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
 
 /// The bookkeeping after the open code changed, whether through the field or
 /// a menu's Cut or Paste.
-fn code_changed(st: &mut State, tx: &mut Tx) {
+pub(crate) fn code_changed(st: &mut State, tx: &mut Tx) {
     // CodeState::text_edited already ran (revision/find/gutter); arm the
     // syntax-highlight debounce for the new revision.
     crate::editor::highlight::mark_edit(&mut st.editor);

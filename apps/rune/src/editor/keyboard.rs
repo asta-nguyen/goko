@@ -49,6 +49,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.view != View::Editor || modal(s) {
         return false;
     }
+    if crate::editor::lsp::completion_key(s, ev, tx) {
+        return true;
+    }
     if quick_open::chord(s, ev) {
         return true;
     }
