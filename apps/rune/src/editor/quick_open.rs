@@ -35,6 +35,12 @@ pub struct QuickOpenState {
     pub index: usize,
     /// Fuzzy-ranked checkout-relative paths for `query`.
     pub matches: Vec<String>,
+    /// For each of `matches`, the char indices of the path the query hit.
+    pub hits: Vec<Vec<usize>>,
+    /// A `:line` or `:line:col` typed after the name.
+    pub goto: Option<(u64, Option<u64>)>,
+    /// Files opened from the palette, most recent first.
+    pub history: Vec<String>,
     /// `files.paths.len()` the matches were built from.
     pub matched_len: usize,
     /// Checkout key the matches belong to.
@@ -67,7 +73,11 @@ pub fn open(s: &mut State) {
 /// Close and reset; focus returns to whatever the section had (nothing is
 /// re-focused — the next click/Tab owns it, same as the guard dialog).
 pub fn close(s: &mut State) {
-    s.editor.quick_open = QuickOpenState::default();
+    let history = std::mem::take(&mut s.editor.quick_open.history);
+    s.editor.quick_open = QuickOpenState {
+        history,
+        ..QuickOpenState::default()
+    };
 }
 
 /// ⌘P / Ctrl-P toggle, called from `keyboard::on_key` while the palette is
@@ -169,12 +179,51 @@ fn activate_index(s: &mut State, index: usize, tx: &mut Tx) {
     let Some(path) = s.editor.quick_open.matches.get(index).cloned() else {
         return;
     };
+    let goto = s.editor.quick_open.goto;
+    let history = &mut s.editor.quick_open.history;
+    history.retain(|p| *p != path);
+    history.insert(0, path.clone());
+    history.truncate(50);
     close(s);
-    navigation::navigate(s, PendingNav::OpenDoc { path, line: None }, tx);
+    let line = goto.map(|(line, _)| line.max(1));
+    if let Some((line, Some(col))) = goto {
+        s.editor.reveal_match = Some((path.clone(), line.max(1), col.saturating_sub(1) as u32, 0));
+    }
+    navigation::navigate(s, PendingNav::OpenDoc { path, line }, tx);
 }
 
-/// Score `query` against `path`: a case-insensitive subsequence match with
-/// bonuses for basename hits, consecutive runs and path-boundary starts.
+/// The query's words and a trailing `:line` or `:line:col`.
+fn parse_query(query: &str) -> (Vec<Vec<char>>, Option<(u64, Option<u64>)>) {
+    let mut text = query.trim();
+    let mut goto = None;
+    let mut parts = text.rsplitn(3, ':').collect::<Vec<_>>();
+    parts.reverse();
+    let num = |p: &str| p.trim().parse::<u64>().ok();
+    match parts.as_slice() {
+        [name, line, col] if num(line).is_some() && num(col).is_some() => {
+            goto = Some((num(line).unwrap_or(1), num(col)));
+            text = name;
+        }
+        [.., line] if parts.len() >= 2 && num(line).is_some() => {
+            let cut = text.rfind(':').unwrap_or(text.len());
+            goto = Some((num(line).unwrap_or(1), None));
+            text = &text[..cut];
+        }
+        _ => {}
+    }
+    let terms = text
+        .split_whitespace()
+        .map(|t| {
+            t.chars()
+                .flat_map(char::to_lowercase)
+                .collect::<Vec<char>>()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    (terms, goto)
+}
+
+/// Score `query` against `path`: a case-insensitive subsequence match.
 /// `None` when the query isn't a subsequence. Public for tests.
 pub fn score(query: &str, path: &str) -> Option<u32> {
     let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
@@ -182,32 +231,160 @@ pub fn score(query: &str, path: &str) -> Option<u32> {
     if q.is_empty() {
         return Some(0);
     }
-    let base = p.iter().rposition(|c| *c == '/').map_or(0, |i| i + 1);
-    let mut qi = 0usize;
-    let mut score = 0u32;
-    let mut streak = 0u32;
-    let mut last = usize::MAX;
-    for (i, c) in p.iter().enumerate() {
-        if qi < q.len() && *c == q[qi] {
-            // Boundary bonus: start of path, after '/', '.', '_' or '-'.
-            let boundary =
-                i == 0 || p[i - 1] == '/' || p[i - 1] == '.' || p[i - 1] == '_' || p[i - 1] == '-';
-            let in_base = i >= base;
-            score += 10 + u32::from(boundary) * 30 + u32::from(in_base) * 8 + streak.min(8) * 4;
-            streak += 1;
-            last = i;
-            qi += 1;
-        } else {
-            streak = 0;
-        }
+    align(&q, &p, path).map(|(score, _)| score.max(0) as u32)
+}
+
+/// The best alignment of the lowered `q` in the lowered `p` (`raw` is the
+/// path as written, for word starts): each character scores, more at the
+/// start of a word or the file name and in an unbroken run, gaps cost a
+/// little. Returns the score and the matched char indices.
+fn align(q: &[char], p: &[char], raw: &str) -> Option<(i32, Vec<usize>)> {
+    let (m, n) = (q.len(), p.len());
+    if m == 0 {
+        return Some((0, Vec::new()));
     }
-    if qi < q.len() {
+    if m > n {
         return None;
     }
-    // Penalize spread: matches scattered across a long path rank lower.
-    let span = last.saturating_sub(p.iter().position(|c| q.first() == Some(c)).unwrap_or(0)) as u32;
-    score = score.saturating_sub(span / 8);
-    Some(score)
+    // Quick subsequence check.
+    let mut qi = 0;
+    for c in p {
+        if qi < m && *c == q[qi] {
+            qi += 1;
+        }
+    }
+    if qi < m {
+        return None;
+    }
+    let raw: Vec<char> = raw.chars().collect();
+    let base = p.iter().rposition(|c| *c == '/').map_or(0, |i| i + 1);
+    let bonus: Vec<i32> = (0..n)
+        .map(|j| {
+            let start = if j == 0 {
+                10
+            } else {
+                let prev = p[j - 1];
+                if prev == '/' {
+                    10
+                } else if matches!(prev, '.' | '_' | '-' | ' ') {
+                    8
+                } else if raw.get(j).is_some_and(|c| c.is_uppercase())
+                    && raw.get(j - 1).is_some_and(|c| c.is_lowercase())
+                {
+                    7
+                } else {
+                    0
+                }
+            };
+            start + if j >= base { 6 } else { 0 }
+        })
+        .collect();
+    const NONE: i32 = i32::MIN / 4;
+    // score[i][j]: best with q[i] on p[j]; from[i][j]: where q[i-1] sat.
+    let mut score = vec![NONE; m * n];
+    let mut from = vec![usize::MAX; m * n];
+    for i in 0..m {
+        // Best of row i-1 up to j-2, carried with its gap cost.
+        let mut carry = NONE;
+        let mut carry_at = usize::MAX;
+        for j in i..n {
+            if i > 0 && j >= 2 {
+                let k = j - 2;
+                let prev = score[(i - 1) * n + k];
+                // Extending the carried gap costs 1; a new gap starts at -3.
+                if carry > NONE {
+                    carry -= 1;
+                }
+                if prev > NONE && prev - 3 >= carry {
+                    carry = prev - 3;
+                    carry_at = k;
+                }
+            }
+            if p[j] != q[i] {
+                continue;
+            }
+            let here = 16 + bonus[j];
+            if i == 0 {
+                score[j] = here;
+                continue;
+            }
+            let mut best = NONE;
+            let mut best_at = usize::MAX;
+            let adjacent = score[(i - 1) * n + j - 1];
+            if j >= 1 && adjacent > NONE {
+                best = adjacent + here + 12;
+                best_at = j - 1;
+            }
+            if carry > NONE && carry + here > best {
+                best = carry + here;
+                best_at = carry_at;
+            }
+            score[i * n + j] = best;
+            from[i * n + j] = best_at;
+        }
+    }
+    let (mut j, mut best) = (usize::MAX, NONE);
+    for k in m - 1..n {
+        let v = score[(m - 1) * n + k];
+        if v > best {
+            best = v;
+            j = k;
+        }
+    }
+    if best <= NONE {
+        return None;
+    }
+    let mut hits = vec![0; m];
+    for i in (0..m).rev() {
+        hits[i] = j;
+        if i > 0 {
+            j = from[i * n + j];
+        }
+    }
+    Some((best, hits))
+}
+
+/// Rank `path` for the query's words: every word must match; a file name
+/// that is the query, or starts with it, comes first; shorter paths win
+/// ties.
+fn rank(terms: &[Vec<char>], path: &str) -> Option<(i32, Vec<usize>)> {
+    let lower: Vec<char> = path.chars().flat_map(char::to_lowercase).collect();
+    if lower.len() != path.chars().count() {
+        // A character that lowercases to several: fall back to plain order.
+        return rank_plain(terms, path);
+    }
+    let mut total = 0;
+    let mut hits = Vec::new();
+    for term in terms {
+        let (score, at) = align(term, &lower, path)?;
+        total += score;
+        hits.extend(at);
+    }
+    let base = lower.iter().rposition(|c| *c == '/').map_or(0, |i| i + 1);
+    let name: String = lower[base..].iter().collect();
+    let stem = name.split('.').next().unwrap_or(&name).to_string();
+    let joined: String = terms
+        .iter()
+        .map(|t| t.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if name == joined || stem == joined {
+        total += 200;
+    } else if name.starts_with(&joined) {
+        total += 60;
+    }
+    total -= lower.len() as i32 / 6;
+    hits.sort_unstable();
+    hits.dedup();
+    Some((total, hits))
+}
+
+fn rank_plain(terms: &[Vec<char>], path: &str) -> Option<(i32, Vec<usize>)> {
+    let lower = path.to_lowercase();
+    terms
+        .iter()
+        .all(|t| lower.contains(&t.iter().collect::<String>()))
+        .then(|| (0, Vec::new()))
 }
 
 /// Recompute `matches` from `files.paths` + `query`, best first. Takes the
@@ -218,24 +395,89 @@ pub fn refresh_matches(e: &mut EditorState) {
     let qo = &mut e.quick_open;
     qo.matched_checkout = e.checkout_key.clone();
     qo.matched_len = e.files.paths.len();
-    let query = qo.query.text.trim().to_string();
-    let mut scored: Vec<(u32, &String)> = e
-        .files
-        .paths
-        .iter()
-        .filter_map(|p| score(&query, p).map(|sc| (sc, p)))
-        .collect();
-    // Empty query keeps backend (already sorted) order; otherwise rank by
-    // score desc then path for determinism.
-    if !query.is_empty() {
+    let (terms, goto) = parse_query(&qo.query.text);
+    qo.goto = goto;
+    let (matches, hits): (Vec<String>, Vec<Vec<usize>>) = if terms.is_empty() {
+        // Recently used first: open tabs, then files opened from here,
+        // then everything else in its listed order.
+        let active = e.doc.as_ref().map(|d| d.path.as_str());
+        let known: std::collections::HashSet<&str> =
+            e.files.paths.iter().map(String::as_str).collect();
+        let mut first: Vec<String> = Vec::new();
+        for p in e
+            .tabs
+            .recent
+            .iter()
+            .filter(|p| Some(p.as_str()) != active)
+            .chain(qo.history.iter())
+            .chain(active.map(str::to_string).iter())
+        {
+            if known.contains(p.as_str()) && !first.contains(p) {
+                first.push(p.clone());
+            }
+        }
+        let seen: std::collections::HashSet<String> = first.iter().cloned().collect();
+        let rest = e.files.paths.iter().filter(|p| !seen.contains(*p)).cloned();
+        let all: Vec<String> = first.into_iter().chain(rest).take(MAX_MATCHES).collect();
+        let n = all.len();
+        (all, vec![Vec::new(); n])
+    } else {
+        let mut scored: Vec<(i32, &String, Vec<usize>)> = e
+            .files
+            .paths
+            .iter()
+            .filter_map(|p| rank(&terms, p).map(|(sc, at)| (sc, p, at)))
+            .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    }
-    qo.matches = scored
-        .into_iter()
-        .take(MAX_MATCHES)
-        .map(|(_, p)| p.clone())
-        .collect();
+        scored
+            .into_iter()
+            .take(MAX_MATCHES)
+            .map(|(_, p, at)| (p.clone(), at))
+            .unzip()
+    };
+    qo.matches = matches;
+    qo.hits = hits;
     qo.index = qo.index.min(qo.matches.len().saturating_sub(1));
+}
+
+/// A result's file name, then its folder, with the characters the query
+/// hit marked in the accent.
+fn path_row(path: &str, hits: &[usize], selected: bool, ink: &Ink) -> Vec<El> {
+    let split = path.rfind('/').map_or(0, |i| i + 1);
+    let base_chars = path[..split].chars().count();
+    let spans_for = |text: &str, char_from: usize| -> Vec<rune::Span> {
+        let mut spans = Vec::new();
+        for (ci, (bi, c)) in text.char_indices().enumerate() {
+            if hits.binary_search(&(ci + char_from)).is_ok() {
+                let mut span = rune::Span::new(bi, bi + c.len_utf8());
+                span.color = Some(ink.accent);
+                spans.push(span);
+            }
+        }
+        spans
+    };
+    let name = &path[split..];
+    let dir = path[..split].trim_end_matches('/');
+    let mut out = vec![
+        theme::txt(
+            name,
+            theme::T12M,
+            if selected { ink.text } else { ink.muted },
+        )
+        .spans(spans_for(name, base_chars))
+        .shrink(),
+    ];
+    if !dir.is_empty() {
+        out.push(
+            theme::txt(dir, theme::T11, ink.muted)
+                .spans(spans_for(dir, 0))
+                .min_w(0.0)
+                .grow(1.0)
+                .truncate_middle()
+                .help_when_truncated(path.to_string()),
+        );
+    }
+    out
 }
 
 /// Scrim + top-anchored layer, mirroring `rune_kit::Dialog::build`'s pair but
@@ -255,7 +497,7 @@ pub fn layers(s: &State, ink: &Ink, k: &rune_kit::Kit) -> Vec<El> {
         .a11y_hidden();
 
     let input = rune_kit::TextInput::new(&qo.query)
-        .placeholder("Go to file…")
+        .placeholder("Go to file… (name:line to jump)")
         .width(None)
         .on_edit(|st: &mut State| -> &mut TextEdit { &mut st.editor.quick_open.query })
         .on_key(input_key)
@@ -329,17 +571,12 @@ pub fn layers(s: &State, ink: &Ink, k: &rune_kit::Kit) -> Vec<El> {
                 st.editor.quick_open.index = idx;
                 activate_index(st, idx, tx);
             })
-            .child(
-                theme::txt(
-                    path,
-                    theme::T12,
-                    if selected { ink.text } else { ink.muted },
-                )
-                .min_w(0.0)
-                .grow(1.0)
-                .truncate_middle()
-                .help_when_truncated(path.clone()),
-            );
+            .children(path_row(
+                path,
+                qo.hits.get(idx).map_or(&[][..], Vec::as_slice),
+                selected,
+                ink,
+            ));
         if selected {
             r = r.fill(ink.text.alpha(0.10));
         }
@@ -449,6 +686,75 @@ mod tests {
         let strong = score("mod", "src/models/mod.rs").unwrap();
         let weak = score("mod", "src/xmxoxd.rs").unwrap();
         assert!(strong > weak, "{strong} vs {weak}");
+    }
+
+    fn ranked(query: &str, paths: &[&str]) -> Vec<String> {
+        let (terms, _) = parse_query(query);
+        let mut v: Vec<(i32, &str)> = paths
+            .iter()
+            .filter_map(|p| rank(&terms, p).map(|(s, _)| (s, *p)))
+            .collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        v.into_iter().map(|(_, p)| p.to_string()).collect()
+    }
+
+    #[test]
+    fn ranking_prefers_the_file_name_and_unbroken_runs() {
+        let paths = [
+            "crates/app-core/src/session_debug.rs",
+            "crates/app-core/src/usage_collect/devin.rs",
+            "crates/bots/src/acp_driver.rs",
+            "apps/rune/src/editor/code.rs",
+            ".agents/skills/brand/references/approval-checklist.md",
+            ".agents/skills/design-system/references/token-architecture.md",
+            "apps/rune/src/editor/search.rs",
+            "CHANGELOG.md",
+            "apps/rune/src/editor/history_graph.rs",
+        ];
+        assert_eq!(ranked("code.rs", &paths)[0], "apps/rune/src/editor/code.rs");
+        assert_eq!(
+            ranked("search", &paths)[0],
+            "apps/rune/src/editor/search.rs"
+        );
+        assert_eq!(
+            ranked("editor code", &paths),
+            ["apps/rune/src/editor/code.rs"]
+        );
+        assert_eq!(ranked("chg", &paths)[0], "CHANGELOG.md");
+    }
+
+    #[test]
+    fn a_line_and_column_ride_after_the_name() {
+        let (terms, goto) = parse_query("main.rs:42:7");
+        assert_eq!(terms, vec!["main.rs".chars().collect::<Vec<_>>()]);
+        assert_eq!(goto, Some((42, Some(7))));
+        assert_eq!(parse_query("main.rs:12").1, Some((12, None)));
+        assert_eq!(parse_query("main.rs").1, None);
+    }
+
+    #[test]
+    fn hits_mark_the_matched_characters() {
+        let (terms, _) = parse_query("cod");
+        let (_, at) = rank(&terms, "src/code.rs").unwrap();
+        assert_eq!(at, vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn ranking_twenty_thousand_paths_is_quick() {
+        let paths: Vec<String> = (0..20_000)
+            .map(|i| {
+                format!(
+                    "crates/module_{}/src/sub_{}/file_name_{i}.rs",
+                    i % 37,
+                    i % 101
+                )
+            })
+            .collect();
+        let (terms, _) = parse_query("modfile12");
+        let t = std::time::Instant::now();
+        let n = paths.iter().filter(|p| rank(&terms, p).is_some()).count();
+        assert!(n > 0);
+        assert!(t.elapsed().as_secs_f64() < 3.0, "{:?}", t.elapsed());
     }
 
     #[test]
