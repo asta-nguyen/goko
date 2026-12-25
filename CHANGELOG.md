@@ -17,6 +17,21 @@ same entry. Keep each link on one line: What's new shows it as its text. The
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-25
+
+### Fixed
+
+- Settings → Accounts no longer shows a Claude Code or Codex account as signed
+  in after its login has expired. The row says "login expired" beside who it
+  was and offers Sign in, Default's account too, and the New tab menu says it
+  as well. Goko only reads what the agent left on disk; it sends no token and
+  renews nothing. By [@asta-nguyen](https://github.com/asta-nguyen) in #58 (`938b833`).
+- Selecting or clicking in a terminal pane picks the row under the pointer,
+  not the one below it, also while output is scrolling in. Dragging a
+  tab to reorder it lands where it is dropped when the tabs differ in width,
+  and dragging down a diff's line numbers selects the right lines in split and
+  wrapped views. By [@asta-nguyen](https://github.com/asta-nguyen) in #59 (`dabdcb5`).
+
 ## [0.7.0] - 2026-12-24
 
 ### Added
