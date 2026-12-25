@@ -1374,6 +1374,126 @@ pub fn controls_bar(s: &State, ink: &Ink) -> El {
         .child(row().gap(8.0).items_center().child(action).child(close))
 }
 
+// ---------------------------------------------------------------------------
+// Update banner — a newer release is out, being installed, or installed. It
+// sits under the header until the user acts on it or puts it off.
+// ---------------------------------------------------------------------------
+
+pub fn update_banner(s: &State, ink: &Ink) -> Option<El> {
+    use crate::update::{self, Banner};
+
+    let banner = s.update_banner()?;
+    let (title, release) = match &banner {
+        Banner::Available(release) => (format!("Goko {} is available", release.version), release),
+        Banner::Installing(release) => (format!("Updating to Goko {}…", release.version), release),
+        Banner::Installed(release) => (
+            format!(
+                "Goko {} is installed. Quit and reopen Goko to use it.",
+                release.version
+            ),
+            release,
+        ),
+    };
+    let mut bar = row()
+        .key("update-banner")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(16.0)
+        .py(6.0)
+        .fill(ink.primary.alpha(0.10))
+        .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
+        .role("status")
+        .label(title.clone())
+        .transition(Transition::opacity())
+        .child(el().size(6.0, 6.0).radius(3.0).fill(ink.accent))
+        .child(
+            theme::txt(&title, T14M, ink.text)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    // The first change in it, so the banner says why it is worth a look.
+    let first = update::note_rows(&release.notes)
+        .into_iter()
+        .find_map(|(heading, text)| (!heading).then_some(text));
+    if let (Banner::Available(_), Some(first)) = (&banner, &first) {
+        bar = bar.child(
+            theme::txt(first, T12, ink.muted)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    bar = bar.child(el().grow(1.0));
+    match banner {
+        Banner::Available(_) => {
+            // Not while the notes are already on screen.
+            let reading =
+                s.view == View::Settings && s.settings.section == crate::settings::Section::Updates;
+            if first.is_some() && !reading {
+                bar = bar.child(
+                    theme::btn_sm("What's new", None, false, ink)
+                        .key("update-banner-notes")
+                        .help("Open Settings → Updates")
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            s.settings.section = crate::settings::Section::Updates;
+                            navigation::navigate(s, PendingNav::SetView(View::Settings), tx);
+                        }),
+                );
+            }
+            bar = bar.child(
+                theme::btn_sm("Later", None, false, ink)
+                    .key("update-banner-later")
+                    .help("Hide this until a newer version is out")
+                    .on_press(|s: &mut State| s.skip_update()),
+            );
+            bar = bar.child(if s.update_dir.is_some() {
+                primary_btn("Update", ink)
+                    .key("update-banner-install")
+                    .on_press(|s: &mut State| s.install_update())
+            } else {
+                primary_btn("Copy install command", ink)
+                    .key("update-banner-copy")
+                    .help(update::INSTALL_COMMAND)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        tx.copy(update::INSTALL_COMMAND.to_string());
+                        s.notice = Some(format!(
+                            "Install command copied — paste it in {}, then reopen Goko",
+                            update::INSTALL_SHELL
+                        ));
+                    })
+            });
+        }
+        Banner::Installing(_) => {}
+        Banner::Installed(_) => {
+            bar = bar.child(
+                theme::btn_sm("OK", None, false, ink)
+                    .key("update-banner-ok")
+                    .on_press(|s: &mut State| s.skip_update()),
+            );
+        }
+    }
+    Some(bar)
+}
+
+/// The one filled button on a bar: its main action.
+fn primary_btn(label: &str, ink: &Ink) -> El {
+    row()
+        .h(28.0)
+        .px(12.0)
+        .items_center()
+        .radius(8.0)
+        .fill(ink.primary)
+        .hover(ink.primary.alpha(0.85))
+        .press_scale(0.97)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, ink.accent)
+        .child(theme::txt(label, theme::T128, ink.white))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
