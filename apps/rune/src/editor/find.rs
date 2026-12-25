@@ -1,12 +1,16 @@
-//! In-file find for the native code surface: query state, Unicode-correct
-//! byte-range matches, previous/next navigation and the match-count label.
-//! Pure data plus a [`TextEdit`] for the query field — no layout or I/O.
+//! In-file find for the native code surface, the terminal and the diff:
+//! query state, matches from the shared matcher
+//! ([`app_core::text_search`]), previous/next navigation and the
+//! match-count label. Pure data plus a [`TextEdit`] for the query field —
+//! no layout or I/O.
 
+use app_core::text_search::{Matcher, SearchOptions};
 use rune::TextEdit;
 use std::ops::Range;
 
-/// Find-panel state owned by [`crate::editor::code::CodeState`]. The query is
-/// a real single-line [`TextEdit`] so IME and selection behave natively.
+/// Find-panel state owned by [`crate::editor::code::CodeState`] (and a
+/// terminal pane). The query is a real single-line [`TextEdit`] so IME and
+/// selection behave natively.
 #[derive(Debug)]
 pub struct FindState {
     /// Whether the panel is showing.
@@ -19,12 +23,25 @@ pub struct FindState {
     pub matches: Vec<Range<usize>>,
     /// Index into `matches` of the current match; `None` when there are none.
     pub active: Option<usize>,
-    /// Case-sensitive matching (the panel toggles it).
-    pub case_sensitive: bool,
+    /// `Aa`, `ab` and `.*`.
+    pub options: SearchOptions,
+    /// Why the query matches nothing on its own terms (a bad regex).
+    pub error: Option<String>,
+    /// Find in selection: matches are kept inside this byte range.
+    pub scope: Option<Range<usize>>,
+    /// Where the search started (the caret when the bar opened, then the
+    /// match last shown): a new query lands on the first match from here,
+    /// not at the top of the file.
+    pub origin: usize,
+    /// The text changed while the panel was closed; the matches are
+    /// recomputed before they are next used.
+    pub stale: bool,
     /// Whether the replace row shows under the find row.
     pub replace_open: bool,
     /// The replacement draft.
     pub replacement: TextEdit,
+    /// The compiled query, for regex replacements.
+    matcher: Option<Matcher>,
 }
 
 impl Default for FindState {
@@ -40,9 +57,14 @@ impl FindState {
             query: TextEdit::new(""),
             matches: Vec::new(),
             active: None,
-            case_sensitive: false,
+            options: SearchOptions::default(),
+            error: None,
+            scope: None,
+            origin: 0,
+            stale: false,
             replace_open: false,
             replacement: TextEdit::new(""),
+            matcher: None,
         }
     }
 
@@ -55,6 +77,7 @@ impl FindState {
     pub fn close(&mut self) {
         self.open = false;
         self.replace_open = false;
+        self.scope = None;
     }
 
     /// Replace the query text (seeding from a selection, say) and recompute.
@@ -67,8 +90,46 @@ impl FindState {
     /// selecting a match — Vim's `/` and `?` wait for Enter.
     pub fn open_at(&mut self, text: &str) {
         self.open_panel();
-        self.matches = search_matches(text, &self.query.text, self.case_sensitive);
+        self.recompute(text);
         self.active = None;
+    }
+
+    /// Compile the query and find its matches in `text` (inside `scope`).
+    fn recompute(&mut self, text: &str) {
+        self.stale = false;
+        self.matches.clear();
+        self.error = None;
+        self.matcher = match Matcher::new(&self.query.text, self.options) {
+            Ok(m) => m,
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+        };
+        let Some(m) = &self.matcher else {
+            return;
+        };
+        match self.scope.clone() {
+            Some(scope) => {
+                let start = floor_boundary(text, scope.start);
+                let end = floor_boundary(text, scope.end).max(start);
+                self.matches = m
+                    .find_all(&text[start..end])
+                    .into_iter()
+                    .map(|r| r.start + start..r.end + start)
+                    .collect();
+            }
+            None => self.matches = m.find_all(text),
+        }
+    }
+
+    /// What the match `range` becomes on replace: the replacement as typed,
+    /// with `$1`-style groups expanded for a regex.
+    pub fn replacement_for(&self, text: &str, range: Range<usize>) -> String {
+        match &self.matcher {
+            Some(m) => m.replacement_for(text, range, &self.replacement.text),
+            None => self.replacement.text.clone(),
+        }
     }
 
     /// The first match strictly after `from` (forward) or the last one ending
@@ -97,7 +158,7 @@ impl FindState {
     /// when it still exists, else moving to the first match.
     pub fn refresh(&mut self, text: &str) {
         let previous = self.active.and_then(|i| self.matches.get(i).cloned());
-        self.matches = search_matches(text, &self.query.text, self.case_sensitive);
+        self.recompute(text);
         self.active = if self.matches.is_empty() {
             None
         } else {
@@ -107,6 +168,32 @@ impl FindState {
                     .unwrap_or(0),
             )
         };
+    }
+
+    /// Recompute against `text` and make the first match at or after
+    /// `origin` active (wrapping) — what typing a query does.
+    pub fn refresh_near(&mut self, text: &str) -> Option<Range<usize>> {
+        self.recompute(text);
+        let origin = self.origin;
+        self.first_from(origin)
+    }
+
+    /// Recompute against `text` and make the last match starting before
+    /// `before` active, else the last one — a terminal searches up from
+    /// its newest output.
+    pub fn refresh_newest(&mut self, text: &str, before: usize) -> Option<Range<usize>> {
+        self.recompute(text);
+        if self.matches.is_empty() {
+            self.active = None;
+            return None;
+        }
+        let index = self
+            .matches
+            .iter()
+            .rposition(|r| r.start < before)
+            .unwrap_or(self.matches.len() - 1);
+        self.active = Some(index);
+        self.matches.get(index).cloned()
     }
 
     /// Make the first match starting at or after `pos` active (wrapping to
@@ -155,10 +242,14 @@ impl FindState {
         self.matches.get(next).cloned()
     }
 
-    /// `"3 of 42"`, `"42 matches"`, `"No results"` or `""` for an empty query.
+    /// `"3 of 42"`, `"42 matches"`, `"No results"`, `"Invalid regex"` or
+    /// `""` for an empty query.
     pub fn count_label(&self) -> String {
         if self.query.text.is_empty() {
             return String::new();
+        }
+        if self.error.is_some() {
+            return "Invalid regex".to_string();
         }
         let n = self.matches.len();
         if n == 0 {
@@ -171,55 +262,48 @@ impl FindState {
     }
 }
 
-/// All non-overlapping matches of `query` in `text` as UTF-8 byte ranges,
-/// always on character boundaries. Empty `query` matches nothing.
-/// Case-sensitive convenience for tests — production refreshes through
-/// [`FindState::refresh`].
+fn floor_boundary(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// The match ranges of `query` in `text` with `options`; nothing for an
+/// empty or invalid query.
+#[cfg(test)]
+fn search_with(text: &str, query: &str, options: SearchOptions) -> Vec<Range<usize>> {
+    Matcher::new(query, options)
+        .ok()
+        .flatten()
+        .map(|m| m.find_all(text))
+        .unwrap_or_default()
+}
+
+/// Case-sensitive convenience for tests.
 #[cfg(test)]
 pub fn search(text: &str, query: &str) -> Vec<Range<usize>> {
-    search_matches(text, query, true)
+    search_with(
+        text,
+        query,
+        SearchOptions {
+            case_sensitive: true,
+            ..SearchOptions::default()
+        },
+    )
 }
 
-/// Case-insensitive by default when `case_sensitive` is false. Complete
-/// results — the document's 1 MiB cap bounds the count.
+#[cfg(test)]
 fn search_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    if query.is_empty() {
-        return out;
-    }
-    if case_sensitive {
-        for (start, m) in text.match_indices(query) {
-            out.push(start..start + m.len());
-        }
-        return out;
-    }
-    let mut pos = 0;
-    while pos <= text.len() {
-        // `pos` is always a char boundary: it starts at 0 and advances by whole matches.
-        if let Some(end) = ci_match_end(text, pos, query) {
-            out.push(pos..end);
-            pos = end;
-        } else {
-            pos += text[pos..].chars().next().map_or(1, |c| c.len_utf8());
-        }
-    }
-    out
-}
-
-/// Byte end of `query` matched case-insensitively at `pos` (a char boundary),
-/// or `None`. Comparison is per `char` on lowercase iterators, so multi-char
-/// folds ('İ' → "i̇") simply don't match a single char.
-fn ci_match_end(text: &str, pos: usize, query: &str) -> Option<usize> {
-    let mut t = text[pos..].chars();
-    let mut end = pos;
-    for qc in query.chars() {
-        let tc = t.next()?;
-        if !tc.to_lowercase().eq(qc.to_lowercase()) {
-            return None;
-        }
-        end += tc.len_utf8();
-    }
-    Some(end)
+    search_with(
+        text,
+        query,
+        SearchOptions {
+            case_sensitive,
+            ..SearchOptions::default()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -377,5 +461,57 @@ mod tests {
         assert_eq!(f.active_range(), Some(19996..19999));
         assert_eq!(f.count_label(), "5000 of 5000");
         assert_eq!(f.prev(), Some(19992..19995), "steps back off the end");
+    }
+
+    #[test]
+    fn typing_lands_on_the_first_match_from_the_origin() {
+        let mut f = FindState::new();
+        f.set_query("x");
+        f.origin = 5;
+        assert_eq!(f.refresh_near("x x x x"), Some(6..7));
+        f.origin = 7;
+        assert_eq!(f.refresh_near("x x x x"), Some(0..1), "wraps");
+    }
+
+    #[test]
+    fn a_terminal_starts_from_the_newest_match() {
+        let mut f = FindState::new();
+        f.set_query("err");
+        let text = "err 1\nok\nerr 2\nok\nerr 3\n";
+        assert_eq!(f.refresh_newest(text, text.len()), Some(18..21));
+        assert_eq!(f.count_label(), "3 of 3");
+        assert_eq!(f.refresh_newest(text, 18), Some(9..12), "above the view");
+    }
+
+    #[test]
+    fn options_scope_and_errors() {
+        let mut f = FindState::new();
+        f.set_query("row");
+        f.options.whole_word = true;
+        f.refresh("row rows row");
+        assert_eq!(f.matches, vec![0..3, 9..12]);
+        f.scope = Some(4..12);
+        f.refresh("row rows row");
+        assert_eq!(f.matches, vec![9..12], "only inside the selection");
+        f.scope = None;
+        f.options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        f.set_query("(");
+        f.refresh("abc");
+        assert!(f.matches.is_empty());
+        assert_eq!(f.count_label(), "Invalid regex");
+        f.set_query(r"(\w)(\d)");
+        f.replacement.replace_text("$2$1");
+        f.refresh("a1 b2");
+        let r = f.active_range().unwrap();
+        assert_eq!(f.replacement_for("a1 b2", r), "1a");
+    }
+
+    #[test]
+    fn vietnamese_without_marks_finds_marked_text() {
+        assert_eq!(search_matches("Việt viet VIỆT", "viet", false).len(), 3);
+        assert_eq!(search_matches("Việt viet VIỆT", "việt", false).len(), 2);
     }
 }

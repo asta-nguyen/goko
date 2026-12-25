@@ -106,6 +106,9 @@ pub fn files_view(s: &State, ink: &Ink, k: &Kit) -> El {
     if let Some(dialog) = reload_dialog(s, ink) {
         root = root.child(dialog);
     }
+    if let Some(dialog) = replace_dialog(s, ink) {
+        root = root.child(dialog);
+    }
     root
 }
 
@@ -318,21 +321,18 @@ fn tree_toolbar(s: &State, ink: &Ink, k: &Kit) -> El {
     controls
 }
 
-/// The always-visible search box with its search mode and index status.
+/// The always-visible search box with its search mode and index status;
+/// in Text mode, its `Aa`/`ab`/`.*` toggles, the path filters and the
+/// replace row.
 fn search_row(s: &State, ink: &Ink, k: &Kit) -> El {
     let search = &s.editor.files.search;
-    let placeholder = if search.mode == SearchMode::Concept {
-        "Search by context"
-    } else {
+    let text_mode = search.mode == SearchMode::Content;
+    let placeholder = if text_mode {
         "Search in files"
+    } else {
+        "Search by context"
     };
-    let mut bar = row()
-        .w_full()
-        .h(38.0)
-        .px(10.0)
-        .gap(8.0)
-        .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], ink.border);
+    let mut bar = row().w_full().h(38.0).px(10.0).gap(6.0).items_center();
     bar = bar.child(
         rune_kit::TextInput::new(&s.editor.files.search_edit)
             .placeholder(placeholder)
@@ -349,6 +349,56 @@ fn search_row(s: &State, ink: &Ink, k: &Kit) -> El {
             .min_w(90.0)
             .max_w(400.0),
     );
+    if text_mode {
+        let o = search.options;
+        bar = bar
+            .child(
+                theme::search_toggle("Aa", "Match case", "", o.case_sensitive, ink).on_press(
+                    |st: &mut State, tx: &mut Tx| {
+                        crate::editor::search::toggle(st, tx, |o| &mut o.case_sensitive)
+                    },
+                ),
+            )
+            .child(
+                theme::search_toggle("ab", "Match whole word", "", o.whole_word, ink).on_press(
+                    |st: &mut State, tx: &mut Tx| {
+                        crate::editor::search::toggle(st, tx, |o| &mut o.whole_word)
+                    },
+                ),
+            )
+            .child(
+                theme::search_toggle(".*", "Use regular expression", "", o.regex, ink).on_press(
+                    |st: &mut State, tx: &mut Tx| {
+                        crate::editor::search::toggle(st, tx, |o| &mut o.regex)
+                    },
+                ),
+            )
+            .child(
+                theme::search_toggle(
+                    "⋯",
+                    "Files to include and exclude",
+                    "",
+                    search.filters_open,
+                    ink,
+                )
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    let search = &mut st.editor.files.search;
+                    search.filters_open = !search.filters_open;
+                    if !search.filters_open {
+                        st.editor.files.search_fields.include.replace_text("");
+                        st.editor.files.search_fields.exclude.replace_text("");
+                        crate::editor::search::rearm(st, tx);
+                    }
+                }),
+            )
+            .child(
+                theme::search_toggle("⇄", "Replace in files", "", search.replace_open, ink)
+                    .on_press(|st: &mut State| {
+                        let search = &mut st.editor.files.search;
+                        search.replace_open = !search.replace_open;
+                    }),
+            );
+    }
     bar = bar.child(mode_switch(search.mode, k));
     let status = if search.mode == SearchMode::Concept {
         status_line(&search.index)
@@ -368,7 +418,159 @@ fn search_row(s: &State, ink: &Ink, k: &Kit) -> El {
                 .truncate_middle(),
         );
     }
-    bar
+    let mut rows = col()
+        .w_full()
+        .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
+        .child(bar);
+    if text_mode && search.filters_open {
+        rows = rows.child(filter_row(s, ink, k));
+    }
+    if text_mode && search.replace_open {
+        rows = rows.child(replace_row(s, ink, k));
+    }
+    rows
+}
+
+/// Text search's path filters: comma-separated globs.
+fn filter_row(s: &State, ink: &Ink, k: &Kit) -> El {
+    let input = |edit: &rune::edit::TextEdit,
+                 placeholder: &'static str,
+                 get: fn(&mut State) -> &mut rune::edit::TextEdit| {
+        rune_kit::TextInput::new(edit)
+            .placeholder(placeholder)
+            .on_edit(get)
+            .on_change(|st: &mut State, tx: &mut Tx| crate::editor::search::rearm(st, tx))
+            .build(k)
+            .grow(1.0)
+            .shrink()
+            .min_w(80.0)
+            .max_w(320.0)
+    };
+    row()
+        .w_full()
+        .px(10.0)
+        .pb(6.0)
+        .gap(6.0)
+        .items_center()
+        .child(theme::txt("Include", T11M_LH, ink.muted).shrink())
+        .child(input(
+            &s.editor.files.search_fields.include,
+            "e.g. src/**, *.rs",
+            |st| &mut st.editor.files.search_fields.include,
+        ))
+        .child(theme::txt("Exclude", T11M_LH, ink.muted).shrink())
+        .child(input(
+            &s.editor.files.search_fields.exclude,
+            "e.g. dist, *.min.js",
+            |st| &mut st.editor.files.search_fields.exclude,
+        ))
+}
+
+/// The replacement field and Replace all (which asks first).
+fn replace_row(s: &State, ink: &Ink, k: &Kit) -> El {
+    let search = &s.editor.files.search;
+    let ready = search
+        .results
+        .as_ref()
+        .is_some_and(|r| !r.matches.is_empty())
+        && search.issued.is_some()
+        && !search.replacing
+        && !search.searching;
+    let label = if search.replacing {
+        "Replacing…"
+    } else {
+        "Replace all"
+    };
+    let mut button = theme::btn_sm(label, None, true, ink);
+    if ready {
+        button = button.on_press(|st: &mut State| crate::editor::search::ask_replace(st));
+    } else {
+        button = button.opacity(0.5);
+    }
+    row()
+        .w_full()
+        .px(10.0)
+        .pb(6.0)
+        .gap(6.0)
+        .items_center()
+        .child(theme::txt("Replace", T11M_LH, ink.muted).shrink())
+        .child(
+            rune_kit::TextInput::new(&s.editor.files.search_fields.replace)
+                .placeholder(if search.options.regex {
+                    "Replace with ($1 for a group)"
+                } else {
+                    "Replace with"
+                })
+                .on_edit(|st: &mut State| -> &mut rune::edit::TextEdit {
+                    &mut st.editor.files.search_fields.replace
+                })
+                .build(k)
+                .grow(1.0)
+                .shrink()
+                .min_w(90.0)
+                .max_w(400.0),
+        )
+        .child(button)
+}
+
+/// "Replace all" confirmation: how many matches in how many files, and that
+/// it writes the files on disk.
+fn replace_dialog(s: &State, ink: &Ink) -> Option<El> {
+    let prompt = s.editor.files.search.replace_prompt.as_ref()?;
+    let files = prompt.paths.len();
+    let with = if prompt.replacement.is_empty() {
+        "nothing (delete them)".to_string()
+    } else {
+        format!("“{}”", prompt.replacement)
+    };
+    let mut body = format!(
+        "Replace {} {} of “{}” in {files} {} with {with}? This changes the files on disk.",
+        prompt.matches,
+        if prompt.matches == 1 {
+            "match"
+        } else {
+            "matches"
+        },
+        prompt.query.query,
+        if files == 1 { "file" } else { "files" },
+    );
+    if prompt.truncated {
+        body.push_str(" Only the files listed in the results are changed.");
+    }
+    Some(
+        col()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(rune::Color::BLACK.alpha(0.45))
+            .items_center()
+            .justify_center()
+            .child(
+                col()
+                    .w(420.0)
+                    .gap(12.0)
+                    .padding(16.0)
+                    .radius(12.0)
+                    .fill(ink.panel)
+                    .border(1.0, ink.border)
+                    .role("dialog")
+                    .label("Replace in files")
+                    .child(theme::txt("Replace in files?", T12M, ink.text))
+                    .child(theme::txt(&body, T12, ink.muted))
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .justify_end()
+                            .w_full()
+                            .child(theme::btn_sm("Cancel", None, true, ink).on_press(
+                                |st: &mut State| st.editor.files.search.replace_prompt = None,
+                            ))
+                            .child(theme::btn_sm("Replace", None, false, ink).on_press(
+                                |st: &mut State| crate::editor::search::confirm_replace(st),
+                            )),
+                    ),
+            ),
+    )
 }
 
 /// The `Text | Context` switch: a radio group named `Search mode` whose
@@ -2512,19 +2714,42 @@ fn read_only_surface(s: &State, ink: &Ink, k: &Kit) -> El {
         .scroll_bar(k)
 }
 
-/// Right-hand pane while content search is open: grouped results that open
-/// the file at the matched line.
+/// Right-hand pane while content search is open: results grouped by file,
+/// each line with its matches marked, opening the file on the match.
 fn search_results(s: &State, ink: &Ink, k: &Kit) -> El {
     let pane = col().grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(ink.bg);
     let search = &s.editor.files.search;
     if search.searching {
-        return pane.child(theme::txt("Searching…", T12, ink.muted));
+        return pane.child(theme::txt("Searching…", T12, ink.muted).px(10.0).py(6.0));
     }
     if let Some(err) = &search.error {
-        return pane.child(theme::txt(err, T12, ink.danger));
+        return pane.child(theme::txt(err, T12, ink.danger).px(10.0).py(6.0));
     }
     let Some(results) = &search.results else {
-        return pane.child(theme::txt("Type at least 2 characters", T12, ink.muted));
+        return pane.child(
+            theme::txt("Type at least 2 characters", T12, ink.muted)
+                .px(10.0)
+                .py(6.0),
+        );
+    };
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let summary = if results.matches.is_empty() {
+        "No results".to_string()
+    } else {
+        let mut text = format!(
+            "{} in {}",
+            plural(
+                results.match_count.max(results.matches.len()),
+                "match",
+                "matches"
+            ),
+            plural(results.files, "file", "files"),
+        );
+        if results.truncated {
+            text.push_str(&format!(" (first {} lines shown)", results.matches.len()));
+        }
+        text
     };
     let mut list = col()
         .grow(1.0)
@@ -2536,52 +2761,75 @@ fn search_results(s: &State, ink: &Ink, k: &Kit) -> El {
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
-        .child(theme::txt(
-            &format!(
-                "{} matches{}",
-                results.matches.len(),
-                if results.truncated {
-                    " (truncated)"
-                } else {
-                    ""
-                }
-            ),
-            T11M_LH,
-            ink.muted,
-        ));
-    // Group by path (first-seen order, any backend ordering safe): a file
-    // header row followed by indented `line: preview` rows — the desktop
-    // flat `path:line text` list made same-file hits hard to scan.
+        .child(theme::txt(&summary, T11M_LH, ink.muted).px(10.0).pt(4.0));
+    // Group by path (first-seen order): a file header row followed by
+    // indented `line: preview` rows.
     let mut groups: Vec<(&str, Vec<&app_core::git_view::GitViewSearchMatch>)> = Vec::new();
-    for m in results.matches.iter().take(500) {
-        match groups.iter_mut().find(|(p, _)| *p == m.path.as_str()) {
-            Some((_, ms)) => ms.push(m),
-            None => groups.push((m.path.as_str(), vec![m])),
+    for m in &results.matches {
+        match groups.last_mut() {
+            Some((p, ms)) if *p == m.path.as_str() => ms.push(m),
+            _ => match groups.iter_mut().find(|(p, _)| *p == m.path.as_str()) {
+                Some((_, ms)) => ms.push(m),
+                None => groups.push((m.path.as_str(), vec![m])),
+            },
         }
     }
+    let wash = ink.accent.alpha(0.30);
     for (path, matches) in groups {
+        let folded = search.folded.contains(path);
+        let count: usize = matches.iter().map(|m| m.ranges.len().max(1)).sum();
+        let (dir, name) = match path.rfind('/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => ("", path),
+        };
+        let toggle_path = path.to_string();
         list = list.child(
             row()
                 .w_full()
                 .px(10.0)
                 .pt(6.0)
                 .pb(2.0)
-                .gap(8.0)
+                .gap(6.0)
                 .items_center()
+                .role("button")
+                .label(format!("{path}, {count} matches"))
+                .hover(ink.text.alpha(0.06))
+                .on_press(move |st: &mut State| {
+                    let folded = &mut st.editor.files.search.folded;
+                    if !folded.remove(&toggle_path) {
+                        folded.insert(toggle_path.clone());
+                    }
+                })
+                .child(theme::txt(if folded { "▸" } else { "▾" }, T12, ink.muted))
+                .child(theme::txt(name, T12M, ink.accent).shrink())
                 .child(
-                    theme::txt(path, T12M, ink.accent)
+                    theme::txt(dir, T11M_LH, ink.muted)
                         .min_w(0.0)
                         .grow(1.0)
                         .truncate_middle()
                         .help_when_truncated(path.to_string()),
                 )
-                .child(theme::txt(&matches.len().to_string(), T11M_LH, ink.muted)),
+                .child(theme::txt(&count.to_string(), T11M_LH, ink.muted)),
         );
+        if folded {
+            continue;
+        }
         for m in matches {
             let file = path.to_string();
             let line = m.line;
+            let (column, len) = (m.column, m.len);
             let row_key = keyboard::search_row_key(&file, line);
             let nav_cur = keyboard::nav_active(s, crate::editor::state::Section::Files, &row_key);
+            let spans: Vec<rune::Span> = m
+                .ranges
+                .iter()
+                .filter(|(a, b)| a < b && (*b as usize) <= m.text.len())
+                .map(|&(a, b)| {
+                    let mut span = rune::Span::new(a as usize, b as usize);
+                    span.bg = Some(wash);
+                    span
+                })
+                .collect();
             list = list.child(
                 row()
                     .w_full()
@@ -2604,17 +2852,31 @@ fn search_results(s: &State, ink: &Ink, k: &Kit) -> El {
                     .child(theme::txt(&line.to_string(), T12TN, ink.muted).shrink())
                     .child(
                         theme::txt(&m.text, T12, ink.text)
+                            .spans(spans)
                             .min_w(0.0)
                             .grow(1.0)
-                            .truncate_middle(),
+                            .truncate(),
                     )
                     .on_press(move |st: &mut State, tx: &mut Tx| {
-                        open_doc(st, &file, Some(line), tx);
+                        open_search_match(st, &file, line, column, len, tx);
                     }),
             );
         }
     }
     pane.child(list.scroll_bar(k))
+}
+
+/// Open a search result with its match selected on its line.
+pub(crate) fn open_search_match(
+    s: &mut State,
+    path: &str,
+    line: u64,
+    column: u32,
+    len: u32,
+    tx: &mut Tx,
+) {
+    s.editor.reveal_match = (len > 0).then(|| (path.to_string(), line, column, len));
+    open_doc(s, path, Some(line), tx);
 }
 
 #[cfg(test)]
@@ -2890,8 +3152,10 @@ mod tests {
                 path: "src/a.rs".into(),
                 line: 1,
                 text: "needle".into(),
+                ..Default::default()
             }],
             truncated: false,
+            ..Default::default()
         });
         s.editor.files.filter.text = "src".into();
         on_filter_change(&mut s);

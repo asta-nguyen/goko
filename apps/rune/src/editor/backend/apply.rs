@@ -450,6 +450,7 @@ impl EditorState {
                             )
                         };
                         self.history.diff.set_files(files);
+                        crate::editor::patch::refind(self, crate::editor::patch::Pane::History);
                         self.history.detail = Some(patch);
                         self.history.detail_loading = false;
                     }
@@ -459,6 +460,7 @@ impl EditorState {
                     self.changes
                         .diff
                         .set_files(rune_kit::diff::parse(&patch.raw));
+                    crate::editor::patch::refind(self, crate::editor::patch::Pane::Changes);
                     self.changes.patch = Some(patch);
                     self.changes.patch_loading = false;
                 }
@@ -651,7 +653,7 @@ impl EditorState {
             }
             (Req::Search { query }, Ok(ReplyData::Search(result)))
                 if self.files.search.mode == SearchMode::Content
-                    && self.files.search.query == *query =>
+                    && self.files.search.issued.as_deref() == Some(query) =>
             {
                 self.files.search.results = Some(result);
                 self.files.search.searching = false;
@@ -689,7 +691,7 @@ impl EditorState {
             }
             (Req::Search { query }, Err(e))
                 if self.files.search.mode == SearchMode::Content
-                    && self.files.search.query == *query =>
+                    && self.files.search.issued.as_deref() == Some(query) =>
             {
                 self.files.search.searching = false;
                 self.files.search.error = Some(e);
@@ -780,6 +782,7 @@ impl EditorState {
                 self.stashes
                     .diff
                     .set_files(rune_kit::diff::parse(&patch.raw));
+                crate::editor::patch::refind(self, crate::editor::patch::Pane::Stashes);
                 self.stashes.detail = Some(patch);
                 self.stashes.detail_loading = false;
             }
@@ -808,6 +811,34 @@ impl EditorState {
                 // The quiet probe: a failed read surfaces nothing — the
                 // next tick simply tries again.
                 self.autorefresh.check_pending = false;
+            }
+            (Req::ReplaceInFiles { .. }, Ok(ReplyData::Replaced(out))) => {
+                self.files.search.replacing = false;
+                let files = out.files.len();
+                let mut text = format!(
+                    "Replaced {} {} in {files} {}.",
+                    out.replaced,
+                    if out.replaced == 1 {
+                        "match"
+                    } else {
+                        "matches"
+                    },
+                    if files == 1 { "file" } else { "files" },
+                );
+                if !out.skipped.is_empty() {
+                    text.push_str(&format!(" Left alone: {}.", out.skipped.join(", ")));
+                }
+                self.notice = Some(err_notice(&text));
+                // Show what is left, and let an open clean file follow the disk now.
+                let query = self.files.search_edit.text.trim().to_string();
+                if !query.is_empty() {
+                    self.files.search.pending = Some((query, 0.0));
+                }
+                self.autorefresh.check_next_at = 0.0;
+            }
+            (Req::ReplaceInFiles { .. }, Err(e)) => {
+                self.files.search.replacing = false;
+                self.notice = Some(err_notice(&e));
             }
             (
                 Req::SaveFile { path, .. } | Req::OverwriteFile { path, .. },

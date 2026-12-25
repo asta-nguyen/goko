@@ -295,9 +295,10 @@ fn matches_query(row: &Row, group: &Group, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    [&row.title, &row.detail, &group.title, &group.detail]
-        .iter()
-        .any(|text| text.to_lowercase().contains(query))
+    let text = [&row.title, &row.detail, &group.title, &group.detail]
+        .map(String::as_str)
+        .join("\n");
+    app_core::text_search::filter_matches(&text, query)
 }
 
 fn passes(filter: Filter, row: &Row) -> bool {
