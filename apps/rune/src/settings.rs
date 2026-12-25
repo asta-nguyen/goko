@@ -356,7 +356,7 @@ impl State {
             dir.to_string()
         };
         self.launch_session(crate::sessions::SessionLaunch {
-            argv: vec![backend::default_shell(), "-lc".to_string(), script],
+            argv: shell_script_argv(backend::default_shell(), script),
             cwd,
             project_id: None,
             agent: "custom".to_string(),
@@ -951,6 +951,22 @@ enum AccountAction {
 /// A shell script that runs one account's own auth command. The login
 /// shell is used so the CLI is found on the user's PATH; a named account
 /// exports its profile first.
+/// The argv that runs `script` in `shell`: `cmd.exe /C` and PowerShell's
+/// `-Command` on Windows, where `%COMSPEC%` is the default shell, and a
+/// login shell's `-lc` everywhere else.
+fn shell_script_argv(shell: String, script: String) -> Vec<String> {
+    // Split on both separators so a Windows path reads the same everywhere.
+    let file = shell.rsplit(['/', '\\']).next().unwrap_or(&shell);
+    let name = file.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let flag = match name {
+        "cmd" => "/C",
+        "powershell" | "pwsh" => "-Command",
+        _ => "-lc",
+    };
+    vec![shell, flag.to_string(), script]
+}
+
 fn account_script(agent: &str, dir: &str, is_default: bool, action: AccountAction) -> String {
     let mut script = String::new();
     if !is_default {
@@ -1979,6 +1995,24 @@ mod tests {
             Some("~/.claude-work-2")
         );
         assert_eq!(suggested_account_folder("codex", "   "), None);
+    }
+
+    #[test]
+    fn account_scripts_run_with_each_shells_own_command_flag() {
+        let script = "claude auth login".to_string();
+        assert_eq!(
+            shell_script_argv("/bin/zsh".into(), script.clone()),
+            ["/bin/zsh", "-lc", "claude auth login"]
+        );
+        assert_eq!(
+            shell_script_argv(r"C:\Windows\system32\cmd.exe".into(), script.clone()),
+            [r"C:\Windows\system32\cmd.exe", "/C", "claude auth login"]
+        );
+        assert_eq!(
+            shell_script_argv("powershell.exe".into(), script.clone())[1],
+            "-Command"
+        );
+        assert_eq!(shell_script_argv("pwsh".into(), script)[1], "-Command");
     }
 
     #[test]
