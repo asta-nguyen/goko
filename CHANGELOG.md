@@ -25,7 +25,8 @@ same entry. Keep each link on one line: What's new shows it as its text. The
   in after its login has expired. The row says "login expired" beside who it
   was and offers Sign in, Default's account too, and the New tab menu says it
   as well. Goko only reads what the agent left on disk; it sends no token and
-  renews nothing. By [@asta-nguyen](https://github.com/asta-nguyen) in #58 (`938b833`).
+  renews nothing. Sign in and Check login now run on Windows too. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #58 (`938b833`) and #63 (`a5d0158`).
 - Selecting or clicking in a terminal pane picks the row under the pointer,
   not the one below it, also while output is scrolling in. Dragging a
   tab to reorder it lands where it is dropped when the tabs differ in width,
