@@ -196,6 +196,20 @@ impl Attachment {
         self.marks = self.marks_for_rows();
     }
 
+    /// Search again for a new query or toggle, and start at the newest match
+    /// on or above the bottom row shown — the output just printed — rather
+    /// than at the oldest line of the history.
+    pub fn search_from_newest(&mut self) {
+        let hay = self.term.haystack();
+        let offset = self.term.display_offset() as i32;
+        let rows = (self.lines.len() as i32).max(1);
+        let bottom = hay.span(-offset, rows - 1 - offset).end;
+        self.find.refresh_newest(&hay.text, bottom);
+        self.found = Some((hay, self.term.revision()));
+        self.found_at = Some(Instant::now());
+        self.marks = self.marks_for_rows();
+    }
+
     /// How long until the matches of a changed grid may be searched again:
     /// `None` when nothing is stale, zero when a search is due now.
     pub fn search_wait(&self) -> Option<Duration> {
@@ -666,7 +680,9 @@ impl State {
         };
         att.find.open_panel();
         att.find.query.focused = true;
-        att.search();
+        let n = att.find.query.text.len();
+        att.find.query.set_selection(0, n);
+        att.search_from_newest();
         true
     }
 
@@ -2739,7 +2755,7 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
             .on_edit(move |s: &mut State| find_query(s, &edit))
             .on_input_change(move |s: &mut State, _tx: &mut Tx| {
                 s.with_attachment(&change, |att, ink| {
-                    att.search();
+                    att.search_from_newest();
                     att.show_active(ink, &change);
                 });
             })
@@ -2750,44 +2766,84 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
                             s.close_terminal_find(&input, tx);
                             true
                         }
+                        // Enter walks up to older output, as terminals
+                        // search; Shift+Enter walks back down.
                         rune::Key::Enter => {
                             s.with_attachment(&input, |att, ink| {
-                                att.step(!ev.mods.shift, ink, &input)
+                                att.step(ev.mods.shift, ink, &input)
                             });
                             true
                         }
-                        _ => false,
+                        _ => match crate::editor::code::find_option_letter(ev) {
+                            Some(letter @ ('c' | 'w' | 'r')) => {
+                                s.with_attachment(&input, |att, ink| {
+                                    flip_option(&mut att.find.options, letter);
+                                    att.search_from_newest();
+                                    att.show_active(ink, &input);
+                                });
+                                true
+                            }
+                            _ => false,
+                        },
                     }
                 },
             ),
     );
     bar = bar.child(theme::txt(&find.count_label(), theme::T12, ink.muted).min_w(58.0));
-    bar = bar.child(
-        theme::btn_sm("Aa", None, find.case_sensitive, ink).on_press(
-            move |s: &mut State, _tx: &mut Tx| {
-                s.with_attachment(&case, |att, ink| {
-                    att.find.case_sensitive = !att.find.case_sensitive;
-                    att.search();
-                    att.show_active(ink, &case);
+    for (glyph, name, letter, on) in [
+        ("Aa", "Match case", 'c', find.options.case_sensitive),
+        ("ab", "Match whole word", 'w', find.options.whole_word),
+        (".*", "Use regular expression", 'r', find.options.regex),
+    ] {
+        let key = case.clone();
+        bar = bar.child(
+            theme::search_toggle(
+                glyph,
+                name,
+                &crate::editor::code::find_option_chord_label(letter),
+                on,
+                ink,
+            )
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.with_attachment(&key, |att, ink| {
+                    flip_option(&mut att.find.options, letter);
+                    att.search_from_newest();
+                    att.show_active(ink, &key);
                 });
-            },
-        ),
+            }),
+        );
+    }
+    bar = bar.child(
+        theme::btn_sm("↑", None, false, ink)
+            .label("Older match (Enter)")
+            .help("Older match (Enter)")
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.with_attachment(&prev, |att, ink| att.step(false, ink, &prev));
+            }),
     );
-    bar = bar.child(theme::btn_sm("Prev", None, false, ink).on_press(
-        move |s: &mut State, _tx: &mut Tx| {
-            s.with_attachment(&prev, |att, ink| att.step(false, ink, &prev));
-        },
-    ));
-    bar = bar.child(theme::btn_sm("Next", None, false, ink).on_press(
-        move |s: &mut State, _tx: &mut Tx| {
-            s.with_attachment(&next, |att, ink| att.step(true, ink, &next));
-        },
-    ));
+    bar = bar.child(
+        theme::btn_sm("↓", None, false, ink)
+            .label("Newer match (Shift+Enter)")
+            .help("Newer match (Shift+Enter)")
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.with_attachment(&next, |att, ink| att.step(true, ink, &next));
+            }),
+    );
     bar.child(theme::btn_sm("Close", None, false, ink).on_press(
         move |s: &mut State, tx: &mut Tx| {
             s.close_terminal_find(&close, tx);
         },
     ))
+}
+
+/// Flip the find option a chord letter names.
+fn flip_option(options: &mut app_core::text_search::SearchOptions, letter: char) {
+    let flag = match letter {
+        'c' => &mut options.case_sensitive,
+        'w' => &mut options.whole_word,
+        _ => &mut options.regex,
+    };
+    *flag = !*flag;
 }
 
 /// The marked text an input method is composing, over the cursor's cell.
