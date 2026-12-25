@@ -405,6 +405,19 @@ fn collect_days(dir: &Path, since_day: Option<i64>, days: &mut Vec<PathBuf>) -> 
         .all(|child| collect_days(child, since_day, days))
 }
 
+/// When Codex last wrote a rollout under `codex_home`: the newest
+/// modification time in the two newest day directories, or `None` when
+/// there is none. A resumed old session writing into an older day's
+/// directory is not seen.
+pub fn last_rollout_write(codex_home: &Path) -> Option<SystemTime> {
+    let mut days = Vec::new();
+    collect_days(&codex_home.join("sessions"), None, &mut days);
+    days.iter()
+        .flat_map(|day| rollouts_in(day))
+        .map(|(_, modified)| modified)
+        .max()
+}
+
 /// The day a `…/YYYY/MM/DD` directory names, in days since the unix epoch.
 fn day_of(dir: &Path) -> Option<i64> {
     let mut parts = dir.components().rev().map(|part| {

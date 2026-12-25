@@ -1092,11 +1092,16 @@ pub fn new_session_layer(s: &State, layer: &mut Vec<El>) {
 }
 
 /// The New session row's second line for an account: who it is signed in
-/// as, and whether it is the active one.
+/// as, and whether that login expired.
 fn account_detail(item: &app_core::accounts::AccountView) -> String {
     // `login` is already worded for display, and `None` when the agent keeps
     // nothing Goko can read: then the row says nothing about the sign-in.
-    item.login.clone().unwrap_or_default()
+    let login = item.login.clone().unwrap_or_default();
+    match (item.login_expired, login.is_empty()) {
+        (false, _) => login,
+        (true, true) => "login expired".to_string(),
+        (true, false) => format!("login expired · {login}"),
+    }
 }
 
 /// Start what the new-session picker chose. From a row: in that row's
@@ -2563,6 +2568,7 @@ mod tests {
             dir: "/accts/work".into(),
             is_default: false,
             login: login.map(str::to_owned),
+            login_expired: false,
             unshared: Vec::new(),
         };
         assert_eq!(
@@ -2575,6 +2581,15 @@ mod tests {
         );
         // An agent that keeps no readable identity: say nothing about it.
         assert_eq!(account_detail(&item(None)), "");
+        let expired = |login: Option<&str>| app_core::accounts::AccountView {
+            login_expired: true,
+            ..item(login)
+        };
+        assert_eq!(
+            account_detail(&expired(Some("me@example.com"))),
+            "login expired · me@example.com"
+        );
+        assert_eq!(account_detail(&expired(None)), "login expired");
     }
 
     #[test]
@@ -2701,6 +2716,7 @@ mod tests {
                     dir: "/home/user/.claude".into(),
                     is_default: true,
                     login: None,
+                    login_expired: false,
                     unshared: Vec::new(),
                 }],
             },

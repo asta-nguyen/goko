@@ -2543,6 +2543,7 @@ fn usage_view() -> app_core::accounts::AccountsView {
                     dir: dir.to_string(),
                     is_default: *is_default,
                     login: None,
+                    login_expired: false,
                     unshared: Vec::new(),
                 },
             )
@@ -4253,6 +4254,7 @@ fn devin_account_view() -> app_core::accounts::AccountsView {
         dir: "/accts/devin work".into(),
         is_default: false,
         login: None,
+        login_expired: false,
         unshared: Vec::new(),
     });
     view
@@ -4732,6 +4734,42 @@ fn the_default_account_has_no_sign_in_button() {
         .filter(|element| element.label.as_deref() == Some("Sign in"))
         .count();
     assert_eq!(sign_ins, 1, "only the named account can sign in");
+}
+
+/// An expired login says so on its row and offers Sign in, Default's too,
+/// and nothing else in its place: no Check login, no Switch login.
+#[test]
+fn an_expired_login_shows_sign_in_on_its_row() {
+    let mut s = State::new(test_handle());
+    s.view = crate::View::Settings;
+    s.settings.section = crate::settings::Section::Accounts;
+    let mut accounts = usage_view();
+    for item in &mut accounts.claude.items {
+        item.login = Some(format!("{}@example.com", item.name));
+        item.login_expired = true;
+    }
+    accounts.codex.items[0].login = Some("me@example.com".into());
+    s.data.accounts = Some(accounts);
+    let mut rt = Runtime::new(s, view, (1512.0, 814.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let sign_ins = els(&rt)
+        .iter()
+        .filter(|element| element.label.as_deref() == Some("Sign in"))
+        .count();
+    assert_eq!(sign_ins, 2, "both expired Claude rows offer Sign in");
+    let expired = els(&rt)
+        .iter()
+        .filter(|element| element.text.as_deref() == Some("login expired"))
+        .count();
+    assert_eq!(expired, 2, "each expired row says so");
+    click_key(&mut rt, "settings-account-more:claude:aa11bb22");
+    settle(&mut rt);
+    for gone in ["Check login", "Switch login"] {
+        assert!(
+            !els(&rt).iter().any(|e| e.label.as_deref() == Some(gone)),
+            "an expired row's menu has no {gone}"
+        );
+    }
 }
 
 /// An account row keeps one button at most: Sign in while it has no login.

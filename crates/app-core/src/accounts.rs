@@ -152,6 +152,11 @@ pub struct AccountView {
     /// key" or "not signed in". `None` when Goko cannot tell (Devin, or a
     /// Codex sign-in kept in the OS keyring).
     pub login: Option<String>,
+    /// The login stopped working and needs signing in again: the agent was
+    /// refused when it tried to renew it, or it cannot be renewed and has
+    /// lapsed ([`crate::claude_login`], [`crate::codex_profile::login_expired`]).
+    /// `login` still names who it was.
+    pub login_expired: bool,
     /// Shared entries Default has that this named account keeps its own copy
     /// of instead of the link (always empty for Default). [`reshare`] puts
     /// the links back.
@@ -545,6 +550,7 @@ fn agent_view(
         dir: default_dir.map_or_else(String::new, |dir| dir.display().to_string()),
         is_default: true,
         login: default_dir.and_then(|dir| login_label(agent, dir)),
+        login_expired: default_dir.is_some_and(|dir| login_expired(agent, dir, true)),
         unshared: Vec::new(),
     });
     items.extend(agent_accounts.items.iter().map(|item| {
@@ -554,6 +560,7 @@ fn agent_view(
             dir: item.dir.display().to_string(),
             is_default: false,
             login: login_label(agent, &item.dir),
+            login_expired: login_expired(agent, &item.dir, false),
             unshared: default_dir
                 .map(|default_dir| unshared_entries(agent, default_dir, &item.dir))
                 .unwrap_or_default(),
@@ -578,6 +585,19 @@ fn login_label(agent: &str, dir: &Path) -> Option<String> {
         ),
         "codex" => crate::codex_profile::login(dir).label(),
         _ => None,
+    }
+}
+
+/// Whether the login of the account in `dir` needs signing in again. Devin
+/// keeps nothing Goko can read.
+fn login_expired(agent: &str, dir: &Path, is_default: bool) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    match agent {
+        "claude" => crate::claude_login::login_expired(dir, is_default, now.as_millis() as i64),
+        "codex" => crate::codex_profile::login_expired(dir, now.as_secs() as i64),
+        _ => false,
     }
 }
 
