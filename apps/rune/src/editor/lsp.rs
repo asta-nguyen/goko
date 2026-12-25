@@ -1548,7 +1548,19 @@ impl EditorState {
             .statuses
             .get(&sync.key)
             .map_or(LspState::Starting, |st| st.state);
-        Some((sync.key.server.clone(), state))
+        // The program's name reads better than the preset's id (`rust`).
+        let name = self
+            .lsp
+            .servers
+            .iter()
+            .find(|entry| entry.id == sync.key.server)
+            .and_then(|entry| entry.spec.argv.first())
+            .and_then(|program| Path::new(program).file_name())
+            .map_or_else(
+                || sync.key.server.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+        Some((name, state))
     }
 
     /// The findings under the caret as a short text for the hover card.

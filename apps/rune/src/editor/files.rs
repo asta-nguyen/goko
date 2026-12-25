@@ -924,7 +924,9 @@ pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
     let (dup_id, cut_id, copy_id) = (id.clone(), id.clone(), id.clone());
     let paste_dir = entry_dir(tree_get(s), &id);
     let can_paste = clipboard(s).is_some();
+    // Wide enough for "Move to Trash…" beside its shortcut.
     let mut row_menu = context_menu("files-row", rune::el(), Some(at))
+        .min_width(230.0)
         .item(
             MenuItem::new("Copy Path").on_select_tx(move |st: &mut State, tx: &mut Tx| {
                 st.editor.files.menu = None;
