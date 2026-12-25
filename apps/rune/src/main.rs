@@ -110,6 +110,9 @@ pub struct State {
     tabs_read_due: bool,
     /// The tab bar's drag to reorder, in positions among the visible tabs.
     tab_reorder: rune_kit::shell::Reorder,
+    /// Each tab pill's laid-out width, by tab id: a drag to reorder measures its
+    /// neighbours rather than taking them to be as wide as the dragged tab.
+    tab_widths: HashMap<String, f32>,
     /// A pane has the pointer pressed in a drag: its program hears the drag's own
     /// moves, not hovers.
     pane_drag_held: bool,
@@ -162,6 +165,10 @@ pub struct State {
     /// layout fires only when its rect changes, so an attachment made after
     /// that (tab switch, new session) starts from this, not the default.
     pane_grids: HashMap<String, (usize, usize)>,
+    /// Where each session's pane and its first grid row were laid out, in
+    /// window points: a pointer on the pane is mapped to a cell from where
+    /// the rows really are, not from where the padding says they should be.
+    pane_rects: HashMap<String, panes::PaneRects>,
     /// The pane (session key) a file drag is over: it draws the drop ring.
     drop_pane: Option<String>,
     /// What the input method is composing (Telex marked text): drawn at
@@ -366,6 +373,7 @@ impl State {
             tabs_save_retry_at: 0.0,
             tabs_read_due: false,
             tab_reorder: rune_kit::shell::Reorder::new().gap(4.0),
+            tab_widths: HashMap::new(),
             pane_drag_held: false,
             #[cfg(test)]
             mouse_sent: Vec::new(),
@@ -389,6 +397,7 @@ impl State {
             attachments: HashMap::new(),
             find_idle: rune::edit::TextEdit::new(""),
             pane_grids: HashMap::new(),
+            pane_rects: HashMap::new(),
             drop_pane: None,
             preedit: String::new(),
             split_sizes: HashMap::new(),
