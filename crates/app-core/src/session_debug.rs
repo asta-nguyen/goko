@@ -11,8 +11,22 @@ use crate::subagents::{descendants, ProcessRow, SubagentMap};
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub rss_kib: HashMap<u32, u64>,
+    /// Each process's CPU time so far, in milliseconds: two snapshots give
+    /// the share of a core it used between them.
+    pub cpu_ms: HashMap<u32, u64>,
+    /// When the process table was read, Unix epoch milliseconds.
+    pub sampled_ms: i64,
     pub trees: HashMap<String, Vec<u32>>,
     pub identities: HashMap<String, Result<Identity, String>>,
+}
+
+/// One read of the process table: every process with its parent and
+/// command, and the memory and CPU time of those the platform reported.
+#[derive(Clone, Debug, Default)]
+pub struct ProcessTable {
+    pub rows: Vec<ProcessRow>,
+    pub rss_kib: HashMap<u32, u64>,
+    pub cpu_ms: HashMap<u32, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,19 +36,21 @@ pub struct Identity {
     pub source: String,
 }
 
-/// `ps` reports RSS in KiB on macOS and Linux. Keep commands intact after the three columns.
-pub fn parse_processes(text: &str) -> (Vec<ProcessRow>, HashMap<u32, u64>) {
-    let mut rows = Vec::new();
-    let mut rss = HashMap::new();
+/// Parses `ps -o pid=,ppid=,rss=,time=,command=`: `ps` reports RSS in KiB
+/// on macOS and Linux. Keep commands intact after the four columns.
+pub fn parse_processes(text: &str) -> ProcessTable {
+    let mut table = ProcessTable::default();
     for line in text.lines() {
         let mut rest = line.trim();
-        let mut number = || {
+        let mut word = || {
             let (word, tail) = rest.split_once(char::is_whitespace)?;
             rest = tail.trim_start();
-            word.parse::<u64>().ok()
+            Some(word)
         };
-        let parsed = (number(), number(), number());
-        let (Some(pid), Some(ppid), Some(kib)) = parsed else {
+        let number = |w: Option<&str>| w?.parse::<u64>().ok();
+        let (pid, ppid, kib) = (number(word()), number(word()), number(word()));
+        let cpu = word().and_then(parse_cpu_time);
+        let (Some(pid), Some(ppid), Some(kib), Some(cpu)) = (pid, ppid, kib, cpu) else {
             continue;
         };
         let (Ok(pid), Ok(ppid)) = (u32::try_from(pid), u32::try_from(ppid)) else {
@@ -43,25 +59,53 @@ pub fn parse_processes(text: &str) -> (Vec<ProcessRow>, HashMap<u32, u64>) {
         if rest.is_empty() {
             continue;
         }
-        rows.push(ProcessRow {
+        table.rows.push(ProcessRow {
             pid,
             ppid,
             command: rest.to_owned(),
         });
-        rss.insert(pid, kib);
+        table.rss_kib.insert(pid, kib);
+        table.cpu_ms.insert(pid, cpu);
     }
-    (rows, rss)
+    table
+}
+
+/// `ps`'s cumulative CPU time in milliseconds: `[[dd-]hh:]mm:ss[.cc]`
+/// (macOS writes `m:ss.cc`, Linux `[dd-]hh:mm:ss`).
+pub fn parse_cpu_time(text: &str) -> Option<u64> {
+    let (days, clock) = match text.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, text),
+    };
+    let mut parts = clock.rsplit(':');
+    let seconds: f64 = parts.next()?.parse().ok()?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    let mut total = seconds;
+    for unit in [60.0, 3600.0] {
+        match parts.next() {
+            Some(part) => total += part.parse::<u64>().ok()? as f64 * unit,
+            None => break,
+        }
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(days * 86_400_000 + (total * 1000.0).round() as u64)
 }
 
 pub fn sample(
     sessions: &[SessionInfo],
-    rows: &[ProcessRow],
-    rss_kib: HashMap<u32, u64>,
+    table: &ProcessTable,
     agents: &SubagentMap,
     inspect: &[String],
 ) -> Snapshot {
+    let rows = table.rows.as_slice();
     let mut snapshot = Snapshot {
-        rss_kib,
+        rss_kib: table.rss_kib.clone(),
+        cpu_ms: table.cpu_ms.clone(),
+        sampled_ms: now_ms(),
         ..Default::default()
     };
     for session in sessions.iter().filter(|s| live(s.state)) {
@@ -77,6 +121,18 @@ pub fn sample(
             pids.extend(descendants(rows, agent.pid).iter().map(|p| p.pid));
         }
         snapshot.trees.insert(key, pids.into_iter().collect());
+    }
+    // `ps` gives Linux CPU time in whole seconds, too coarse for a 2 s
+    // sample: the kernel's own clock ticks refine the processes shown.
+    // Only those values are kept, so a whole-second reading is never
+    // compared with a tick one.
+    #[cfg(target_os = "linux")]
+    {
+        let shown: HashSet<u32> = snapshot.trees.values().flatten().copied().collect();
+        snapshot.cpu_ms = shown
+            .into_iter()
+            .filter_map(|pid| Some((pid, linux_cpu_ms(pid)?)))
+            .collect();
     }
 
     let inspected_pids: HashSet<u32> = inspect
@@ -130,6 +186,139 @@ pub fn capture_for_stop(
         open_files(&HashSet::from([root]))
     };
     find_identity(session, rows, &files, Some(&profile))
+}
+
+/// Windows has no `ps`: the Tool Help snapshot lists every process with its
+/// parent and executable name, and the processes under `roots` are opened
+/// for their working set and CPU time (opening every process each sample
+/// would cost far more than the panel shows). The executable name stands in
+/// for the command line, which Windows keeps in the other process's memory.
+#[cfg(windows)]
+pub fn windows_process_table(roots: &[u32]) -> ProcessTable {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut table = ProcessTable::default();
+    // SAFETY: every handle opened here is checked and closed in this
+    // function, and every out-pointer is a live, correctly sized local.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return table;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let command = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if !command.is_empty() {
+                table.rows.push(ProcessRow {
+                    pid: entry.th32ProcessID,
+                    ppid: entry.th32ParentProcessID,
+                    command,
+                });
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+
+        let mut wanted: HashSet<u32> = roots.iter().copied().collect();
+        for root in roots {
+            wanted.extend(descendants(&table.rows, *root).iter().map(|p| p.pid));
+        }
+        for pid in wanted {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                continue;
+            }
+            let mut memory = PROCESS_MEMORY_COUNTERS {
+                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            if K32GetProcessMemoryInfo(process, &mut memory, memory.cb) != 0 {
+                table
+                    .rss_kib
+                    .insert(pid, (memory.WorkingSetSize / 1024) as u64);
+            }
+            let zero = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+            if GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0 {
+                // FILETIME counts 100-nanosecond intervals.
+                let ticks =
+                    |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+                table
+                    .cpu_ms
+                    .insert(pid, (ticks(kernel) + ticks(user)) / 10_000);
+            }
+            CloseHandle(process);
+        }
+    }
+    table
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// `utime + stime` from `/proc/<pid>/stat`, in milliseconds.
+#[cfg(target_os = "linux")]
+fn linux_cpu_ms(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name may hold spaces and parentheses: fields follow the last `)`.
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let ticks = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+    // SAFETY: sysconf reads a constant and has no preconditions.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = u64::try_from(hz).ok().filter(|hz| *hz > 0)?;
+    Some(ticks * 1000 / hz)
+}
+
+/// The share of one core the sessions' processes used between two
+/// snapshots, in percent (a busy multi-threaded agent can pass 100).
+/// Processes seen only in `next` started inside the window and are left
+/// out rather than charged their whole life; `None` when a session has no
+/// tree in `next` or the window is too short to tell.
+pub fn cpu_percent(prev: &Snapshot, next: &Snapshot, sessions: &[String]) -> Option<f64> {
+    let window = next.sampled_ms.checked_sub(prev.sampled_ms)?;
+    if window < 200 {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut used = 0_u64;
+    for key in sessions {
+        for pid in next.trees.get(key)? {
+            if !seen.insert(*pid) {
+                continue;
+            }
+            let (Some(before), Some(after)) = (prev.cpu_ms.get(pid), next.cpu_ms.get(pid)) else {
+                continue;
+            };
+            // A lower count is another process that reused the PID.
+            used += after.checked_sub(*before).unwrap_or(0);
+        }
+    }
+    Some(used as f64 * 100.0 / window as f64)
 }
 
 /// Sum the union, so overlapping panes and attributed tools are counted once.
@@ -437,13 +626,16 @@ mod tests {
 
     #[test]
     fn process_rss_and_unique_tree_totals_preserve_commands_and_missing_data() {
-        let (rows, rss_kib) = parse_processes(
-            "10 1 1024 /bin/zsh -l\n11 10 2048 node /a path/agent.js\ninvalid\n12 1 -1 bad\n",
+        let table = parse_processes(
+            "10 1 1024 0:01.50 /bin/zsh -l\n11 10 2048 1-02:03:04 node /a path/agent.js\ninvalid\n12 1 -1 0:00 bad\n13 1 5 x:00 bad\n",
         );
+        let rows = table.rows;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].command, "node /a path/agent.js");
+        assert_eq!(table.cpu_ms[&10], 1500);
+        assert_eq!(table.cpu_ms[&11], 93_784_000);
         let snapshot = Snapshot {
-            rss_kib,
+            rss_kib: table.rss_kib,
             trees: HashMap::from([("a".into(), vec![10, 11]), ("b".into(), vec![11])]),
             ..Default::default()
         };
@@ -585,7 +777,7 @@ mod tests {
         // Diagnostics keep the recorded ID for an exited pane...
         assert_eq!(launch_identity(&s.argv).unwrap().id, old);
         // ...but Stop needs the pane's own process and its own file.
-        let (rows, _) = parse_processes("4000000 1 100 /bin/codex --no-daemon\n");
+        let rows = parse_processes("4000000 1 100 0:00 /bin/codex --no-daemon\n").rows;
         let folders = Folders {
             codex: Some(home.path().to_path_buf()),
             ..Folders::default()
@@ -594,7 +786,7 @@ mod tests {
         assert!(refused.contains("PID-linked"), "{refused}");
         assert!(!refused.contains(old), "{refused}");
         // A pane whose process is gone is refused too.
-        let (rows, _) = parse_processes("4000001 1 100 /bin/codex --no-daemon\n");
+        let rows = parse_processes("4000001 1 100 0:00 /bin/codex --no-daemon\n").rows;
         assert!(capture_for_stop(&s, &rows, &folders, Path::new("/tmp"))
             .unwrap_err()
             .contains("no live process"));
@@ -719,7 +911,7 @@ mod tests {
     fn sample_includes_attributed_tools_but_not_the_shared_server_or_exited_trees() {
         let s = session("codex", 10);
         let key = s.id.as_uuid().to_string();
-        let (rows, rss) = parse_processes("10 1 100 codex\n11 10 200 sh\n20 1 400 codex app-server\n21 20 800 devin\n22 21 1600 sh\n");
+        let table = parse_processes("10 1 100 0:01 codex\n11 10 200 0:01 sh\n20 1 400 0:01 codex app-server\n21 20 800 0:01 devin\n22 21 1600 0:01 sh\n");
         let agents = HashMap::from([(
             key.clone(),
             vec![crate::subagents::Subagent {
@@ -728,13 +920,50 @@ mod tests {
                 command: "devin".into(),
             }],
         )]);
-        let snapshot = sample(std::slice::from_ref(&s), &rows, rss.clone(), &agents, &[]);
+        let snapshot = sample(std::slice::from_ref(&s), &table, &agents, &[]);
         assert_eq!(
             memory_kib(&snapshot, std::slice::from_ref(&key)),
             Some(2700)
         );
         let mut exited = s;
         exited.state = SessionState::Exited;
-        assert!(sample(&[exited], &rows, rss, &agents, &[]).trees.is_empty());
+        assert!(sample(&[exited], &table, &agents, &[]).trees.is_empty());
+    }
+
+    #[test]
+    fn cpu_time_reads_both_ps_formats_and_refuses_junk() {
+        assert_eq!(parse_cpu_time("0:00.05"), Some(50));
+        assert_eq!(parse_cpu_time("12:34.56"), Some(754_560));
+        assert_eq!(parse_cpu_time("01:02:03"), Some(3_723_000));
+        assert_eq!(parse_cpu_time("2-00:00:01"), Some(172_801_000));
+        assert_eq!(parse_cpu_time("1:2:3:4"), None);
+        assert_eq!(parse_cpu_time("-"), None);
+        assert_eq!(parse_cpu_time("abc"), None);
+    }
+
+    #[test]
+    fn cpu_percent_is_the_time_used_between_two_samples() {
+        let tree = HashMap::from([("a".to_string(), vec![10, 11, 12])]);
+        let prev = Snapshot {
+            cpu_ms: HashMap::from([(10, 1_000), (11, 5_000), (12, 9_000)]),
+            sampled_ms: 10_000,
+            trees: tree.clone(),
+            ..Default::default()
+        };
+        let next = Snapshot {
+            // 10 used 500 ms, 11 used 1500 ms; 12's PID was reused (lower
+            // count) and 13 is new: neither is charged.
+            cpu_ms: HashMap::from([(10, 1_500), (11, 6_500), (12, 10), (13, 99_999)]),
+            sampled_ms: 12_000,
+            trees: HashMap::from([("a".to_string(), vec![10, 11, 12, 13])]),
+            ..Default::default()
+        };
+        assert_eq!(cpu_percent(&prev, &next, &["a".into()]), Some(100.0));
+        assert_eq!(cpu_percent(&prev, &next, &["missing".into()]), None);
+        let too_soon = Snapshot {
+            sampled_ms: 10_100,
+            ..next.clone()
+        };
+        assert_eq!(cpu_percent(&prev, &too_soon, &["a".into()]), None);
     }
 }

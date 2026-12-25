@@ -1191,10 +1191,16 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
         Req::SessionIdentity {
             session, checkout, ..
         } => {
-            let (rows, _) = process_table();
+            // Windows lists executables, not command lines: the sample
+            // could not name the conversation, so Stop goes without it.
+            let table = if cfg!(windows) {
+                Default::default()
+            } else {
+                process_table(&[])
+            };
             let identity = app_core::session_debug::capture_for_stop(
                 session,
-                &rows,
+                &table.rows,
                 &app_core::handoff::Folders::from_env(),
                 Path::new(checkout),
             );
@@ -1467,12 +1473,16 @@ fn debug_sample(
 ) {
     // The process table is read on the worker: `ps` is a command,
     // not a file the UI thread should run.
-    let (rows, rss) = process_table();
-    let mut map = app_core::subagents::compute_subagents(sessions, &rows);
+    let roots: Vec<u32> = sessions.iter().filter_map(|session| session.pid).collect();
+    let table = process_table(&roots);
+    // Attribution reads command lines, which Windows' table does not carry:
+    // there it stays off (documented v1) while memory and CPU still count.
+    let rows: &[app_core::subagents::ProcessRow] = if cfg!(windows) { &[] } else { &table.rows };
+    let mut map = app_core::subagents::compute_subagents(sessions, rows);
     // Codex 0.167 runs its agents under a shared `codex app-server`
     // daemon: those are attributed through the thread id.
-    add_codex_daemon_agents(&mut map, sessions, &rows);
-    let debug = app_core::session_debug::sample(sessions, &rows, rss, &map, inspect);
+    add_codex_daemon_agents(&mut map, sessions, rows);
+    let debug = app_core::session_debug::sample(sessions, &table, &map, inspect);
     (map, debug)
 }
 
@@ -1670,18 +1680,20 @@ fn thread_ids(pids: &[u32]) -> HashMap<u32, String> {
     app_core::subagents::parse_thread_ids(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// The process table: `pid`, `ppid` and the command of every process.
-/// Windows has no `ps`: attribution degrades to no rows (documented v1).
+/// The process table: `pid`, `ppid` and the executable of every process,
+/// with the memory and CPU time of those under `roots` (Windows has no `ps`;
+/// a pane with no parent pid sees only its own name).
 #[cfg(windows)]
-fn process_table() -> (Vec<app_core::subagents::ProcessRow>, HashMap<u32, u64>) {
-    Default::default()
+fn process_table(roots: &[u32]) -> app_core::session_debug::ProcessTable {
+    app_core::session_debug::windows_process_table(roots)
 }
 
-/// The process table: `pid`, `ppid` and the command of every process.
+/// The process table: `pid`, `ppid`, RSS, CPU time and the command of every
+/// process. `roots` only narrows the Windows read.
 #[cfg(not(windows))]
-fn process_table() -> (Vec<app_core::subagents::ProcessRow>, HashMap<u32, u64>) {
+fn process_table(_roots: &[u32]) -> app_core::session_debug::ProcessTable {
     let Ok(output) = std::process::Command::new("ps")
-        .args(["-axww", "-o", "pid=,ppid=,rss=,command="])
+        .args(["-axww", "-o", "pid=,ppid=,rss=,time=,command="])
         .output()
     else {
         return Default::default();

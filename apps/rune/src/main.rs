@@ -16,6 +16,7 @@ mod nested_import;
 mod panes;
 mod picker;
 mod project_map;
+mod session_panel;
 mod sessions;
 mod settings;
 mod sidebar;
@@ -62,6 +63,11 @@ pub struct State {
     subagents: app_core::subagents::SubagentMap,
     debug: app_core::session_debug::Snapshot,
     debug_at: Option<f64>,
+    /// Each live session's CPU use between the last two samples, in percent
+    /// of one core.
+    session_cpu: HashMap<String, f64>,
+    /// The Sessions panel (⌘⇧M, or the header's memory chip).
+    session_panel: session_panel::PanelState,
     tab_menu: Option<tab_debug::MenuTarget>,
     /// The 2 s wake that closes a tab menu whose tab went away.
     tab_menu_wake: cadence::Cadence,
@@ -460,6 +466,8 @@ impl State {
             subagents: Default::default(),
             debug: Default::default(),
             debug_at: None,
+            session_cpu: HashMap::new(),
+            session_panel: Default::default(),
             tab_menu: None,
             tab_menu_wake: Default::default(),
             idle_wake: Default::default(),
@@ -940,6 +948,16 @@ impl State {
                 self.subagents_pending = None;
                 if let Ok(backend::ReplyData::Subagents { agents, debug }) = &reply.result {
                     self.subagents = agents.clone();
+                    self.session_cpu = debug
+                        .trees
+                        .keys()
+                        .filter_map(|key| {
+                            let one = std::slice::from_ref(key);
+                            let pct =
+                                app_core::session_debug::cpu_percent(&self.debug, debug, one)?;
+                            Some((key.clone(), pct))
+                        })
+                        .collect();
                     self.debug = debug.clone();
                     self.debug_at = Some(self.clock);
                 }
@@ -1582,6 +1600,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     for handoff_layer in handoff::layers(s) {
         root = root.child(handoff_layer);
     }
+    for panel_layer in session_panel::layers(s) {
+        root = root.child(panel_layer);
+    }
     // A failed call's notice: a toast the user closes, or that expires after
     // 8 s. Without it the message was recorded and never shown.
     if let Some(text) = &s.notice {
@@ -1609,6 +1630,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 && s.sidebar_input.is_none()
                 && s.tab_menu.is_none()
                 && s.askpass.is_none()
+                && !s.session_panel.open
                 && let Some(session) = s.focused_terminal_session()
             {
                 s.paste_clipboard_into_terminal(session, content);
@@ -1994,10 +2016,17 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if s.handoff.open {
         return handoff::key(s, ev, tx);
     }
+    if s.session_panel.open {
+        return session_panel::key(s, ev, tx);
+    }
     // The sidebar's prompt, or one of its searchable selects, owns the
     // keyboard while it is open: its field takes the typing, not the shell.
     if s.sidebar_input.is_some() || s.sidebar_picker_open() {
         return false;
+    }
+    if session_panel::is_chord(ev, tx.key_base(), cfg!(target_os = "macos")) && !shortcut_owned(s) {
+        session_panel::open(s, tx);
+        return true;
     }
     // App shortcuts come before the Terminal forwards keys to the shell.
     if ev.mods.cmd && !ev.mods.ctrl && matches!(ev.key, rune::Key::Command('c')) {
@@ -2093,6 +2122,7 @@ fn shortcut_owned(s: &State) -> bool {
         || s.sidebar_picker_open()
         || s.nested_import.open
         || s.handoff.open
+        || s.session_panel.open
         || s.editor.guard.is_some()
         || s.preview.menu.is_some()
         || s.settings.account_menu.is_some()
