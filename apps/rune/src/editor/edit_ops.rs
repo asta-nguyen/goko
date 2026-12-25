@@ -142,7 +142,12 @@ fn newline(doc: &str) -> &'static str {
 
 /// ⌥↑ / ⌥↓: swap the lines the selection touches with the line above or
 /// below; the selection moves with them. `None` at the top or bottom.
-pub fn plan_move_lines(doc: &str, sel_start: usize, sel_end: usize, down: bool) -> Option<IndentEdit> {
+pub fn plan_move_lines(
+    doc: &str,
+    sel_start: usize,
+    sel_end: usize,
+    down: bool,
+) -> Option<IndentEdit> {
     let (start, end) = line_block(doc, sel_start, sel_end);
     let nl = newline(doc);
     if down {

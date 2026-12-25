@@ -1898,7 +1898,12 @@ fn edit_key<S: 'static>(
     let (a, b) = code.edit.range();
     if vertical && m.alt && !m.cmd && !m.ctrl {
         let plan = if m.shift {
-            Some(edit_ops::plan_duplicate_lines(&code.edit.text, code.edit.anchor, code.edit.focus, down))
+            Some(edit_ops::plan_duplicate_lines(
+                &code.edit.text,
+                code.edit.anchor,
+                code.edit.focus,
+                down,
+            ))
         } else {
             edit_ops::plan_move_lines(&code.edit.text, code.edit.anchor, code.edit.focus, down)
         };
@@ -3471,7 +3476,10 @@ mod tests {
         assert_eq!(rt.state.code.edit.text, "one\ntwo()");
         assert_eq!(rt.state.code.edit.range(), (8, 8));
         typed(&mut rt, ")");
-        assert_eq!(rt.state.code.edit.text, "one\ntwo()", "the closer stepped over");
+        assert_eq!(
+            rt.state.code.edit.text, "one\ntwo()",
+            "the closer stepped over"
+        );
         assert_eq!(rt.state.code.edit.range(), (9, 9));
         rt.key(chord(Key::Command('z'), true, false, false));
         rt.frame(0.0);
@@ -3495,7 +3503,11 @@ mod tests {
         rt.key(chord(Key::Up, false, false, true));
         rt.frame(0.0);
         assert_eq!(rt.state.code.edit.text, "two\none");
-        assert_eq!(rt.state.code.edit.range(), (3, 3), "the caret moved with its line");
+        assert_eq!(
+            rt.state.code.edit.range(),
+            (3, 3),
+            "the caret moved with its line"
+        );
         rt.key(chord(Key::Down, false, true, true));
         rt.frame(0.0);
         assert_eq!(rt.state.code.edit.text, "two\ntwo\none");

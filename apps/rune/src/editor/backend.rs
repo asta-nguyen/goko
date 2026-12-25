@@ -431,6 +431,13 @@ pub enum Req {
         name: String,
         folder: bool,
     },
+    /// Copy files or folders into `dir` (`""` = root): entries of the
+    /// checkout (Paste, Duplicate) or files dropped in from another app. A
+    /// taken name gets ` copy`; each source is copied on its own.
+    CopyPaths {
+        sources: Vec<PathBuf>,
+        dir: String,
+    },
     /// Move a file or folder to the system Trash.
     TrashPath {
         path: String,
@@ -588,6 +595,12 @@ pub enum ReplyData {
     IgnoredChildren(Vec<String>),
     /// The checkout-relative path of a file or folder just created.
     Created(String),
+    /// What a `CopyPaths` made, with the first failure when some source
+    /// could not be copied.
+    Copied {
+        paths: Vec<String>,
+        error: Option<String>,
+    },
     /// The new checkout-relative path after a rename or move.
     Renamed(String),
     /// The config lookup's answer: `paths` aliases parsed worker-side from
@@ -787,6 +800,7 @@ fn is_mutating(req: &Req) -> bool {
             | Req::MovePath { .. }
             | Req::TrashPath { .. }
             | Req::CreateEntry { .. }
+            | Req::CopyPaths { .. }
             | Req::StageResolved { .. }
             | Req::Stage { .. }
             | Req::Unstage { .. }
@@ -2072,6 +2086,18 @@ fn run_checkout(
                 .map(ReplyData::Created)
                 .map_err(|e| e.to_string())
         }
+        Req::CopyPaths { sources, dir } => {
+            let mut paths = Vec::new();
+            let mut error = None;
+            for source in sources {
+                match git_view::copy_into(checkout, source, dir) {
+                    Ok(path) => paths.push(path),
+                    Err(e) if error.is_none() => error = Some(e.to_string()),
+                    Err(_) => {}
+                }
+            }
+            Ok(ReplyData::Copied { paths, error })
+        }
         Req::TrashPath { path } => git_view::entry_path(checkout, path)
             .map(ReplyData::TrashEntry)
             .map_err(|e| e.to_string()),
@@ -2316,18 +2342,50 @@ impl EditorState {
         // Folders first — including an ignored or empty folder, which is a
         // leaf row the kit would sort among the files, only to jump up
         // among the folders once opened.
+        // A name being typed for a new entry sits first in its folder, as a
+        // blank row the field draws over.
+        let placeholder = match self.files.inline.as_ref().map(|i| &i.kind) {
+            Some(kind @ crate::editor::state::InlineKind::New { dir, folder }) => {
+                let parent = (!dir.is_empty() && model.contains(dir)).then_some(dir.as_str());
+                let id = match parent {
+                    Some(_) => kind.row_id(),
+                    None => crate::editor::state::NEW_ENTRY.to_string(),
+                };
+                model.insert(
+                    parent,
+                    id.clone(),
+                    rune_kit::FileNode {
+                        name: String::new(),
+                        path: id.clone(),
+                        dir: false,
+                        data: Some(if *folder {
+                            FileMark::EmptyDir
+                        } else {
+                            FileMark::Tracked
+                        }),
+                    },
+                );
+                Some(id)
+            }
+            _ => None,
+        };
         let folder = |n: &rune_kit::FileNode<FileMark>| {
             n.dir || matches!(n.data, Some(FileMark::IgnoredDir | FileMark::EmptyDir))
         };
+        let is_new = |n: &rune_kit::FileNode<FileMark>| n.name.is_empty();
         model.sort_by(|a, b| {
-            folder(b)
-                .cmp(&folder(a))
+            is_new(b)
+                .cmp(&is_new(a))
+                .then_with(|| folder(b).cmp(&folder(a)))
                 .then_with(|| rune_kit::natural_cmp(&a.name, &b.name))
         });
         for id in open {
             model.set_expanded(&id, true);
         }
-        if let Some(id) = cursor.filter(|id| model.contains(id)) {
+        if let Some(id) = &placeholder {
+            model.expand_to(id);
+            model.select(id);
+        } else if let Some(id) = cursor.filter(|id| model.contains(id)) {
             model.select(&id);
         }
         self.files.model = model;

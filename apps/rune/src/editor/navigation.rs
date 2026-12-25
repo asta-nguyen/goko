@@ -658,6 +658,8 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     s.editor.files.reveal = None;
     s.editor.files.scroll_to = None;
     s.editor.files.drag = None;
+    s.editor.files.inline = None;
+    s.editor.files.drop_target = None;
     s.editor.files.menu = None;
     s.editor.files.actions_open = false;
     s.editor.files.delete_prompt = None;
@@ -767,6 +769,8 @@ fn clear_checkout(s: &mut State) {
     s.editor.files.reveal = None;
     s.editor.files.scroll_to = None;
     s.editor.files.drag = None;
+    s.editor.files.inline = None;
+    s.editor.files.drop_target = None;
     s.editor.files.menu = None;
     s.editor.files.actions_open = false;
     s.editor.files.delete_prompt = None;

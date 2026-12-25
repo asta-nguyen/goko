@@ -831,6 +831,10 @@ impl EditorState {
                 self.finish_create(path, *folder);
             }
             (Req::CreateEntry { .. }, Err(e)) => self.notice = Some(err_notice(&e)),
+            (Req::CopyPaths { .. }, Ok(ReplyData::Copied { paths, error })) => {
+                self.finish_copy(&paths, error.as_deref());
+            }
+            (Req::CopyPaths { .. }, Err(e)) => self.notice = Some(err_notice(&e)),
             (Req::TrashPath { .. }, Err(e)) => self.notice = Some(err_notice(&e)),
             (
                 Req::StageResolved { .. }
@@ -1156,6 +1160,27 @@ impl EditorState {
 
     /// A file or folder was created: the tree and Changes re-read and the
     /// tree opens on it; a new file always opens as a new editor tab.
+    /// Copies landed: re-read the tree and Changes, show the last one, and
+    /// keep a copied folder visible even when Git lists nothing in it.
+    fn finish_copy(&mut self, paths: &[String], error: Option<&str>) {
+        if let Some(e) = error {
+            self.notice = Some(err_notice(e));
+        }
+        let (Some(checkout), Some(key)) = (self.checkout.clone(), self.checkout_key.clone()) else {
+            return;
+        };
+        for path in paths {
+            if checkout.join(path).is_dir() {
+                self.files.empty_dirs.insert(path.clone());
+            }
+        }
+        self.enqueue_read(checkout.clone(), key.clone(), Req::FileList);
+        self.enqueue_read(checkout, key, Req::Changes);
+        if let Some(last) = paths.last() {
+            self.files.reveal = Some(last.clone());
+        }
+    }
+
     fn finish_create(&mut self, path: String, folder: bool) {
         let (Some(checkout), Some(key)) = (self.checkout.clone(), self.checkout_key.clone()) else {
             return;
