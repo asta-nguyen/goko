@@ -51,6 +51,9 @@ pub enum PendingNav {
     SelectMappedProject { project_id: String },
     /// Resolve a still-waiting session and focus it after the guard.
     OpenWaitingSession { session_id: String },
+    /// Open any live session's tab, in its own workspace and checkout — the
+    /// Sessions panel's row press.
+    OpenSession { session_id: String },
     /// Switch workspace section inside the editor.
     SetSection(Section),
     /// Jump to one Changes entry: select `path` in `layer`'s patch pane and
@@ -442,11 +445,19 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             );
         }
         PendingNav::OpenWaitingSession { session_id } => {
-            let Some(session) = s
+            if !s
                 .session_by_key(&session_id)
-                .filter(|v| s.is_waiting_session(v))
-            else {
+                .is_some_and(|v| s.is_waiting_session(v))
+            {
                 s.notice = Some("That session is no longer waiting".into());
+                crate::yield_focus(s, tx);
+                return;
+            }
+            apply(s, PendingNav::OpenSession { session_id }, tx);
+        }
+        PendingNav::OpenSession { session_id } => {
+            let Some(session) = s.session_by_key(&session_id) else {
+                s.notice = Some("That session is no longer available".into());
                 crate::yield_focus(s, tx);
                 return;
             };

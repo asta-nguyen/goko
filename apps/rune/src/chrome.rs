@@ -626,6 +626,7 @@ fn agents_button(open: bool, ink: &Ink) -> El {
 /// bg-panel px-4` (48 px, gap 12, px 16).
 pub fn header(s: &State, ink: &Ink, inset: f32) -> El {
     let mut right = row().gap(8.0).items_center();
+    right = right.child(crate::session_panel::header_chip(s, ink));
     right = right.child(agents_button(s.usage_menu.is_some(), ink));
     // ConnectionBadge only renders when the daemon is not connected; the mock
     // is connected, so it is absent — kept for the real-data swap. It arrives
