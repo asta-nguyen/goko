@@ -47,6 +47,37 @@ impl Reorder {
         self.to = to.clamp(0.0, count.saturating_sub(1) as f32) as usize;
     }
 
+    /// [`Reorder::follow`] for rows of different sizes (a tab strip whose titles vary):
+    /// `sizes` holds every row's height (or width), in order. The dragged row lands past a
+    /// neighbour once its travel crosses that neighbour's middle, whatever its size.
+    pub fn follow_sized(&mut self, index: usize, sizes: &[f32], dy: f32) {
+        let Some(&h) = sizes.get(index) else { return };
+        self.follow(index, sizes.len(), dy, h);
+        if self.from != Some(index) {
+            return;
+        }
+        let mut to = index;
+        let mut passed = 0.0;
+        if dy > 0.0 {
+            for (j, &w) in sizes.iter().enumerate().skip(index + 1) {
+                if dy < passed + (w + self.gap) / 2.0 {
+                    break;
+                }
+                passed += w + self.gap;
+                to = j;
+            }
+        } else {
+            for (j, &w) in sizes.iter().enumerate().take(index).rev() {
+                if -dy < passed + (w + self.gap) / 2.0 {
+                    break;
+                }
+                passed += w + self.gap;
+                to = j;
+            }
+        }
+        self.to = to;
+    }
+
     /// The drag ended: `(from, to)` for a drop that moves a row, `None` for a cancel or a drop
     /// in place.
     pub fn end(&mut self, cancelled: bool) -> Option<(usize, usize)> {
@@ -91,5 +122,31 @@ mod tests {
         assert_eq!(r.shift(0), 0.0);
         r.follow(2, 5, 60.0, 45.0);
         assert_eq!(r.end(true), None, "a cancel moves nothing");
+    }
+
+    #[test]
+    fn a_drag_past_wide_and_narrow_neighbours_lands_where_the_pointer_is() {
+        // A 60 pt tab dragged right past a 160 pt one and a 40 pt one.
+        let sizes = [60.0, 160.0, 40.0, 100.0];
+        let mut r = Reorder::new().gap(4.0);
+        r.follow_sized(0, &sizes, 70.0);
+        assert_eq!(r.target(), Some(0), "short of the wide tab's middle (82 pt)");
+        r.follow_sized(0, &sizes, 90.0);
+        assert_eq!(r.target(), Some(1), "past the wide tab's middle");
+        r.follow_sized(0, &sizes, 190.0);
+        assert_eq!(r.target(), Some(2), "past the narrow tab's middle (164 + 22)");
+        r.follow_sized(0, &sizes, 1000.0);
+        assert_eq!(r.target(), Some(3), "clamped to the strip");
+        // Neighbours step aside by the dragged tab's own size.
+        assert_eq!(r.shift(1), -64.0);
+        assert_eq!(r.end(false), Some((0, 3)));
+        // Leftwards from the last tab.
+        r.follow_sized(3, &sizes, -30.0);
+        assert_eq!(r.target(), Some(2), "past the narrow tab's middle (22 pt)");
+        r.follow_sized(3, &sizes, -120.0);
+        assert_eq!(r.target(), Some(2), "short of the wide tab's middle (44 + 82)");
+        r.follow_sized(3, &sizes, -130.0);
+        assert_eq!(r.target(), Some(1));
+        assert_eq!(r.end(true), None);
     }
 }

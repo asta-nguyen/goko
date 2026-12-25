@@ -180,6 +180,9 @@ pub struct DiffState {
     /// Changes with `keys`, unique across states so a swapped-in state never matches.
     pub(crate) keys_rev: u64,
     visible_rows: std::ops::Range<usize>,
+    /// Each built row's line-number cell as laid out, in window points: a drag down the
+    /// numbers lands on the row drawn under the pointer, however tall wrapped rows grew.
+    number_rects: HashMap<u32, [f32; 4]>,
     view_w: std::cell::Cell<f32>,
     visible: usize,
     /// The visible file last reported to the app.
@@ -233,6 +236,7 @@ impl DiffState {
             rev: 0,
             keys_rev: 0,
             visible_rows: 0..0,
+            number_rects: HashMap::new(),
             view_w: std::cell::Cell::new(0.0),
             visible: 0,
             reported: None,
@@ -652,6 +656,23 @@ impl DiffState {
         (reported, self.sticky() != before_sticky)
     }
 
+    /// Row `r`'s line-number cell was laid out at `rect`, in window points.
+    pub(crate) fn note_number_rect(&mut self, r: u32, rect: [f32; 4]) {
+        self.number_rects.insert(r, rect);
+    }
+
+    /// The built row drawn at window `y`, from where its rows were laid out: only rows in
+    /// view count, so one scrolled away is never matched where it last was. `None` when no
+    /// laid-out row is there (the pointer above or below the rows in view).
+    pub(crate) fn row_at_window(&self, y: f32) -> Option<u32> {
+        let rows = self.visible_rows.start as u32..self.visible_rows.end as u32;
+        self.number_rects
+            .iter()
+            .filter(|(r, rect)| rows.contains(r) && rect[1] <= y && y < rect[1] + rect[3])
+            .map(|(&r, _)| r)
+            .min()
+    }
+
     /// The row reached by moving `y` points vertically from the top of row `from`.
     pub(crate) fn row_from(&self, from: u32, mut y: f32) -> Option<u32> {
         let mut r = usize::try_from(from).ok()?.min(self.rows.len().checked_sub(1)?);
@@ -787,6 +808,7 @@ impl DiffState {
     fn rebuild(&mut self) {
         self.rev += 1;
         self.nav = None;
+        self.number_rects.clear();
         let mut rows = Vec::new();
         self.file_rows.clear();
         self.hunk_rows.clear();
@@ -1069,5 +1091,24 @@ mod tests {
         assert_eq!(s.set_visible_rows(7..9), (Some(2), true));
         assert_eq!((s.visible_file(), s.sticky()), (2, Some(2)));
         assert_eq!(s.row_from(7, 25.0), Some(8));
+    }
+
+    #[test]
+    fn a_drag_down_the_numbers_lands_on_the_row_drawn_there() {
+        // Rows: f0 header 0, lines 1-2; f1 header 3, lines 4-5.
+        let files = (0..2).map(|i| FileDiff::from_texts(format!("f{i}"), "a\n", "b\n")).collect();
+        let mut s = DiffState::new(files);
+        s.set_visible_rows(1..6);
+        // Line 1 wrapped to three lines (60 pt), so line 2 starts at y 160, not 120.
+        s.note_number_rect(1, [0.0, 100.0, 40.0, 60.0]);
+        s.note_number_rect(2, [0.0, 160.0, 40.0, 20.0]);
+        s.note_number_rect(4, [0.0, 224.0, 40.0, 20.0]);
+        assert_eq!(s.row_at_window(150.0), Some(1), "still inside the wrapped row");
+        assert_eq!(s.row_at_window(165.0), Some(2));
+        assert_eq!(s.row_at_window(230.0), Some(4));
+        assert_eq!(s.row_at_window(500.0), None, "below the rows in view");
+        // A row scrolled out of view is not matched where it last was.
+        s.set_visible_rows(2..6);
+        assert_eq!(s.row_at_window(110.0), None);
     }
 }

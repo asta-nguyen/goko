@@ -2543,6 +2543,7 @@ fn usage_view() -> app_core::accounts::AccountsView {
                     dir: dir.to_string(),
                     is_default: *is_default,
                     login: None,
+                    login_expired: false,
                     unshared: Vec::new(),
                 },
             )
@@ -4253,6 +4254,7 @@ fn devin_account_view() -> app_core::accounts::AccountsView {
         dir: "/accts/devin work".into(),
         is_default: false,
         login: None,
+        login_expired: false,
         unshared: Vec::new(),
     });
     view
@@ -4732,6 +4734,42 @@ fn the_default_account_has_no_sign_in_button() {
         .filter(|element| element.label.as_deref() == Some("Sign in"))
         .count();
     assert_eq!(sign_ins, 1, "only the named account can sign in");
+}
+
+/// An expired login says so on its row and offers Sign in, Default's too,
+/// and nothing else in its place: no Check login, no Switch login.
+#[test]
+fn an_expired_login_shows_sign_in_on_its_row() {
+    let mut s = State::new(test_handle());
+    s.view = crate::View::Settings;
+    s.settings.section = crate::settings::Section::Accounts;
+    let mut accounts = usage_view();
+    for item in &mut accounts.claude.items {
+        item.login = Some(format!("{}@example.com", item.name));
+        item.login_expired = true;
+    }
+    accounts.codex.items[0].login = Some("me@example.com".into());
+    s.data.accounts = Some(accounts);
+    let mut rt = Runtime::new(s, view, (1512.0, 814.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let sign_ins = els(&rt)
+        .iter()
+        .filter(|element| element.label.as_deref() == Some("Sign in"))
+        .count();
+    assert_eq!(sign_ins, 2, "both expired Claude rows offer Sign in");
+    let expired = els(&rt)
+        .iter()
+        .filter(|element| element.text.as_deref() == Some("login expired"))
+        .count();
+    assert_eq!(expired, 2, "each expired row says so");
+    click_key(&mut rt, "settings-account-more:claude:aa11bb22");
+    settle(&mut rt);
+    for gone in ["Check login", "Switch login"] {
+        assert!(
+            !els(&rt).iter().any(|e| e.label.as_deref() == Some(gone)),
+            "an expired row's menu has no {gone}"
+        );
+    }
 }
 
 /// An account row keeps one button at most: Sign in while it has no login.
@@ -5266,6 +5304,61 @@ fn dragging_across_terminal_rows_selects_them_and_cmd_c_copies() {
         "no grid padding: {copied:?}"
     );
     assert_eq!(rt.state.notice.as_deref(), Some("Copied to clipboard"));
+}
+
+/// A drag along one drawn row selects that row's text, not a neighbour's:
+/// the pointer's row is the row drawn under it.
+#[test]
+fn dragging_along_one_row_selects_exactly_that_row() {
+    let mut s = State::new(test_handle());
+    let key = seed_session(&mut s, "claude", "/work/repo");
+    s.focus_session_tab(&key);
+    let session = s.session_id(&key).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (_ready_tx, ready_rx) = mpsc::channel();
+    let mut terminal = term::Terminal::new(session, rx, ready_rx);
+    let data: String = (0..60).map(|n| format!("row{n}\r\n")).collect();
+    tx.send(daemon::Output {
+        seq: 0,
+        data: data.into_bytes(),
+    })
+    .unwrap();
+    terminal.feed();
+    attach(&mut s, &key, terminal);
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    rt.poll = Some(poll);
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (cell_w, _) = term::cell_metrics();
+    let rows: Vec<(String, [f32; 4])> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| {
+            let t = e.text.as_deref()?.trim_end();
+            t.starts_with("row").then(|| (t.to_string(), e.rect))
+        })
+        .collect();
+    assert!(rows.len() > 6, "terminal rows are laid out: {}", rows.len());
+    for (text, rect) in [&rows[2], &rows[rows.len() / 2], &rows[rows.len() - 2]] {
+        let y = rect[1] + rect[3] / 2.0;
+        let (x0, x1) = (rect[0] + 2.0, rect[0] + text.len() as f32 * cell_w - 2.0);
+        rt.pointer_move(x0, y);
+        rt.pointer_down(x0, y);
+        rt.pointer_move((x0 + x1) / 2.0, y);
+        rt.pointer_move(x1, y);
+        rt.pointer_up(x1, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.attachments[&key].term.selection_text().as_deref(),
+            Some(text.as_str()),
+            "the drag along {text:?} selected another row"
+        );
+        // Far enough in time that the next press starts a new click run.
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
 }
 
 #[test]

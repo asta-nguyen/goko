@@ -140,6 +140,8 @@ pub struct Frame {
     pub bg: Rgb,
     /// Per row: the terminal wrapped it onto the next.
     pub wraps: Vec<bool>,
+    /// The screen row the frame's first row is (see [`Vt::viewport_top`]).
+    pub top: usize,
 }
 
 /// The scrollback's bounds: whichever is reached first drops the oldest rows.
@@ -1198,6 +1200,7 @@ impl Vt {
                 cursor_cell,
                 bg: bg_default,
                 wraps,
+                top,
             }
         }
     }

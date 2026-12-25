@@ -627,37 +627,46 @@ impl<S: 'static> View<S> {
         let Some(at) = at else { return c };
         let (get, on_select) = (self.d.get_mut.clone(), self.d.on_select.clone());
         let row_at = i as u32;
-        c.cursor(Cursor::Pointer).on_drag(move |s: &mut S, d: &mut Drag, tx| {
-            let st = get(s);
-            match d.phase {
-                Phase::Down => st.press_line(f, at),
-                Phase::Move => {
-                    let Some(r) = st.row_from(row_at, d.y) else { return };
-                    let r = st.rows[r as usize];
-                    if r.file() != f {
-                        return;
+        let note = self.d.get_mut.clone();
+        c.cursor(Cursor::Pointer)
+            .on_layout_tx(move |s: &mut S, rect: [f32; 4], tx: &mut Tx| {
+                note(s).note_number_rect(row_at, rect);
+                tx.live_only();
+            })
+            .on_drag(move |s: &mut S, d: &mut Drag, tx| {
+                let st = get(s);
+                match d.phase {
+                    Phase::Down => st.press_line(f, at),
+                    Phase::Move => {
+                        // The row drawn under the pointer; past the rows in view, rows walked
+                        // at their usual heights from the pressed one.
+                        let at_window = st.row_at_window(d.window_point()[1]);
+                        let Some(r) = at_window.or_else(|| st.row_from(row_at, d.y)) else { return };
+                        let r = st.rows[r as usize];
+                        if r.file() != f {
+                            return;
+                        }
+                        // Unified rows hold one side or both: keep to the pressed side where it can.
+                        let to = st.row_line(r, side).map(|n| LineRef::new(side, n)).or_else(|| {
+                            let other = if side == Side::Old { Side::New } else { Side::Old };
+                            unified.then(|| st.row_line(r, other).map(|n| LineRef::new(other, n))).flatten()
+                        });
+                        if let Some(to) = to {
+                            st.drag_to(f, to);
+                        }
                     }
-                    // Unified rows hold one side or both: keep to the pressed side where it can.
-                    let to = st.row_line(r, side).map(|n| LineRef::new(side, n)).or_else(|| {
-                        let other = if side == Side::Old { Side::New } else { Side::Old };
-                        unified.then(|| st.row_line(r, other).map(|n| LineRef::new(other, n))).flatten()
-                    });
-                    if let Some(to) = to {
-                        st.drag_to(f, to);
+                    Phase::Up => {
+                        if d.cancelled() {
+                            st.cancel_line();
+                            return;
+                        }
+                        let sel = st.release_line();
+                        if let Some(cb) = &on_select {
+                            cb(s, sel, tx);
+                        }
                     }
                 }
-                Phase::Up => {
-                    if d.cancelled() {
-                        st.cancel_line();
-                        return;
-                    }
-                    let sel = st.release_line();
-                    if let Some(cb) = &on_select {
-                        cb(s, sel, tx);
-                    }
-                }
-            }
-        })
+            })
     }
 
     /// The "+" that appears by the numbers of the hovered line.

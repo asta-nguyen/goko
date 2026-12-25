@@ -116,104 +116,6 @@ fn decision<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, BotError> {
     Err(invalid())
 }
 
-#[cfg(test)]
-mod decision_tests {
-    use super::*;
-
-    #[test]
-    fn accepts_one_final_json_verdict_and_rejects_ambiguous_output() {
-        let pass = r#"{"verdict":"pass","rationale":"Checks passed."}"#;
-        let blocked = r#"{"verdict":"blocked","rationale":"Checks could not run."}"#;
-        for reply in [
-            format!(" \n{pass}\n"),
-            format!("Reviewed the commit.\r\n\r\n```json\r\n{pass}\r\n```\n"),
-        ] {
-            assert!(matches!(
-                decision::<Review>(&reply).unwrap().verdict,
-                Verdict::Pass
-            ));
-        }
-        for reply in [
-            "pass".to_owned(),
-            format!("```json\n{pass}\n```\n```json\n{blocked}\n```"),
-            format!("```json\n{pass}\n```\nActually, checks were blocked."),
-            format!("```json\n{pass},\n```"),
-        ] {
-            assert!(decision::<Review>(&reply).is_err(), "{reply}");
-        }
-    }
-
-    #[test]
-    fn accepts_a_bare_final_json_verdict_after_a_transcript() {
-        let pass = r#"{"verdict":"pass","rationale":"Checks passed."}"#;
-        for reply in [
-            format!("Recorded check at sha ba48ade: exit 0, all 3 tests OK.\n\n{pass}"),
-            format!("Recorded check at sha ba48ade: exit 0.\r\n\r\n{pass}\r\n"),
-            format!("Line one.\n{pass}"),
-        ] {
-            assert!(matches!(
-                decision::<Review>(&reply).unwrap().verdict,
-                Verdict::Pass
-            ));
-        }
-    }
-
-    #[test]
-    fn a_quoted_code_block_in_the_transcript_does_not_hide_a_bare_final_verdict() {
-        let reply = "The diff changes:\n```python\nreturn a + b\n```\nChecks passed.\n\n{\"verdict\":\"pass\",\"rationale\":\"ok\"}";
-        assert!(matches!(
-            decision::<Review>(reply).unwrap().verdict,
-            Verdict::Pass
-        ));
-    }
-
-    #[test]
-    fn accepts_a_bare_final_pretty_printed_json_verdict() {
-        let reply = r#"Reviewed the diff.
-
-{
-  "verdict": "changes_requested",
-  "rationale": "The coupon also applies to shipping."
-}"#;
-        assert!(matches!(
-            decision::<Review>(reply).unwrap().verdict,
-            Verdict::ChangesRequested
-        ));
-    }
-
-    #[test]
-    fn rejects_a_bare_json_object_that_is_not_the_end_of_the_reply() {
-        let pass = r#"{"verdict":"pass","rationale":"Checks passed."}"#;
-        for reply in [
-            format!("{pass}\n\nActually, checks were blocked."),
-            format!("Verdict: {pass}"),
-            format!("The verdict is:\nVerdict: {pass}"),
-            "Checks passed.\n\n{\"verdict\":\"pass\",}".to_string(),
-        ] {
-            assert!(decision::<Review>(&reply).is_err(), "{reply}");
-        }
-    }
-
-    #[test]
-    fn accepts_a_pm_plan_as_a_bare_or_fenced_final_object() {
-        let ready = r#"{"decision":"ready","brief":"Apply the coupon","criteria":["All 3 tests pass"],"use_cases":[],"assumptions":[]}"#;
-        for reply in [
-            format!("The brief is testable.\n\n{ready}"),
-            format!("The brief is testable.\n\n```json\n{ready}\n```\n"),
-        ] {
-            match decision::<Plan>(&reply).unwrap() {
-                Plan::Ready(brief) => assert_eq!(brief.brief, "Apply the coupon"),
-                _ => panic!("expected a ready plan"),
-            }
-        }
-        let clarify = r#"{"decision":"clarify","questions":["Which files?"]}"#;
-        match decision::<Plan>(&format!("One question.\n\n{clarify}")).unwrap() {
-            Plan::Clarify { questions } => assert_eq!(questions, ["Which files?"]),
-            _ => panic!("expected a clarify plan"),
-        }
-    }
-}
-
 fn uuid(value: &str) -> Result<(), BotError> {
     if !uuid::Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value) {
         return Err(BotError::invalid("expected a canonical request UUID"));
@@ -1377,4 +1279,102 @@ fn settle(service: &BotService, stage: Stage, step: Step) -> Result<BotTeamRun, 
     )?;
     tx.commit()?;
     Ok(state.run)
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_one_final_json_verdict_and_rejects_ambiguous_output() {
+        let pass = r#"{"verdict":"pass","rationale":"Checks passed."}"#;
+        let blocked = r#"{"verdict":"blocked","rationale":"Checks could not run."}"#;
+        for reply in [
+            format!(" \n{pass}\n"),
+            format!("Reviewed the commit.\r\n\r\n```json\r\n{pass}\r\n```\n"),
+        ] {
+            assert!(matches!(
+                decision::<Review>(&reply).unwrap().verdict,
+                Verdict::Pass
+            ));
+        }
+        for reply in [
+            "pass".to_owned(),
+            format!("```json\n{pass}\n```\n```json\n{blocked}\n```"),
+            format!("```json\n{pass}\n```\nActually, checks were blocked."),
+            format!("```json\n{pass},\n```"),
+        ] {
+            assert!(decision::<Review>(&reply).is_err(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn accepts_a_bare_final_json_verdict_after_a_transcript() {
+        let pass = r#"{"verdict":"pass","rationale":"Checks passed."}"#;
+        for reply in [
+            format!("Recorded check at sha ba48ade: exit 0, all 3 tests OK.\n\n{pass}"),
+            format!("Recorded check at sha ba48ade: exit 0.\r\n\r\n{pass}\r\n"),
+            format!("Line one.\n{pass}"),
+        ] {
+            assert!(matches!(
+                decision::<Review>(&reply).unwrap().verdict,
+                Verdict::Pass
+            ));
+        }
+    }
+
+    #[test]
+    fn a_quoted_code_block_in_the_transcript_does_not_hide_a_bare_final_verdict() {
+        let reply = "The diff changes:\n```python\nreturn a + b\n```\nChecks passed.\n\n{\"verdict\":\"pass\",\"rationale\":\"ok\"}";
+        assert!(matches!(
+            decision::<Review>(reply).unwrap().verdict,
+            Verdict::Pass
+        ));
+    }
+
+    #[test]
+    fn accepts_a_bare_final_pretty_printed_json_verdict() {
+        let reply = r#"Reviewed the diff.
+
+{
+  "verdict": "changes_requested",
+  "rationale": "The coupon also applies to shipping."
+}"#;
+        assert!(matches!(
+            decision::<Review>(reply).unwrap().verdict,
+            Verdict::ChangesRequested
+        ));
+    }
+
+    #[test]
+    fn rejects_a_bare_json_object_that_is_not_the_end_of_the_reply() {
+        let pass = r#"{"verdict":"pass","rationale":"Checks passed."}"#;
+        for reply in [
+            format!("{pass}\n\nActually, checks were blocked."),
+            format!("Verdict: {pass}"),
+            format!("The verdict is:\nVerdict: {pass}"),
+            "Checks passed.\n\n{\"verdict\":\"pass\",}".to_string(),
+        ] {
+            assert!(decision::<Review>(&reply).is_err(), "{reply}");
+        }
+    }
+
+    #[test]
+    fn accepts_a_pm_plan_as_a_bare_or_fenced_final_object() {
+        let ready = r#"{"decision":"ready","brief":"Apply the coupon","criteria":["All 3 tests pass"],"use_cases":[],"assumptions":[]}"#;
+        for reply in [
+            format!("The brief is testable.\n\n{ready}"),
+            format!("The brief is testable.\n\n```json\n{ready}\n```\n"),
+        ] {
+            match decision::<Plan>(&reply).unwrap() {
+                Plan::Ready(brief) => assert_eq!(brief.brief, "Apply the coupon"),
+                _ => panic!("expected a ready plan"),
+            }
+        }
+        let clarify = r#"{"decision":"clarify","questions":["Which files?"]}"#;
+        match decision::<Plan>(&format!("One question.\n\n{clarify}")).unwrap() {
+            Plan::Clarify { questions } => assert_eq!(questions, ["Which files?"]),
+            _ => panic!("expected a clarify plan"),
+        }
+    }
 }
