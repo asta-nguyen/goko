@@ -715,9 +715,14 @@ enabled flag plus command/prompt drafts saved together through `agents_set`
 on the ACP runtime, and Reset removes that agent's stored override
 (`acp::agents_reset`) so the preset is restored instead of being recreated
 by the next store read; Updates names the running version, looks for a newer
-release with a build for this machine (`latest.json` of the latest GitHub release, at startup, every six
-hours and on "Check for updates"; `GOKO_NO_UPDATE_CHECK` stops the automatic
-one) and, when one is out, says so, raises a notice toast once per version,
+release with a build for this machine (`latest.json` of the latest GitHub release, once
+`goko.update_auto` is read at startup, every six hours (30 minutes after a failed
+try) and on "Check for updates"; its "Check for updates automatically" switch
+(`goko.update_auto`) and `GOKO_NO_UPDATE_CHECK` stop the automatic one) and,
+when one is out, says so, shows the update banner under the header
+(`chrome::update_banner`: version, first change, What's new, Later, which skips
+that version in `goko.update_skipped` until a newer one, and Update or the
+install command; "Updating…" and "installed, reopen" while and after it installs),
 shows what changed in it (the `notes` of `latest.json`, the release's
 `CHANGELOG.md` entry, when it has any) and offers "Update now": the installer
 run over this copy (the folder holding `Goko.app` on macOS, the `goko` data

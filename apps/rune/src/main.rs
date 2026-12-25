@@ -299,6 +299,12 @@ pub struct State {
     /// Where "Update now" installs over this copy; `None` when this copy can
     /// only be updated by hand (`update::install_dir`).
     update_dir: Option<std::path::PathBuf>,
+    /// Settings → Updates' switch (`goko.update_auto`): look for a newer
+    /// release at startup and every few hours.
+    update_auto: bool,
+    /// The release the update banner was told to skip ("Later",
+    /// `goko.update_skipped`): it stays quiet until a newer one is out.
+    update_skipped: Option<String>,
     /// The settings page's own state (section, forms, drafts).
     settings: settings::SettingsState,
     /// The appearance choice restored from `goko.theme`.
@@ -351,8 +357,6 @@ impl State {
         // and the session state is driven by synthetic events.
         #[cfg(test)]
         let daemon = daemon::Daemon::spawn_disconnected();
-        #[cfg(not(test))]
-        update::spawn(handle.clone());
         State {
             terminal_branch: Default::default(),
             ink,
@@ -467,6 +471,8 @@ impl State {
             usage_collected: Default::default(),
             update: update::Status::default(),
             update_dir: update::install_dir(),
+            update_auto: true,
+            update_skipped: None,
             settings: settings::SettingsState::default(),
             theme_choice: theme::Theme::Dark,
             os_dark: true,
@@ -1127,6 +1133,26 @@ impl State {
                 }
                 return;
             }
+            // The skipped version comes back first (it was asked for first),
+            // so the banner a startup check raises already knows it.
+            backend::Req::GetSetting { key } if key == update::SKIPPED_KEY => {
+                let raw = match &reply.result {
+                    Ok(backend::ReplyData::Setting(raw)) => raw.as_deref(),
+                    _ => None,
+                };
+                self.update_skipped_loaded(raw);
+                return;
+            }
+            // The automatic update check starts once its switch is known,
+            // whether or not the setting could be read.
+            backend::Req::GetSetting { key } if key == update::AUTO_KEY => {
+                let raw = match &reply.result {
+                    Ok(backend::ReplyData::Setting(raw)) => raw.as_deref(),
+                    _ => None,
+                };
+                self.update_auto_loaded(raw);
+                return;
+            }
             backend::Req::GetSetting { key } if key == settings::SOUND_DONE_KEY => {
                 // Absent stays at the default; only an explicit "0" mutes.
                 if let Ok(backend::ReplyData::Setting(Some(raw))) = &reply.result {
@@ -1480,21 +1506,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     // Overlays (menus, pickers, prompts) collect here and mount above the app.
     let mut layer = Vec::new();
-    let mut root = col()
-        .w_full()
-        .h_full()
-        .fill(ink.bg)
-        .child(chrome::header(s, ink, cx.titlebar_inset()))
-        .child({
-            let body = row().grow(1.0).min_h(0.0).w_full();
-            let bar = sidebar::sidebar(s, ink, &mut layer);
-            let rule = sidebar::separator(s, ink);
-            if s.sidebar_side == sidebar::Side::Left {
-                body.child(bar).child(rule).child(workspace)
-            } else {
-                body.child(workspace).child(rule).child(bar)
-            }
-        });
+    let mut root =
+        col()
+            .w_full()
+            .h_full()
+            .fill(ink.bg)
+            .child(chrome::header(s, ink, cx.titlebar_inset()));
+    if let Some(banner) = chrome::update_banner(s, ink) {
+        root = root.child(banner);
+    }
+    root = root.child({
+        let body = row().grow(1.0).min_h(0.0).w_full();
+        let bar = sidebar::sidebar(s, ink, &mut layer);
+        let rule = sidebar::separator(s, ink);
+        if s.sidebar_side == sidebar::Side::Left {
+            body.child(bar).child(rule).child(workspace)
+        } else {
+            body.child(workspace).child(rule).child(bar)
+        }
+    });
     // Caret-anchored LSP hover card: mounts only once `Cx::caret` has
     // measured the field's caret in window points.
     if s.view == View::Editor
@@ -1716,6 +1746,24 @@ fn setup(s: &mut State, waker: rune::Waker) {
             key: settings::SOUND_DONE_KEY.to_string(),
         }),
     );
+    // The update banner's skipped version, then the automatic-check switch:
+    // its reply starts the background check.
+    let _ = backend::enqueue(
+        &mut s.editor.backend,
+        backend::Job::project(backend::Req::GetSetting {
+            key: update::SKIPPED_KEY.to_string(),
+        }),
+    );
+    let queued = backend::enqueue(
+        &mut s.editor.backend,
+        backend::Job::project(backend::Req::GetSetting {
+            key: update::AUTO_KEY.to_string(),
+        }),
+    );
+    if !queued {
+        // No reply will come to start it, so start it on the default.
+        s.update_auto_loaded(None);
+    }
 }
 
 /// `AppSpec::poll`: drain the daemon's events and the session replies it

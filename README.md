@@ -55,12 +55,14 @@ graceful signal — and the trash, sound, in-app updater, quit veto, and
 
 Intel Macs build from source (below).
 
-Goko → Settings → Updates shows the running version and tells you when a newer
-release is out and what changed in it (set `GOKO_NO_UPDATE_CHECK=1` to stop the
-automatic check). **Update now** installs it over the copy that is running (also
-in `/Applications`); reopen Goko afterwards. A copy it cannot replace (built from
-source, or in a folder you cannot write to) offers the install command to run
-instead.
+Goko looks for a newer release when it starts and every few hours. When one is
+out, a banner under the header says so, with its first change, **What's new**
+(Settings → Updates, with all the changes), **Later** (hide it until a newer
+version is out) and **Update**, which installs it over the copy that is running
+(also in `/Applications`); reopen Goko afterwards. A copy it cannot replace (built
+from source, in a folder you cannot write to, or on Windows) offers the install
+command to run instead. Settings → Updates shows the running version, checks on
+request, and turns the automatic check off (so does `GOKO_NO_UPDATE_CHECK=1`).
 
 ## Prerequisites
 
