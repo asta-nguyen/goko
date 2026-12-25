@@ -423,7 +423,7 @@ fn search_row(s: &State, ink: &Ink, k: &Kit) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
         .child(bar);
     if text_mode && search.filters_open {
-        rows = rows.child(filter_row(s, k));
+        rows = rows.child(filter_row(s, ink, k));
     }
     if text_mode && search.replace_open {
         rows = rows.child(replace_row(s, ink, k));
@@ -432,7 +432,7 @@ fn search_row(s: &State, ink: &Ink, k: &Kit) -> El {
 }
 
 /// Text search's path filters: comma-separated globs.
-fn filter_row(s: &State, k: &Kit) -> El {
+fn filter_row(s: &State, ink: &Ink, k: &Kit) -> El {
     let input = |edit: &rune::edit::TextEdit,
                  placeholder: &'static str,
                  get: fn(&mut State) -> &mut rune::edit::TextEdit| {
@@ -452,14 +452,16 @@ fn filter_row(s: &State, k: &Kit) -> El {
         .pb(6.0)
         .gap(6.0)
         .items_center()
+        .child(theme::txt("Include", T11M_LH, ink.muted).shrink())
         .child(input(
             &s.editor.files.search_fields.include,
-            "Files to include, e.g. src/**, *.rs",
+            "e.g. src/**, *.rs",
             |st| &mut st.editor.files.search_fields.include,
         ))
+        .child(theme::txt("Exclude", T11M_LH, ink.muted).shrink())
         .child(input(
             &s.editor.files.search_fields.exclude,
-            "Files to exclude, e.g. dist, *.min.js",
+            "e.g. dist, *.min.js",
             |st| &mut st.editor.files.search_fields.exclude,
         ))
 }
@@ -491,6 +493,7 @@ fn replace_row(s: &State, ink: &Ink, k: &Kit) -> El {
         .pb(6.0)
         .gap(6.0)
         .items_center()
+        .child(theme::txt("Replace", T11M_LH, ink.muted).shrink())
         .child(
             rune_kit::TextInput::new(&s.editor.files.search_fields.replace)
                 .placeholder(if search.options.regex {

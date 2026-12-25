@@ -1151,7 +1151,9 @@ impl<S: 'static> Code<S> {
             text_input(&code.find.query, QUERY_STYLE)
                 .single_line()
                 .placeholder("Find", ink.muted)
-                .w(180.0)
+                .grow(1.0)
+                .min_w(80.0)
+                .max_w(260.0)
                 .color(ink.text)
                 .caret(ink.text, ink.accent.alpha(0.3))
                 .on_edit(move |st: &mut S| -> &mut TextEdit { &mut get_mut(st).find.query })
@@ -1189,7 +1191,7 @@ impl<S: 'static> Code<S> {
                     }
                 }),
         );
-        bar = bar.child(theme::txt(&code.find.count_label(), T12, ink.muted).min_w(58.0));
+        bar = bar.child(theme::txt(&code.find.count_label(), T12, ink.muted).min_w(48.0));
         let o = code.find.options;
         type Flip = fn(&mut CodeState, &mut Tx);
         let toggles: [(&str, &str, char, bool, Flip); 4] = [
@@ -1219,33 +1221,53 @@ impl<S: 'static> Code<S> {
                     .on_press(move |st: &mut S, tx: &mut rune::Tx| flip(get_mut(st), tx)),
             );
         }
-        bar = bar.child(theme::btn_sm("Prev", None, false, ink).on_press(
-            move |st: &mut S, tx: &mut rune::Tx| {
-                let _ = get_mut(st).find_prev(tx);
-            },
-        ));
-        bar = bar.child(theme::btn_sm("Next", None, false, ink).on_press(
-            move |st: &mut S, tx: &mut rune::Tx| {
-                let _ = get_mut(st).find_next(tx);
-            },
-        ));
+        bar = bar.child(
+            theme::btn_sm("↑", None, false, ink)
+                .label("Previous match (Shift+Enter)")
+                .help("Previous match (Shift+Enter)")
+                .on_press(move |st: &mut S, tx: &mut rune::Tx| {
+                    let _ = get_mut(st).find_prev(tx);
+                }),
+        );
+        bar = bar.child(
+            theme::btn_sm("↓", None, false, ink)
+                .label("Next match (Enter)")
+                .help("Next match (Enter)")
+                .on_press(move |st: &mut S, tx: &mut rune::Tx| {
+                    let _ = get_mut(st).find_next(tx);
+                }),
+        );
         // Opens the replace row; the row's own buttons take over from there
         // (Close or Esc hides both).
         if !code.read_only && !code.find.replace_open {
-            bar = bar.child(theme::btn_sm("Replace…", None, false, ink).on_press(
-                move |st: &mut S| {
+            bar = bar.child(
+                theme::search_toggle(
+                    "⇄",
+                    "Replace",
+                    if cfg!(target_os = "macos") {
+                        "⌥⌘F"
+                    } else {
+                        "Ctrl+H"
+                    },
+                    false,
+                    ink,
+                )
+                .on_press(move |st: &mut S| {
                     let find = &mut get_mut(st).find;
                     find.replace_open = true;
                     find.query.focused = false;
                     find.replacement.focused = true;
-                },
-            ));
+                }),
+            );
         }
-        bar.child(theme::btn_sm("Close", None, false, ink).on_press(
-            move |st: &mut S, tx: &mut rune::Tx| {
-                get_mut(st).close_find(tx);
-            },
-        ))
+        bar.child(
+            theme::btn_sm("✕", None, false, ink)
+                .label("Close (Escape)")
+                .help("Close (Escape)")
+                .on_press(move |st: &mut S, tx: &mut rune::Tx| {
+                    get_mut(st).close_find(tx);
+                }),
+        )
     }
 
     /// Replace row under the find bar: the replacement field, Replace (one
