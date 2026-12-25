@@ -25,6 +25,7 @@ fn agent_view(named: &[(&str, &str, &str)]) -> AgentView {
         dir: "/home/.claude".into(),
         is_default: true,
         login: None,
+        login_expired: false,
         unshared: Vec::new(),
     }];
     items.extend(named.iter().map(|(id, name, dir)| AccountView {
@@ -33,6 +34,7 @@ fn agent_view(named: &[(&str, &str, &str)]) -> AgentView {
         dir: (*dir).into(),
         is_default: false,
         login: None,
+        login_expired: false,
         unshared: Vec::new(),
     }));
     AgentView {

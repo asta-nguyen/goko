@@ -320,6 +320,19 @@ impl State {
         );
     }
 
+    /// Sign the Default account in again after its login expired, in a
+    /// terminal running the agent's own login command. Default's login is the
+    /// one the user's own terminals use, so it runs with Goko's environment
+    /// as it is, like a Default tab.
+    fn sign_in_default(&mut self, agent: &str, dir: &str) {
+        self.launch_account_script(
+            dir,
+            true,
+            "Sign in · Default".to_string(),
+            account_script(agent, dir, true, AccountAction::SignIn),
+        );
+    }
+
     /// Log out of this profile, then sign in again with another account.
     fn reauth_account(&mut self, agent: &str, dir: &str, name: &str) {
         self.launch_account_script(
@@ -931,6 +944,7 @@ fn accounts_section(s: &State, ink: &Ink) -> El {
 #[derive(Clone, Copy)]
 enum AccountAction {
     Check,
+    SignIn,
     Reauth,
 }
 
@@ -972,6 +986,7 @@ fn account_script(agent: &str, dir: &str, is_default: bool, action: AccountActio
     };
     match action {
         AccountAction::Check => script.push_str(check),
+        AccountAction::SignIn => script.push_str(login),
         AccountAction::Reauth => script.push_str(&format!("{logout}; {login}")),
     }
     script
@@ -1085,15 +1100,20 @@ fn agent_card(s: &State, ink: &Ink, agent: &str, title: &str) -> El {
 /// Shown for an account's login when it has none.
 const NOT_SIGNED_IN: &str = "not signed in";
 
-/// Whether the row offers Sign in: a named account with no login, or one
-/// whose login Goko cannot read. Default signs in from a terminal —
-/// `accounts::sign_in_launch` refuses it.
+/// Shown before who an account was signed in as once its login expired.
+const LOGIN_EXPIRED: &str = "login expired";
+
+/// Whether the row offers Sign in: any account whose login expired, or a
+/// named account with no login or one whose login Goko cannot read. Default
+/// otherwise signs in from a terminal — `accounts::sign_in_launch` refuses
+/// it.
 fn needs_sign_in(item: &app_core::accounts::AccountView) -> bool {
-    !item.is_default
-        && item
-            .login
-            .as_deref()
-            .is_none_or(|login| login == NOT_SIGNED_IN)
+    item.login_expired
+        || (!item.is_default
+            && item
+                .login
+                .as_deref()
+                .is_none_or(|login| login == NOT_SIGNED_IN))
 }
 
 /// What an account's "More" menu holds.
@@ -1113,7 +1133,9 @@ fn account_menu_items(item: &app_core::accounts::AccountView) -> Vec<AccountMenu
     if item.login.is_none() {
         items.push(AccountMenuItem::CheckLogin);
     }
+    // An expired login already shows Sign in, which serves the same end.
     if !item.is_default
+        && !item.login_expired
         && item
             .login
             .as_deref()
@@ -1241,12 +1263,19 @@ fn account_row(
                 .min_w(0.0)
                 .child({
                     // The name, then who it is signed in as when the agent
-                    // keeps a readable identity; signed out reads as a warning.
+                    // keeps a readable identity; signed out or an expired
+                    // login reads as a warning.
                     let mut line = row()
                         .min_w(0.0)
                         .gap(6.0)
                         .items_center()
                         .child(theme::txt(&item.name, T12M, ink.text));
+                    if item.login_expired {
+                        line = line.child(
+                            theme::txt(LOGIN_EXPIRED, T12, ink.warning)
+                                .help("The agent could not renew this login; sign in again"),
+                        );
+                    }
                     if let Some(login) = &item.login {
                         let tone = if login == NOT_SIGNED_IN {
                             ink.warning
@@ -1326,15 +1355,25 @@ fn account_row(
                 })),
         );
     }
-    // At most one button per row: Sign in while the account has no login
-    // (or Goko cannot read it). Everything else waits in the row's menu, and
+    // At most one button per row: Sign in while the account has no login,
+    // Goko cannot read it, or it expired. Everything else waits in the row's menu, and
     // the dot picks the account for new tabs.
     let mut actions = row().gap(4.0).items_center();
     if needs_sign_in(item) {
         let agent = agent.to_string();
         let id = item.id.clone();
-        actions = actions.child(ghost("Sign in", ink).on_press(move |s: &mut State| {
-            s.request_sign_in(&agent, &id);
+        let dir = item.dir.clone();
+        let is_default = item.is_default;
+        let mut button = ghost("Sign in", ink);
+        if item.login_expired {
+            button = button.help("The login expired: sign in again in a terminal");
+        }
+        actions = actions.child(button.on_press(move |s: &mut State| {
+            if is_default {
+                s.sign_in_default(&agent, &dir);
+            } else {
+                s.request_sign_in(&agent, &id);
+            }
         }));
     }
     if !account_menu_items(item).is_empty() {
@@ -1851,6 +1890,7 @@ mod tests {
                     dir: "/me/.claude".into(),
                     is_default: true,
                     login: None,
+                    login_expired: false,
                     unshared: Vec::new(),
                 }],
             },
@@ -1862,6 +1902,7 @@ mod tests {
                     dir: "/me/.codex".into(),
                     is_default: true,
                     login: None,
+                    login_expired: false,
                     unshared: Vec::new(),
                 }],
             },
@@ -1962,6 +2003,13 @@ mod tests {
 
     #[test]
     fn a_reauth_script_logs_out_before_logging_in() {
+        let claude = account_script("claude", "/me/.claude", true, AccountAction::SignIn);
+        assert_eq!(
+            claude, "claude auth login",
+            "Default keeps Goko's own environment"
+        );
+        let codex = account_script("codex", "/tmp/work", false, AccountAction::SignIn);
+        assert_eq!(codex, "export CODEX_HOME='/tmp/work'; codex login");
         let devin = account_script("devin", "/tmp/work", false, AccountAction::Reauth);
         assert!(devin.ends_with("devin auth logout; devin auth login"));
         let claude = account_script("claude", "/tmp/work", false, AccountAction::Reauth);

@@ -13,8 +13,6 @@ use super::{bearer, read_json, rfc3339_utc, text_of, Env, Outcome, Outside, Requ
 use crate::usage_records::{UsageRecord, UsageWindow};
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-/// The Keychain item Claude Code keeps its default sign-in under on macOS.
-const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 
 pub(super) fn collect(env: &Env, outside: &dyn Outside) -> Outcome {
     let Some(dir) = config_dir(env) else {
@@ -90,26 +88,15 @@ fn login(env: &Env, dir: &Path, outside: &dyn Outside) -> Option<Value> {
         .cloned()
 }
 
-/// The Keychain item Claude Code stores a folder's sign-in under on macOS:
-/// the plain name for `~/.claude` reached without `CLAUDE_CONFIG_DIR`, and
-/// for any folder `CLAUDE_CONFIG_DIR` names — every named account — the name
-/// plus `-` and the first 8 hex digits of the SHA-256 of that folder path,
-/// so each account keeps its own sign-in.
+/// The Keychain item Claude Code stores a folder's sign-in under on macOS
+/// ([`crate::claude_login::keychain_service`]): the plain name only for
+/// `~/.claude` reached without `CLAUDE_CONFIG_DIR`.
 fn keychain_service(env: &Env, dir: &Path) -> String {
     let pointed = env
         .path_var("CLAUDE_CONFIG_DIR")
         .filter(|path| !path.as_os_str().is_empty());
-    if pointed.is_none() && Some(dir) == default_dir(env).as_deref() {
-        return KEYCHAIN_SERVICE.to_string();
-    }
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
-    let hex: String = digest
-        .iter()
-        .take(4)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("{KEYCHAIN_SERVICE}-{hex}")
+    let plain = pointed.is_none() && Some(dir) == default_dir(env).as_deref();
+    crate::claude_login::keychain_service(dir, plain)
 }
 
 /// The rate-limit tier. The credentials carry the tier their token was minted
