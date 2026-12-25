@@ -49,6 +49,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.view != View::Editor || modal(s) {
         return false;
     }
+    if crate::editor::lsp::completion_key(s, ev, tx) {
+        return true;
+    }
     if quick_open::chord(s, ev) {
         return true;
     }
@@ -123,9 +126,15 @@ fn mounted_editables(s: &State) -> Vec<&TextEdit> {
         Section::Files => {
             v.push(&e.files.filter);
             v.push(&e.files.search_edit);
+            if let Some(inline) = &e.files.inline {
+                v.push(&inline.edit);
+            }
             if let Some(d) = e.doc.as_ref().filter(|d| d.kind == DocKind::Text) {
                 if d.editable() {
                     v.push(&d.code.edit);
+                }
+                if let Some(cmd) = &d.code.vim_cmd {
+                    v.push(&cmd.input);
                 }
                 if d.code.find.open {
                     v.push(&d.code.find.query);
@@ -156,13 +165,20 @@ fn mounted_editables_mut(s: &mut State) -> Vec<&mut TextEdit> {
         Section::Files => {
             v.push(&mut e.files.filter);
             v.push(&mut e.files.search_edit);
+            if let Some(inline) = e.files.inline.as_mut() {
+                v.push(&mut inline.edit);
+            }
             if let Some(d) = e.doc.as_mut().filter(|d| d.kind == DocKind::Text) {
                 let editable = d.editable();
+                let code = &mut d.code;
                 if editable {
-                    v.push(&mut d.code.edit);
+                    v.push(&mut code.edit);
                 }
-                if d.code.find.open {
-                    let find = &mut d.code.find;
+                if let Some(cmd) = code.vim_cmd.as_mut() {
+                    v.push(&mut cmd.input);
+                }
+                if code.find.open {
+                    let find = &mut code.find;
                     let replace_open = find.replace_open;
                     v.push(&mut find.query);
                     if replace_open {

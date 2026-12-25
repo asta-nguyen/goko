@@ -182,6 +182,50 @@ pub struct FilesState {
     pub actions_open: bool,
     /// The code surface's context menu: where the secondary press landed.
     pub code_menu: Option<(f32, f32)>,
+    /// A name being typed in the tree itself: a new entry or a rename.
+    pub inline: Option<InlineEdit>,
+    /// Entries copied or cut in the tree, waiting for Paste.
+    pub clipboard: Option<FileClip>,
+    /// The folder files dragged in from another app would land in (`""` is
+    /// the checkout root); `None` while no such drag is over the tree.
+    pub drop_target: Option<String>,
+}
+
+/// The tree row that stands in for an entry being created, under its folder.
+pub const NEW_ENTRY: &str = "\u{1}new";
+
+/// A name typed in place in the Files tree.
+pub struct InlineEdit {
+    pub kind: InlineKind,
+    pub edit: TextEdit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineKind {
+    /// A new file or folder in `dir` (`""` is the root); the name may hold
+    /// `/` to make folders on the way.
+    New { dir: String, folder: bool },
+    /// A new name for the entry `id`.
+    Rename { id: String },
+}
+
+impl InlineKind {
+    /// The tree row the field sits on.
+    pub fn row_id(&self) -> String {
+        match self {
+            InlineKind::New { dir, .. } if dir.is_empty() => NEW_ENTRY.to_string(),
+            InlineKind::New { dir, .. } => format!("{dir}/{NEW_ENTRY}"),
+            InlineKind::Rename { id } => id.clone(),
+        }
+    }
+}
+
+/// Entries put on the tree's clipboard with Copy or Cut.
+#[derive(Clone, Debug)]
+pub struct FileClip {
+    pub checkout_key: String,
+    pub ids: Vec<String>,
+    pub cut: bool,
 }
 
 /// A tree row's context menu, opened by a secondary press at (`x`, `y`).
@@ -725,6 +769,9 @@ impl EditorState {
                 menu: None,
                 actions_open: false,
                 code_menu: None,
+                inline: None,
+                clipboard: None,
+                drop_target: None,
             },
             indexer,
             branch: Default::default(),

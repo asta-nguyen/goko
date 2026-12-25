@@ -37,9 +37,10 @@ use app_core::git_view::{GitViewConflictSides, GitViewLineChange};
 use crate::editor::blame;
 use crate::editor::comment;
 use crate::editor::conflict::{self, Choice, Conflict};
+use crate::editor::edit_ops;
 use crate::editor::find::FindState;
 use crate::editor::go_to_definition as gtd;
-use crate::editor::indent::{self, IndentUnit, UnitChoice};
+use crate::editor::indent::{self, IndentEdit, IndentUnit, UnitChoice};
 use crate::editor::syntax::{self, HighlightResult};
 use crate::editor::vim;
 use crate::theme::{self, Ink, T11M_LH, T12, T128};
@@ -70,10 +71,12 @@ pub enum VimCommand {
     Line(u64),
 }
 
-/// The `:` command bar's state.
+/// The `:` command bar's state. The same bar asks for a line number when
+/// "go to line" opens it (`go_to_line`), with or without Vim.
 pub struct VimCmd {
     pub input: TextEdit,
     pub error: Option<String>,
+    pub go_to_line: bool,
 }
 
 impl VimCmd {
@@ -81,6 +84,7 @@ impl VimCmd {
         VimCmd {
             input: TextEdit::new(""),
             error: None,
+            go_to_line: false,
         }
     }
 }
@@ -101,6 +105,8 @@ const QUERY_STYLE: TextStyle = TextStyle::new(12.0, 400.0).mono();
 /// Rendered match highlights are capped so huge files stay cheap; matches
 /// past the cap still navigate through `find_next`/`find_prev`.
 const MAX_MATCH_HIGHLIGHTS: usize = 512;
+/// Findings drawn as underlines; a file with more shows the first ones.
+const MAX_DIAGNOSTIC_MARKS: usize = 2000;
 
 /// A go-to-definition request: the token under the pointer or caret and its
 /// document byte range. The parent resolves it (imports via
@@ -112,6 +118,24 @@ pub struct GoToRequest {
     /// Document byte range of the token text (exclusive end).
     pub from: usize,
     pub to: usize,
+}
+
+/// How serious a language server's finding is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+}
+
+/// A language server's finding on a byte range of the document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Diagnostic {
+    pub range: Range<usize>,
+    pub severity: Severity,
+    pub message: String,
+    pub source: Option<String>,
 }
 
 /// Code-surface state owned by the parent's editor state. Generic-free: the
@@ -178,6 +202,10 @@ pub struct CodeState {
     pub vim_search: Option<(usize, bool)>,
     /// The `:` command bar while it is open.
     pub vim_cmd: Option<VimCmd>,
+    /// The language server's findings for this document, newest publish.
+    /// Edits made since keep the old ranges until the server publishes
+    /// again; drawing clamps them to the text.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 impl CodeState {
@@ -212,6 +240,7 @@ impl CodeState {
             vim_insert: None,
             vim_search: None,
             vim_cmd: None,
+            diagnostics: Vec::new(),
         };
         c.load(path, text);
         c
@@ -436,6 +465,128 @@ impl CodeState {
         self.edit.focused = false;
     }
 
+    /// ⌃G: the command bar as a "go to line" prompt.
+    pub fn open_go_to_line(&mut self) {
+        let mut cmd = VimCmd::new();
+        cmd.input.focused = true;
+        cmd.go_to_line = true;
+        self.vim_cmd = Some(cmd);
+        self.edit.focused = false;
+    }
+
+    /// Put the caret at 1-based `line` (and `col`) and scroll it into view.
+    pub fn go_to_line(&mut self, line: usize, col: Option<usize>, tx: &mut Tx) {
+        let at = edit_ops::line_byte(&self.edit.text, line, col);
+        self.edit.clear_extra_carets();
+        self.edit.set_selection(at, at);
+        if !self.read_only {
+            self.edit.focused = true;
+        }
+        self.reveal_nonce += 1;
+        let idx = self.edit.line_of_byte(at);
+        let y = self.reveal_scroll_y(idx, self.scroll_size.get()[1]);
+        tx.scroll_to_instant(self.scroll_key(), 0.0, y);
+    }
+
+    /// The findings drawn on the text: ranges clamped to it and widened to
+    /// one character when a server marks a point.
+    pub fn diagnostic_ranges(&self) -> Vec<(Range<usize>, Severity)> {
+        let text = &self.edit.text;
+        let fit = |mut at: usize| {
+            at = at.min(text.len());
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        self.diagnostics
+            .iter()
+            .take(MAX_DIAGNOSTIC_MARKS)
+            .filter_map(|d| {
+                let start = fit(d.range.start);
+                let mut end = fit(d.range.end).max(start);
+                if end == start {
+                    end = text[start..]
+                        .chars()
+                        .next()
+                        .filter(|c| *c != '\n')
+                        .map_or(start, |c| start + c.len_utf8());
+                }
+                (end > start).then_some((start..end, d.severity))
+            })
+            .collect()
+    }
+
+    /// The findings that cover the caret, worst first.
+    pub fn diagnostics_at_caret(&self) -> Vec<&Diagnostic> {
+        let at = self.edit.focus;
+        let mut hits: Vec<&Diagnostic> = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.range.start <= at && at <= d.range.end.max(d.range.start + 1))
+            .collect();
+        hits.sort_by_key(|d| d.severity);
+        hits
+    }
+
+    /// Counts of errors and warnings, for the status line.
+    pub fn problem_counts(&self) -> (usize, usize) {
+        let errors = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count();
+        let warnings = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .count();
+        (errors, warnings)
+    }
+
+    /// F8 / ⇧F8: put the caret on the next (or previous) finding, wrapping.
+    pub fn step_problem(&mut self, forward: bool, tx: &mut Tx) -> bool {
+        let at = self.edit.focus;
+        let mut starts: Vec<usize> = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity <= Severity::Warning)
+            .map(|d| d.range.start.min(self.edit.text.len()))
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let target = if forward {
+            starts.iter().find(|s| **s > at).or(starts.first())
+        } else {
+            starts.iter().rev().find(|s| **s < at).or(starts.last())
+        };
+        let Some(&target) = target else {
+            return false;
+        };
+        self.edit.clear_extra_carets();
+        self.edit.set_selection(target, target);
+        if !self.read_only {
+            self.edit.focused = true;
+        }
+        self.reveal_nonce += 1;
+        let idx = self.edit.line_of_byte(target);
+        let y = self.reveal_scroll_y(idx, self.scroll_size.get()[1]);
+        tx.scroll_to_instant(self.scroll_key(), self.scroll_pos.get()[0], y);
+        true
+    }
+
+    /// 1-based line and column of the primary caret, with the count of
+    /// selected characters and of carets, for the status line.
+    pub fn caret_status(&self) -> (usize, usize, usize, usize) {
+        let focus = self.edit.focus.min(self.edit.text.len());
+        let idx = self.edit.line_of_byte(focus);
+        let start = self.edit.line_range(idx).start.min(focus);
+        let col = self.edit.text[start..focus].chars().count() + 1;
+        let (a, b) = self.edit.range();
+        let selected = self.edit.text[a.min(b)..a.max(b)].chars().count();
+        (idx + 1, col, selected, self.edit.carets().len())
+    }
+
     /// Escape in the command bar: close it and return focus to the code.
     pub fn close_cmd_vim(&mut self) {
         self.vim_cmd = None;
@@ -448,6 +599,20 @@ impl CodeState {
     /// unknown-command message. Returns the host action, if any.
     pub fn submit_cmd_vim(&mut self, tx: &mut Tx) -> Option<VimCommand> {
         let text = self.vim_cmd.as_ref()?.input.text.trim().to_string();
+        if self.vim_cmd.as_ref().is_some_and(|c| c.go_to_line) {
+            match edit_ops::parse_line_target(&text) {
+                Some((line, col)) => {
+                    self.vim_cmd = None;
+                    self.go_to_line(line, col, tx);
+                }
+                None => {
+                    if let Some(cmd) = self.vim_cmd.as_mut() {
+                        cmd.error = Some("Type a line number, or line:column".into());
+                    }
+                }
+            }
+            return None;
+        }
         match parse_vim_command(&text) {
             Some(VimCommand::Line(line)) => {
                 self.vim_cmd = None;
@@ -720,7 +885,11 @@ pub struct Code<S> {
     on_secondary: Option<PressCallback<S>>,
     on_vim_command: Option<VimCommandCallback<S>>,
     preempt_key: Option<KeyCallback<S>>,
+    status_extra: Option<StatusCallback<S>>,
 }
+
+/// Extra status-line content the host draws (language-server state).
+type StatusCallback<S> = Rc<dyn Fn(&S, &Ink) -> El>;
 
 impl<S: 'static> Code<S> {
     pub fn new(get: fn(&S) -> &CodeState, get_mut: fn(&mut S) -> &mut CodeState) -> Code<S> {
@@ -736,6 +905,7 @@ impl<S: 'static> Code<S> {
             on_blame_open: None,
             on_send: None,
             on_history: None,
+            status_extra: None,
             on_secondary: None,
             on_vim_command: None,
             preempt_key: None,
@@ -746,6 +916,12 @@ impl<S: 'static> Code<S> {
     /// commit) — the place to mark drafts dirty or schedule a save.
     pub fn on_changed(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Code<S> {
         self.on_changed = Some(Rc::new(f));
+        self
+    }
+
+    /// Host content for the status line, after the caret position.
+    pub fn status_extra(mut self, f: impl Fn(&S, &Ink) -> El + 'static) -> Code<S> {
+        self.status_extra = Some(Rc::new(f));
         self
     }
 
@@ -1041,12 +1217,24 @@ impl<S: 'static> Code<S> {
             .items_center()
             .fill(ink.panel)
             .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
-            .child(theme::txt(":", T12, ink.muted));
+            .child(theme::txt(
+                if cmd.go_to_line { "Go to line" } else { ":" },
+                T12,
+                ink.muted,
+            ));
+        let lines = code.line_count();
         bar = bar.child(
             text_input(&cmd.input, QUERY_STYLE)
                 .single_line()
                 .key(VIM_CMD_KEY)
-                .placeholder("Command", ink.muted)
+                .placeholder(
+                    &if cmd.go_to_line {
+                        format!("1 to {lines}, or line:column")
+                    } else {
+                        "Command".to_string()
+                    },
+                    ink.muted,
+                )
                 .w(260.0)
                 .color(ink.text)
                 .caret(ink.text, ink.accent.alpha(0.3))
@@ -1299,6 +1487,56 @@ impl<S: 'static> Code<S> {
             .items_center()
             .justify_end()
             .border_sides([1.0, 0.0, 0.0, 0.0], ink.border);
+        // Where the caret is, VS Code-style, so a line number read in an
+        // error message can be matched at a glance.
+        let (line, col, selected, carets) = code.caret_status();
+        let mut place = format!("Ln {line}, Col {col}");
+        if carets > 1 {
+            place.push_str(&format!("  ·  {carets} carets"));
+        } else if selected > 0 {
+            place.push_str(&format!("  ({selected} selected)"));
+        }
+        bar = bar.child(theme::txt(&place, T128, ink.muted).key("goko-code-caret-status"));
+        if let Some(lang) = code.language() {
+            bar = bar.child(theme::txt(lang, T128, ink.muted));
+        }
+        bar = bar.child(theme::txt(
+            edit_ops::line_ending_label(&code.edit.text),
+            T128,
+            ink.muted,
+        ));
+        let (errors, warnings) = code.problem_counts();
+        if errors + warnings > 0 {
+            let get_mut = self.get_mut;
+            let mut problems = row()
+                .key("goko-code-problems")
+                .gap(6.0)
+                .items_center()
+                .role("button")
+                .label("Go to the next problem (F8)")
+                .hover(ink.text.alpha(0.06))
+                .radius(4.0)
+                .px(4.0)
+                .on_press(move |st: &mut S, tx: &mut Tx| {
+                    get_mut(st).step_problem(true, tx);
+                });
+            if errors > 0 {
+                problems =
+                    problems.child(theme::txt(&format!("\u{2715} {errors}"), T128, ink.danger));
+            }
+            if warnings > 0 {
+                problems = problems.child(theme::txt(
+                    &format!("\u{26A0} {warnings}"),
+                    T128,
+                    ink.warning,
+                ));
+            }
+            bar = bar.child(problems);
+        }
+        if let Some(extra) = &self.status_extra {
+            bar = bar.child(extra(s, ink));
+        }
+        bar = bar.child(rune::spacer());
         if code.vim.enabled && !code.read_only {
             let mode = code.vim.mode;
             bar = bar.child(theme::txt(
@@ -1314,7 +1552,6 @@ impl<S: 'static> Code<S> {
             if !pending.is_empty() {
                 bar = bar.child(theme::txt(&pending, T128, ink.muted));
             }
-            bar = bar.child(rune::spacer());
         }
         bar = bar.child(self.send_chip(ink));
         if self.on_history.is_some() {
@@ -1441,6 +1678,7 @@ impl<S: 'static> Code<S> {
         if let Some(range) = code.vim_visual_range() {
             highlights.push(TextHighlight::new(range, ink.accent.alpha(0.25)));
         }
+        let decorations = diagnostic_decorations(code, ink);
         if code.read_only {
             return text(code.edit.text.as_str())
                 .font(CODE_STYLE)
@@ -1448,7 +1686,8 @@ impl<S: 'static> Code<S> {
                 .key(TEXT_KEY)
                 .selectable(true)
                 .spans(spans)
-                .text_highlights(highlights);
+                .text_highlights(highlights)
+                .text_decorations(decorations);
         }
         let get_mut = self.get_mut;
         let on_changed = self.on_changed.clone();
@@ -1472,6 +1711,7 @@ impl<S: 'static> Code<S> {
             .key(FIELD_KEY)
             .spans(spans)
             .text_highlights(highlights)
+            .text_decorations(decorations)
             .on_edit(move |st: &mut S| -> &mut TextEdit { &mut get_mut(st).edit })
             .on_input_change(move |st: &mut S, tx: &mut Tx| {
                 // Native input (an IME commit, a paste) must not edit outside
@@ -1646,6 +1886,9 @@ fn field_key<S: 'static>(
             return true;
         }
     }
+    if edit_key(st, ev, tx, get_mut, on_changed) {
+        return true;
+    }
     if ev.is_command('s') {
         if let Some(cb) = on_save {
             cb(st, tx);
@@ -1704,6 +1947,156 @@ fn field_key<S: 'static>(
         return true;
     }
     false
+}
+
+/// Wavy underlines for the language server's findings: red errors, amber
+/// warnings, blue notes, dotted hints.
+fn diagnostic_decorations(code: &CodeState, ink: &Ink) -> Vec<rune::TextDecoration> {
+    code.diagnostic_ranges()
+        .into_iter()
+        .map(|(range, severity)| {
+            let d = rune::TextDecoration::underline(range);
+            match severity {
+                Severity::Error => d.wavy().color(ink.danger),
+                Severity::Warning => d.wavy().color(ink.warning),
+                Severity::Info => d.wavy().color(ink.accent),
+                Severity::Hint => d.dotted().color(ink.muted),
+            }
+        })
+        .collect()
+}
+
+/// Apply an [`edit_ops`] plan as one undo step; a plan that changes no text
+/// only moves the caret.
+fn apply_plan<S: 'static>(
+    st: &mut S,
+    tx: &mut Tx,
+    get_mut: fn(&mut S) -> &mut CodeState,
+    on_changed: &Option<StateCallback<S>>,
+    e: IndentEdit,
+) {
+    let code = get_mut(st);
+    if e.start == e.end && e.text.is_empty() {
+        code.edit.set_selection(e.anchor, e.focus);
+        return;
+    }
+    code.edit.set_selection(e.start, e.end);
+    code.edit.insert(&e.text);
+    code.edit.set_selection(e.anchor, e.focus);
+    notify_changed(st, tx, get_mut, on_changed);
+    get_mut(st).scroll_to_caret(tx);
+}
+
+/// Whether `ev` is the "go to line" chord: ⌃G on macOS (⌘G finds the next
+/// match there), Ctrl+G elsewhere while the find bar is closed.
+fn is_go_to_line(ev: &KeyEvent, find_open: bool) -> bool {
+    if cfg!(target_os = "macos") {
+        ev.mods.ctrl
+            && !ev.mods.cmd
+            && !ev.mods.alt
+            && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("g") || t == "\u{7}")
+    } else {
+        ev.is_command('g') && !ev.mods.shift && !ev.mods.alt && !find_open
+    }
+}
+
+/// The everyday editing chords: bracket and quote pairs, ⌥↑/⌥↓ move lines,
+/// ⇧⌥↑/⇧⌥↓ copy lines, ⌘D / ⇧⌘L add carets on the next / every match,
+/// ⌥⌘↑/⌥⌘↓ add a caret above / below, Escape keeps one caret, ⌃G goes to a
+/// line. Pairs and line moves stand aside while an IME composes or several
+/// carets are active, where the native field already edits every caret.
+fn edit_key<S: 'static>(
+    st: &mut S,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    get_mut: fn(&mut S) -> &mut CodeState,
+    on_changed: &Option<StateCallback<S>>,
+) -> bool {
+    let code = get_mut(st);
+    if code.read_only || code.edit.is_composing() {
+        return false;
+    }
+    if is_go_to_line(ev, code.find.open) {
+        code.open_go_to_line();
+        return true;
+    }
+    if ev.key == Key::Function(8) && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+        code.step_problem(!ev.mods.shift, tx);
+        return true;
+    }
+    let m = ev.mods;
+    // ⌘D: select the word, then add the next match. ⇧⌘L: every match.
+    // ⌃⌘D is macOS's Look Up.
+    if ev.is_command('d') && !m.alt && !m.shift && !(cfg!(target_os = "macos") && m.ctrl) {
+        code.edit.add_next_occurrence();
+        code.scroll_to_caret(tx);
+        return true;
+    }
+    if ev.is_command('l') && m.shift && !m.alt {
+        code.edit.add_next_occurrence();
+        let mut guard = 0;
+        while code.edit.add_next_occurrence() && guard < 10_000 {
+            guard += 1;
+        }
+        return true;
+    }
+    let vertical = matches!(ev.key, Key::Up | Key::Down);
+    let down = ev.key == Key::Down;
+    // ⌥⌘↑/⌥⌘↓ (Ctrl+Alt+↑/↓ elsewhere): a caret on the line above/below.
+    if vertical && m.alt && (m.cmd || (cfg!(not(target_os = "macos")) && m.ctrl)) && !m.shift {
+        if down {
+            code.edit.add_caret_below(None);
+        } else {
+            code.edit.add_caret_above(None);
+        }
+        code.scroll_to_caret(tx);
+        return true;
+    }
+    if ev.key == Key::Escape && code.edit.has_extra_carets() && !code.find.open {
+        code.edit.clear_extra_carets();
+        return true;
+    }
+    if code.edit.has_extra_carets() {
+        return false;
+    }
+    let (a, b) = code.edit.range();
+    if vertical && m.alt && !m.cmd && !m.ctrl {
+        let plan = if m.shift {
+            Some(edit_ops::plan_duplicate_lines(
+                &code.edit.text,
+                code.edit.anchor,
+                code.edit.focus,
+                down,
+            ))
+        } else {
+            edit_ops::plan_move_lines(&code.edit.text, code.edit.anchor, code.edit.focus, down)
+        };
+        if let Some(e) = plan {
+            apply_plan(st, tx, get_mut, on_changed, e);
+        }
+        return true;
+    }
+    if m.cmd || m.ctrl || (m.alt && cfg!(not(target_os = "macos"))) {
+        return false;
+    }
+    let plan = match &ev.key {
+        Key::Text(t) => {
+            let mut chars = t.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => edit_ops::plan_type(&code.edit.text, a, b, c),
+                _ => None,
+            }
+        }
+        Key::Backspace if !m.shift => edit_ops::plan_backspace(&code.edit.text, a, b),
+        _ => None,
+    };
+    match plan {
+        Some(e) => {
+            apply_plan(st, tx, get_mut, on_changed, e);
+            true
+        }
+        None => false,
+    }
 }
 
 /// The key the Vim engine sees, or `None` when the field is not routed (Vim
@@ -3218,5 +3611,139 @@ mod tests {
             0.0,
             "the new document inherited the old scroll offset"
         );
+    }
+
+    // -- everyday editing chords ---------------------------------------------
+
+    fn chord(key: Key, cmd: bool, shift: bool, alt: bool) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods {
+                cmd,
+                shift,
+                alt,
+                ..Mods::default()
+            },
+        }
+    }
+
+    fn typed(rt: &mut Runtime<EditS>, s: &str) {
+        rt.key(chord(Key::Text(s.into()), false, s == "(", false));
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn typing_an_opener_inserts_the_pair_and_undo_removes_it_at_once() {
+        let mut rt = edit_runtime(false);
+        rt.frame(0.0);
+        typed(&mut rt, "(");
+        assert_eq!(rt.state.code.edit.text, "one\ntwo()");
+        assert_eq!(rt.state.code.edit.range(), (8, 8));
+        typed(&mut rt, ")");
+        assert_eq!(
+            rt.state.code.edit.text, "one\ntwo()",
+            "the closer stepped over"
+        );
+        assert_eq!(rt.state.code.edit.range(), (9, 9));
+        rt.key(chord(Key::Command('z'), true, false, false));
+        rt.frame(0.0);
+        assert_eq!(rt.state.code.edit.text, "one\ntwo");
+    }
+
+    #[test]
+    fn backspace_between_an_empty_pair_removes_both() {
+        let mut rt = edit_runtime(false);
+        rt.frame(0.0);
+        typed(&mut rt, "[");
+        rt.key(chord(Key::Backspace, false, false, false));
+        rt.frame(0.0);
+        assert_eq!(rt.state.code.edit.text, "one\ntwo");
+    }
+
+    #[test]
+    fn option_arrows_move_and_copy_the_current_line() {
+        let mut rt = edit_runtime(false);
+        rt.frame(0.0);
+        rt.key(chord(Key::Up, false, false, true));
+        rt.frame(0.0);
+        assert_eq!(rt.state.code.edit.text, "two\none");
+        assert_eq!(
+            rt.state.code.edit.range(),
+            (3, 3),
+            "the caret moved with its line"
+        );
+        rt.key(chord(Key::Down, false, true, true));
+        rt.frame(0.0);
+        assert_eq!(rt.state.code.edit.text, "two\ntwo\none");
+        rt.key(chord(Key::Command('z'), true, false, false));
+        rt.frame(0.0);
+        assert_eq!(rt.state.code.edit.text, "two\none");
+    }
+
+    #[test]
+    fn cmd_d_selects_the_word_then_adds_the_next_match_and_typing_edits_both() {
+        let mut code = CodeState::new("a.txt", "cat dog cat");
+        code.edit.focused = true;
+        code.edit.set_caret(1);
+        let mut rt = Runtime::new(
+            EditS { code, changed: 0 },
+            edit_view,
+            (800.0, 600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        rt.key(chord(Key::Command('d'), true, false, false));
+        rt.frame(0.0);
+        assert_eq!(rt.state.code.edit.range(), (0, 3));
+        rt.key(chord(Key::Command('d'), true, false, false));
+        rt.frame(0.0);
+        assert_eq!(rt.state.code.edit.carets().len(), 2);
+        typed(&mut rt, "x");
+        assert_eq!(rt.state.code.edit.text, "x dog x");
+        rt.key(chord(Key::Escape, false, false, false));
+        rt.frame(0.0);
+        assert_eq!(rt.state.code.edit.carets().len(), 1);
+    }
+
+    #[test]
+    fn go_to_line_moves_the_caret_and_the_status_line_follows() {
+        let mut code = CodeState::new("a.txt", "a\nbb\nccc\n");
+        code.edit.focused = true;
+        let mut rt = Runtime::new(
+            EditS { code, changed: 0 },
+            edit_view,
+            (800.0, 600.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        // Ctrl+G off macOS (⌃G there) opens the prompt with the find bar shut.
+        if cfg!(target_os = "macos") {
+            rt.key(KeyEvent {
+                key: Key::Text("g".into()),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            });
+        } else {
+            rt.key(chord(Key::Command('g'), true, false, false));
+        }
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(rt.state.code.vim_cmd.as_ref().is_some_and(|c| c.go_to_line));
+        rt.key(chord(Key::Text("3:2".into()), false, false, false));
+        rt.frame(0.0);
+        rt.key(chord(Key::Enter, false, false, false));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(rt.state.code.vim_cmd.is_none());
+        assert_eq!(rt.state.code.edit.range(), (6, 6));
+        assert_eq!(rt.state.code.caret_status(), (3, 2, 0, 1));
+        let status = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("goko-code-caret-status"))
+            .expect("caret status");
+        assert_eq!(status.text.as_deref(), Some("Ln 3, Col 2"));
     }
 }

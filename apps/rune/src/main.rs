@@ -1550,6 +1550,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     {
         root = root.child(layer);
     }
+    // The completion list, under the caret the same way.
+    if s.view == View::Editor
+        && let Some(layer) = editor::lsp::completion_layer(s, cx, &s.editor.kit)
+    {
+        root = root.child(layer);
+    }
     // Quick-open palette: scrim + top card mount above everything, the same
     // pair `rune_kit::Dialog` pushes for its modals.
     if s.view == View::Editor && s.editor.quick_open.open {

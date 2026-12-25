@@ -1509,16 +1509,22 @@ fn plain_name(name: &str) -> Result<&str, BridgeError> {
 }
 
 /// Create an empty file, or a folder, named `name` inside `directory`
-/// (checkout-relative, `""` for the checkout root). Never overwrites.
-/// Returns the new checkout-relative path.
+/// (checkout-relative, `""` for the checkout root). `name` may be a path
+/// such as `utils/date.rs`: the folders on the way are made when missing.
+/// Never overwrites. Returns the new checkout-relative path.
 pub fn create_entry(
     checkout: &Path,
     directory: &str,
     name: &str,
     folder: bool,
 ) -> Result<String, BridgeError> {
-    let name = plain_name(name)?;
-    let (parent, prefix) = if directory.is_empty() {
+    let parts: Vec<&str> = name.trim().split('/').map(str::trim).collect();
+    let mut names = Vec::with_capacity(parts.len());
+    for part in &parts {
+        names.push(plain_name(part)?);
+    }
+    let (last, folders) = names.split_last().expect("split yields one part");
+    let (mut parent, mut prefix) = if directory.is_empty() {
         (checkout.to_path_buf(), String::new())
     } else {
         let rel = relative_path(directory)?;
@@ -1531,9 +1537,28 @@ pub fn create_entry(
         }
         (target, format!("{}/", rel_str(&rel)?))
     };
-    let path = parent.join(name);
+    for part in folders {
+        let next = parent.join(part);
+        match std::fs::symlink_metadata(&next) {
+            Ok(_) => {}
+            Err(_) => std::fs::create_dir(&next)
+                .map_err(|e| invalid(format!("cannot create {prefix}{part}: {e}")))?,
+        }
+        // A folder on the way may be a link: it still has to stay inside.
+        let next = std::fs::canonicalize(&next)
+            .map_err(|_| not_found(format!("{prefix}{part} is not available")))?;
+        if !next.starts_with(checkout) || !next.is_dir() {
+            return Err(invalid(format!(
+                "{prefix}{part} is not a folder in the checkout"
+            )));
+        }
+        parent = next;
+        prefix.push_str(part);
+        prefix.push('/');
+    }
+    let path = parent.join(last);
     if std::fs::symlink_metadata(&path).is_ok() {
-        return Err(invalid(format!("{name} already exists")));
+        return Err(invalid(format!("{prefix}{last} already exists")));
     }
     if folder {
         std::fs::create_dir(&path)
@@ -1544,8 +1569,115 @@ pub fn create_entry(
             .open(&path)
             .map(|_| ())
     }
-    .map_err(|e| invalid(format!("cannot create {name}: {e}")))?;
-    Ok(format!("{prefix}{name}"))
+    .map_err(|e| invalid(format!("cannot create {last}: {e}")))?;
+    Ok(format!("{prefix}{last}"))
+}
+
+/// A name for a copy of `name` that `directory` does not have yet: the name
+/// itself, then `stem copy.ext`, `stem copy 2.ext`, … as file managers do.
+fn free_copy_name(directory: &Path, name: &OsStr, dir: bool) -> Option<std::ffi::OsString> {
+    if std::fs::symlink_metadata(directory.join(name)).is_err() {
+        return Some(name.to_os_string());
+    }
+    let name = name.to_string_lossy();
+    // A folder, a dotfile (`.env`) and a name with no dot keep a whole stem.
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && !dir => (&name[..i], &name[i..]),
+        _ => (&name[..], ""),
+    };
+    (1..10_000).find_map(|n| {
+        let candidate = if n == 1 {
+            format!("{stem} copy{ext}")
+        } else {
+            format!("{stem} copy {n}{ext}")
+        };
+        std::fs::symlink_metadata(directory.join(&candidate))
+            .is_err()
+            .then(|| candidate.into())
+    })
+}
+
+/// Copy `from` (a file, a folder with all it holds, or a link as a link)
+/// to `to`, which must not exist yet.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            return std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows needs privileges for a link: copy what it points at.
+            if std::fs::metadata(from)?.is_dir() {
+                return copy_dir(from, to);
+            }
+            return std::fs::copy(from, to).map(|_| ());
+        }
+    }
+    if meta.is_dir() {
+        copy_dir(from, to)
+    } else {
+        std::fs::copy(from, to).map(|_| ())
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+/// Copy `source` — an entry of the checkout (Copy/Paste, Duplicate) or a file
+/// or folder dropped in from another app — into `directory` (checkout-relative,
+/// `""` for the root). A name already taken gets ` copy`, ` copy 2`, …; a
+/// folder is never copied into itself. Returns the copy's checkout-relative
+/// path.
+pub fn copy_into(checkout: &Path, source: &Path, directory: &str) -> Result<String, BridgeError> {
+    let meta = std::fs::symlink_metadata(source)
+        .map_err(|_| not_found(format!("{} is not available", source.display())))?;
+    let parent = if directory.is_empty() {
+        checkout.to_path_buf()
+    } else {
+        let rel = relative_path(directory)?;
+        std::fs::canonicalize(checkout.join(&rel))
+            .map_err(|_| not_found(format!("{directory} is not available")))?
+    };
+    if !parent.starts_with(checkout) || !parent.is_dir() {
+        return Err(invalid("choose a destination folder inside the checkout"));
+    }
+    if parent
+        .strip_prefix(checkout)
+        .is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == ".git"))
+    {
+        return Err(invalid("files cannot be copied into .git"));
+    }
+    if meta.is_dir() {
+        if let Ok(root) = std::fs::canonicalize(source) {
+            if parent.starts_with(&root) {
+                return Err(invalid("a folder cannot be copied into itself"));
+            }
+        }
+    }
+    let name = source
+        .file_name()
+        .ok_or_else(|| invalid("the entry has no name to copy"))?;
+    let name = free_copy_name(&parent, name, meta.is_dir())
+        .ok_or_else(|| invalid("no free name for the copy"))?;
+    let to = parent.join(&name);
+    copy_tree(source, &to).map_err(|e| {
+        // A copy that failed half way leaves nothing behind.
+        let _ = if meta.is_dir() {
+            std::fs::remove_dir_all(&to)
+        } else {
+            std::fs::remove_file(&to)
+        };
+        invalid(format!("cannot copy {}: {e}", source.display()))
+    })?;
+    checkout_entry_name(checkout, &to)
 }
 
 /// The on-disk path of an existing file, folder or symlink named by a
@@ -4011,7 +4143,10 @@ mod tests {
             ("src", "a.rs"),
             ("src", "sub"),
             ("src", ""),
-            ("src", "x/y"),
+            ("src", "x//y"),
+            ("src", "x/../y"),
+            ("src", "a.rs/z"),
+            ("src", ".git/z"),
             ("src", ".git"),
             ("src/a.rs", "z"),
             ("../x", "z"),
@@ -4024,6 +4159,59 @@ mod tests {
             );
         }
         assert_eq!(fs::read_to_string(root.join("src/a.rs")).unwrap(), "keep");
+        // A path makes the folders on the way, and reuses the ones there.
+        assert_eq!(
+            create_entry(&root, "src", "util/date/mod.rs", false).unwrap(),
+            "src/util/date/mod.rs"
+        );
+        assert_eq!(
+            create_entry(&root, "", "src/util/b.rs", false).unwrap(),
+            "src/util/b.rs"
+        );
+        assert!(root.join("src/util/date/mod.rs").is_file());
+        assert!(!root.join("src/x").exists(), "a refused path makes nothing");
+    }
+
+    #[test]
+    fn copy_into_names_the_copy_freely_and_never_into_itself() {
+        let dir = TempDir::new("copy-into");
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join("src/deep")).unwrap();
+        fs::write(root.join("src/a.rs"), "a").unwrap();
+        fs::write(root.join("src/deep/b.rs"), "b").unwrap();
+        fs::write(root.join(".env"), "x").unwrap();
+        assert_eq!(
+            copy_into(&root, &root.join("src/a.rs"), "src").unwrap(),
+            "src/a copy.rs"
+        );
+        assert_eq!(
+            copy_into(&root, &root.join("src/a.rs"), "src").unwrap(),
+            "src/a copy 2.rs"
+        );
+        assert_eq!(
+            copy_into(&root, &root.join("src/a.rs"), "").unwrap(),
+            "a.rs"
+        );
+        assert_eq!(
+            copy_into(&root, &root.join(".env"), "").unwrap(),
+            ".env copy"
+        );
+        assert_eq!(
+            copy_into(&root, &root.join("src/deep"), "").unwrap(),
+            "deep"
+        );
+        assert_eq!(fs::read_to_string(root.join("deep/b.rs")).unwrap(), "b");
+        assert!(copy_into(&root, &root.join("src"), "src/deep").is_err());
+        assert!(copy_into(&root, &root.join("src/a.rs"), "../").is_err());
+        assert!(copy_into(&root, &root.join("missing"), "").is_err());
+        // A file from outside the checkout comes in the same way.
+        let outside = TempDir::new("copy-into-outside");
+        let photo = outside.path().join("photo.png");
+        fs::write(&photo, "png").unwrap();
+        assert_eq!(
+            copy_into(&root, &photo, "src/deep").unwrap(),
+            "src/deep/photo.png"
+        );
     }
 
     #[test]
