@@ -1,0 +1,6 @@
+# Test threads get 2 MiB of stack by default. A debug build of the Rune
+# runtime lays out a deep element tree recursively, and since the Rune update
+# of Dec 28 2026 the Changes view's tests overflow that (the app's main thread
+# has 8 MiB). Give every thread the main thread's stack under cargo.
+[env]
+RUST_MIN_STACK = "8388608"
