@@ -16,6 +16,7 @@ mod nested_import;
 mod panes;
 mod picker;
 mod project_map;
+mod session_panel;
 mod sessions;
 mod settings;
 mod sidebar;
@@ -62,6 +63,11 @@ pub struct State {
     subagents: app_core::subagents::SubagentMap,
     debug: app_core::session_debug::Snapshot,
     debug_at: Option<f64>,
+    /// Each live session's CPU use between the last two samples, in percent
+    /// of one core.
+    session_cpu: HashMap<String, f64>,
+    /// The Sessions panel (⌘⇧M, or the header's memory chip).
+    session_panel: session_panel::PanelState,
     tab_menu: Option<tab_debug::MenuTarget>,
     /// The 2 s wake that closes a tab menu whose tab went away.
     tab_menu_wake: cadence::Cadence,
@@ -299,6 +305,12 @@ pub struct State {
     /// Where "Update now" installs over this copy; `None` when this copy can
     /// only be updated by hand (`update::install_dir`).
     update_dir: Option<std::path::PathBuf>,
+    /// Settings → Updates' switch (`goko.update_auto`): look for a newer
+    /// release at startup and every few hours.
+    update_auto: bool,
+    /// The release the update banner was told to skip ("Later",
+    /// `goko.update_skipped`): it stays quiet until a newer one is out.
+    update_skipped: Option<String>,
     /// The settings page's own state (section, forms, drafts).
     settings: settings::SettingsState,
     /// The appearance choice restored from `goko.theme`.
@@ -351,8 +363,6 @@ impl State {
         // and the session state is driven by synthetic events.
         #[cfg(test)]
         let daemon = daemon::Daemon::spawn_disconnected();
-        #[cfg(not(test))]
-        update::spawn(handle.clone());
         State {
             terminal_branch: Default::default(),
             ink,
@@ -456,6 +466,8 @@ impl State {
             subagents: Default::default(),
             debug: Default::default(),
             debug_at: None,
+            session_cpu: HashMap::new(),
+            session_panel: Default::default(),
             tab_menu: None,
             tab_menu_wake: Default::default(),
             idle_wake: Default::default(),
@@ -467,6 +479,8 @@ impl State {
             usage_collected: Default::default(),
             update: update::Status::default(),
             update_dir: update::install_dir(),
+            update_auto: true,
+            update_skipped: None,
             settings: settings::SettingsState::default(),
             theme_choice: theme::Theme::Dark,
             os_dark: true,
@@ -934,6 +948,16 @@ impl State {
                 self.subagents_pending = None;
                 if let Ok(backend::ReplyData::Subagents { agents, debug }) = &reply.result {
                     self.subagents = agents.clone();
+                    self.session_cpu = debug
+                        .trees
+                        .keys()
+                        .filter_map(|key| {
+                            let one = std::slice::from_ref(key);
+                            let pct =
+                                app_core::session_debug::cpu_percent(&self.debug, debug, one)?;
+                            Some((key.clone(), pct))
+                        })
+                        .collect();
                     self.debug = debug.clone();
                     self.debug_at = Some(self.clock);
                 }
@@ -1125,6 +1149,26 @@ impl State {
                 {
                     self.scroll_speed = val;
                 }
+                return;
+            }
+            // The skipped version comes back first (it was asked for first),
+            // so the banner a startup check raises already knows it.
+            backend::Req::GetSetting { key } if key == update::SKIPPED_KEY => {
+                let raw = match &reply.result {
+                    Ok(backend::ReplyData::Setting(raw)) => raw.as_deref(),
+                    _ => None,
+                };
+                self.update_skipped_loaded(raw);
+                return;
+            }
+            // The automatic update check starts once its switch is known,
+            // whether or not the setting could be read.
+            backend::Req::GetSetting { key } if key == update::AUTO_KEY => {
+                let raw = match &reply.result {
+                    Ok(backend::ReplyData::Setting(raw)) => raw.as_deref(),
+                    _ => None,
+                };
+                self.update_auto_loaded(raw);
                 return;
             }
             backend::Req::GetSetting { key } if key == settings::SOUND_DONE_KEY => {
@@ -1480,25 +1524,35 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     // Overlays (menus, pickers, prompts) collect here and mount above the app.
     let mut layer = Vec::new();
-    let mut root = col()
-        .w_full()
-        .h_full()
-        .fill(ink.bg)
-        .child(chrome::header(s, ink, cx.titlebar_inset()))
-        .child({
-            let body = row().grow(1.0).min_h(0.0).w_full();
-            let bar = sidebar::sidebar(s, ink, &mut layer);
-            let rule = sidebar::separator(s, ink);
-            if s.sidebar_side == sidebar::Side::Left {
-                body.child(bar).child(rule).child(workspace)
-            } else {
-                body.child(workspace).child(rule).child(bar)
-            }
-        });
+    let mut root =
+        col()
+            .w_full()
+            .h_full()
+            .fill(ink.bg)
+            .child(chrome::header(s, ink, cx.titlebar_inset()));
+    if let Some(banner) = chrome::update_banner(s, ink) {
+        root = root.child(banner);
+    }
+    root = root.child({
+        let body = row().grow(1.0).min_h(0.0).w_full();
+        let bar = sidebar::sidebar(s, ink, &mut layer);
+        let rule = sidebar::separator(s, ink);
+        if s.sidebar_side == sidebar::Side::Left {
+            body.child(bar).child(rule).child(workspace)
+        } else {
+            body.child(workspace).child(rule).child(bar)
+        }
+    });
     // Caret-anchored LSP hover card: mounts only once `Cx::caret` has
     // measured the field's caret in window points.
     if s.view == View::Editor
         && let Some(layer) = editor::lsp::hover_layer(s, cx, &s.editor.kit)
+    {
+        root = root.child(layer);
+    }
+    // The completion list, under the caret the same way.
+    if s.view == View::Editor
+        && let Some(layer) = editor::lsp::completion_layer(s, cx, &s.editor.kit)
     {
         root = root.child(layer);
     }
@@ -1552,6 +1606,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     for handoff_layer in handoff::layers(s) {
         root = root.child(handoff_layer);
     }
+    for panel_layer in session_panel::layers(s) {
+        root = root.child(panel_layer);
+    }
     // A failed call's notice: a toast the user closes, or that expires after
     // 8 s. Without it the message was recorded and never shown.
     if let Some(text) = &s.notice {
@@ -1579,6 +1636,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 && s.sidebar_input.is_none()
                 && s.tab_menu.is_none()
                 && s.askpass.is_none()
+                && !s.session_panel.open
                 && let Some(session) = s.focused_terminal_session()
             {
                 s.paste_clipboard_into_terminal(session, content);
@@ -1716,6 +1774,24 @@ fn setup(s: &mut State, waker: rune::Waker) {
             key: settings::SOUND_DONE_KEY.to_string(),
         }),
     );
+    // The update banner's skipped version, then the automatic-check switch:
+    // its reply starts the background check.
+    let _ = backend::enqueue(
+        &mut s.editor.backend,
+        backend::Job::project(backend::Req::GetSetting {
+            key: update::SKIPPED_KEY.to_string(),
+        }),
+    );
+    let queued = backend::enqueue(
+        &mut s.editor.backend,
+        backend::Job::project(backend::Req::GetSetting {
+            key: update::AUTO_KEY.to_string(),
+        }),
+    );
+    if !queued {
+        // No reply will come to start it, so start it on the default.
+        s.update_auto_loaded(None);
+    }
 }
 
 /// `AppSpec::poll`: drain the daemon's events and the session replies it
@@ -1885,6 +1961,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // CodeState::reveal selects the line, focuses the field and
         // centres it in the scroll viewport (1-based, clamped).
         doc.code.reveal(line as u32, tx);
+        // A search result narrows the selection to its match.
+        if let Some((path, at, column, len)) = s.editor.reveal_match.take()
+            && path == doc.path
+            && at == line
+        {
+            doc.code
+                .select_on_line(line as u32, column as usize, len as usize, tx);
+        }
         changed = true;
     }
     changed
@@ -1946,10 +2030,17 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if s.handoff.open {
         return handoff::key(s, ev, tx);
     }
+    if s.session_panel.open {
+        return session_panel::key(s, ev, tx);
+    }
     // The sidebar's prompt, or one of its searchable selects, owns the
     // keyboard while it is open: its field takes the typing, not the shell.
     if s.sidebar_input.is_some() || s.sidebar_picker_open() {
         return false;
+    }
+    if session_panel::is_chord(ev, tx.key_base(), cfg!(target_os = "macos")) && !shortcut_owned(s) {
+        session_panel::open(s, tx);
+        return true;
     }
     // App shortcuts come before the Terminal forwards keys to the shell.
     if ev.mods.cmd && !ev.mods.ctrl && matches!(ev.key, rune::Key::Command('c')) {
@@ -2045,6 +2136,7 @@ fn shortcut_owned(s: &State) -> bool {
         || s.sidebar_picker_open()
         || s.nested_import.open
         || s.handoff.open
+        || s.session_panel.open
         || s.editor.guard.is_some()
         || s.preview.menu.is_some()
         || s.settings.account_menu.is_some()

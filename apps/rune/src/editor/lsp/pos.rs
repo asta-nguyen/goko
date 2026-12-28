@@ -57,7 +57,6 @@ pub fn position_at(text: &str, byte: usize) -> (u32, u32) {
 /// The line is clamped to the document, the column to the line's content
 /// (positions cannot pass the line terminator), and a column landing
 /// inside a surrogate pair resolves to the pair's start.
-#[cfg(test)]
 pub fn offset_at(text: &str, line: u32, character: u32) -> usize {
     let bytes = text.as_bytes();
     let (mut l, mut i) = (0u32, 0usize);
@@ -258,5 +257,74 @@ mod tests {
         let (s, _e, t) = diff_change("€uro", "‚uro").unwrap();
         assert!("€uro".is_char_boundary(s));
         assert_eq!(t, "‚");
+    }
+}
+
+/// Line starts of a text, so many positions convert without a scan from the
+/// top each time (a server can publish thousands of findings).
+pub struct LineIndex<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> LineIndex<'a> {
+    pub fn new(text: &'a str) -> LineIndex<'a> {
+        let bytes = text.as_bytes();
+        let mut starts = vec![0];
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\r' => {
+                    i += 1 + usize::from(bytes.get(i + 1) == Some(&b'\n'));
+                    starts.push(i);
+                }
+                b'\n' => {
+                    i += 1;
+                    starts.push(i);
+                }
+                _ => i += 1,
+            }
+        }
+        LineIndex { text, starts }
+    }
+
+    /// The same answer as [`offset_at`].
+    pub fn offset(&self, line: u32, character: u32) -> usize {
+        let Some(&start) = self.starts.get(line as usize) else {
+            return self.text.len();
+        };
+        let rest = &self.text[start..];
+        let mut col = 0u32;
+        for (i, ch) in rest.char_indices() {
+            if ch == '\r' || ch == '\n' {
+                return start + i;
+            }
+            let width = ch.len_utf16() as u32;
+            if col + width > character {
+                return start + i;
+            }
+            col += width;
+        }
+        self.text.len()
+    }
+}
+
+#[cfg(test)]
+mod line_index_tests {
+    use super::*;
+
+    #[test]
+    fn line_index_matches_offset_at() {
+        let text = "ab\r\nçd😀e\n\nlast";
+        let index = LineIndex::new(text);
+        for line in 0..5 {
+            for character in 0..8 {
+                assert_eq!(
+                    index.offset(line, character),
+                    offset_at(text, line, character),
+                    "{line}:{character}"
+                );
+            }
+        }
     }
 }

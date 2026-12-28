@@ -20,6 +20,7 @@ pub struct TreeItem {
     dot: Option<Color>,
     badge: Option<String>,
     trailing: Vec<El>,
+    editor: Option<El>,
 }
 
 impl TreeItem {
@@ -34,6 +35,7 @@ impl TreeItem {
             dot: None,
             badge: None,
             trailing: Vec::new(),
+            editor: None,
         }
     }
     /// A file tree's row: the node's name and its folder or file icon ([`super::file_icon`]). A
@@ -79,6 +81,12 @@ impl TreeItem {
     /// Any element at the end of the row.
     pub fn trailing(mut self, e: El) -> Self {
         self.trailing.push(e);
+        self
+    }
+    /// A field in place of the label, to name or rename the entry in the row itself, as file
+    /// managers do. The row keeps its indent, chevron and icon.
+    pub fn editor(mut self, e: El) -> Self {
+        self.editor = Some(e);
         self
     }
 
@@ -172,6 +180,9 @@ impl TreeItem {
                 }]
             })
             .unwrap_or_default();
+        if let Some(editor) = self.editor {
+            return e.child(editor.grow(1.0).shrink().min_w(0.0)).children(self.trailing);
+        }
         let full = self.label.clone();
         let label = if spans.is_empty() { text(self.label) } else { rich(self.label, spans) };
         let label = label.key("label").font(font).color(color).grow(1.0).shrink().min_w(0.0);

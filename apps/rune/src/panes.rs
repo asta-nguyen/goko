@@ -196,6 +196,20 @@ impl Attachment {
         self.marks = self.marks_for_rows();
     }
 
+    /// Search again for a new query or toggle, and start at the newest match
+    /// on or above the bottom row shown — the output just printed — rather
+    /// than at the oldest line of the history.
+    pub fn search_from_newest(&mut self) {
+        let hay = self.term.haystack();
+        let offset = self.term.display_offset() as i32;
+        let rows = (self.lines.len() as i32).max(1);
+        let bottom = hay.span(-offset, rows - 1 - offset).end;
+        self.find.refresh_newest(&hay.text, bottom);
+        self.found = Some((hay, self.term.revision()));
+        self.found_at = Some(Instant::now());
+        self.marks = self.marks_for_rows();
+    }
+
     /// How long until the matches of a changed grid may be searched again:
     /// `None` when nothing is stale, zero when a search is due now.
     pub fn search_wait(&self) -> Option<Duration> {
@@ -298,15 +312,34 @@ impl PaneRects {
     }
 }
 
-/// A point in a pane's own points as a fractional (row, column) of its grid.
-/// The rows' laid-out place is used when known: a pointer is on the row it is
-/// drawn over, wherever the layout put the rows. Before the first layout the
-/// grid sits at the padding, `line_h` apart.
-fn grid_at(rects: Option<&PaneRects>, x: f32, y: f32, cell_w: f32, line_h: f32) -> (f32, f32) {
+/// A pointer over a pane as a fractional (row, column) of its grid.
+///
+/// With the pointer's window point (`window`) and the first row's laid-out
+/// rect, both in window points, the row is counted from that rect alone. A
+/// pane-local point (`x`, `y`, from the pane's top-left as drawn) set against
+/// the pane's laid-out rect put the press a row low on macOS: there the
+/// pane's drawn origin and its laid-out rect disagree, so the copy took the
+/// row under the one dragged across. Without a window point (a wheel turn)
+/// or before the rows were laid out, the local point is used: the rows'
+/// laid-out place in the pane when known, else the padding, `line_h` apart.
+fn grid_at(
+    rects: Option<&PaneRects>,
+    x: f32,
+    y: f32,
+    window: Option<[f32; 2]>,
+    cell_w: f32,
+    line_h: f32,
+) -> (f32, f32) {
+    let cell_w = cell_w.max(1.0);
+    if let (Some([wx, wy]), Some(first)) = (window, rects.and_then(|r| r.first_row))
+        && first[3] > 0.5
+    {
+        return ((wy - first[1]) / first[3], (wx - first[0]) / cell_w);
+    }
     let (left, top, row_h) = rects
         .and_then(PaneRects::grid)
         .unwrap_or((PANE_PAD, PANE_PAD, line_h));
-    ((y - top) / row_h.max(1.0), (x - left) / cell_w.max(1.0))
+    ((y - top) / row_h.max(1.0), (x - left) / cell_w)
 }
 
 /// The settings key the open tabs' layout is stored under.
@@ -666,7 +699,9 @@ impl State {
         };
         att.find.open_panel();
         att.find.query.focused = true;
-        att.search();
+        let n = att.find.query.text.len();
+        att.find.query.set_selection(0, n);
+        att.search_from_newest();
         true
     }
 
@@ -737,7 +772,35 @@ impl State {
             return;
         };
         let (cols, rows) = att.term.size();
-        let (row_f, col_f) = grid_at(self.pane_rects.get(key), d.x, d.y, cell_w, line_h);
+        let (row_f, col_f) = grid_at(
+            self.pane_rects.get(key),
+            d.x,
+            d.y,
+            Some(d.window),
+            cell_w,
+            line_h,
+        );
+        if d.phase == Phase::Down && crate::trace::enabled() {
+            let rects = self.pane_rects.get(key);
+            let local = grid_at(rects, d.x, d.y, None, cell_w, line_h);
+            let text = att
+                .lines
+                .get(row_f.max(0.0) as usize)
+                .map(|line| line.text().trim_end().to_string())
+                .unwrap_or_default();
+            crate::trace::trace(&format!(
+                "press local=({:.1},{:.1}) window=({:.1},{:.1}) pane={:?} first_row={:?} \
+                 row,col={row_f:.2},{col_f:.2} by-local={:.2},{:.2} cell={cell_w}x{line_h} row-text={text:?}",
+                d.x,
+                d.y,
+                d.window[0],
+                d.window[1],
+                rects.and_then(|r| r.pane),
+                rects.and_then(|r| r.first_row),
+                local.0,
+                local.1,
+            ));
+        }
         let col_f = col_f.max(0.0);
         let col = (col_f as usize).min(cols.saturating_sub(1));
         let side = if col_f.fract() < 0.5 {
@@ -766,6 +829,9 @@ impl State {
                 if past > 0.0 {
                     let lines = past.ceil().clamp(1.0, 5.0) as i32;
                     att.term.scroll_by(if row_f < 0.0 { lines } else { -lines });
+                    // Draw the rows the scroll brought in before the end is
+                    // placed on them, so the end lands on what is shown.
+                    att.term.lines(&ink);
                     tx.drag_repeat_after(Duration::from_millis(50));
                 }
                 att.term.select_update(row, col, side);
@@ -776,7 +842,7 @@ impl State {
                     att.term.select_clear();
                 } else if captured && d.clicks <= 1 && !moved {
                     att.term.select_clear();
-                    click = Some((d.x, d.y));
+                    click = Some((d.x, d.y, d.window));
                 } else if let Some(text) = att.term.selection_text() {
                     tx.copy(text);
                     self.notice = Some("Copied to clipboard".into());
@@ -792,9 +858,9 @@ impl State {
             let lines = lines.to_vec();
             att.set_lines(&lines, key);
         }
-        if let Some((x, y)) = click {
+        if let Some((x, y, window)) = click {
             for kind in [term::MouseKind::Press(0), term::MouseKind::Release(0)] {
-                self.pane_mouse(key, kind, x, y, cell_w, line_h);
+                self.pane_mouse(key, kind, [x, y], Some(window), cell_w, line_h);
             }
         }
     }
@@ -829,15 +895,15 @@ impl State {
         &mut self,
         key: &str,
         kind: term::MouseKind,
-        x: f32,
-        y: f32,
+        [x, y]: [f32; 2],
+        window: Option<[f32; 2]>,
         cell_w: f32,
         line_h: f32,
     ) {
         let Some(att) = self.attachments.get(key) else {
             return;
         };
-        let (row_f, col_f) = grid_at(self.pane_rects.get(key), x, y, cell_w, line_h);
+        let (row_f, col_f) = grid_at(self.pane_rects.get(key), x, y, window, cell_w, line_h);
         let (row, column) = (row_f.max(0.0) as usize, col_f.max(0.0) as usize);
         let cell = (
             row.min(att.rows.saturating_sub(1)),
@@ -2478,7 +2544,8 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
             };
             // The cell under the pointer, for a program that asked for mouse
             // reports; the event is in the pane's own points.
-            let (row_f, col_f) = grid_at(s.pane_rects.get(&wheel_key), e.x, e.y, cell_w, line_h);
+            let (row_f, col_f) =
+                grid_at(s.pane_rects.get(&wheel_key), e.x, e.y, None, cell_w, line_h);
             let (row, column) = (row_f.max(0.0) as usize, col_f.max(0.0) as usize);
             let cell = (
                 row.min(att.rows.saturating_sub(1)),
@@ -2564,14 +2631,21 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
                     rune::Phase::Move => term::MouseKind::Motion(button),
                     rune::Phase::Up => term::MouseKind::Release(button),
                 };
-                s.pane_mouse(&drag_key, kind, d.x, d.y, cell_w, line_h);
+                s.pane_mouse(&drag_key, kind, [d.x, d.y], Some(d.window), cell_w, line_h);
                 // Held past the top or bottom: keep reporting the edge cell, so the
                 // program keeps scrolling without the pointer having to move.
                 let rows = s
                     .attachments
                     .get(&drag_key)
                     .map_or(0, |att| att.term.size().1);
-                let (row_f, _) = grid_at(s.pane_rects.get(&drag_key), d.x, d.y, cell_w, line_h);
+                let (row_f, _) = grid_at(
+                    s.pane_rects.get(&drag_key),
+                    d.x,
+                    d.y,
+                    Some(d.window),
+                    cell_w,
+                    line_h,
+                );
                 let outside = row_f < 0.0 || row_f > rows as f32;
                 if outside && d.phase != rune::Phase::Up {
                     tx.drag_repeat_after(Duration::from_millis(50));
@@ -2591,16 +2665,16 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
                 s.pane_mouse(
                     &sec_key,
                     term::MouseKind::Press(2),
-                    e.x,
-                    e.y,
+                    [e.x, e.y],
+                    Some([e.window_x, e.window_y]),
                     cell_w,
                     line_h,
                 );
                 s.pane_mouse(
                     &sec_key,
                     term::MouseKind::Release(2),
-                    e.x,
-                    e.y,
+                    [e.x, e.y],
+                    Some([e.window_x, e.window_y]),
                     cell_w,
                     line_h,
                 );
@@ -2629,7 +2703,14 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
                 if s.pane_drag_held {
                     return;
                 }
-                s.pane_mouse(&hov_key, term::MouseKind::Hover, e.x, e.y, cell_w, line_h);
+                s.pane_mouse(
+                    &hov_key,
+                    term::MouseKind::Hover,
+                    [e.x, e.y],
+                    Some([e.window_x, e.window_y]),
+                    cell_w,
+                    line_h,
+                );
             },
         );
     }
@@ -2739,7 +2820,7 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
             .on_edit(move |s: &mut State| find_query(s, &edit))
             .on_input_change(move |s: &mut State, _tx: &mut Tx| {
                 s.with_attachment(&change, |att, ink| {
-                    att.search();
+                    att.search_from_newest();
                     att.show_active(ink, &change);
                 });
             })
@@ -2750,39 +2831,69 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
                             s.close_terminal_find(&input, tx);
                             true
                         }
+                        // Enter walks up to older output, as terminals
+                        // search; Shift+Enter walks back down.
                         rune::Key::Enter => {
                             s.with_attachment(&input, |att, ink| {
-                                att.step(!ev.mods.shift, ink, &input)
+                                att.step(ev.mods.shift, ink, &input)
                             });
                             true
                         }
-                        _ => false,
+                        _ => match crate::editor::code::find_option_letter(ev) {
+                            Some(letter @ ('c' | 'w' | 'r')) => {
+                                s.with_attachment(&input, |att, ink| {
+                                    flip_option(&mut att.find.options, letter);
+                                    att.search_from_newest();
+                                    att.show_active(ink, &input);
+                                });
+                                true
+                            }
+                            _ => false,
+                        },
                     }
                 },
             ),
     );
     bar = bar.child(theme::txt(&find.count_label(), theme::T12, ink.muted).min_w(58.0));
-    bar = bar.child(
-        theme::btn_sm("Aa", None, find.case_sensitive, ink).on_press(
-            move |s: &mut State, _tx: &mut Tx| {
-                s.with_attachment(&case, |att, ink| {
-                    att.find.case_sensitive = !att.find.case_sensitive;
-                    att.search();
-                    att.show_active(ink, &case);
+    for (glyph, name, letter, on) in [
+        ("Aa", "Match case", 'c', find.options.case_sensitive),
+        ("ab", "Match whole word", 'w', find.options.whole_word),
+        (".*", "Use regular expression", 'r', find.options.regex),
+    ] {
+        let key = case.clone();
+        bar = bar.child(
+            theme::search_toggle(
+                glyph,
+                name,
+                &crate::editor::code::find_option_chord_label(letter),
+                on,
+                ink,
+            )
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.with_attachment(&key, |att, ink| {
+                    flip_option(&mut att.find.options, letter);
+                    att.search_from_newest();
+                    att.show_active(ink, &key);
                 });
-            },
-        ),
+            }),
+        );
+    }
+    bar = bar.child(
+        theme::btn_sm("↑", None, false, ink)
+            .label("Older match (Enter)")
+            .help("Older match (Enter)")
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.with_attachment(&prev, |att, ink| att.step(false, ink, &prev));
+            }),
     );
-    bar = bar.child(theme::btn_sm("Prev", None, false, ink).on_press(
-        move |s: &mut State, _tx: &mut Tx| {
-            s.with_attachment(&prev, |att, ink| att.step(false, ink, &prev));
-        },
-    ));
-    bar = bar.child(theme::btn_sm("Next", None, false, ink).on_press(
-        move |s: &mut State, _tx: &mut Tx| {
-            s.with_attachment(&next, |att, ink| att.step(true, ink, &next));
-        },
-    ));
+    bar = bar.child(
+        theme::btn_sm("↓", None, false, ink)
+            .label("Newer match (Shift+Enter)")
+            .help("Newer match (Shift+Enter)")
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.with_attachment(&next, |att, ink| att.step(true, ink, &next));
+            }),
+    );
     bar.child(theme::btn_sm("Close", None, false, ink).on_press(
         move |s: &mut State, tx: &mut Tx| {
             s.close_terminal_find(&close, tx);
@@ -2790,11 +2901,24 @@ fn find_bar(find: &FindState, ink: &Ink, key: &str) -> El {
     ))
 }
 
+/// Flip the find option a chord letter names.
+fn flip_option(options: &mut app_core::text_search::SearchOptions, letter: char) {
+    let flag = match letter {
+        'c' => &mut options.case_sensitive,
+        'w' => &mut options.whole_word,
+        _ => &mut options.regex,
+    };
+    *flag = !*flag;
+}
+
 /// The marked text an input method is composing, over the cursor's cell.
-/// Only an underline marks it: no wash, no box.
+/// An underline marks it, on the terminal's own background: without one the
+/// cursor block and the text after the cursor show through the letters being
+/// composed, and a Telex word reads as two words drawn on top of each other.
 fn preedit_el(text: &str, ink: &Ink) -> El {
     theme::txt(text, PANE_FONT, ink.text)
         .spans(vec![rune::Span::new(0, text.len()).underline(ink.accent)])
+        .fill(ink.bg)
 }
 
 /// The pane's close progress: "Closing", the last error with Retry, and
@@ -2892,28 +3016,59 @@ mod tests {
     #[test]
     fn a_pointer_maps_to_the_row_drawn_under_it() {
         // Before the rows were laid out, the grid sits at the padding.
-        assert_eq!(grid_at(None, 8.0, 8.0 + 16.0 * 3.5, 8.0, 16.0), (3.5, 0.0));
+        assert_eq!(
+            grid_at(None, 8.0, 8.0 + 16.0 * 3.5, None, 8.0, 16.0),
+            (3.5, 0.0)
+        );
         // Laid out a row lower than the padding (the pane at y 100, its first
         // row at y 124): a pointer over the third drawn row is on row 2, not 3.
         let rects = PaneRects {
             pane: Some([200.0, 100.0, 600.0, 400.0]),
             first_row: Some([208.0, 124.0, 584.0, 16.0]),
         };
-        let (row, col) = grid_at(Some(&rects), 8.0 + 8.0 * 4.5, 24.0 + 16.0 * 2.5, 8.0, 16.0);
+        let (row, col) = grid_at(
+            Some(&rects),
+            8.0 + 8.0 * 4.5,
+            24.0 + 16.0 * 2.5,
+            None,
+            8.0,
+            16.0,
+        );
         assert_eq!((row.floor(), col.floor()), (2.0, 4.0));
         // Rows drawn taller than the measured line: the drawn height wins.
         let tall = PaneRects {
             first_row: Some([208.0, 108.0, 584.0, 18.0]),
             ..rects
         };
-        let (row, _) = grid_at(Some(&tall), 20.0, 8.0 + 18.0 * 10.5, 8.0, 16.0);
+        let (row, _) = grid_at(Some(&tall), 20.0, 8.0 + 18.0 * 10.5, None, 8.0, 16.0);
         assert_eq!(row.floor(), 10.0);
         // Half measured is not measured.
         let half = PaneRects {
             first_row: None,
             ..rects
         };
-        assert_eq!(grid_at(Some(&half), 8.0, 24.0, 8.0, 16.0).0, 1.0);
+        assert_eq!(grid_at(Some(&half), 8.0, 24.0, None, 8.0, 16.0).0, 1.0);
+    }
+
+    #[test]
+    fn a_window_point_maps_to_the_first_rows_window_rect() {
+        // The first row laid out at window y 124: a pointer at window y
+        // 124 + 2.5 rows is on row 2, whatever the pane-local point says (a
+        // drawn origin a row off put it on row 3).
+        let rects = PaneRects {
+            pane: Some([200.0, 100.0, 600.0, 400.0]),
+            first_row: Some([208.0, 124.0, 584.0, 16.0]),
+        };
+        let window = [208.0 + 8.0 * 4.5, 124.0 + 16.0 * 2.5];
+        let (row, col) = grid_at(Some(&rects), 0.0, 999.0, Some(window), 8.0, 16.0);
+        assert_eq!((row.floor(), col.floor()), (2.0, 4.0));
+        // Before the rows were laid out, the local point still counts.
+        let unmeasured = PaneRects {
+            first_row: None,
+            ..rects
+        };
+        let (row, _) = grid_at(Some(&unmeasured), 8.0, 24.0, Some(window), 8.0, 16.0);
+        assert_eq!(row, 1.0);
     }
 
     fn state() -> State {

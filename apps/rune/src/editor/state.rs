@@ -142,6 +142,23 @@ pub enum FileMark {
     EmptyDir,
 }
 
+/// Text search's path filters and replacement fields.
+pub struct SearchFields {
+    pub include: TextEdit,
+    pub exclude: TextEdit,
+    pub replace: TextEdit,
+}
+
+impl Default for SearchFields {
+    fn default() -> Self {
+        SearchFields {
+            include: TextEdit::new(""),
+            exclude: TextEdit::new(""),
+            replace: TextEdit::new(""),
+        }
+    }
+}
+
 pub struct FilesState {
     /// Every path `git ls-files` reported for the checkout (cached).
     pub paths: Vec<String>,
@@ -153,6 +170,9 @@ pub struct FilesState {
     pub filter: TextEdit,
     /// Content-search query input (debounced into `search.pending`).
     pub search_edit: TextEdit,
+    /// Text search's path filters and replacement (boxed: rarely used, and
+    /// the state stays small on the stack).
+    pub search_fields: Box<SearchFields>,
     /// The TreeModel the FileTree view renders; rebuilt from `paths`+`filter`.
     pub model: TreeModel<FileNode<FileMark>>,
     pub model_checkout: Option<String>,
@@ -182,6 +202,50 @@ pub struct FilesState {
     pub actions_open: bool,
     /// The code surface's context menu: where the secondary press landed.
     pub code_menu: Option<(f32, f32)>,
+    /// A name being typed in the tree itself: a new entry or a rename.
+    pub inline: Option<InlineEdit>,
+    /// Entries copied or cut in the tree, waiting for Paste.
+    pub clipboard: Option<FileClip>,
+    /// The folder files dragged in from another app would land in (`""` is
+    /// the checkout root); `None` while no such drag is over the tree.
+    pub drop_target: Option<String>,
+}
+
+/// The tree row that stands in for an entry being created, under its folder.
+pub const NEW_ENTRY: &str = "\u{1}new";
+
+/// A name typed in place in the Files tree.
+pub struct InlineEdit {
+    pub kind: InlineKind,
+    pub edit: TextEdit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineKind {
+    /// A new file or folder in `dir` (`""` is the root); the name may hold
+    /// `/` to make folders on the way.
+    New { dir: String, folder: bool },
+    /// A new name for the entry `id`.
+    Rename { id: String },
+}
+
+impl InlineKind {
+    /// The tree row the field sits on.
+    pub fn row_id(&self) -> String {
+        match self {
+            InlineKind::New { dir, .. } if dir.is_empty() => NEW_ENTRY.to_string(),
+            InlineKind::New { dir, .. } => format!("{dir}/{NEW_ENTRY}"),
+            InlineKind::Rename { id } => id.clone(),
+        }
+    }
+}
+
+/// Entries put on the tree's clipboard with Copy or Cut.
+#[derive(Clone, Debug)]
+pub struct FileClip {
+    pub checkout_key: String,
+    pub ids: Vec<String>,
+    pub cut: bool,
 }
 
 /// A tree row's context menu, opened by a secondary press at (`x`, `y`).
@@ -262,6 +326,31 @@ pub mod search_state {
         /// One record per checkout key, so switching away and back keeps it.
         pub last_pass: HashMap<String, PassRecord>,
         pub sync: SyncState,
+        /// The pane's `Aa`, `ab|` and `.*` toggles (Text mode).
+        pub options: app_core::text_search::SearchOptions,
+        /// The Text query last issued, with its toggles and path filters;
+        /// a reply that answers another one is dropped.
+        pub issued: Option<Box<app_core::project_search::ProjectQuery>>,
+        /// The include/exclude and replace rows show.
+        pub filters_open: bool,
+        pub replace_open: bool,
+        /// A Replace all waiting for its confirmation.
+        pub replace_prompt: Option<Box<ReplacePrompt>>,
+        /// A replace is being written.
+        pub replacing: bool,
+        /// Result groups folded by the user, by path.
+        pub folded: std::collections::HashSet<String>,
+    }
+
+    /// What a Replace all will change, shown for confirmation.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ReplacePrompt {
+        pub query: app_core::project_search::ProjectQuery,
+        pub replacement: String,
+        pub paths: Vec<String>,
+        pub matches: usize,
+        /// The results stopped at their cap, so files past it stay as they are.
+        pub truncated: bool,
     }
 }
 
@@ -620,6 +709,11 @@ pub struct EditorState {
     pub vim_register: crate::editor::vim::Register,
     /// Go-to-definition resolution in flight (one at a time).
     pub go_to: Option<GoToPending>,
+    /// A search result being opened: its path, 1-based line, and the byte
+    /// column and length of its match, selected once the line is revealed.
+    pub reveal_match: Option<(String, u64, u32, u32)>,
+    /// The find bar over a diff pane (boxed: the state stays small).
+    pub diff_find: Box<crate::editor::patch::DiffFind>,
     /// Token guarding an in-flight file load against stale replies, plus
     /// the path it loads — a rename that moves the target drops the
     /// pending install so its reply cannot reopen the old name.
@@ -709,6 +803,7 @@ impl EditorState {
                 truncated: false,
                 filter: TextEdit::new(""),
                 search_edit: TextEdit::new(""),
+                search_fields: Box::default(),
                 model: TreeModel::new(),
                 model_checkout: None,
                 loading: false,
@@ -725,6 +820,9 @@ impl EditorState {
                 menu: None,
                 actions_open: false,
                 code_menu: None,
+                inline: None,
+                clipboard: None,
+                drop_target: None,
             },
             indexer,
             branch: Default::default(),
@@ -823,6 +921,8 @@ impl EditorState {
             vim_enabled: false,
             vim_register: crate::editor::vim::Register::default(),
             go_to: None,
+            reveal_match: None,
+            diff_find: Box::default(),
             doc_load: None,
             doc_reload: None,
             save_resume: None,

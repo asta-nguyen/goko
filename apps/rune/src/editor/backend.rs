@@ -314,8 +314,10 @@ pub enum Req {
     },
     Branches,
     FileList,
+    /// Text search across the checkout's files (a Git worktree or a plain
+    /// folder) with the pane's toggles and path filters.
     Search {
-        query: String,
+        query: app_core::project_search::ProjectQuery,
     },
     /// Ranked Concept search over the derived index — a separate kind so it
     /// never supersedes (or is superseded by) Content search.
@@ -406,6 +408,12 @@ pub enum Req {
         checkout: Option<PreviewCheckout>,
     },
     // writes (serialized on the same lane)
+    /// Replace every match of `query` in `paths` (the files a search listed).
+    ReplaceInFiles {
+        query: app_core::project_search::ProjectQuery,
+        replacement: String,
+        paths: Vec<String>,
+    },
     SaveFile {
         path: String,
         expected: String,
@@ -430,6 +438,13 @@ pub enum Req {
         dir: String,
         name: String,
         folder: bool,
+    },
+    /// Copy files or folders into `dir` (`""` = root): entries of the
+    /// checkout (Paste, Duplicate) or files dropped in from another app. A
+    /// taken name gets ` copy`; each source is copied on its own.
+    CopyPaths {
+        sources: Vec<PathBuf>,
+        dir: String,
     },
     /// Move a file or folder to the system Trash.
     TrashPath {
@@ -565,6 +580,8 @@ pub enum ReplyData {
     /// then whether a folder list hit its cap.
     FileList(Vec<String>, Vec<String>, bool),
     Search(GitViewSearch),
+    /// What a replace across files wrote.
+    Replaced(app_core::project_search::ReplaceOutcome),
     File(GitViewFile),
     /// A file tab's read: the file, plus its `HEAD` text when it lies in a
     /// registered Git checkout.
@@ -588,6 +605,12 @@ pub enum ReplyData {
     IgnoredChildren(Vec<String>),
     /// The checkout-relative path of a file or folder just created.
     Created(String),
+    /// What a `CopyPaths` made, with the first failure when some source
+    /// could not be copied.
+    Copied {
+        paths: Vec<String>,
+        error: Option<String>,
+    },
     /// The new checkout-relative path after a rename or move.
     Renamed(String),
     /// The config lookup's answer: `paths` aliases parsed worker-side from
@@ -782,11 +805,13 @@ fn is_mutating(req: &Req) -> bool {
             | Req::PruneWorktrees { .. }
             | Req::RemoveProject { .. }
             | Req::SaveFile { .. }
+            | Req::ReplaceInFiles { .. }
             | Req::OverwriteFile { .. }
             | Req::RenamePath { .. }
             | Req::MovePath { .. }
             | Req::TrashPath { .. }
             | Req::CreateEntry { .. }
+            | Req::CopyPaths { .. }
             | Req::StageResolved { .. }
             | Req::Stage { .. }
             | Req::Unstage { .. }
@@ -1191,10 +1216,16 @@ pub(crate) fn run_job(storage: &Option<Storage>, job: &Job) -> Reply {
         Req::SessionIdentity {
             session, checkout, ..
         } => {
-            let (rows, _) = process_table();
+            // Windows lists executables, not command lines: the sample
+            // could not name the conversation, so Stop goes without it.
+            let table = if cfg!(windows) {
+                Default::default()
+            } else {
+                process_table(&[])
+            };
             let identity = app_core::session_debug::capture_for_stop(
                 session,
-                &rows,
+                &table.rows,
                 &app_core::handoff::Folders::from_env(),
                 Path::new(checkout),
             );
@@ -1467,12 +1498,16 @@ fn debug_sample(
 ) {
     // The process table is read on the worker: `ps` is a command,
     // not a file the UI thread should run.
-    let (rows, rss) = process_table();
-    let mut map = app_core::subagents::compute_subagents(sessions, &rows);
+    let roots: Vec<u32> = sessions.iter().filter_map(|session| session.pid).collect();
+    let table = process_table(&roots);
+    // Attribution reads command lines, which Windows' table does not carry:
+    // there it stays off (documented v1) while memory and CPU still count.
+    let rows: &[app_core::subagents::ProcessRow] = if cfg!(windows) { &[] } else { &table.rows };
+    let mut map = app_core::subagents::compute_subagents(sessions, rows);
     // Codex 0.167 runs its agents under a shared `codex app-server`
     // daemon: those are attributed through the thread id.
-    add_codex_daemon_agents(&mut map, sessions, &rows);
-    let debug = app_core::session_debug::sample(sessions, &rows, rss, &map, inspect);
+    add_codex_daemon_agents(&mut map, sessions, rows);
+    let debug = app_core::session_debug::sample(sessions, &table, &map, inspect);
     (map, debug)
 }
 
@@ -1670,18 +1705,20 @@ fn thread_ids(pids: &[u32]) -> HashMap<u32, String> {
     app_core::subagents::parse_thread_ids(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// The process table: `pid`, `ppid` and the command of every process.
-/// Windows has no `ps`: attribution degrades to no rows (documented v1).
+/// The process table: `pid`, `ppid` and the executable of every process,
+/// with the memory and CPU time of those under `roots` (Windows has no `ps`;
+/// a pane with no parent pid sees only its own name).
 #[cfg(windows)]
-fn process_table() -> (Vec<app_core::subagents::ProcessRow>, HashMap<u32, u64>) {
-    Default::default()
+fn process_table(roots: &[u32]) -> app_core::session_debug::ProcessTable {
+    app_core::session_debug::windows_process_table(roots)
 }
 
-/// The process table: `pid`, `ppid` and the command of every process.
+/// The process table: `pid`, `ppid`, RSS, CPU time and the command of every
+/// process. `roots` only narrows the Windows read.
 #[cfg(not(windows))]
-fn process_table() -> (Vec<app_core::subagents::ProcessRow>, HashMap<u32, u64>) {
+fn process_table(_roots: &[u32]) -> app_core::session_debug::ProcessTable {
     let Ok(output) = std::process::Command::new("ps")
-        .args(["-axww", "-o", "pid=,ppid=,rss=,command="])
+        .args(["-axww", "-o", "pid=,ppid=,rss=,time=,command="])
         .output()
     else {
         return Default::default();
@@ -1921,7 +1958,6 @@ fn is_git_request(req: &Req) -> bool {
             | Req::History { .. }
             | Req::HistorySearch { .. }
             | Req::Branches
-            | Req::Search { .. }
             | Req::GoToSearch { .. }
             | Req::ConceptSearch { .. }
             | Req::Stashes
@@ -2015,7 +2051,10 @@ fn run_checkout(
                     .map_err(|e| e.to_string())
             }
         }
-        Req::Search { query } | Req::GoToSearch { query } => git_view::search(checkout, query)
+        Req::Search { query } => app_core::project_search::search(checkout, !is_git, query)
+            .map(ReplyData::Search)
+            .map_err(|e| e.to_string()),
+        Req::GoToSearch { query } => git_view::search(checkout, query)
             .map(ReplyData::Search)
             .map_err(|e| e.to_string()),
         Req::ConceptSearch { query } => {
@@ -2042,6 +2081,13 @@ fn run_checkout(
         Req::LineChanges { path } => git_view::line_changes(checkout, path)
             .map(ReplyData::LineChanges)
             .map_err(|e| e.to_string()),
+        Req::ReplaceInFiles {
+            query,
+            replacement,
+            paths,
+        } => app_core::project_search::replace(checkout, query, replacement, paths)
+            .map(ReplyData::Replaced)
+            .map_err(|e| e.to_string()),
         Req::SaveFile {
             path,
             expected,
@@ -2059,6 +2105,18 @@ fn run_checkout(
             git_view::create_entry(checkout, dir, name, *folder)
                 .map(ReplyData::Created)
                 .map_err(|e| e.to_string())
+        }
+        Req::CopyPaths { sources, dir } => {
+            let mut paths = Vec::new();
+            let mut error = None;
+            for source in sources {
+                match git_view::copy_into(checkout, source, dir) {
+                    Ok(path) => paths.push(path),
+                    Err(e) if error.is_none() => error = Some(e.to_string()),
+                    Err(_) => {}
+                }
+            }
+            Ok(ReplyData::Copied { paths, error })
         }
         Req::TrashPath { path } => git_view::entry_path(checkout, path)
             .map(ReplyData::TrashEntry)
@@ -2250,18 +2308,10 @@ impl EditorState {
     }
 
     /// Rebuild the FileTree model from `files.paths` filtered by the filter
-    /// text (substring on the basename, like the desktop's filename filter).
+    /// text: every word of it in the path, ignoring case and accents.
     pub fn rebuild_file_model(&mut self) {
-        let filter = self.files.filter.text.to_lowercase();
-        let keep = |p: &str| {
-            filter.is_empty()
-                || p.rsplit('/')
-                    .next()
-                    .unwrap_or(p)
-                    .to_lowercase()
-                    .contains(&filter)
-                || p.to_lowercase().contains(&filter)
-        };
+        let filter = self.files.filter.text.trim().to_string();
+        let keep = |p: &str| filter.is_empty() || app_core::text_search::filter_matches(p, &filter);
         let tracked = self
             .files
             .paths
@@ -2304,18 +2354,50 @@ impl EditorState {
         // Folders first — including an ignored or empty folder, which is a
         // leaf row the kit would sort among the files, only to jump up
         // among the folders once opened.
+        // A name being typed for a new entry sits first in its folder, as a
+        // blank row the field draws over.
+        let placeholder = match self.files.inline.as_ref().map(|i| &i.kind) {
+            Some(kind @ crate::editor::state::InlineKind::New { dir, folder }) => {
+                let parent = (!dir.is_empty() && model.contains(dir)).then_some(dir.as_str());
+                let id = match parent {
+                    Some(_) => kind.row_id(),
+                    None => crate::editor::state::NEW_ENTRY.to_string(),
+                };
+                model.insert(
+                    parent,
+                    id.clone(),
+                    rune_kit::FileNode {
+                        name: String::new(),
+                        path: id.clone(),
+                        dir: false,
+                        data: Some(if *folder {
+                            FileMark::EmptyDir
+                        } else {
+                            FileMark::Tracked
+                        }),
+                    },
+                );
+                Some(id)
+            }
+            _ => None,
+        };
         let folder = |n: &rune_kit::FileNode<FileMark>| {
             n.dir || matches!(n.data, Some(FileMark::IgnoredDir | FileMark::EmptyDir))
         };
+        let is_new = |n: &rune_kit::FileNode<FileMark>| n.name.is_empty();
         model.sort_by(|a, b| {
-            folder(b)
-                .cmp(&folder(a))
+            is_new(b)
+                .cmp(&is_new(a))
+                .then_with(|| folder(b).cmp(&folder(a)))
                 .then_with(|| rune_kit::natural_cmp(&a.name, &b.name))
         });
         for id in open {
             model.set_expanded(&id, true);
         }
-        if let Some(id) = cursor.filter(|id| model.contains(id)) {
+        if let Some(id) = &placeholder {
+            model.expand_to(id);
+            model.select(id);
+        } else if let Some(id) = cursor.filter(|id| model.contains(id)) {
             model.select(&id);
         }
         self.files.model = model;
@@ -2945,6 +3027,7 @@ fn kind_key(req: &Req) -> &'static str {
         Req::Branches => "branches",
         Req::FileList => "filelist",
         Req::Search { .. } => "search",
+        Req::ReplaceInFiles { .. } => "replaceinfiles",
         Req::ConceptSearch { .. } => "conceptsearch",
         Req::GoToSearch { .. } => "gotosarch",
         Req::ConfigFiles { .. } => "configfiles",

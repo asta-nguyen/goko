@@ -72,12 +72,7 @@ const LOAD_MORE_ID: &str = "__load_more__";
 
 /// `matchesQuery`: case-insensitive, every whitespace term must appear.
 pub(crate) fn matches_query(text: &str, query: &str) -> bool {
-    let haystack = text.to_lowercase();
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .all(|term| haystack.contains(term))
+    app_core::text_search::filter_matches(text, query)
 }
 
 /// Epoch milliseconds → local-time `DateTime`. `None` for instants outside

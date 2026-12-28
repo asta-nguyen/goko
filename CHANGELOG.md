@@ -17,6 +17,54 @@ same entry. Keep each link on one line: What's new shows it as its text. The
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-28
+
+### Added
+
+- A banner under the header says when a newer Goko is out and stays until you
+  act on it: the version, its first change, What's new, Later and Update (or
+  Copy install command where this copy can't replace itself, such as Windows).
+  Settings → Updates has a Check for updates automatically switch, and Windows
+  now checks for updates too. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #65 (`0d8c2a2`).
+- A Sessions panel lists every live session across all workspaces with its
+  status, RAM, CPU and how long it has been quiet, and one Stop per row. Open
+  it from the memory chip in the header or ⌘⇧M (Ctrl+Shift+M off macOS). Stop
+  N idle agents stops idle agents only, never shells or custom commands. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #66 (`0fc2dfc`).
+- The Files tree names and renames in the row itself (F2), takes a path such
+  as `util/date.rs` for a new file, copies, cuts, pastes and duplicates
+  entries, and copies in files dragged from Finder or Explorer. The editor
+  pairs brackets and quotes, moves and copies lines (⌥↑/⌥↓), adds carets at
+  matches (⌘D, ⇧⌘L) or above and below, goes to a line with ⌃G, and shows
+  language server errors as underlines and completion as you type. A status
+  line shows the caret, counts of errors and warnings, and the language
+  server. A file opened from the terminal has an Edit button. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #67 (`90e3c74`).
+- Project search (⇧⌘F) works in folders without Git, keeps long lines, has
+  case, whole word and regex toggles, include and exclude globs, and Replace
+  all after a confirm. Find in a file starts at the caret and can find in the
+  selection; terminal find starts at the newest output; ⌘F works in diffs;
+  ⌘P ranks the obvious file first and takes `name:line:col`. Every search
+  matches without accents, so "viet" finds "Việt". By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #68 (`840b83b`).
+
+### Changed
+
+- Terminal output is drawn up to 60 times a second instead of about 10, so
+  a streaming agent answer reads smoothly. Rune is updated to `5e2e40b`
+  (from `fe9b5cf`), with macOS input method fixes. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #69 (`0d01d37`).
+
+### Fixed
+
+- A selection in a terminal stays on the rows it was made on while output
+  keeps coming once the history is full, and the word an input method is
+  composing (such as Vietnamese Telex) sits on the cursor with its own
+  background. A press or drag picks the row under the pointer on macOS, also
+  in Claude Code's fullscreen mode, so the copy takes the right line. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #69 (`0d01d37`), #70 (`e0ed64c`) and `6ec6067`.
+
 ## [0.7.1] - 2026-12-25
 
 ### Fixed

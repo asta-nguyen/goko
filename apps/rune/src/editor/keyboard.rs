@@ -49,6 +49,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.view != View::Editor || modal(s) {
         return false;
     }
+    if crate::editor::lsp::completion_key(s, ev, tx) {
+        return true;
+    }
     if quick_open::chord(s, ev) {
         return true;
     }
@@ -123,9 +126,22 @@ fn mounted_editables(s: &State) -> Vec<&TextEdit> {
         Section::Files => {
             v.push(&e.files.filter);
             v.push(&e.files.search_edit);
+            if e.files.search.filters_open {
+                v.push(&e.files.search_fields.include);
+                v.push(&e.files.search_fields.exclude);
+            }
+            if e.files.search.replace_open {
+                v.push(&e.files.search_fields.replace);
+            }
+            if let Some(inline) = &e.files.inline {
+                v.push(&inline.edit);
+            }
             if let Some(d) = e.doc.as_ref().filter(|d| d.kind == DocKind::Text) {
                 if d.editable() {
                     v.push(&d.code.edit);
+                }
+                if let Some(cmd) = &d.code.vim_cmd {
+                    v.push(&cmd.input);
                 }
                 if d.code.find.open {
                     v.push(&d.code.find.query);
@@ -143,6 +159,9 @@ fn mounted_editables(s: &State) -> Vec<&TextEdit> {
         Section::Stashes => v.push(&e.stashes.filter),
         Section::Servers => {}
     }
+    if e.diff_find.pane.is_some() && e.diff_find.find.open {
+        v.push(&e.diff_find.find.query);
+    }
     if e.quick_open.open {
         v.push(&e.quick_open.query);
     }
@@ -156,13 +175,27 @@ fn mounted_editables_mut(s: &mut State) -> Vec<&mut TextEdit> {
         Section::Files => {
             v.push(&mut e.files.filter);
             v.push(&mut e.files.search_edit);
+            if e.files.search.filters_open {
+                v.push(&mut e.files.search_fields.include);
+                v.push(&mut e.files.search_fields.exclude);
+            }
+            if e.files.search.replace_open {
+                v.push(&mut e.files.search_fields.replace);
+            }
+            if let Some(inline) = e.files.inline.as_mut() {
+                v.push(&mut inline.edit);
+            }
             if let Some(d) = e.doc.as_mut().filter(|d| d.kind == DocKind::Text) {
                 let editable = d.editable();
+                let code = &mut d.code;
                 if editable {
-                    v.push(&mut d.code.edit);
+                    v.push(&mut code.edit);
                 }
-                if d.code.find.open {
-                    let find = &mut d.code.find;
+                if let Some(cmd) = code.vim_cmd.as_mut() {
+                    v.push(&mut cmd.input);
+                }
+                if code.find.open {
+                    let find = &mut code.find;
                     let replace_open = find.replace_open;
                     v.push(&mut find.query);
                     if replace_open {
@@ -178,6 +211,9 @@ fn mounted_editables_mut(s: &mut State) -> Vec<&mut TextEdit> {
         Section::History => v.push(&mut e.history.filter),
         Section::Stashes => v.push(&mut e.stashes.filter),
         Section::Servers => {}
+    }
+    if e.diff_find.pane.is_some() && e.diff_find.find.open {
+        v.push(&mut e.diff_find.find.query);
     }
     if e.quick_open.open {
         v.push(&mut e.quick_open.query);
@@ -314,8 +350,32 @@ fn find(s: &mut State, tx: &mut Tx) -> bool {
             return false;
         }
     }
+    // A diff on screen: ⌘F finds in it; pressed again in its bar, it moves
+    // to the section's filter.
+    if let Some(pane) = diff_pane(s) {
+        let df = &s.editor.diff_find;
+        if !(df.pane == Some(pane) && df.find.open && df.find.query.focused) {
+            clear_edit_focuses(s);
+            crate::editor::patch::open_find(s, pane);
+            return true;
+        }
+        s.editor.diff_find.find.query.focused = false;
+    }
     focus_section_filter(s);
     true
+}
+
+/// The patch pane showing a diff in the current section, if any.
+fn diff_pane(s: &State) -> Option<crate::editor::patch::Pane> {
+    use crate::editor::patch::Pane;
+    let e = &s.editor;
+    let (pane, diff) = match e.section {
+        Section::Changes => (Pane::Changes, &e.changes.diff),
+        Section::History => (Pane::History, &e.history.diff),
+        Section::Stashes => (Pane::Stashes, &e.stashes.diff),
+        _ => return None,
+    };
+    (!diff.files().is_empty()).then_some(pane)
 }
 
 /// True while the Files sidebar has the keyboard: its filter or search box
@@ -340,6 +400,16 @@ fn open_content_search(s: &mut State, tx: &mut Tx) {
         return;
     }
     crate::editor::search::force_content(&mut s.editor.files.search);
+    // A one-line selection in the open file becomes the query, as in the
+    // editor's own find.
+    let seed = s.editor.doc.as_ref().and_then(|d| {
+        let (a, b) = d.code.edit.range();
+        let sel = d.code.edit.text.get(a..b)?;
+        (a != b && !sel.contains('\n')).then(|| sel.to_string())
+    });
+    if let Some(seed) = seed {
+        s.editor.files.search_edit.replace_text(seed);
+    }
     clear_edit_focuses(s);
     focus_text(&mut s.editor.files.search_edit);
     if s.editor.section != Section::Files {
@@ -457,9 +527,10 @@ fn nav_items(s: &State) -> Vec<NavItem> {
                     .results
                     .as_ref()
                     .map(|r| {
+                        let folded = &e.files.search.folded;
                         r.matches
                             .iter()
-                            .take(500)
+                            .filter(|m| !folded.contains(&m.path))
                             .map(|m| NavItem::SearchMatch {
                                 path: m.path.clone(),
                                 line: m.line,
@@ -675,7 +746,14 @@ fn nav_activate(s: &mut State, tx: &mut Tx) -> bool {
             }
         }
         NavItem::SearchMatch { path, line } => {
-            files::open_doc(s, &path, Some(line), tx);
+            let hit = s.editor.files.search.results.as_ref().and_then(|r| {
+                r.matches
+                    .iter()
+                    .find(|m| m.path == path && m.line == line)
+                    .map(|m| (m.column, m.len))
+            });
+            let (column, len) = hit.unwrap_or((0, 0));
+            files::open_search_match(s, &path, line, column, len, tx);
         }
         NavItem::Change { layer, path } => {
             changes::activate_entry(s, layer, &path, tx);
@@ -1096,9 +1174,11 @@ mod tests {
                     path: format!("src/f{:02}.rs", i % 3),
                     line: (i + 1) as u64,
                     text: format!("hit {i}"),
+                    ..Default::default()
                 })
                 .collect(),
             truncated: false,
+            ..Default::default()
         });
         let mut rt = section_runtime(s);
 
@@ -1173,8 +1253,10 @@ mod tests {
                 path: "src/a.rs".into(),
                 line: 1,
                 text: "hit".into(),
+                ..Default::default()
             }],
             truncated: false,
+            ..Default::default()
         });
         assert!(
             nav_items(&s)

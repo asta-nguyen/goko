@@ -1,12 +1,17 @@
 //! Looks for a newer release: `latest.json` is fetched at startup and every few
-//! hours, and Settings → Updates shows what it found and what changed. "Update
-//! now" re-runs the installer (`distribution/install.sh`) over the copy that is
-//! running; a copy it cannot replace (see [`install_dir`]) gets the installer's
-//! command to copy instead. `GOKO_NO_UPDATE_CHECK` turns the background check
-//! off; `GOKO_RELEASES_URL` points it elsewhere, as it does for the installer.
+//! hours, a banner under the header says when one is out, and Settings →
+//! Updates shows what it found and what changed. "Update" re-runs the
+//! installer (`distribution/install.sh`) over the copy that is running; a copy
+//! it cannot replace (see [`install_dir`]) gets the installer's command to copy
+//! instead. "Later" on the banner skips that version until a newer one is out.
+//! Settings → Updates turns the automatic check off (`goko.update_auto`), and
+//! so does `GOKO_NO_UPDATE_CHECK`; `GOKO_RELEASES_URL` points it elsewhere, as
+//! it does for the installer.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(test))]
 use std::time::Duration;
 
@@ -17,8 +22,28 @@ use crate::State;
 /// The version this build is.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
+/// The installer's command for this system, for a copy that cannot update
+/// itself.
+#[cfg(not(windows))]
 pub const INSTALL_COMMAND: &str =
     "curl -fsSL https://github.com/asta-nguyen/goko/releases/latest/download/install.sh | sh";
+#[cfg(windows)]
+pub const INSTALL_COMMAND: &str =
+    "irm https://github.com/asta-nguyen/goko/releases/latest/download/install.ps1 | iex";
+
+/// Where the install command is pasted.
+pub const INSTALL_SHELL: &str = if cfg!(windows) {
+    "PowerShell"
+} else {
+    "a terminal"
+};
+
+/// The setting that turns the automatic check off: absent or anything but
+/// "0" means on.
+pub const AUTO_KEY: &str = "goko.update_auto";
+
+/// The setting holding the version the banner was told to skip ("Later").
+pub const SKIPPED_KEY: &str = "goko.update_skipped";
 
 #[cfg(not(test))]
 const RELEASES: &str = "https://github.com/asta-nguyen/goko/releases/latest/download";
@@ -26,6 +51,19 @@ const RELEASES: &str = "https://github.com/asta-nguyen/goko/releases/latest/down
 /// How often a running app looks again.
 #[cfg(not(test))]
 const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// How soon a check that failed (offline, a release still publishing) is
+/// tried again.
+#[cfg(not(test))]
+const RETRY: Duration = Duration::from_secs(30 * 60);
+
+/// Whether the background loop may look: Settings → Updates' switch.
+#[cfg(not(test))]
+static AUTO: AtomicBool = AtomicBool::new(false);
+
+/// Whether the background loop has been started.
+#[cfg(not(test))]
+static LOOPING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(test))]
 fn base_url() -> String {
@@ -126,12 +164,13 @@ pub fn newer(latest: &str, current: &str) -> bool {
 }
 
 /// The release target this build runs on, as `latest.json` and the installer
-/// name it; `None` where no release is built (Windows, Intel Macs).
+/// name it; `None` where no release is built (Intel Macs, ARM Windows).
 pub fn target() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some("macos-aarch64"),
         ("linux", "x86_64") => Some("linux-x86_64"),
         ("linux", "aarch64") => Some("linux-aarch64"),
+        ("windows", "x86_64") => Some("windows-x86_64"),
         _ => None,
     }
 }
@@ -154,9 +193,10 @@ fn release_in(manifest: &str, target: &str) -> Option<Release> {
 /// The newest release at `url`, if it is newer than this build and built for
 /// this machine.
 pub fn check(url: &str) -> Result<Option<Release>, String> {
-    let target = target()
-        .ok_or("releases are built for macOS (Apple Silicon) and Linux; build from source")?;
-    let output = Command::new("curl")
+    let target = target().ok_or(
+        "releases are built for macOS (Apple Silicon), Linux and Windows (x86_64); build from source",
+    )?;
+    let output = curl()
         .args(["-fsSL", "--max-time", "15", url])
         .output()
         .map_err(|error| format!("curl: {error}"))?;
@@ -170,12 +210,30 @@ pub fn check(url: &str) -> Result<Option<Release>, String> {
     Ok(newer(&release.version, CURRENT).then_some(release))
 }
 
+/// `curl`, without a console window popping up on Windows (it ships with
+/// Windows 10 and later).
+fn curl() -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut command = Command::new("curl");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
 /// The folder an update installs into so that it replaces this running copy:
 /// the one holding `Goko.app` on macOS, the data folder `install.sh` keeps
 /// `goko` in on Linux. `None` for a copy the installer would not replace (built
 /// from source, renamed, run from a disk image) or cannot write to: that one
-/// is updated by hand.
+/// is updated by hand. On Windows the running `.exe` cannot be replaced, so
+/// every copy there is updated with `install.ps1` by hand.
 pub fn install_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
     let exe = std::env::current_exe().ok()?;
     let data = std::env::var_os("XDG_DATA_HOME")
         .filter(|path| !path.is_empty())
@@ -213,7 +271,7 @@ fn writable(dir: &Path) -> bool {
 /// `dir`. A failure is the installer's own last message.
 pub fn install(base: &str, dir: &Path) -> Result<(), String> {
     let url = format!("{}/install.sh", base.trim_end_matches('/'));
-    let script = Command::new("curl")
+    let script = curl()
         .args(["-fsSL", "--max-time", "60", &url])
         .output()
         .map_err(|error| format!("curl: {error}"))?;
@@ -268,24 +326,103 @@ impl Status {
     }
 }
 
+/// What the banner under the header says, when it shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Banner {
+    /// A newer release is out: Update (or the command to copy), What's new,
+    /// Later.
+    Available(Release),
+    /// The installer is running.
+    Installing(Release),
+    /// Installed; the running copy is still the old one until Goko reopens.
+    Installed(Release),
+}
+
 impl State {
+    /// The banner to show, if any. A release the user put off with "Later"
+    /// stays quiet until a newer one is out; Settings → Updates still lists
+    /// it. An install the user started always shows until it is done.
+    pub(crate) fn update_banner(&self) -> Option<Banner> {
+        let skipped = |release: &Release| self.update_skipped.as_deref() == Some(&release.version);
+        match &self.update {
+            Status::Available(release) if !skipped(release) => {
+                Some(Banner::Available(release.clone()))
+            }
+            Status::Installing(release) => Some(Banner::Installing(release.clone())),
+            Status::Installed(release) if !skipped(release) => {
+                Some(Banner::Installed(release.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// "Later" on the banner: hide it for this release, here and after a
+    /// restart, until a newer one is out.
+    pub(crate) fn skip_update(&mut self) {
+        let Some(release) = self.update.release() else {
+            return;
+        };
+        let version = release.version.clone();
+        self.update_skipped = Some(version.clone());
+        self.save_update_setting(SKIPPED_KEY, version);
+    }
+
+    /// The stored skipped version, read back at startup.
+    pub(crate) fn update_skipped_loaded(&mut self, raw: Option<&str>) {
+        self.update_skipped = raw
+            .map(str::trim)
+            .filter(|version| !version.is_empty())
+            .map(str::to_owned);
+    }
+
+    /// The stored automatic-check switch, read back at startup: the first
+    /// background check waits for it, so a user who turned it off is never
+    /// checked for. Absent means on.
+    pub(crate) fn update_auto_loaded(&mut self, raw: Option<&str>) {
+        self.update_auto = raw != Some("0");
+        #[cfg(not(test))]
+        if let Some(handle) = crate::APP_HANDLE.get().cloned() {
+            set_auto(self.update_auto, handle);
+        }
+    }
+
+    /// Settings → Updates' switch. Turning it on looks right away.
+    pub(crate) fn set_update_auto(&mut self, on: bool) {
+        self.update_auto = on;
+        self.save_update_setting(AUTO_KEY, if on { "1" } else { "0" }.into());
+        #[cfg(not(test))]
+        if let Some(handle) = crate::APP_HANDLE.get().cloned() {
+            let underway = set_auto(on, handle.clone());
+            if on && !underway && !matches!(self.update, Status::Checking) {
+                check_once(handle);
+            }
+        }
+    }
+
+    fn save_update_setting(&mut self, key: &str, value: String) {
+        let queued = crate::editor::backend::enqueue(
+            &mut self.editor.backend,
+            crate::editor::backend::Job::project(crate::editor::backend::Req::SetSetting {
+                key: key.to_string(),
+                value,
+            }),
+        );
+        if !queued {
+            self.notice = Some("the editor queue is full; the update setting was not saved".into());
+        }
+    }
+
     /// What a check found. A failed background check stays silent; one the
     /// user asked for says why. An install in progress or done is not
     /// disturbed: the running copy is still the old one, so a check would
-    /// find the same release again.
+    /// find the same release again. A found release shows as the banner, not
+    /// as a toast that closes before it is read.
     pub(crate) fn update_checked(&mut self, result: Result<Option<Release>, String>) {
         if matches!(self.update, Status::Installing(_) | Status::Installed(_)) {
             return;
         }
         match result {
             Ok(Some(release)) => {
-                let known = matches!(&self.update, Status::Available(old) if old.version == release.version);
-                if !known {
-                    self.notice = Some(format!(
-                        "Goko {} is available — see Settings → Updates",
-                        release.version
-                    ));
-                }
                 self.update = Status::Available(release);
             }
             Ok(None) => self.update = Status::UpToDate,
@@ -315,10 +452,16 @@ impl State {
         let Status::Available(release) = &self.update else {
             return;
         };
+        let release = release.clone();
         let Some(dir) = self.update_dir.clone() else {
             return;
         };
-        self.update = Status::Installing(release.clone());
+        // Asked for after a "Later": the banner follows the install again.
+        if self.update_skipped.as_deref() == Some(&release.version) {
+            self.update_skipped = None;
+            self.save_update_setting(SKIPPED_KEY, String::new());
+        }
+        self.update = Status::Installing(release);
         #[cfg(not(test))]
         if let Some(handle) = crate::APP_HANDLE.get().cloned() {
             install_once(handle, dir);
@@ -336,10 +479,6 @@ impl State {
         let release = release.clone();
         match result {
             Ok(()) => {
-                self.notice = Some(format!(
-                    "Goko {} installed — restart Goko to use it",
-                    release.version
-                ));
                 self.update = Status::Installed(release);
             }
             Err(error) => {
@@ -372,25 +511,40 @@ fn check_once(handle: rune::AppHandle<State>) {
         });
 }
 
-/// Check at startup and every few hours. A failed check (offline, no release
-/// yet) is silent and tried again.
+/// Turns the background check on or off. On starts the loop the first time:
+/// a check right away, then every few hours; a failed one (offline, no
+/// release yet) is silent and tried again sooner. Returns `true` when no
+/// extra check is wanted: this call started the loop (its first check is on
+/// its way), or `GOKO_NO_UPDATE_CHECK` keeps every background check off.
 #[cfg(not(test))]
-pub fn spawn(handle: rune::AppHandle<State>) {
+fn set_auto(on: bool, handle: rune::AppHandle<State>) -> bool {
+    AUTO.store(on, Ordering::Relaxed);
     if std::env::var_os("GOKO_NO_UPDATE_CHECK").is_some() {
-        return;
+        return true;
     }
-    let _ = std::thread::Builder::new()
+    if !on || LOOPING.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    let spawned = std::thread::Builder::new()
         .name("goko-update-loop".into())
         .spawn(move || {
             loop {
-                let result = check(&manifest_url());
-                handle.update({
-                    let result = result.clone();
-                    move |s: &mut State, _tx| s.update_checked(result)
-                });
-                std::thread::sleep(EVERY);
+                let mut wait = EVERY;
+                if AUTO.load(Ordering::Relaxed) {
+                    let result = check(&manifest_url());
+                    if result.is_err() {
+                        wait = RETRY;
+                    }
+                    handle.update(move |s: &mut State, _tx| s.update_checked(result));
+                }
+                std::thread::sleep(wait);
             }
         });
+    if spawned.is_err() {
+        LOOPING.store(false, Ordering::Relaxed);
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -603,7 +757,7 @@ mod tests {
     fn this_machine_has_a_release_target_on_the_supported_systems() {
         let expected = matches!(
             (std::env::consts::OS, std::env::consts::ARCH),
-            ("macos", "aarch64") | ("linux", "x86_64" | "aarch64")
+            ("macos", "aarch64") | ("linux", "x86_64" | "aarch64") | ("windows", "x86_64")
         );
         assert_eq!(target().is_some(), expected);
     }
@@ -617,7 +771,9 @@ mod tests {
             let path = dir.join(name);
             let json = format!(r#"{{"version":"{version}","targets":{{"{target}":{{}}}}}}"#);
             std::fs::write(&path, json).unwrap();
-            format!("file://{}", path.display())
+            // `file:///C:/...` on Windows, `file:///tmp/...` elsewhere.
+            let path = path.display().to_string().replace('\\', "/");
+            format!("file:///{}", path.trim_start_matches('/'))
         };
         assert_eq!(
             check(&url("new.json", "99.0.0", target)),
@@ -633,23 +789,83 @@ mod tests {
     }
 
     #[test]
-    fn a_found_release_is_announced_once_and_kept() {
+    fn a_found_release_shows_as_the_banner_and_is_kept() {
         let mut s = State::new(crate::test_handle());
+        assert_eq!(s.update_banner(), None, "nothing found, no banner");
         s.update_checked(Ok(Some("9.9.9".into())));
         assert_eq!(s.update, Status::Available("9.9.9".into()));
-        assert!(s.notice.as_deref().is_some_and(|n| n.contains("9.9.9")));
-        s.notice = None;
-        s.update_checked(Ok(Some("9.9.9".into())));
-        assert!(
-            s.notice.is_none(),
-            "the same release is not announced again"
-        );
+        assert_eq!(s.update_banner(), Some(Banner::Available("9.9.9".into())));
+        assert!(s.notice.is_none(), "the banner says it, not a toast");
         s.update_checked(Err("offline".into()));
+        assert_eq!(
+            s.update_banner(),
+            Some(Banner::Available("9.9.9".into())),
+            "a failed recheck keeps it"
+        );
+    }
+
+    #[test]
+    fn later_hides_the_banner_until_a_newer_release_is_out() {
+        let mut s = State::new(crate::test_handle());
+        s.skip_update();
+        assert_eq!(s.update_skipped, None, "nothing found, nothing to skip");
+        s.update_checked(Ok(Some("9.9.9".into())));
+        s.skip_update();
+        assert_eq!(s.update_skipped.as_deref(), Some("9.9.9"));
+        assert_eq!(s.update_banner(), None, "put off");
         assert_eq!(
             s.update,
             Status::Available("9.9.9".into()),
-            "a failed recheck keeps it"
+            "Settings → Updates still offers it"
         );
+        s.update_checked(Ok(Some("9.9.10".into())));
+        assert_eq!(
+            s.update_banner(),
+            Some(Banner::Available("9.9.10".into())),
+            "a newer release shows again"
+        );
+    }
+
+    #[test]
+    fn a_skipped_version_survives_a_restart() {
+        let mut s = State::new(crate::test_handle());
+        s.update_skipped_loaded(Some("9.9.9"));
+        s.update_checked(Ok(Some("9.9.9".into())));
+        assert_eq!(s.update_banner(), None);
+        s.update_skipped_loaded(Some(" "));
+        assert_eq!(s.update_skipped, None, "a cleared setting skips nothing");
+        s.update_skipped_loaded(None);
+        assert_eq!(s.update_banner(), Some(Banner::Available("9.9.9".into())));
+    }
+
+    #[test]
+    fn update_after_later_brings_the_banner_back_for_the_install() {
+        let mut s = State::new(crate::test_handle());
+        s.update_dir = Some(std::env::temp_dir());
+        s.update_checked(Ok(Some("9.9.9".into())));
+        s.skip_update();
+        s.install_update();
+        assert_eq!(s.update_skipped, None);
+        assert_eq!(s.update_banner(), Some(Banner::Installing("9.9.9".into())));
+        s.update_installed(Ok(()));
+        assert_eq!(s.update_banner(), Some(Banner::Installed("9.9.9".into())));
+        s.skip_update();
+        assert_eq!(s.update_banner(), None, "OK closes it");
+    }
+
+    #[test]
+    fn the_automatic_check_is_on_unless_turned_off() {
+        let mut s = State::new(crate::test_handle());
+        s.update_auto_loaded(None);
+        assert!(s.update_auto, "absent means on");
+        s.update_auto_loaded(Some("0"));
+        assert!(!s.update_auto);
+        s.update_auto_loaded(Some("1"));
+        assert!(s.update_auto);
+        s.set_update_auto(false);
+        assert!(!s.update_auto);
+        s.set_update_auto(true);
+        assert!(s.update_auto);
     }
 
     #[test]

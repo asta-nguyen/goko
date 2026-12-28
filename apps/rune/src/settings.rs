@@ -818,8 +818,12 @@ fn updates_section(s: &State, ink: &Ink) -> El {
     use crate::update::{self, Status};
 
     let (line, color) = match &s.update {
-        Status::Unknown => (
+        Status::Unknown if s.update_auto => (
             "Goko looks for a newer release when it starts.".to_string(),
+            ink.muted,
+        ),
+        Status::Unknown => (
+            "Goko does not look for updates by itself.".to_string(),
             ink.muted,
         ),
         Status::Checking => ("Checking…".to_string(), ink.muted),
@@ -855,7 +859,10 @@ fn updates_section(s: &State, ink: &Ink) -> El {
                 .key("update-copy")
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     tx.copy(update::INSTALL_COMMAND.to_string());
-                    s.notice = Some("Install command copied — paste it in a terminal".into());
+                    s.notice = Some(format!(
+                        "Install command copied — paste it in {}",
+                        update::INSTALL_SHELL
+                    ));
                 })
         });
     }
@@ -868,9 +875,12 @@ fn updates_section(s: &State, ink: &Ink) -> El {
         status = status.child(notes_view(release, ink));
     }
     let how = if s.update_dir.is_some() {
-        "Update now installs the new version over this copy; reopen Goko afterwards."
+        "Update now installs the new version over this copy; reopen Goko afterwards.".to_string()
     } else {
-        "To update, run the install command in a terminal, then reopen Goko."
+        format!(
+            "To update, run the install command in {}, then reopen Goko.",
+            update::INSTALL_SHELL
+        )
     };
     col()
         .w_full()
@@ -881,10 +891,14 @@ fn updates_section(s: &State, ink: &Ink) -> El {
             theme::txt(&format!("Goko {}", update::CURRENT), T14M, ink.text),
             ink,
         ))
+        .child(field("Updates", &how, status, ink))
         .child(field(
-            "Updates",
-            &format!("{how} Set GOKO_NO_UPDATE_CHECK=1 to stop the automatic check."),
-            status,
+            "Automatic Check",
+            "At startup and every few hours. Nothing installs until you choose Update.",
+            rune_kit::Checkbox::new(s.update_auto)
+                .label("Check for updates automatically")
+                .on_toggle(|s: &mut State| s.set_update_auto(!s.update_auto))
+                .build(&s.editor.kit),
             ink,
         ))
 }

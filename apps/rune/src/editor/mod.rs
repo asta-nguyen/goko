@@ -15,6 +15,7 @@ pub mod commit;
 pub mod commit_detail;
 pub mod conflict;
 pub mod draft;
+pub mod edit_ops;
 pub mod files;
 pub mod find;
 pub mod go_to_definition;

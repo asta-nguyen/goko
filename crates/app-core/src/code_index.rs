@@ -334,10 +334,7 @@ pub fn search(home: &Path, checkout: &Path, query: &str) -> Result<GitViewSearch
     }
     let checkout = canonical_checkout(checkout)?;
     let Some(conn) = open_index(home, &checkout, OpenMode::ReadOnly)? else {
-        return Ok(GitViewSearch {
-            matches: Vec::new(),
-            truncated: false,
-        });
+        return Ok(GitViewSearch::default());
     };
     let (mut matches, mut truncated) =
         query_matches(&conn, &checkout, &match_expression(&words, "AND"), &words)?;
@@ -345,7 +342,17 @@ pub fn search(home: &Path, checkout: &Path, query: &str) -> Result<GitViewSearch
         (matches, truncated) =
             query_matches(&conn, &checkout, &match_expression(&words, "OR"), &words)?;
     }
-    Ok(GitViewSearch { matches, truncated })
+    let files = matches
+        .iter()
+        .map(|m| m.path.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    Ok(GitViewSearch {
+        match_count: matches.len(),
+        files,
+        matches,
+        truncated,
+    })
 }
 
 /// The best `CONCEPT_RESULT_CAP` results for `expression`. The index ranks
@@ -412,7 +419,12 @@ fn query_matches(
             break;
         }
         let text = line_text(start, &body, line);
-        matches.push(GitViewSearchMatch { path, line, text });
+        matches.push(GitViewSearchMatch {
+            path,
+            line,
+            text,
+            ..GitViewSearchMatch::default()
+        });
     }
     Ok((matches, truncated))
 }

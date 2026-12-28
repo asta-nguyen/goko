@@ -204,12 +204,37 @@ component crate. Build and launch it with `apps/rune/run-macos.sh` (see the [REA
   or a stash is not seen by a sync and is corrected by the next full pass (at most once
   per ten seconds).
 - Editing uses rune-kit's native text surface with the shared 1 MiB file cap, atomic
-  expected-original saves, syntax highlighting budgeted to 32 KiB / 8192 ranges,
-  in-document find, and go-to-definition over the checkout's file list and content search.
+  expected-original saves, syntax highlighting of the whole document (capped at
+  `syntax::MAX_RANGES` coloured ranges), in-document find, and go-to-definition over the
+  checkout's file list and content search. `editor/edit_ops.rs` plans the everyday edits as
+  one undo step each: bracket and quote pairs (wrap a selection, step over a closer,
+  Backspace removes an empty pair), ⌥↑/⌥↓ move lines and ⇧⌥↑/⇧⌥↓ copy them, and ⌃G (Ctrl+G
+  elsewhere) goes to `line[:column]` in the command bar. ⌘D adds the next match as a caret,
+  ⇧⌘L every match, ⌥⌘↑/⌥⌘↓ a caret above or below (Rune's `TextEdit` multi-caret); Escape
+  keeps one. The status line shows the caret's line and column, the selection or caret
+  count, the language, the line ending, the open problems and the language server.
+- The Files tree names entries in the row itself (`FilesState::inline`): New File/Folder
+  adds a blank row under its folder and the name may be a path (`util/date.rs`, folders made
+  on the way by `git_view::create_entry`); Rename (F2, or ⌘↵) selects the name before its
+  extension. ⌘C/⌘X/⌘V copy, cut and paste entries (`Req::CopyPaths` → `git_view::copy_into`,
+  which names a taken name ` copy`, ` copy 2`; a cut is a `MovePath`), ⌘D duplicates, and
+  Delete or ⌘⌫ asks before the Trash. A secondary press below the rows opens the root's menu.
+  Files dragged in from Finder or Explorer are copied into the folder under the pointer
+  (`El::on_drop_files`), and the folder shows `Copy here` while the drag is over it.
+- A preview tab of a file inside a registered project has an Edit button that opens it in the
+  Editor (the same path as the tab menu's Open in Editor).
 - Language servers run one stdio connection per `(checkout, server)` on a dedicated runtime
   thread through `app_core::lsp::LspHub`, with debounced incremental document sync, a
-  plaintext hover card, and go-to-definition requests that fall back to the heuristic path;
-  diagnostics and completion are deferred.
+  plaintext hover card, and go-to-definition requests that fall back to the heuristic path.
+  `textDocument/publishDiagnostics` is kept per file and given to the open document once per
+  publish or switch (`CodeState::diagnostics`): wavy underlines by severity, error and
+  warning counts in the status line (a press or F8 / ⇧F8 steps through them), and the
+  messages under the caret ahead of the hover card. Completion is asked for when a word
+  character, `.`, `::` or `->` is typed (after the pending `didChange` is flushed) or with
+  ⌃Space; the list (`editor/lsp/completion.rs`) ranks a case-insensitive subsequence match,
+  narrows as the word grows without asking again, and ↑/↓, Enter or Tab, Escape drive it.
+  Accepting replaces the word (or the item's `textEdit` start) up to the caret in one undo
+  step.
 - A dirty draft guards every navigation (file, checkout, project, section, view, window
   close, quit) with Save/Discard/Cancel; Rune's `App::on_quit_request` defers OS-level
   quits (⌘Q, Dock Quit, logout) while a draft is dirty, on every desktop platform.

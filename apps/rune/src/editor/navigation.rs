@@ -51,6 +51,9 @@ pub enum PendingNav {
     SelectMappedProject { project_id: String },
     /// Resolve a still-waiting session and focus it after the guard.
     OpenWaitingSession { session_id: String },
+    /// Open any live session's tab, in its own workspace and checkout — the
+    /// Sessions panel's row press.
+    OpenSession { session_id: String },
     /// Switch workspace section inside the editor.
     SetSection(Section),
     /// Jump to one Changes entry: select `path` in `layer`'s patch pane and
@@ -442,11 +445,19 @@ pub fn apply(s: &mut State, pending: PendingNav, tx: &mut Tx) {
             );
         }
         PendingNav::OpenWaitingSession { session_id } => {
-            let Some(session) = s
+            if !s
                 .session_by_key(&session_id)
-                .filter(|v| s.is_waiting_session(v))
-            else {
+                .is_some_and(|v| s.is_waiting_session(v))
+            {
                 s.notice = Some("That session is no longer waiting".into());
+                crate::yield_focus(s, tx);
+                return;
+            }
+            apply(s, PendingNav::OpenSession { session_id }, tx);
+        }
+        PendingNav::OpenSession { session_id } => {
+            let Some(session) = s.session_by_key(&session_id) else {
+                s.notice = Some("That session is no longer available".into());
                 crate::yield_focus(s, tx);
                 return;
             };
@@ -647,6 +658,8 @@ pub fn select_checkout(s: &mut State, project_id: String, checkout: PathBuf) {
     s.editor.files.reveal = None;
     s.editor.files.scroll_to = None;
     s.editor.files.drag = None;
+    s.editor.files.inline = None;
+    s.editor.files.drop_target = None;
     s.editor.files.menu = None;
     s.editor.files.actions_open = false;
     s.editor.files.delete_prompt = None;
@@ -756,6 +769,8 @@ fn clear_checkout(s: &mut State) {
     s.editor.files.reveal = None;
     s.editor.files.scroll_to = None;
     s.editor.files.drag = None;
+    s.editor.files.inline = None;
+    s.editor.files.drop_target = None;
     s.editor.files.menu = None;
     s.editor.files.actions_open = false;
     s.editor.files.delete_prompt = None;
@@ -2783,6 +2798,7 @@ mod tests {
             GitViewSearch {
                 matches: Vec::new(),
                 truncated: false,
+                ..Default::default()
             },
         );
         assert_eq!(s.editor.files.search.mode, SearchMode::Content);
@@ -2803,8 +2819,10 @@ mod tests {
                     path: "src/a.rs".into(),
                     line: 1,
                     text: "fn needle() {}".into(),
+                    ..Default::default()
                 }],
                 truncated: false,
+                ..Default::default()
             },
         );
         assert_eq!(s.editor.files.search.mode, SearchMode::Concept);

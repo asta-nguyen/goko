@@ -533,6 +533,20 @@ stroke_icon!(
     "<path d=\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z\"/>",
     "<path d=\"m15 5 4 4\"/>"
 );
+// The header's Sessions chip (lucide "memory-stick").
+stroke_icon!(
+    MEMORY_STICK,
+    "memory-stick",
+    "<path d=\"M6 19v-3\"/>",
+    "<path d=\"M10 19v-3\"/>",
+    "<path d=\"M14 19v-3\"/>",
+    "<path d=\"M18 19v-3\"/>",
+    "<path d=\"M8 11V9\"/>",
+    "<path d=\"M16 11V9\"/>",
+    "<path d=\"M12 11V9\"/>",
+    "<path d=\"M2 15h20\"/>",
+    "<path d=\"M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1.1a2 2 0 0 0 0 3.837V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5.1a2 2 0 0 0 0-3.837Z\"/>"
+);
 // The stop button of a session row (lucide "square").
 stroke_icon!(
     SQUARE,
@@ -691,6 +705,45 @@ pub fn missing_badge(ink: &Ink) -> El {
 
 /// Button size="sm": h-7, gap-1, text-[0.8rem] font-medium, radius 8.
 /// `outline` adds border-border; icon-start buttons get pl-2 pr-2.5.
+/// A search box's option toggle (`Aa`, `ab`, `.*`): compact, filled in the
+/// accent while on, with its meaning in the tooltip and the accessible name.
+pub fn search_toggle(glyph: &str, name: &str, chord: &str, on: bool, ink: &Ink) -> El {
+    let help = if chord.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} ({chord})")
+    };
+    row()
+        .h(24.0)
+        .min_w(26.0)
+        .px(5.0)
+        .items_center()
+        .justify_center()
+        .radius(6.0)
+        .fill(if on {
+            ink.accent.alpha(0.28)
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if on {
+                ink.accent.alpha(0.8)
+            } else {
+                ink.border
+            },
+        )
+        .child(txt(glyph, T12, if on { ink.text } else { ink.muted }))
+        .hover(ink.text.alpha(0.08))
+        .press(ink.text.alpha(0.12))
+        .role("button")
+        .label(name)
+        .checked(on)
+        .help(help)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, ink.accent)
+}
+
 pub fn btn_sm(label: &str, icon: Option<(&'static Icon, f32)>, outline: bool, ink: &Ink) -> El {
     let mut b = row().h(28.0).gap(4.0).items_center().radius(8.0);
     b = if icon.is_some() {

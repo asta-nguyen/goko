@@ -130,11 +130,17 @@ pub enum Side {
     Right,
 }
 
-/// A selection gesture in progress: where the press landed in the engine's
-/// (column, screen row) coordinates, on which half of the cell, and how it
-/// grows. The end lives in the engine's own selection.
+/// A selection gesture in progress: the cell the press landed on, on which
+/// half of the cell, and how it grows. The end lives in the engine's own
+/// selection.
 struct Selection {
-    anchor: (u16, usize),
+    /// The pressed cell as the engine tracks it: a screen row number shifts
+    /// once the history is full and drops its oldest rows (every new line of
+    /// output then renumbers them all), the tracked cell stays on its text.
+    anchor: Option<vt::Tracked>,
+    /// The pressed cell's (column, screen row), for an engine that could not
+    /// track it.
+    pressed: (u16, usize),
     side: Side,
     kind: SelectionType,
 }
@@ -148,8 +154,11 @@ struct Modes {
     drag: bool,
     /// Every-motion reporting, hover included (?1003).
     motion: bool,
-    /// SGR extended coordinates (?1006).
+    /// SGR extended coordinates (?1006, or ?1016 which has the same shape).
     sgr: bool,
+    /// SGR coordinates in pixels (?1016), which count from 0. `Vt` tells
+    /// programs a cell is 1x1 pixel, so a cell's pixel is its own index.
+    pixels: bool,
     /// UTF-8 extended coordinates (?1005).
     utf8: bool,
     /// The wheel sends arrow keys on the alternate screen (?1007).
@@ -162,18 +171,30 @@ struct Modes {
     alt_screen: bool,
 }
 
-/// Output is drawn on a clock of about 30 frames a second, so panes printing
+impl Modes {
+    /// Cell `(row, column)` as a mouse report counts it: cells from 1, pixels
+    /// from 0.
+    fn position(&self, (row, column): (usize, usize)) -> (usize, usize) {
+        let first = usize::from(!self.pixels);
+        (row + first, column + first)
+    }
+}
+
+/// Output is drawn on a clock of about 60 frames a second, so panes printing
 /// out of step share frames and a stream is shown smoothly. A program that
 /// wants a whole screen drawn at once says so with a synchronized update, which
 /// the engine holds for it.
-const FRAME: Duration = Duration::from_millis(33);
+const FRAME: Duration = Duration::from_millis(16);
 /// A program that does not use synchronized updates redraws its UI in several
 /// writes (erase, then the new rows); a frame drawn between them shows the UI
 /// torn. So a frame also waits for the output to go quiet this long...
 const QUIET: Duration = Duration::from_millis(16);
 /// ...but never longer than this after the first output not yet drawn, so a
-/// stream that never stops is still shown.
-const MAX_HOLD: Duration = Duration::from_millis(100);
+/// stream that never stops is still shown: an agent printing its answer
+/// never goes quiet, and at 100 ms it was shown ten times a second.
+/// A program that ended a synchronized update said its screen is whole, and
+/// waits for neither.
+const MAX_HOLD: Duration = Duration::from_millis(50);
 /// The most one `feed` parses of live output before it yields to input and
 /// painting; the rest waits for the next turn.
 const OUTPUT_TURN: Duration = Duration::from_millis(6);
@@ -339,7 +360,8 @@ impl Terminal {
             mouse: self.vt.mouse_tracking(),
             drag: self.vt.mode(1002),
             motion: self.vt.mode(1003),
-            sgr: self.vt.mode(1006),
+            sgr: self.vt.mode(1006) || self.vt.mode(1016),
+            pixels: self.vt.mode(1016),
             utf8: self.vt.mode(1005),
             alt_scroll: self.vt.mode(1007),
             app_cursor: self.vt.mode(1),
@@ -379,7 +401,7 @@ impl Terminal {
             MouseKind::Hover if modes.motion => (35 + mods, false),
             _ => return None,
         };
-        let (row, column) = (cell.0 + 1, cell.1 + 1);
+        let (row, column) = modes.position(cell);
         if modes.sgr {
             // SGR marks a release with `m` and the button's own code.
             let last = if release { 'm' } else { 'M' };
@@ -424,9 +446,13 @@ impl Terminal {
     /// selection dragged past the pane's edge reaches the rows the scroll
     /// brings in, before their frame is drawn.
     fn follow_scroll(&mut self, before: usize) {
-        if let Some(top) = self.drawn.top.as_mut() {
+        let Some(tracked) = self.drawn.top.as_ref() else {
+            return;
+        };
+        if let Some((_, top)) = self.vt.tracked_at(tracked) {
             let after = self.vt.viewport_top();
-            *top = (*top + after).saturating_sub(before);
+            self.vt
+                .retrack(tracked, (0, (top + after).saturating_sub(before)));
         }
     }
 
@@ -456,8 +482,10 @@ impl Terminal {
     /// Start a selection at the visible `row` and `col`, on the cell's left or right half.
     /// A double click selects a word and a triple click a line.
     pub fn select_start(&mut self, kind: SelectionType, row: usize, col: usize, side: Side) {
+        let pressed = (self.clamp_col(col), self.clamp_row(row));
         self.selection = Some(Selection {
-            anchor: (self.clamp_col(col), self.clamp_row(row)),
+            anchor: self.vt.track(pressed),
+            pressed,
             side,
             kind,
         });
@@ -482,15 +510,30 @@ impl Terminal {
         self.shown_top() + row.min(self.vt.rows as usize - 1)
     }
 
-    /// The screen row the rows on screen start at: the last drawn frame's
-    /// top, or the live viewport's before the first frame.
+    /// The screen row the rows on screen start at: where the last drawn
+    /// frame's top row is now, or the live viewport's before the first frame.
+    /// The row is tracked, not remembered by number: once the history is full,
+    /// every new line of output drops its oldest row and renumbers the rest,
+    /// so a number taken when the frame was drawn points rows further down by
+    /// the time the press lands.
     fn shown_top(&self) -> usize {
         let rows = self.vt.rows as usize;
-        match self.drawn.top {
+        let top = self.drawn.top.as_ref().and_then(|t| self.vt.tracked_at(t));
+        match top {
             // A frame that no longer fits the grid (the history was cleared
-            // since) points nowhere: the live viewport is the best guess.
-            Some(top) if top + rows <= self.vt.screen_rows() => top,
+            // since, or its top row was dropped) points nowhere: the live
+            // viewport is the best guess.
+            Some((_, top)) if top + rows <= self.vt.screen_rows() => top,
             _ => self.vt.viewport_top(),
+        }
+    }
+
+    /// The pressed cell of the selection in progress, where its text is now.
+    fn anchor_at(sel: &Selection, vt: &Vt) -> (u16, usize) {
+        match &sel.anchor {
+            // The pressed row left the history: the selection reaches its top.
+            Some(tracked) => vt.tracked_at(tracked).unwrap_or((0, 0)),
+            None => sel.pressed,
         }
     }
 
@@ -504,7 +547,7 @@ impl Terminal {
         let Some(sel) = &self.selection else {
             return;
         };
-        let (anchor, a_side, kind) = (sel.anchor, sel.side, sel.kind);
+        let (anchor, a_side, kind) = (Self::anchor_at(sel, &self.vt), sel.side, sel.kind);
         let to = (self.clamp_col(col), self.clamp_row(row));
         match kind {
             SelectionType::Semantic => self.vt.select(SelectKind::Word, anchor, to),
@@ -742,8 +785,14 @@ impl Terminal {
             return None;
         }
         // The frame is due once the clock ticks and the output has settled, or
-        // has been held as long as it may be.
-        let settled = (self.last + QUIET).min(first + MAX_HOLD);
+        // has been held as long as it may be. A program that finished a
+        // synchronized update since the last frame marked its screen whole
+        // itself: nothing is left to settle.
+        let settled = if self.vt.sync_ended() {
+            self.last
+        } else {
+            (self.last + QUIET).min(first + MAX_HOLD)
+        };
         let due = settled.max(self.last_draw + FRAME);
         let wait = due.saturating_duration_since(Instant::now());
         (!wait.is_zero()).then_some(wait)
@@ -886,10 +935,18 @@ impl Terminal {
 
     /// The cursor's cell on the visible screen, (row, column) — where the
     /// input method's candidate window and the preedit go.
+    /// It is the cursor of the rows on screen: the live one can already be
+    /// elsewhere (output held back by the frame pacing, or a program halfway
+    /// through redrawing its screen), and the marked text would jump there.
     pub fn cursor_cell(&self) -> Option<(usize, usize)> {
-        self.vt
-            .cursor_cell()
-            .map(|(col, row)| (row as usize, col as usize))
+        let cell = if self.rendered && self.drawn.top.is_some() {
+            self.drawn.cursor_cell
+        } else {
+            self.vt.cursor_cell()
+        };
+        let (cols, rows) = self.size();
+        cell.map(|(col, row)| (row as usize, col as usize))
+            .filter(|&(row, col)| row < rows && col < cols)
     }
 
     /// The palette changed while the grid did not: the cached rows repaint
@@ -976,8 +1033,12 @@ struct Drawn {
     rows: Vec<Arc<Vec<vt::Cell>>>,
     wraps: Vec<bool>,
     cursor: Option<(u16, u16, vt::CursorShape, vt::Rgb)>,
-    /// The screen row those rows start at: what a pointer on a row points to.
-    top: Option<usize>,
+    /// The cursor's cell in those rows (column, row), shown or hidden: where
+    /// the input method draws its marked text.
+    cursor_cell: Option<(u16, u16)>,
+    /// The first of those rows, tracked as the engine moves its rows: what a
+    /// pointer on a row points to.
+    top: Option<vt::Tracked>,
 }
 
 /// Turn the terminal's visible grid rows into `TermLine`s, reusing the rows of
@@ -1020,12 +1081,17 @@ fn render_lines(
             }
         })
         .collect();
+    let top = match drawn.top.take() {
+        Some(tracked) if vt.retrack(&tracked, (0, frame.top)) => Some(tracked),
+        _ => vt.track((0, frame.top)),
+    };
     *drawn = Drawn {
         theme: Some(theme),
         rows: frame.rows.clone(),
         wraps: frame.wraps.clone(),
         cursor,
-        top: Some(frame.top),
+        cursor_cell: frame.cursor_cell,
+        top,
     };
     lines
 }
@@ -1212,14 +1278,9 @@ pub enum MouseKind {
 /// One wheel report for the cell `(row, column)`, in the encoding the program
 /// chose: SGR, or the legacy one (UTF-8 when requested). `None` when the cell
 /// is past what the legacy encoding can address.
-fn wheel_report(
-    modes: &Modes,
-    up: bool,
-    (row, column): (usize, usize),
-    mods: u8,
-) -> Option<Vec<u8>> {
+fn wheel_report(modes: &Modes, up: bool, cell: (usize, usize), mods: u8) -> Option<Vec<u8>> {
     let button: u8 = (if up { 64 } else { 65 }) + mods;
-    let (row, column) = (row + 1, column + 1);
+    let (row, column) = modes.position(cell);
     if modes.sgr {
         return Some(format!("\x1b[<{button};{column};{row}M").into_bytes());
     }
@@ -2248,6 +2309,90 @@ mod tests {
         );
     }
 
+    /// Feed every chunk waiting, however many turns it takes.
+    fn feed_all(term: &mut Terminal) {
+        term.feed();
+        while term.more() {
+            term.feed();
+        }
+    }
+
+    /// `n` numbered lines from `first`, sent as one chunk at `seq`; the next seq.
+    fn send_lines(tx: &std::sync::mpsc::Sender<Output>, seq: u64, first: usize, n: usize) -> u64 {
+        let data: String = (first..first + n).map(|i| format!("line{i}\r\n")).collect();
+        let len = data.len() as u64;
+        tx.send(Output {
+            seq,
+            data: data.into_bytes(),
+        })
+        .unwrap();
+        seq + len
+    }
+
+    #[test]
+    fn a_press_selects_the_row_shown_after_the_full_history_drops_rows() {
+        // Once the history is full, each new line of output drops its oldest
+        // row and every row's number moves up by one. A press on a row of
+        // the frame on screen still selects that row's text, and the drag
+        // keeps it, while the output goes on.
+        let (mut term, tx) = terminal();
+        let mut next = protocol::SCROLLBACK_LINES + 500;
+        let mut seq = send_lines(&tx, 0, 0, next);
+        feed_all(&mut term);
+        let ink = ink();
+        let shown: Vec<String> = settled_lines(&mut term, &ink)
+            .iter()
+            .map(|line| line.text().trim_end().to_string())
+            .collect();
+        let row = 5;
+        let want = shown[row].clone();
+        assert!(want.starts_with("line"), "{shown:?}");
+
+        // More output arrives before the next frame is drawn.
+        seq = send_lines(&tx, seq, next, 2000);
+        next += 2000;
+        feed_all(&mut term);
+        term.select_start(SelectionType::Lines, row, 0, Side::Left);
+        assert_eq!(
+            term.selection_text().as_deref().map(str::trim_end),
+            Some(want.as_str())
+        );
+
+        // The output goes on during the drag; the drag stays on the row.
+        send_lines(&tx, seq, next, 2000);
+        feed_all(&mut term);
+        term.select_update(row, 3, Side::Right);
+        assert_eq!(
+            term.selection_text().as_deref().map(str::trim_end),
+            Some(want.as_str())
+        );
+    }
+
+    #[test]
+    fn the_cursor_cell_is_the_one_of_the_rows_on_screen() {
+        // The marked text of an input method sits on the cursor drawn on
+        // screen, not on one the output moved before its frame was drawn.
+        let (mut term, tx) = terminal();
+        tx.send(Output {
+            seq: 0,
+            data: b"$ abc".to_vec(),
+        })
+        .unwrap();
+        term.feed();
+        settled_lines(&mut term, &ink());
+        assert_eq!(term.cursor_cell(), Some((0, 5)));
+        tx.send(Output {
+            seq: 5,
+            data: b"\r\nmore output\r\nand more".to_vec(),
+        })
+        .unwrap();
+        term.feed();
+        assert!(term.hold().is_some(), "the new output waits for its frame");
+        assert_eq!(term.cursor_cell(), Some((0, 5)));
+        settled_lines(&mut term, &ink());
+        assert_eq!(term.cursor_cell(), Some((2, 8)));
+    }
+
     #[test]
     fn output_bytes_land_in_the_grid() {
         let (mut term, tx) = terminal();
@@ -2581,6 +2726,29 @@ mod tests {
         );
         // A column past 222 cannot be written in one byte: nothing is sent.
         assert_eq!(term.wheel(16.0, 16.0, (0, 300), false, 0), None);
+    }
+
+    /// Claude Code turns ?1016 on when the terminal says it knows it, divides
+    /// the pixels by the reported cell size and selects that row: counted from
+    /// 1, every click and drag landed one row down and one column right.
+    #[test]
+    fn a_pixel_mouse_report_divides_back_to_the_cell_under_the_pointer() {
+        let mut term = terminal_with("\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1016h");
+        // The answer the program divides by: a cell is 1x1 pixel.
+        term.vt.write(b"\x1b[16t");
+        assert_eq!(term.take_replies(), b"\x1b[6;1;1t");
+        assert_eq!(
+            term.mouse(MouseKind::Press(0), (9, 1), 0),
+            Some(b"\x1b[<0;1;9M".to_vec())
+        );
+        assert_eq!(
+            term.mouse(MouseKind::Motion(0), (9, 45), 0),
+            Some(b"\x1b[<32;45;9M".to_vec())
+        );
+        assert_eq!(
+            term.wheel(16.0, 16.0, (9, 1), false, 0),
+            Some(b"\x1b[<64;1;9M".to_vec())
+        );
     }
 
     #[test]

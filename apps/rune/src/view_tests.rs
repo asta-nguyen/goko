@@ -574,9 +574,11 @@ fn search_open_shows_results_in_aside_without_overflow() {
                 path: format!("src/f{i}.rs"),
                 line: i,
                 text: "fn f() -> i32 { i }".into(),
+                ..Default::default()
             })
             .collect(),
         truncated: false,
+        ..Default::default()
     });
     let mut rt = Runtime::new(s, view, (760.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
@@ -3656,7 +3658,8 @@ fn the_find_bar_takes_the_typing_and_marks_the_matching_rows() {
     assert_eq!(att.find.query.text, "build", "typing edits the query");
     assert_eq!(att.find.matches.len(), 2, "any case, both rows");
     assert_eq!(att.marks.iter().map(Vec::len).sum::<usize>(), 2);
-    assert_eq!(att.find.count_label(), "1 of 2");
+    // The bar starts at the newest match, the one nearest the bottom row.
+    assert_eq!(att.find.count_label(), "2 of 2");
 }
 
 #[test]
@@ -11547,6 +11550,34 @@ fn a_preview_menu_offers_the_editor_only_for_a_file_inside_a_project() {
 }
 
 #[test]
+fn the_edit_button_opens_a_project_file_from_its_preview_in_the_editor() {
+    let dir = scratch_dir("edit");
+    let inside = dir.join("inside.txt");
+    std::fs::write(&inside, "in\n").unwrap();
+    let root = dir.to_string_lossy().into_owned();
+    let mut s = State::new(test_handle());
+    s.editor.projects = vec![project("p1", "web", &root)];
+    let mut tx = rune::Tx::default();
+    crate::file_preview::show(&mut s, inside.clone(), &mut tx);
+    let mut rt = Runtime::new(s, view, (1200.0, 800.0), Env::new(true, 2.0));
+    rt.frame(1.0 / 60.0);
+    let has_edit = |rt: &Runtime<State>| {
+        els(rt)
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some("file-preview-edit"))
+    };
+    assert!(!has_edit(&rt), "no Edit until the text is shown");
+    let token = tab_pending_token(&rt, &inside);
+    rt.update(|s, _| s.apply_reply(preview_reply(&inside, token, "in\n")));
+    rt.frame(1.0 / 60.0);
+    assert!(has_edit(&rt));
+    click_key(&mut rt, "file-preview-edit");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.view, View::Editor);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_png_previews_as_an_image_without_a_text_read() {
     // A 1x1 PNG.
     const PNG: &[u8] = &[
@@ -11765,4 +11796,91 @@ fn a_bot_reply_and_its_code_block_copy_their_raw_text() {
         "a code block copies its code without the fence"
     );
     assert_eq!(rt.state.notice.as_deref(), Some("Copied to clipboard"));
+}
+
+/// The update banner under the header: a found release with its first change,
+/// What's new, Later and Update; "Later" hides it.
+#[test]
+fn the_update_banner_shows_a_found_release_and_later_hides_it() {
+    let mut s = State::new(test_handle());
+    s.update_dir = Some(std::env::temp_dir());
+    s.update = update::Status::Available(update::Release {
+        version: "9.9.9".into(),
+        notes: "### Fixed\n\n- Find in the `terminal` works.".into(),
+    });
+    let mut rt = Runtime::new(s, view, (1512.0, 814.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let has = |rt: &Runtime<State>, wanted: &str| {
+        els(rt)
+            .iter()
+            .any(|e| e.label.as_deref() == Some(wanted) || e.text.as_deref() == Some(wanted))
+    };
+    assert!(has(&rt, "Goko 9.9.9 is available"));
+    assert!(has(&rt, "Find in the terminal works."), "its first change");
+    assert!(has(&rt, "What's new") && has(&rt, "Later") && has(&rt, "Update"));
+    assert!(
+        !has(&rt, "Copy install command"),
+        "this copy updates itself"
+    );
+    click_label(&mut rt, "Later");
+    // Its fade-out ends well within a second.
+    rt.frame(1.0);
+    rt.frame(2.0);
+    assert!(!has(&rt, "Goko 9.9.9 is available"), "put off");
+    assert_eq!(rt.state.update_skipped.as_deref(), Some("9.9.9"));
+}
+
+/// A copy that cannot replace itself gets the install command as the
+/// banner's one main button; nothing found, no banner.
+#[test]
+fn the_update_banner_offers_the_command_where_this_copy_cannot_update() {
+    let mut s = State::new(test_handle());
+    s.update_dir = None;
+    let mut rt = Runtime::new(s, view, (1512.0, 814.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let has = |rt: &Runtime<State>, wanted: &str| {
+        els(rt)
+            .iter()
+            .any(|e| e.label.as_deref() == Some(wanted) || e.text.as_deref() == Some(wanted))
+    };
+    assert!(!has(&rt, "Later"), "nothing found, no banner");
+    rt.update(|s, _| s.update = update::Status::Available("9.9.9".into()));
+    rt.frame(1.0 / 60.0);
+    assert!(has(&rt, "Copy install command"));
+    assert!(!has(&rt, "Update"));
+    assert!(!has(&rt, "What's new"), "no notes, nothing to open");
+}
+
+/// "What's new" opens Settings on its Updates section, where the notes are.
+#[test]
+fn the_update_banner_whats_new_opens_settings_updates() {
+    let mut s = State::new(test_handle());
+    s.update = update::Status::Available(update::Release {
+        version: "9.9.9".into(),
+        notes: "- One change".into(),
+    });
+    let mut rt = Runtime::new(s, view, (1512.0, 814.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_label(&mut rt, "What's new");
+    assert_eq!(rt.state.view, View::Settings);
+    assert_eq!(rt.state.settings.section, crate::settings::Section::Updates);
+}
+
+/// Settings → Updates has the switch for the automatic check.
+#[test]
+fn settings_updates_turns_the_automatic_check_off() {
+    let mut s = State::new(test_handle());
+    s.settings.section = crate::settings::Section::Updates;
+    let mut rt = Runtime::new(s, settings_view, (1512.0, 814.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(rt.state.update_auto);
+    click_label(&mut rt, "Check for updates automatically");
+    assert!(!rt.state.update_auto);
+    assert!(
+        texts_on(&rt)
+            .iter()
+            .any(|t| t == "Goko does not look for updates by itself."),
+        "the page says so"
+    );
 }

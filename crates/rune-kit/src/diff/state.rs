@@ -134,6 +134,18 @@ pub(crate) struct Gap {
     pub(crate) len: Option<u32>,
 }
 
+/// A find match on one line of a diff, for [`DiffState::set_find_marks`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct FindMark {
+    pub file: usize,
+    pub side: Side,
+    pub line: u32,
+    /// Byte range of the line's text.
+    pub range: std::ops::Range<usize>,
+    /// The match the find bar is on.
+    pub current: bool,
+}
+
 /// Highlights of 128 lines of one side, by line number.
 struct Chunk {
     /// Byte offset of each line in the chunk's text, and one past the last.
@@ -152,6 +164,9 @@ pub struct DiffState {
     wrap: bool,
     annotations: Vec<Annotation>,
     by_line: HashMap<(u32, Side, u32), Vec<u32>>,
+    /// Find matches by line: byte ranges of the line's text, and whether
+    /// each is the current one.
+    find_marks: HashMap<(u32, Side, u32), Vec<(std::ops::Range<usize>, bool)>>,
     selection: Option<LineRange>,
     selecting: bool,
     selection_at_press: Option<LineRange>,
@@ -215,6 +230,7 @@ impl DiffState {
             wrap: false,
             annotations: Vec::new(),
             by_line: HashMap::new(),
+            find_marks: HashMap::new(),
             selection: None,
             selecting: false,
             selection_at_press: None,
@@ -244,6 +260,45 @@ impl DiffState {
         };
         s.set_files(files);
         s
+    }
+
+    /// Every line of every hunk with the side and number its text is read
+    /// from, as the view shows it: what a find over the diff searches.
+    pub fn lines(&self) -> Vec<(usize, Side, u32, &str)> {
+        let mut out = Vec::new();
+        for (f, file) in self.files.iter().enumerate() {
+            for hunk in &file.hunks {
+                for line in &hunk.lines {
+                    let at = match (line.kind, line.old, line.new) {
+                        (crate::diff::LineKind::Removed, Some(n), _) => Some((Side::Old, n)),
+                        (_, _, Some(n)) => Some((Side::New, n)),
+                        (_, Some(n), None) => Some((Side::Old, n)),
+                        _ => None,
+                    };
+                    if let Some((side, n)) = at {
+                        out.push((f, side, n, line.text.as_str()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Mark find matches on lines; replaces any marks set before.
+    pub fn set_find_marks(&mut self, marks: Vec<FindMark>) {
+        let mut by_line: HashMap<(u32, Side, u32), Vec<(std::ops::Range<usize>, bool)>> = HashMap::new();
+        for m in marks {
+            by_line.entry((m.file as u32, m.side, m.line)).or_default().push((m.range, m.current));
+        }
+        if by_line != self.find_marks {
+            self.find_marks = by_line;
+            self.rev += 1;
+        }
+    }
+
+    /// The find marks on `file`'s line `line` of `side`.
+    pub(crate) fn find_marks_at(&self, file: usize, side: Side, line: u32) -> &[(std::ops::Range<usize>, bool)] {
+        self.find_marks.get(&(file as u32, side, line)).map_or(&[], Vec::as_slice)
     }
 
     /// Show `files` instead, every range collapsed again and the selection cleared.

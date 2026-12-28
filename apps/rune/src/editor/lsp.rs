@@ -2,13 +2,15 @@
 //! `(checkout, server)` behind [`app_core::lsp::LspHub`], driven entirely
 //! from the poll loop — no work ever runs on the UI thread beyond queueing.
 //!
-//! Scope (decision D1, 2026-11-09): hover and go-to-definition only.
-//! Diagnostics and completion are deferred; the transport and sync layers
-//! already carry everything they will need.
+//! Scope: hover, go-to-definition, the findings a server publishes
+//! (drawn as underlines, counted in the status line, read under the caret)
+//! and completion (asked for while typing or with ⌃Space, narrowed as the
+//! word grows, inserted as one undo step).
 //!
 //! Layout:
 //! - [`pos`] — UTF-16 position conversion and the incremental-sync diff.
 //! - [`sync`] — [`DocSync`] document-mirror state.
+//! - [`completion`] — completion replies, ranking and word bounds.
 //! - this file — configuration merge, the runtime thread + command/reply
 //!   channels, document-sync orchestration, hover, definition, and the
 //!   Language Servers section view.
@@ -20,6 +22,7 @@
 //! `$/cancelRequest`, so a timed-out or superseded request truly frees its
 //! slot even when the server ignores cancellation.
 
+pub mod completion;
 mod pos;
 mod sync;
 
@@ -76,6 +79,16 @@ const MAX_CONFIG_ATTEMPTS: u8 = 3;
 const ENSURE_RETRY: Duration = Duration::from_secs(1);
 /// Marker element key for the caret-anchored hover card.
 const HOVER_ANCHOR: &str = "goko-lsp-hover-anchor";
+/// Marker element key for the caret-anchored completion list.
+const COMPLETION_ANCHOR: &str = "goko-lsp-completion-anchor";
+/// Local completion timeout: a list that comes later than this is stale.
+const COMPLETION_TIMEOUT: Duration = Duration::from_secs(3);
+/// Items kept from one reply, and rows the list ranks and draws.
+const COMPLETION_ITEMS: usize = 2000;
+const COMPLETION_SHOWN: usize = 200;
+const COMPLETION_ROWS: usize = 8;
+/// Findings kept per file from one publish.
+const MAX_DIAGNOSTICS: usize = 5000;
 
 // ---------------------------------------------------------------------------
 // Server configuration
@@ -646,6 +659,50 @@ pub struct Lsp {
     pending_nav: Option<crate::editor::navigation::PendingNav>,
     /// Heuristic go-to fallback queued by an empty/failed LSP reply.
     fallback_go_to: Option<GoToRequest>,
+    /// The latest findings per file, as the servers published them.
+    diagnostics: HashMap<PathBuf, Vec<RawDiagnostic>>,
+    /// Bumps on every publish; the open document reads its findings again.
+    diag_generation: u64,
+    /// `(path, generation)` the open document's findings were read at.
+    diag_applied: Option<(String, u64)>,
+    /// The completion list under the caret.
+    pub completion: Option<CompletionUi>,
+    completion_pending: Option<CompletionPending>,
+    /// `(path, revision, caret)` last seen, to tell typing from other moves.
+    completion_seen: Option<(String, u64, usize)>,
+    /// ⌃Space asked for a list.
+    completion_manual: bool,
+    /// `(revision, caret)` where the list was closed or used: no list opens
+    /// again by itself until the text moves.
+    completion_closed: Option<(u64, usize)>,
+}
+
+/// One finding as published, in the server's UTF-16 positions.
+#[derive(Clone, Debug)]
+struct RawDiagnostic {
+    start: (u32, u32),
+    end: (u32, u32),
+    severity: crate::editor::code::Severity,
+    message: String,
+    source: Option<String>,
+}
+
+/// The completion list being shown.
+pub struct CompletionUi {
+    path: String,
+    /// Where the word being completed starts.
+    start: usize,
+    items: Vec<completion::Item>,
+    /// Indexes into `items`, best first, matching the typed prefix.
+    shown: Vec<usize>,
+    pub selected: usize,
+}
+
+struct CompletionPending {
+    id: u64,
+    path: String,
+    start: usize,
+    manual: bool,
 }
 
 impl Lsp {
@@ -680,6 +737,14 @@ impl Lsp {
             definition: None,
             pending_nav: None,
             fallback_go_to: None,
+            diagnostics: HashMap::new(),
+            diag_generation: 0,
+            diag_applied: None,
+            completion: None,
+            completion_pending: None,
+            completion_seen: None,
+            completion_manual: false,
+            completion_closed: None,
             command_edit: rune::edit::TextEdit::new(""),
             command_edit_id: None,
         }
@@ -1008,6 +1073,8 @@ impl EditorState {
             }
         }
         changed |= self.lsp_sync_docs(tx);
+        changed |= self.lsp_apply_diagnostics();
+        changed |= self.lsp_poll_completion(tx);
         changed |= self.lsp_poll_hover(tx);
         changed
     }
@@ -1015,6 +1082,9 @@ impl EditorState {
     fn lsp_event(&mut self, ev: LspEvent) -> bool {
         match ev {
             LspEvent::Notification { method, params, .. } => {
+                if method == "textDocument/publishDiagnostics" {
+                    return self.lsp_store_diagnostics(&params);
+                }
                 if method == "window/showMessage"
                     && let Some(text) = params.get("message").and_then(Value::as_str)
                 {
@@ -1026,8 +1096,7 @@ impl EditorState {
                 }
                 false
             }
-            // Diagnostics are deferred (D1); Closed is reflected by the
-            // next status snapshot.
+            // Closed is reflected by the next status snapshot.
             _ => false,
         }
     }
@@ -1039,6 +1108,15 @@ impl EditorState {
         result: Result<Value, String>,
         tx: &mut Tx,
     ) -> bool {
+        if self
+            .lsp
+            .completion_pending
+            .as_ref()
+            .is_some_and(|p| p.id == id)
+        {
+            let p = self.lsp.completion_pending.take().expect("checked");
+            return self.lsp_completion_apply(&p, result);
+        }
         if self.lsp.hover_pending.as_ref().is_some_and(|p| p.id == id) {
             let p = self.lsp.hover_pending.take().expect("checked");
             return self.lsp_hover_apply(&p, result);
@@ -1355,6 +1433,388 @@ impl EditorState {
     }
     pub fn lsp_remove_custom(&mut self, id: &str) {
         self.lsp.remove_custom(&mut self.backend, id);
+    }
+
+    // ----- diagnostics -----
+
+    /// Keep a `textDocument/publishDiagnostics`: it replaces the file's
+    /// earlier findings (an empty list clears them).
+    fn lsp_store_diagnostics(&mut self, params: &Value) -> bool {
+        use crate::editor::code::Severity;
+        let Some(path) = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .and_then(|uri| lsp::file_uri_to_path(uri).ok())
+        else {
+            return false;
+        };
+        let pos = |v: Option<&Value>| -> Option<(u32, u32)> {
+            let v = v?;
+            Some((
+                v.get("line")?.as_u64()? as u32,
+                v.get("character")?.as_u64()? as u32,
+            ))
+        };
+        let list: Vec<RawDiagnostic> = params
+            .get("diagnostics")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .take(MAX_DIAGNOSTICS)
+                    .filter_map(|d| {
+                        let range = d.get("range")?;
+                        Some(RawDiagnostic {
+                            start: pos(range.get("start"))?,
+                            end: pos(range.get("end"))?,
+                            severity: match d.get("severity").and_then(Value::as_u64) {
+                                Some(2) => Severity::Warning,
+                                Some(3) => Severity::Info,
+                                Some(4) => Severity::Hint,
+                                _ => Severity::Error,
+                            },
+                            message: d.get("message")?.as_str()?.to_string(),
+                            source: d.get("source").and_then(Value::as_str).map(str::to_string),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if list.is_empty() {
+            self.lsp.diagnostics.remove(&path);
+        } else {
+            self.lsp.diagnostics.insert(path, list);
+        }
+        self.lsp.diag_generation += 1;
+        true
+    }
+
+    /// Give the open document the findings published for its file, once per
+    /// publish or document switch.
+    fn lsp_apply_diagnostics(&mut self) -> bool {
+        let generation = self.lsp.diag_generation;
+        let Some(doc) = self.doc.as_ref() else {
+            return false;
+        };
+        if self
+            .lsp
+            .diag_applied
+            .as_ref()
+            .is_some_and(|(p, g)| *p == doc.path && *g == generation)
+        {
+            return false;
+        }
+        let Some(checkout) = self.checkout.as_ref() else {
+            return false;
+        };
+        let full = checkout.join(&doc.path);
+        let raw = self.lsp.diagnostics.get(&full).or_else(|| {
+            // A server may name the file by its resolved path.
+            std::fs::canonicalize(&full)
+                .ok()
+                .and_then(|p| self.lsp.diagnostics.get(&p))
+        });
+        let index = pos::LineIndex::new(&doc.code.edit.text);
+        let list: Vec<crate::editor::code::Diagnostic> = raw
+            .map(|raw| {
+                raw.iter()
+                    .map(|d| crate::editor::code::Diagnostic {
+                        range: index.offset(d.start.0, d.start.1)..index.offset(d.end.0, d.end.1),
+                        severity: d.severity,
+                        message: d.message.clone(),
+                        source: d.source.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let path = doc.path.clone();
+        let doc = self.doc.as_mut().expect("checked");
+        let changed = doc.code.diagnostics != list;
+        doc.code.diagnostics = list;
+        self.lsp.diag_applied = Some((path, generation));
+        changed
+    }
+
+    /// The open document's language server and how it is doing, for the
+    /// status line: `("rust-analyzer", Running)`.
+    pub fn lsp_status_label(&self) -> Option<(String, LspState)> {
+        let sync = self.lsp.active.as_ref()?;
+        let doc = self.doc.as_ref()?;
+        if doc.path != sync.path {
+            return None;
+        }
+        let state = self
+            .lsp
+            .statuses
+            .get(&sync.key)
+            .map_or(LspState::Starting, |st| st.state);
+        // The program's name reads better than the preset's id (`rust`).
+        let name = self
+            .lsp
+            .servers
+            .iter()
+            .find(|entry| entry.id == sync.key.server)
+            .and_then(|entry| entry.spec.argv.first())
+            .and_then(|program| Path::new(program).file_name())
+            .map_or_else(
+                || sync.key.server.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+        Some((name, state))
+    }
+
+    /// The findings under the caret as a short text for the hover card.
+    pub fn lsp_problem_text(&self) -> Option<String> {
+        use crate::editor::code::Severity;
+        if self.section != Section::Files {
+            return None;
+        }
+        let doc = self.doc.as_ref()?;
+        if !doc.code.edit.focused {
+            return None;
+        }
+        let lines: Vec<String> = doc
+            .code
+            .diagnostics_at_caret()
+            .into_iter()
+            .take(4)
+            .map(|d| {
+                let what = match d.severity {
+                    Severity::Error => "Error",
+                    Severity::Warning => "Warning",
+                    Severity::Info => "Note",
+                    Severity::Hint => "Hint",
+                };
+                let source = d
+                    .source
+                    .as_deref()
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default();
+                format!("**{what}**{source}: {}", d.message.trim())
+            })
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n\n"))
+    }
+
+    // ----- completion -----
+
+    /// The open document's snapshot when a list may be asked for: the Files
+    /// code field focused, its server running and offering completion.
+    fn completion_target(&self) -> Option<(LspKey, String, String, u64, usize)> {
+        if self.section != Section::Files {
+            return None;
+        }
+        let sync = self.lsp.active.as_ref()?;
+        if !sync.open {
+            return None;
+        }
+        let st = self.lsp.statuses.get(&sync.key)?;
+        if st.state != LspState::Running || !st.features.completion {
+            return None;
+        }
+        let doc = self.doc.as_ref()?;
+        if doc.path != sync.path
+            || !doc.editable()
+            || !doc.code.edit.focused
+            || doc.code.edit.has_extra_carets()
+            || doc.code.edit.is_composing()
+        {
+            return None;
+        }
+        Some((
+            sync.key.clone(),
+            sync.uri.clone(),
+            doc.path.clone(),
+            doc.code.revision,
+            doc.code.edit.focus,
+        ))
+    }
+
+    /// Close the list and forget a request in flight.
+    pub fn lsp_close_completion(&mut self) -> bool {
+        let mut changed = self.lsp.completion.take().is_some();
+        if let Some(p) = self.lsp.completion_pending.take() {
+            self.lsp.cancel_request(p.id);
+            changed = true;
+        }
+        if let Some(doc) = self.doc.as_ref() {
+            self.lsp.completion_closed = Some((doc.code.revision, doc.code.edit.focus));
+        }
+        changed
+    }
+
+    /// Typing a word character, `.`, `::` or `->` asks the server for a
+    /// list; while it shows, typing narrows it without asking again.
+    fn lsp_poll_completion(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        let Some((key, uri, path, revision, caret)) = self.completion_target() else {
+            if self.lsp.completion.take().is_some() {
+                changed = true;
+            }
+            if let Some(p) = self.lsp.completion_pending.take() {
+                self.lsp.cancel_request(p.id);
+            }
+            self.lsp.completion_manual = false;
+            return changed;
+        };
+        let typed = matches!(
+            &self.lsp.completion_seen,
+            Some((p, r, c)) if *p == path && revision > *r && caret > *c && caret - *c <= 4
+        );
+        self.lsp.completion_seen = Some((path.clone(), revision, caret));
+        let (start, prefix_ok, triggers) = {
+            let text = &self.doc.as_ref().expect("target has a doc").code.edit.text;
+            let start = completion::word_start(text, caret);
+            let list_ok = self.lsp.completion.as_ref().map(|ui| {
+                ui.path == path
+                    && caret >= ui.start
+                    && caret <= text.len()
+                    && text[ui.start..caret].chars().all(completion::is_word)
+            });
+            (start, list_ok, completion::triggers(text, caret))
+        };
+        if prefix_ok == Some(false) {
+            self.lsp.completion = None;
+            changed = true;
+        }
+        if let Some(ui) = self.lsp.completion.as_mut() {
+            let text = &self.doc.as_ref().expect("target has a doc").code.edit.text;
+            let prefix = &text[ui.start..caret];
+            let shown = completion::rank(&ui.items, prefix, COMPLETION_SHOWN);
+            if shown != ui.shown {
+                ui.shown = shown;
+                ui.selected = ui.selected.min(ui.shown.len().saturating_sub(1));
+                changed = true;
+            }
+            if ui.shown.is_empty() {
+                self.lsp.completion = None;
+                changed = true;
+            }
+        }
+        let latched = self.lsp.completion_closed == Some((revision, caret));
+        let want = self.lsp.completion_manual
+            || (typed && triggers && !latched && self.lsp.completion.is_none());
+        if !want || self.lsp.completion_pending.is_some() {
+            return changed;
+        }
+        // The server answers from the text it has: send the edit first.
+        changed |= self.lsp_flush_active(tx, true);
+        let flushed = {
+            let text = &self.doc.as_ref().expect("target has a doc").code.edit.text;
+            self.lsp
+                .active
+                .as_ref()
+                .is_some_and(|s| s.last_sent == *text)
+        };
+        if !flushed {
+            tx.wake_after(Duration::from_millis(30));
+            return changed;
+        }
+        let manual = std::mem::take(&mut self.lsp.completion_manual);
+        let (line, character) = self
+            .doc
+            .as_ref()
+            .map(|d| pos::position_at(&d.code.edit.text, caret))
+            .unwrap_or((0, 0));
+        let trigger = self.doc.as_ref().and_then(|d| {
+            d.code.edit.text[..caret]
+                .chars()
+                .next_back()
+                .filter(|c| !completion::is_word(*c))
+        });
+        let context = match (manual, trigger) {
+            (false, Some(c)) => json!({ "triggerKind": 2, "triggerCharacter": c.to_string() }),
+            _ => json!({ "triggerKind": 1 }),
+        };
+        let Some(id) = self.lsp.request(
+            key,
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "context": context,
+            }),
+            COMPLETION_TIMEOUT,
+        ) else {
+            return changed;
+        };
+        self.lsp.completion_pending = Some(CompletionPending {
+            id,
+            path,
+            start,
+            manual,
+        });
+        changed
+    }
+
+    /// Show a completion reply while the caret is still in the word it was
+    /// asked for.
+    fn lsp_completion_apply(
+        &mut self,
+        p: &CompletionPending,
+        result: Result<Value, String>,
+    ) -> bool {
+        let Ok(value) = result else {
+            return false;
+        };
+        let Some(doc) = self.doc.as_ref() else {
+            return false;
+        };
+        let text = &doc.code.edit.text;
+        let caret = doc.code.edit.focus;
+        if doc.path != p.path
+            || !doc.code.edit.focused
+            || caret < p.start
+            || caret > text.len()
+            || !text[p.start..caret].chars().all(completion::is_word)
+        {
+            return false;
+        }
+        let items = completion::parse(&value, COMPLETION_ITEMS);
+        let shown = completion::rank(&items, &text[p.start..caret], COMPLETION_SHOWN);
+        if shown.is_empty() {
+            if p.manual {
+                self.notice = Some(Notice {
+                    text: "No suggestions here".into(),
+                    stale: true,
+                });
+                return true;
+            }
+            return false;
+        }
+        // A single exact match adds nothing to what is typed.
+        if !p.manual && shown.len() == 1 && items[shown[0]].insert == text[p.start..caret] {
+            return false;
+        }
+        self.lsp.completion = Some(CompletionUi {
+            path: p.path.clone(),
+            start: p.start,
+            items,
+            shown,
+            selected: 0,
+        });
+        true
+    }
+
+    /// The rows to draw: label, detail, kind mark, and whether selected.
+    pub fn lsp_completion_rows(&self) -> Option<Vec<(usize, &completion::Item, bool)>> {
+        let ui = self.lsp.completion.as_ref()?;
+        if ui.shown.is_empty() || self.completion_target().is_none() {
+            return None;
+        }
+        let first = ui
+            .selected
+            .saturating_sub(COMPLETION_ROWS - 1)
+            .min(ui.shown.len().saturating_sub(COMPLETION_ROWS));
+        Some(
+            ui.shown
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(COMPLETION_ROWS)
+                .map(|(row, &i)| (row, &ui.items[i], row == ui.selected))
+                .collect(),
+        )
     }
 
     // ----- hover -----
@@ -1845,7 +2305,17 @@ pub fn take_fallback(ed: &mut EditorState) -> Option<GoToRequest> {
 /// card ride an out-of-flow wrapper so `anchored_fit` resolves the marker
 /// key and handles below/flip/clamp itself.
 pub fn hover_layer(s: &crate::State, cx: &rune::Cx<crate::State>, k: &Kit) -> Option<El> {
-    let text = s.editor.lsp_hover_text()?;
+    if s.editor.lsp.completion.is_some() {
+        return None;
+    }
+    // A finding under the caret comes first, then the server's hover.
+    let text = match (s.editor.lsp_problem_text(), s.editor.lsp_hover_text()) {
+        (Some(problem), Some(hover)) => format!("{problem}\n\n---\n\n{hover}"),
+        (Some(problem), None) => problem,
+        (None, Some(hover)) => hover.to_string(),
+        (None, None) => return None,
+    };
+    let text = text.as_str();
     let caret = cx.caret(crate::editor::code::FIELD_KEY)?;
     let marker = rune::el()
         .absolute(caret[0], caret[1] + caret[3] + 2.0)
@@ -1863,6 +2333,140 @@ pub fn hover_layer(s: &crate::State, cx: &rune::Cx<crate::State>, k: &Kit) -> Op
         .child(rune_kit::markdown::Markdown::new(text).build(k));
     let card = rune_kit::popover::raised(k, body, k.radius.md).anchored_fit(
         HOVER_ANCHOR,
+        rune::Side::Bottom,
+        rune::Align::Start,
+        4.0,
+    );
+    Some(
+        rune::el()
+            .absolute(0.0, 0.0)
+            .w(0.0)
+            .h(0.0)
+            .children([marker, card]),
+    )
+}
+
+/// Keys for the completion list, ahead of the code field: ⌃Space asks for
+/// one; while it shows, ↑/↓ choose, Enter or Tab insert, Escape closes.
+pub fn completion_key(s: &mut crate::State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    use rune::Key;
+    let m = ev.mods;
+    let ctrl_space = m.ctrl && !m.alt && !m.shift && matches!(&ev.key, Key::Text(t) if t == " ");
+    if ctrl_space || (cfg!(not(target_os = "macos")) && ev.is_command(' ') && !m.alt && !m.shift) {
+        if s.editor.completion_target().is_some() {
+            s.editor.lsp.completion = None;
+            s.editor.lsp.completion_manual = true;
+            tx.wake_after(Duration::from_millis(1));
+            return true;
+        }
+        return false;
+    }
+    if s.editor.lsp_completion_rows().is_none() {
+        return false;
+    }
+    if m.cmd || m.ctrl || m.alt {
+        return false;
+    }
+    let Some(ui) = s.editor.lsp.completion.as_mut() else {
+        return false;
+    };
+    let n = ui.shown.len();
+    match ev.key {
+        Key::Down => ui.selected = (ui.selected + 1) % n,
+        Key::Up => ui.selected = (ui.selected + n - 1) % n,
+        Key::PageDown => ui.selected = (ui.selected + COMPLETION_ROWS).min(n - 1),
+        Key::PageUp => ui.selected = ui.selected.saturating_sub(COMPLETION_ROWS),
+        Key::Enter | Key::Tab if !m.shift => {
+            let row = ui.selected;
+            accept_completion(s, row, tx);
+        }
+        Key::Escape => {
+            s.editor.lsp_close_completion();
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Insert the item on `row` of the list in place of the word typed so far,
+/// as one undo step.
+pub fn accept_completion(s: &mut crate::State, row: usize, tx: &mut Tx) {
+    let Some(ui) = s.editor.lsp.completion.take() else {
+        return;
+    };
+    let Some(item) = ui.shown.get(row).map(|&i| ui.items[i].clone()) else {
+        return;
+    };
+    let Some(doc) = s.editor.doc.as_mut() else {
+        return;
+    };
+    let code = &mut doc.code;
+    let caret = code.edit.focus.min(code.edit.text.len());
+    let start = item
+        .edit
+        .map(|((line, character), _)| pos::offset_at(&code.edit.text, line, character))
+        .filter(|b| *b <= caret)
+        .unwrap_or(ui.start);
+    code.edit.set_selection(start, caret);
+    code.edit.insert(&item.insert);
+    code.text_edited();
+    let after = (code.revision, code.edit.focus);
+    s.editor.lsp.completion_closed = Some(after);
+    crate::editor::files::code_changed(s, tx);
+}
+
+/// The completion list under the caret, as a layer of the root view.
+pub fn completion_layer(s: &crate::State, cx: &rune::Cx<crate::State>, k: &Kit) -> Option<El> {
+    let rows = s.editor.lsp_completion_rows()?;
+    let caret = cx.caret(crate::editor::code::FIELD_KEY)?;
+    let ink = &s.ink;
+    let marker = rune::el()
+        .absolute(caret[0], caret[1] + caret[3] + 2.0)
+        .w(1.0)
+        .h(1.0)
+        .key(COMPLETION_ANCHOR);
+    let mut list = col().key("goko-completion").w(380.0).padding(4.0).gap(1.0);
+    for (row_i, item, selected) in rows {
+        let mut r = row()
+            .key(format!("completion-row-{row_i}"))
+            .h(24.0)
+            .px(6.0)
+            .gap(8.0)
+            .items_center()
+            .radius(4.0)
+            .role("option")
+            .label(item.label.clone())
+            .child(
+                crate::theme::txt(
+                    completion::kind_mark(item.kind),
+                    crate::theme::T12,
+                    ink.accent,
+                )
+                .w(16.0),
+            )
+            .child(
+                crate::theme::txt(&item.label, crate::editor::code::CODE_STYLE, ink.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .on_press(move |st: &mut crate::State, tx: &mut Tx| accept_completion(st, row_i, tx));
+        if let Some(detail) = &item.detail {
+            r = r.child(
+                crate::theme::txt(detail, crate::theme::T11M_LH, ink.muted)
+                    .max_w(170.0)
+                    .truncate(),
+            );
+        }
+        r = if selected {
+            r.fill(ink.accent.alpha(0.22))
+        } else {
+            r.hover(ink.text.alpha(0.06))
+        };
+        list = list.child(r);
+    }
+    let card = rune_kit::popover::raised(k, list, k.radius.md).anchored_fit(
+        COMPLETION_ANCHOR,
         rune::Side::Bottom,
         rune::Align::Start,
         4.0,
@@ -2357,6 +2961,169 @@ mod tests {
             caret,
             Instant::now() - HOVER_DEBOUNCE - Duration::from_millis(1),
         ));
+    }
+
+    // ----- diagnostics and completion -----
+
+    #[test]
+    fn published_findings_reach_the_open_doc_and_an_empty_publish_clears_them() {
+        use crate::editor::code::Severity;
+        let text = "fn main() {\n    let x = 1;\n}\n";
+        let mut e = with_doc("a.rs", text);
+        let key = rust_key(&e);
+        let publish = |e: &mut EditorState, diagnostics: Value| {
+            e.lsp_event(LspEvent::Notification {
+                key: key.clone(),
+                epoch: 1,
+                method: "textDocument/publishDiagnostics".into(),
+                params: json!({ "uri": "file:///tmp/co/a.rs", "diagnostics": diagnostics }),
+            })
+        };
+        assert!(publish(
+            &mut e,
+            json!([
+                { "range": { "start": { "line": 1, "character": 8 }, "end": { "line": 1, "character": 9 } },
+                  "severity": 2, "message": "unused variable: `x`", "source": "rustc" },
+                { "range": { "start": { "line": 2, "character": 0 }, "end": { "line": 2, "character": 0 } },
+                  "message": "expected `;`" }
+            ])
+        ));
+        assert!(e.lsp_apply_diagnostics());
+        let code = &e.doc.as_ref().unwrap().code;
+        assert_eq!(code.diagnostics.len(), 2);
+        assert_eq!(code.diagnostics[0].range, 20..21);
+        assert_eq!(code.diagnostics[0].severity, Severity::Warning);
+        assert_eq!(code.diagnostics[1].severity, Severity::Error);
+        assert_eq!(code.problem_counts(), (1, 1));
+        // A point finding is drawn one character wide.
+        assert_eq!(code.diagnostic_ranges()[1].0, 27..28);
+        assert!(!e.lsp_apply_diagnostics(), "applied once per publish");
+        e.doc.as_mut().unwrap().code.edit.set_caret(20);
+        let text = e.lsp_problem_text().expect("a finding under the caret");
+        assert!(text.contains("Warning") && text.contains("rustc") && text.contains("unused"));
+        publish(&mut e, json!([]));
+        e.lsp_apply_diagnostics();
+        assert!(e.doc.as_ref().unwrap().code.diagnostics.is_empty());
+        assert!(e.lsp_problem_text().is_none());
+    }
+
+    fn running_with_completion(e: &mut EditorState) {
+        running(e, false, false);
+        let key = rust_key(e);
+        e.lsp.statuses.get_mut(&key).unwrap().features.completion = true;
+    }
+
+    fn type_char(e: &mut EditorState, c: &str) {
+        let code = &mut e.doc.as_mut().unwrap().code;
+        code.edit.insert(c);
+        code.text_edited();
+    }
+
+    #[test]
+    fn typing_asks_for_a_list_that_narrows_and_inserts_the_pick() {
+        let mut s = crate::State::new(crate::test_handle());
+        s.editor = with_doc("a.rs", "fn main() { v }");
+        running_with_completion(&mut s.editor);
+        let mut rx = s.editor.lsp.test_cmd_channel();
+        let mut tx = Tx::default();
+        s.editor.doc.as_mut().unwrap().code.edit.set_caret(13);
+        s.editor.lsp_poll(&mut tx); // didOpen, and the caret is seen
+        cmds(&mut rx);
+        type_char(&mut s.editor, "e");
+        s.editor.lsp_poll(&mut tx);
+        let got = cmds(&mut rx);
+        let id = got
+            .iter()
+            .find_map(|c| match c {
+                LspCmd::Request {
+                    method, id, params, ..
+                } if *method == "textDocument/completion" => {
+                    assert_eq!(params["position"]["character"], 14);
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("a completion request");
+        assert_eq!(
+            got.iter().filter_map(method_of).next(),
+            Some("didChange"),
+            "the edit reaches the server before the request"
+        );
+        let key = rust_key(&s.editor);
+        s.editor.lsp_reply(
+            id,
+            &key,
+            Ok(json!([{ "label": "value" }, { "label": "version" }, { "label": "vec", "detail": "Vec<T>" }, { "label": "zzz" }])),
+            &mut tx,
+        );
+        let rows: Vec<String> = s
+            .editor
+            .lsp_completion_rows()
+            .unwrap()
+            .into_iter()
+            .map(|(_, item, _)| item.label.clone())
+            .collect();
+        assert_eq!(rows, ["vec", "version", "value"]);
+        // Typing narrows the list without asking again.
+        type_char(&mut s.editor, "r");
+        s.editor.lsp_poll(&mut tx);
+        assert!(cmds(&mut rx).iter().all(
+            |c| !matches!(c, LspCmd::Request { method, .. } if *method == "textDocument/completion")
+        ));
+        let rows = s.editor.lsp_completion_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.label, "version");
+        let enter = rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        };
+        assert!(completion_key(&mut s, &enter, &mut tx));
+        assert_eq!(
+            s.editor.doc.as_ref().unwrap().code.edit.text,
+            "fn main() { version }"
+        );
+        assert!(s.editor.lsp.completion.is_none());
+        // The list stays shut on the text it just inserted.
+        s.editor.lsp_poll(&mut tx);
+        assert!(cmds(&mut rx).iter().all(
+            |c| !matches!(c, LspCmd::Request { method, .. } if *method == "textDocument/completion")
+        ));
+    }
+
+    #[test]
+    fn escape_closes_the_list_and_a_space_ends_the_word() {
+        let mut s = crate::State::new(crate::test_handle());
+        s.editor = with_doc("a.rs", "x");
+        running_with_completion(&mut s.editor);
+        let mut rx = s.editor.lsp.test_cmd_channel();
+        let mut tx = Tx::default();
+        s.editor.doc.as_mut().unwrap().code.edit.set_caret(1);
+        s.editor.lsp_poll(&mut tx);
+        cmds(&mut rx);
+        let show = |s: &mut crate::State| {
+            s.editor.lsp.completion = Some(CompletionUi {
+                path: "a.rs".into(),
+                start: 0,
+                items: completion::parse(&json!([{ "label": "xs" }]), 10),
+                shown: vec![0],
+                selected: 0,
+            });
+        };
+        show(&mut s);
+        let esc = rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        assert!(completion_key(&mut s, &esc, &mut tx));
+        assert!(s.editor.lsp.completion.is_none());
+        assert!(
+            !completion_key(&mut s, &esc, &mut tx),
+            "Escape passes on with no list"
+        );
+        show(&mut s);
+        type_char(&mut s.editor, " ");
+        s.editor.lsp_poll(&mut tx);
+        assert!(s.editor.lsp.completion.is_none());
     }
 
     #[test]
