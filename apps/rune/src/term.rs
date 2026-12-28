@@ -8,6 +8,7 @@
 //! rune-spike `fidelity.rs`.
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,7 +17,8 @@ use app_core::error::{BridgeError, Code};
 use protocol::frame::PAINT_SEQ;
 use protocol::message::Response;
 use protocol::session::SessionId;
-use rune::{Color, El, LineCap, Link, LinkPaint, Shape, Span, TextStyle, text};
+
+use rune::{Color, El, GridRow, LineCap, Link, Shape, Span, TextDecoration, TextStyle};
 use vt::{CursorShape, SelectKind, Vt};
 
 use crate::daemon::{self, Output, SubscribeReply};
@@ -33,7 +35,21 @@ struct TermRun {
     color: Color,
     weight: f32,
     italic: bool,
-    underline: Option<Color>,
+    /// The underline's kind and colour: SGR 4 and its curly, double, dotted
+    /// and dashed forms (4:3 and friends), and SGR 58's colour.
+    underline: Option<(vt::Underline, Color)>,
+    /// SGR 9: struck through.
+    strike: bool,
+}
+
+/// Where one cell's text sits: its first byte in [`TermLine::text`], the
+/// column it starts in and how many columns it takes (a wide glyph takes
+/// two). A spacer cell has none: the wide glyph before it covers it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Glyph {
+    byte: u32,
+    col: u16,
+    width: u16,
 }
 
 /// A span of cells sharing one background colour: the first cell, one past
@@ -66,6 +82,8 @@ pub struct TermLine {
     cursor: Option<TermCursor>,
     /// The text runs on into the next row: the terminal wrapped it there.
     wrapped: bool,
+    /// Each cell's place in the text and on the grid, left to right.
+    glyphs: Vec<Glyph>,
 }
 
 impl TermLine {
@@ -1114,7 +1132,10 @@ fn render_row(
     let mut runs: Vec<TermRun> = Vec::new();
     let mut backs: Vec<Back> = Vec::new();
     let mut cur = String::new();
-    let mut cur_style: Option<(Color, f32, bool, Option<Color>)> = None;
+    let mut cur_style: Option<RunStyle> = None;
+    // Bytes of text already in `runs`, so a cell knows where its text starts.
+    let mut bytes = 0usize;
+    let mut glyphs: Vec<Glyph> = Vec::with_capacity(cells.len());
     // The open background span: its first cell and colour.
     let mut back_start: Option<usize> = None;
     let mut back_color = Color::default();
@@ -1191,21 +1212,20 @@ fn render_row(
         let italic = cell.italic;
         let underline = cell
             .underline
-            .map(|_| cell.underline_color.map(rgb_color).unwrap_or(fg));
-        let style = (fg, weight, italic, underline);
+            .map(|kind| (kind, cell.underline_color.map(rgb_color).unwrap_or(fg)));
+        let style = (fg, weight, italic, underline, cell.strike);
         if cur_style != Some(style) {
             if !cur.is_empty() {
-                let (color, weight, italic, underline) = cur_style.unwrap();
-                runs.push(TermRun {
-                    text: std::mem::take(&mut cur),
-                    color,
-                    weight,
-                    italic,
-                    underline,
-                });
+                bytes += cur.len();
+                runs.push(run_of(std::mem::take(&mut cur), cur_style.unwrap()));
             }
             cur_style = Some(style);
         }
+        glyphs.push(Glyph {
+            byte: (bytes + cur.len()) as u32,
+            col: col as u16,
+            width: if cell.wide { 2 } else { 1 },
+        });
         cur.push_str(text);
     }
     if let Some(start) = back_start.take() {
@@ -1216,14 +1236,7 @@ fn render_row(
         });
     }
     if !cur.is_empty() {
-        let (color, weight, italic, underline) = cur_style.unwrap();
-        runs.push(TermRun {
-            text: cur,
-            color,
-            weight,
-            italic,
-            underline,
-        });
+        runs.push(run_of(cur, cur_style.unwrap()));
     }
     if runs.is_empty() {
         runs.push(TermRun {
@@ -1232,6 +1245,12 @@ fn render_row(
             weight: 400.0,
             italic: false,
             underline: None,
+            strike: false,
+        });
+        glyphs.push(Glyph {
+            byte: 0,
+            col: 0,
+            width: 1,
         });
     }
     let cursor = cursor_here.and_then(|(col, span, shape, color)| match shape {
@@ -1254,6 +1273,21 @@ fn render_row(
         backs,
         cursor,
         wrapped,
+        glyphs,
+    }
+}
+
+/// A run's look: ink, weight, italic, underline and strike.
+type RunStyle = (Color, f32, bool, Option<(vt::Underline, Color)>, bool);
+
+fn run_of(text: String, (color, weight, italic, underline, strike): RunStyle) -> TermRun {
+    TermRun {
+        text,
+        color,
+        weight,
+        italic,
+        underline,
+        strike,
     }
 }
 
@@ -1524,127 +1558,235 @@ fn link_id(kind: &LinkKind, text: &str, session: &str) -> String {
     }
 }
 
-fn term_line_el(
+/// Whether `text`, drawn in `style`, takes exactly one cell in the row's line.
+/// A character the monospace face lacks comes from a fallback font whose
+/// advance is not the cell's, and would push every column after it out of
+/// place: such a cell is drawn on its own, pinned to its column. Measured once
+/// per character and style.
+fn fits_cell(text: &str, style: TextStyle, cell_w: f32) -> bool {
+    let mut chars = text.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        // A base with combining marks, or an emoji sequence.
+        return false;
+    };
+    if ch.is_ascii_graphic() || ch == ' ' {
+        return true;
+    }
+    thread_local! {
+        static FITS: std::cell::RefCell<std::collections::HashMap<(char, u16, bool, u32), bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key = (ch, style.weight as u16, style.italic, cell_w.to_bits());
+    FITS.with(|fits| {
+        *fits
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| (rune::text::advance(text, style) - cell_w).abs() < 0.01)
+    })
+}
+
+/// Where one cell's text went in a [`GridRow`]: its bytes in the row's text,
+/// and either its bytes in the grid row's line or the column it is pinned at.
+struct Placed {
+    text: Range<usize>,
+    line: Range<usize>,
+}
+
+/// One terminal row as a row of the pane's [`rune::grid`]: the narrow cells'
+/// text as one styled line, each cell that would not take exactly its columns
+/// there (a wide glyph, a fallback-font one) pinned to its column, the
+/// backgrounds, selection and find marks as fills under the text, and a bar,
+/// underline or hollow cursor drawn over it. `hover` is the text range of the
+/// link under the pointer, underlined in the accent colour.
+fn grid_row(
     line: &TermLine,
+    links: &[(Range<usize>, String)],
+    marks: &[Mark],
+    hover: Option<Range<usize>>,
     ink: &Ink,
     cell_w: f32,
     line_h: f32,
-    links: &[(std::ops::Range<usize>, String)],
-    marks: &[Mark],
-) -> El {
-    let mut content = String::new();
-    let mut spans = Vec::with_capacity(line.runs.len());
-    let mut at = 0usize;
+) -> GridRow {
+    let text = line.text();
+    let style_of = |run: &TermRun| TextStyle {
+        weight: run.weight,
+        italic: run.italic,
+        ..TERM_FONT
+    };
+    // Each run's range of the text, to find a cell's run.
+    let mut run_ends = Vec::with_capacity(line.runs.len());
+    let mut at = 0;
     for run in &line.runs {
-        let end = at + run.text.len();
-        let mut sp = Span::new(at, end).color(run.color);
+        at += run.text.len();
+        run_ends.push(at);
+    }
+    let run_at = |byte: usize| run_ends.partition_point(|&end| end <= byte);
+    let mut out = String::with_capacity(text.len());
+    let mut placed: Vec<Placed> = Vec::with_capacity(line.glyphs.len());
+    let mut pins: Vec<(u16, u16, Range<usize>, usize)> = Vec::new();
+    for (i, g) in line.glyphs.iter().enumerate() {
+        let start = g.byte as usize;
+        let end = line
+            .glyphs
+            .get(i + 1)
+            .map_or(text.len(), |next| next.byte as usize);
+        let cell = &text[start..end];
+        let run = run_at(start).min(line.runs.len() - 1);
+        let line_start = out.len();
+        if g.width == 1 && fits_cell(cell, style_of(&line.runs[run]), cell_w) {
+            out.push_str(cell);
+        } else {
+            // The line keeps a space for each of the pinned cell's columns, so
+            // the cells after it stay on theirs.
+            for _ in 0..g.width {
+                out.push(' ');
+            }
+            pins.push((g.col, g.width, start..end, run));
+        }
+        placed.push(Placed {
+            text: start..end,
+            line: line_start..out.len(),
+        });
+    }
+    // A range of the text as the same cells' range of the line.
+    let to_line = |range: &Range<usize>| -> Option<Range<usize>> {
+        let first = placed.partition_point(|p| p.text.end <= range.start);
+        let last = placed.partition_point(|p| p.text.start < range.end);
+        (first < last).then(|| placed[first].line.start..placed[last - 1].line.end)
+    };
+    let mut spans = Vec::with_capacity(line.runs.len());
+    let mut decorations = Vec::new();
+    let mut start = 0;
+    for run in &line.runs {
+        let range = start..start + run.text.len();
+        start = range.end;
+        let Some(on_line) = to_line(&range) else {
+            continue;
+        };
+        let mut span = Span::new(on_line.start, on_line.end).color(run.color);
         if run.weight != 400.0 {
-            sp = sp.weight(run.weight);
+            span = span.weight(run.weight);
         }
         if run.italic {
-            sp = sp.italic();
+            span = span.italic();
         }
-        if let Some(underline) = run.underline {
-            sp = sp.underline(underline);
+        // The line's spaces stand in for the pinned cells, so a line under
+        // or through the run runs under them too, unbroken.
+        match run.underline {
+            Some((vt::Underline::Single, color)) => span = span.underline(color),
+            Some((kind, color)) => {
+                let deco = TextDecoration::underline(on_line.clone()).color(color);
+                decorations.push(match kind {
+                    vt::Underline::Double => deco.double(),
+                    vt::Underline::Curly => deco.wavy(),
+                    vt::Underline::Dotted => deco.dotted(),
+                    vt::Underline::Dashed => deco.dashed(),
+                    vt::Underline::Single => deco,
+                });
+            }
+            None => {}
         }
-        spans.push(sp);
-        content.push_str(&run.text);
-        at = end;
+        if run.strike {
+            decorations.push(TextDecoration::strikethrough(on_line.clone()).color(run.color));
+        }
+        spans.push(span);
     }
-    // The cell backgrounds and the cursor are shape fills in the text
-    // element's own points: they paint under the glyphs and line up with
-    // the cells by construction. One shape per row keeps a solid block to
-    // a single fill however many cells it covers.
-    let mut shape = Shape::new();
+    if let Some(on_line) = hover.as_ref().and_then(to_line) {
+        decorations.push(TextDecoration::underline(on_line).color(ink.accent));
+    }
+    let mut row = GridRow::new(out, spans, TERM_FONT)
+        .color(ink.text)
+        .wraps(line.wrapped);
+    for (col, width, range, run) in pins {
+        let run = &line.runs[run];
+        row = row.cell(col, width, &text[range], style_of(run), run.color);
+    }
+    if !decorations.is_empty() {
+        row = row.text_decorations(decorations);
+    }
     for back in &line.backs {
-        let x0 = back.start as f32 * cell_w;
-        let x1 = back.end as f32 * cell_w;
-        shape = shape.fill(
-            vec![[x0, 0.0], [x1, 0.0], [x1, line_h], [x0, line_h]],
-            back.color,
-        );
+        row = row.fill(back.start as u16, back.end as u16, back.color);
     }
     // Find matches wash over the backgrounds, under the glyphs.
     for mark in marks {
-        let (x0, x1) = (mark.start as f32 * cell_w, mark.end as f32 * cell_w);
         let alpha = if mark.current { 0.75 } else { 0.3 };
-        shape = shape.fill(
-            vec![[x0, 0.0], [x1, 0.0], [x1, line_h], [x0, line_h]],
-            ink.warning.alpha(alpha),
-        );
+        row = row.fill(mark.start as u16, mark.end as u16, ink.warning.alpha(alpha));
     }
-    if let Some(cursor) = &line.cursor {
-        let x = cursor.col as f32 * cell_w;
-        let w = cursor.span as f32 * cell_w;
-        shape = match cursor.shape {
-            CursorShape::Block => shape,
-            CursorShape::Underline => {
-                let t = (line_h * 0.15).max(1.0);
-                shape.fill(
-                    vec![
-                        [x, line_h - t],
-                        [x + w, line_h - t],
-                        [x + w, line_h],
-                        [x, line_h],
-                    ],
-                    cursor.color,
-                )
-            }
-            CursorShape::Bar => {
-                let t = (cell_w * 0.22).max(1.0);
-                shape.fill(
-                    vec![[x, 0.0], [x + t, 0.0], [x + t, line_h], [x, line_h]],
-                    cursor.color,
-                )
-            }
-            CursorShape::Hollow => {
-                let i = 1.0;
-                shape.stroke_with(
-                    vec![
-                        [x + i, i],
-                        [x + w - i, i],
-                        [x + w - i, line_h - i],
-                        [x + i, line_h - i],
-                    ],
-                    true,
-                    1.5,
-                    LineCap::Butt,
-                    cursor.color,
-                )
-            }
-        };
-    }
-    let el = if line.runs.len() == 1 {
-        let r = &line.runs[0];
-        let mut e = text(content)
-            .font(TextStyle {
-                weight: r.weight,
-                italic: r.italic,
-                ..TERM_FONT
-            })
-            .color(r.color);
-        if r.underline.is_some() {
-            e = e.spans(spans);
-        }
-        e
-    } else {
-        // `rich` wraps at the element's width; a terminal row may never
-        // wrap — a wrapped row is two lines tall and pushes the grid's
-        // bottom rows out of the pane. `text` stays one line; the spans
-        // carry the per-run styling.
-        text(content).font(TERM_FONT).color(ink.text).spans(spans)
-    };
-    // URLs and file paths open on Cmd-click (`State::open_terminal_link`).
-    let mut el = el;
     for (range, id) in links {
-        el = el.link(
-            Link::new(range.clone(), id.clone())
-                .hover(LinkPaint::new().underline(ink.accent))
-                .help("Click to open"),
-        );
+        if let Some(on_line) = to_line(range) {
+            row = row.link(Link::new(on_line, id.clone()));
+        }
     }
-    // A grid row is exactly one cell line, whatever the font says.
-    el.shape(shape).h(line_h)
+    if let Some(shape) = line
+        .cursor
+        .as_ref()
+        .and_then(|c| cursor_shape(c, cell_w, line_h))
+    {
+        row = row.shape(shape);
+    }
+    row
+}
+
+/// A bar, underline or hollow cursor on its cell; a block cursor is the cell
+/// drawn inverse, already in the row's colours.
+fn cursor_shape(cursor: &TermCursor, cell_w: f32, line_h: f32) -> Option<Shape> {
+    let x = cursor.col as f32 * cell_w;
+    let w = cursor.span as f32 * cell_w;
+    let shape = Shape::new();
+    Some(match cursor.shape {
+        CursorShape::Block => return None,
+        CursorShape::Underline => {
+            let t = (line_h * 0.15).max(1.0);
+            shape.fill(
+                vec![
+                    [x, line_h - t],
+                    [x + w, line_h - t],
+                    [x + w, line_h],
+                    [x, line_h],
+                ],
+                cursor.color,
+            )
+        }
+        CursorShape::Bar => {
+            let t = (cell_w * 0.22).max(1.0);
+            shape.fill(
+                vec![[x, 0.0], [x + t, 0.0], [x + t, line_h], [x, line_h]],
+                cursor.color,
+            )
+        }
+        CursorShape::Hollow => {
+            let i = 1.0;
+            shape.stroke_with(
+                vec![
+                    [x + i, i],
+                    [x + w - i, i],
+                    [x + w - i, line_h - i],
+                    [x + i, line_h - i],
+                ],
+                true,
+                1.5,
+                LineCap::Butt,
+                cursor.color,
+            )
+        }
+    })
+}
+
+/// The link of a row under column `col`, as (its range of the row's text, its
+/// id). A link's range is in the row's text, so the cells give its columns.
+pub fn link_at<'a>(
+    line: &TermLine,
+    links: &'a [(Range<usize>, String)],
+    col: usize,
+) -> Option<&'a (Range<usize>, String)> {
+    let glyph = line
+        .glyphs
+        .iter()
+        .take_while(|g| g.col as usize <= col)
+        .last()
+        .filter(|g| col < g.col as usize + g.width as usize)?;
+    let byte = glyph.byte as usize;
+    links.iter().find(|(range, _)| range.contains(&byte))
 }
 
 // ---------------------------------------------------------------------------
@@ -1748,32 +1890,100 @@ pub fn cell_metrics() -> (f32, f32) {
     (cell_w, line_h.max(1.0))
 }
 
-/// A pane's rendered rows as elements: the mono cell metrics every pane
-/// shares, so each split's backgrounds and cursor line up with the cells
-/// its grid was sized to. `links` is the attachment's cached
-/// [`row_links`] output — recomputed only when the rows change, not per
-/// frame. `marks` are the find matches on each row, parallel to `lines`.
-pub fn term_lines_el(
-    lines: &[TermLine],
-    links: &[Vec<(std::ops::Range<usize>, String)>],
-    marks: &[Vec<Mark>],
-    ink: &Ink,
-) -> Vec<El> {
+/// What one drawn [`GridRow`] was built from.
+struct RowKey {
+    line: TermLine,
+    links: Vec<(Range<usize>, String)>,
+    marks: Vec<Mark>,
+    hover: Option<Range<usize>>,
+}
+
+/// A pane's grid rows as last drawn. A row built from the same line, links,
+/// marks and hovered link is handed back as the same `Rc`, so rune keeps its
+/// shaped text and its painted glyphs; when output scrolls, a row that moved up
+/// is found further down the old rows and moves with its paint.
+#[derive(Default)]
+pub struct GridCache {
+    rows: Vec<(RowKey, Rc<GridRow>)>,
+    ink: Option<(Color, Color, Color)>,
+    cell: [u32; 2],
+}
+
+impl GridCache {
+    /// The grid rows for `lines`, reusing every unchanged one. `hover` is the
+    /// id of the link under the pointer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rows(
+        &mut self,
+        lines: &[TermLine],
+        links: &[Vec<(Range<usize>, String)>],
+        marks: &[Vec<Mark>],
+        hover: Option<&str>,
+        ink: &Ink,
+        cell_w: f32,
+        line_h: f32,
+    ) -> Vec<Rc<GridRow>> {
+        let looks = (ink.text, ink.accent, ink.warning);
+        let cell = [cell_w.to_bits(), line_h.to_bits()];
+        if self.ink != Some(looks) || self.cell != cell {
+            self.rows.clear();
+            self.ink = Some(looks);
+            self.cell = cell;
+        }
+        let old = std::mem::take(&mut self.rows);
+        let mut old: Vec<Option<(RowKey, Rc<GridRow>)>> = old.into_iter().map(Some).collect();
+        // Old rows are looked for from just past the last one reused: output
+        // moves rows up, never down, so the search stays a single pass.
+        let mut from = 0;
+        let mut rows = Vec::with_capacity(lines.len());
+        let mut kept = Vec::with_capacity(lines.len());
+        for (i, line) in lines.iter().enumerate() {
+            let links = links.get(i).map_or(&[][..], Vec::as_slice);
+            let marks = marks.get(i).map_or(&[][..], Vec::as_slice);
+            let hover = hover.and_then(|id| {
+                links
+                    .iter()
+                    .find(|(_, link)| link == id)
+                    .map(|(range, _)| range.clone())
+            });
+            let same = |key: &RowKey| {
+                key.line == *line
+                    && key.links.as_slice() == links
+                    && key.marks.as_slice() == marks
+                    && key.hover == hover
+            };
+            let found = (from..old.len())
+                .chain(0..from.min(old.len()))
+                .find(|&j| old[j].as_ref().is_some_and(|(key, _)| same(key)));
+            let entry = match found {
+                Some(j) => {
+                    from = j + 1;
+                    old[j].take().unwrap()
+                }
+                None => {
+                    let row = grid_row(line, links, marks, hover.clone(), ink, cell_w, line_h);
+                    let key = RowKey {
+                        line: line.clone(),
+                        links: links.to_vec(),
+                        marks: marks.to_vec(),
+                        hover,
+                    };
+                    (key, Rc::new(row))
+                }
+            };
+            rows.push(entry.1.clone());
+            kept.push(entry);
+        }
+        self.rows = kept;
+        rows
+    }
+}
+
+/// A pane's rows as one [`rune::grid`]: `cols` columns of the mono cell, each
+/// row one cell tall, whatever the glyphs in it measure.
+pub fn term_grid(cols: usize, rows: Vec<Rc<GridRow>>, ink: &Ink) -> El {
     let (cell_w, line_h) = cell_metrics();
-    lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            term_line_el(
-                l,
-                ink,
-                cell_w,
-                line_h,
-                links.get(i).map_or(&[][..], Vec::as_slice),
-                marks.get(i).map_or(&[][..], Vec::as_slice),
-            )
-        })
-        .collect()
+    rune::grid(cols.min(u16::MAX as usize) as u16, cell_w, line_h, rows).color(ink.text)
 }
 
 /// Each row's links as (byte range in the row, link id), cached beside the
@@ -1888,6 +2098,178 @@ mod tests {
 
     fn ink() -> Ink {
         Ink::new()
+    }
+
+    /// A row of cells as the engine hands them over: one cell per character,
+    /// a wide one followed by its spacer.
+    fn cells(text: &str) -> Vec<vt::Cell> {
+        let mut out = Vec::new();
+        for g in text.chars() {
+            let wide = matches!(g, '漢' | '字' | '🚀');
+            out.push(vt::Cell {
+                text: g.to_string(),
+                fg: vt::Rgb(200, 200, 200),
+                wide,
+                ..Default::default()
+            });
+            if wide {
+                out.push(vt::Cell {
+                    spacer: true,
+                    fg: vt::Rgb(200, 200, 200),
+                    ..Default::default()
+                });
+            }
+        }
+        out
+    }
+
+    fn line_of(cells: &[vt::Cell]) -> TermLine {
+        render_row(cells, 0, None, false, &ink())
+    }
+
+    fn row_of(line: &TermLine) -> GridRow {
+        let (cell_w, line_h) = cell_metrics();
+        grid_row(line, &[], &[], None, &ink(), cell_w, line_h)
+    }
+
+    #[test]
+    fn a_wide_glyph_is_pinned_to_its_columns_and_the_line_keeps_their_place() {
+        let line = line_of(&cells("a漢b"));
+        assert_eq!(line.text(), "a漢b");
+        let row = row_of(&line);
+        // Two spaces hold the wide glyph's columns, so `b` stays on column 3.
+        assert_eq!(row.text(), "a  b");
+        assert_eq!(row.cell_count(), 1);
+        let (text, places) = row.reading();
+        assert_eq!(text, "a漢b");
+        assert_eq!(places, vec![(0, 1), (1, 2), (3, 1)]);
+    }
+
+    #[test]
+    fn a_letter_with_combining_marks_is_drawn_on_its_own_column() {
+        let mut row = cells("xe ");
+        row[1].text = "e\u{0301}".into();
+        let line = line_of(&row);
+        let grid = row_of(&line);
+        assert_eq!(grid.text(), "x  ");
+        assert_eq!(grid.cell_count(), 1);
+        assert_eq!(grid.reading().0, "xe\u{0301}");
+    }
+
+    #[test]
+    fn plain_ascii_stays_one_shaped_line() {
+        let grid = row_of(&line_of(&cells("cargo test -- ok")));
+        assert_eq!(grid.text(), "cargo test -- ok");
+        assert_eq!(grid.cell_count(), 0);
+    }
+
+    #[test]
+    fn backgrounds_and_find_marks_are_fills_under_the_text() {
+        let mut row = cells("abcdef");
+        for cell in &mut row[1..3] {
+            cell.bg = Some(vt::Rgb(10, 20, 30));
+        }
+        let line = line_of(&row);
+        let (cell_w, line_h) = cell_metrics();
+        let mark = Mark {
+            start: 4,
+            end: 6,
+            current: true,
+        };
+        let grid = grid_row(&line, &[], &[mark], None, &ink(), cell_w, line_h);
+        assert_eq!(grid.fill_count(), 2);
+    }
+
+    #[test]
+    fn curly_underlines_and_strikes_are_drawn_as_decorations() {
+        let mut row = cells("wavy gone");
+        for cell in &mut row[..4] {
+            cell.underline = Some(vt::Underline::Curly);
+        }
+        for cell in &mut row[5..] {
+            cell.strike = true;
+        }
+        let grid = row_of(&line_of(&row));
+        let decorations = grid.decorations();
+        assert_eq!(decorations.len(), 2);
+        assert_eq!(decorations[0].range(), 0..4);
+        assert_eq!(
+            decorations[0].decoration_style(),
+            rune::DecorationStyle::Wavy
+        );
+        assert_eq!(decorations[1].range(), 5..9);
+        assert_eq!(
+            decorations[1].decoration_line(),
+            rune::DecorationLine::Strikethrough
+        );
+    }
+
+    #[test]
+    fn a_bar_cursor_is_drawn_over_the_row_and_a_block_one_inverts_its_cell() {
+        let row = cells("ab");
+        let (cell_w, line_h) = cell_metrics();
+        for (shape, drawn) in [(CursorShape::Bar, true), (CursorShape::Block, false)] {
+            let cursor = vt::Cursor {
+                x: 1,
+                y: 0,
+                shape,
+                color: vt::Rgb(255, 255, 255),
+            };
+            let line = render_row(&row, 0, Some(&cursor), false, &ink());
+            let grid = grid_row(&line, &[], &[], None, &ink(), cell_w, line_h);
+            assert_eq!(grid.overlay_shape().is_some(), drawn, "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_past_a_wide_glyph_is_found_on_its_columns_and_underlined_on_hover() {
+        let line = line_of(&cells("漢 see a/b.rs:3 x"));
+        let links = row_links(std::slice::from_ref(&line), "s");
+        let links = &links[0];
+        assert_eq!(links.len(), 1);
+        // `a/b.rs:3` starts on column 7: the wide glyph takes two.
+        assert!(link_at(&line, links, 6).is_none());
+        assert_eq!(link_at(&line, links, 7).map(|l| &l.1), Some(&links[0].1));
+        assert_eq!(link_at(&line, links, 14).map(|l| &l.1), Some(&links[0].1));
+        assert!(link_at(&line, links, 15).is_none());
+        assert!(link_at(&line, links, 0).is_none());
+        let (cell_w, line_h) = cell_metrics();
+        let hovered = grid_row(
+            &line,
+            links,
+            &[],
+            Some(links[0].0.clone()),
+            &ink(),
+            cell_w,
+            line_h,
+        );
+        assert_eq!(hovered.links().len(), 1);
+        let underline = hovered
+            .decorations()
+            .last()
+            .expect("the hovered link is underlined");
+        assert_eq!(&hovered.text()[underline.range()], "a/b.rs:3");
+    }
+
+    #[test]
+    fn unchanged_rows_and_rows_the_output_moved_up_are_drawn_again_as_they_were() {
+        let (cell_w, line_h) = cell_metrics();
+        let lines: Vec<TermLine> = ["one", "two", "three"]
+            .iter()
+            .map(|t| line_of(&cells(t)))
+            .collect();
+        let mut cache = GridCache::default();
+        let first = cache.rows(&lines, &[], &[], None, &ink(), cell_w, line_h);
+        let again = cache.rows(&lines, &[], &[], None, &ink(), cell_w, line_h);
+        for (a, b) in first.iter().zip(&again) {
+            assert!(Rc::ptr_eq(a, b), "an unchanged row is the same row");
+        }
+        // A new line printed at the bottom: every row moves up one.
+        let scrolled = vec![lines[1].clone(), lines[2].clone(), line_of(&cells("four"))];
+        let after = cache.rows(&scrolled, &[], &[], None, &ink(), cell_w, line_h);
+        assert!(Rc::ptr_eq(&after[0], &again[1]));
+        assert!(Rc::ptr_eq(&after[1], &again[2]));
+        assert_eq!(after[2].text(), "four");
     }
 
     /// A terminal fed by a channel the test writes into.
