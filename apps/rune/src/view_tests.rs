@@ -3658,7 +3658,8 @@ fn the_find_bar_takes_the_typing_and_marks_the_matching_rows() {
     assert_eq!(att.find.query.text, "build", "typing edits the query");
     assert_eq!(att.find.matches.len(), 2, "any case, both rows");
     assert_eq!(att.marks.iter().map(Vec::len).sum::<usize>(), 2);
-    assert_eq!(att.find.count_label(), "1 of 2");
+    // The bar starts at the newest match, the one nearest the bottom row.
+    assert_eq!(att.find.count_label(), "2 of 2");
 }
 
 #[test]
