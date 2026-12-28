@@ -14,7 +14,7 @@ use std::borrow::Cow;
 
 use app_core::git_view::StatusEntry;
 use rune::{El, Tx, col, el, row};
-use rune_kit::diff::{DiffMode, DiffState, DiffView};
+use rune_kit::diff::{DiffMode, DiffState, DiffView, FindMark, LineRef, Side};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar};
 
 use crate::State;
@@ -68,11 +68,264 @@ fn diff_state(s: &State, pane: Pane) -> &DiffState {
 }
 
 fn diff_state_mut(s: &mut State, pane: Pane) -> &mut DiffState {
+    pane_diff_mut(&mut s.editor, pane)
+}
+
+fn pane_diff_mut(e: &mut crate::editor::state::EditorState, pane: Pane) -> &mut DiffState {
     match pane {
-        Pane::Changes => &mut s.editor.changes.diff,
-        Pane::History => &mut s.editor.history.diff,
-        Pane::Stashes => &mut s.editor.stashes.diff,
+        Pane::Changes => &mut e.changes.diff,
+        Pane::History => &mut e.history.diff,
+        Pane::Stashes => &mut e.stashes.diff,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Find in a diff (⌘F while a diff shows)
+// ---------------------------------------------------------------------------
+
+/// Marks drawn at most; navigation still covers every match.
+const MAX_DIFF_MARKS: usize = 5000;
+
+/// The find bar over one pane's diff: the query and its matches over the
+/// diff's lines joined into one text.
+#[derive(Default)]
+pub struct DiffFind {
+    /// The pane the bar shows on; `None` while closed.
+    pub pane: Option<Pane>,
+    pub find: crate::editor::find::FindState,
+    text: String,
+    /// Per line: file, side, number, and where its text starts in `text`.
+    rows: Vec<(usize, Side, u32, usize)>,
+}
+
+impl DiffFind {
+    /// Rebuild the text from `diff`'s lines, find the query in it, and mark
+    /// the matches. `near` lands on the first match from the visible file;
+    /// otherwise the current match is kept when it still exists.
+    fn rebuild(&mut self, diff: &mut DiffState, near: bool) {
+        self.text.clear();
+        self.rows.clear();
+        let visible = diff.visible_file();
+        let mut origin = None;
+        for (file, side, line, text) in diff.lines() {
+            if origin.is_none() && file >= visible {
+                origin = Some(self.text.len());
+            }
+            self.rows.push((file, side, line, self.text.len()));
+            self.text.push_str(text);
+            self.text.push('\n');
+        }
+        if near {
+            self.find.origin = origin.unwrap_or(0);
+            self.find.refresh_near(&self.text);
+        } else {
+            self.find.refresh(&self.text);
+        }
+        self.mark(diff);
+    }
+
+    /// Where a match of `text` sits: its line, and its range in that line's
+    /// text (a match across lines is cut at the line's end).
+    fn locate(
+        &self,
+        range: &std::ops::Range<usize>,
+    ) -> Option<(usize, Side, u32, std::ops::Range<usize>)> {
+        let i = self
+            .rows
+            .partition_point(|r| r.3 <= range.start)
+            .checked_sub(1)?;
+        let (file, side, line, start) = self.rows[i];
+        let end = self.rows.get(i + 1).map_or(self.text.len(), |r| r.3 - 1);
+        Some((
+            file,
+            side,
+            line,
+            range.start - start..range.end.min(end) - start,
+        ))
+    }
+
+    fn mark(&self, diff: &mut DiffState) {
+        let active = self.find.active;
+        let mut marks = Vec::new();
+        for (i, r) in self.find.matches.iter().enumerate() {
+            if marks.len() >= MAX_DIFF_MARKS && Some(i) != active {
+                continue;
+            }
+            if let Some((file, side, line, range)) = self.locate(r) {
+                marks.push(FindMark {
+                    file,
+                    side,
+                    line,
+                    range,
+                    current: Some(i) == active,
+                });
+            }
+        }
+        diff.set_find_marks(marks);
+    }
+
+    /// Scroll the current match into view.
+    fn reveal(&self, diff: &mut DiffState, tx: &mut Tx) {
+        if let Some((file, side, line, _)) = self.find.active_range().and_then(|r| self.locate(&r))
+        {
+            diff.scroll_to_line(file, LineRef::new(side, line), tx);
+        }
+    }
+}
+
+/// ⌘F over a pane's diff: open its find bar (seeded from a selected line's
+/// text is left to the user) and focus the query.
+pub fn open_find(s: &mut State, pane: Pane) {
+    let e = &mut s.editor;
+    if e.diff_find.pane != Some(pane) {
+        if let Some(old) = e.diff_find.pane {
+            pane_diff_mut(e, old).set_find_marks(Vec::new());
+        }
+        e.diff_find.pane = Some(pane);
+    }
+    e.diff_find.find.open_panel();
+    e.diff_find.find.query.focused = true;
+    let n = e.diff_find.find.query.text.len();
+    e.diff_find.find.query.set_selection(0, n);
+    let mut find = std::mem::take(&mut *e.diff_find);
+    find.rebuild(pane_diff_mut(e, pane), true);
+    *e.diff_find = find;
+}
+
+/// Close the bar and clear its marks; the query stays for the next ⌘F.
+pub fn close_find(s: &mut State) {
+    let e = &mut s.editor;
+    if let Some(pane) = e.diff_find.pane.take() {
+        pane_diff_mut(e, pane).set_find_marks(Vec::new());
+    }
+    e.diff_find.find.close();
+    e.diff_find.find.query.focused = false;
+}
+
+/// The diff a pane shows changed (another file or commit): find again.
+pub fn refind(e: &mut crate::editor::state::EditorState, pane: Pane) {
+    if e.diff_find.pane != Some(pane) {
+        return;
+    }
+    let mut find = std::mem::take(&mut *e.diff_find);
+    find.rebuild(pane_diff_mut(e, pane), true);
+    *e.diff_find = find;
+}
+
+fn find_changed(s: &mut State, pane: Pane, tx: &mut Tx) {
+    let e = &mut s.editor;
+    let mut find = std::mem::take(&mut *e.diff_find);
+    let diff = pane_diff_mut(e, pane);
+    find.rebuild(diff, true);
+    find.reveal(diff, tx);
+    *e.diff_find = find;
+}
+
+fn find_step(s: &mut State, pane: Pane, forward: bool, tx: &mut Tx) {
+    let e = &mut s.editor;
+    let mut find = std::mem::take(&mut *e.diff_find);
+    let diff = pane_diff_mut(e, pane);
+    if forward {
+        find.find.next();
+    } else {
+        find.find.prev();
+    }
+    find.mark(diff);
+    find.reveal(diff, tx);
+    *e.diff_find = find;
+}
+
+fn find_bar(s: &State, pane: Pane, ink: &Ink) -> El {
+    let find = &s.editor.diff_find.find;
+    let mut bar = row()
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .fill(ink.panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], ink.border);
+    bar = bar.child(
+        rune::text_input(&find.query, crate::editor::code::QUERY_STYLE)
+            .label("Find in diff")
+            .single_line()
+            .placeholder("Find in diff", ink.muted)
+            .w(200.0)
+            .color(ink.text)
+            .caret(ink.text, ink.accent.alpha(0.3))
+            .on_edit(|st: &mut State| -> &mut rune::TextEdit {
+                &mut st.editor.diff_find.find.query
+            })
+            .on_input_change(move |st: &mut State, tx: &mut Tx| find_changed(st, pane, tx))
+            .on_input_key(
+                move |st: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| -> bool {
+                    match ev.key {
+                        rune::Key::Escape => {
+                            close_find(st);
+                            tx.blur();
+                            true
+                        }
+                        rune::Key::Enter => {
+                            find_step(st, pane, !ev.mods.shift, tx);
+                            true
+                        }
+                        _ => match crate::editor::code::find_option_letter(ev) {
+                            Some(letter @ ('c' | 'w' | 'r')) => {
+                                flip(&mut st.editor.diff_find.find.options, letter);
+                                find_changed(st, pane, tx);
+                                true
+                            }
+                            _ => false,
+                        },
+                    }
+                },
+            ),
+    );
+    bar = bar.child(theme::txt(&find.count_label(), T12, ink.muted).min_w(58.0));
+    for (glyph, name, letter, on) in [
+        ("Aa", "Match case", 'c', find.options.case_sensitive),
+        ("ab", "Match whole word", 'w', find.options.whole_word),
+        (".*", "Use regular expression", 'r', find.options.regex),
+    ] {
+        bar = bar.child(
+            theme::search_toggle(
+                glyph,
+                name,
+                &crate::editor::code::find_option_chord_label(letter),
+                on,
+                ink,
+            )
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                flip(&mut st.editor.diff_find.find.options, letter);
+                find_changed(st, pane, tx);
+            }),
+        );
+    }
+    bar.child(
+        theme::btn_sm("↑", None, false, ink)
+            .label("Previous match (Shift+Enter)")
+            .on_press(move |st: &mut State, tx: &mut Tx| find_step(st, pane, false, tx)),
+    )
+    .child(
+        theme::btn_sm("↓", None, false, ink)
+            .label("Next match (Enter)")
+            .on_press(move |st: &mut State, tx: &mut Tx| find_step(st, pane, true, tx)),
+    )
+    .child(
+        theme::btn_sm("Close", None, false, ink).on_press(move |st: &mut State, tx: &mut Tx| {
+            close_find(st);
+            tx.blur();
+        }),
+    )
+}
+
+fn flip(options: &mut app_core::text_search::SearchOptions, letter: char) {
+    let flag = match letter {
+        'c' => &mut options.case_sensitive,
+        'w' => &mut options.whole_word,
+        _ => &mut options.regex,
+    };
+    *flag = !*flag;
 }
 
 /// A patch only renders while it belongs to the current checkout: the
@@ -178,6 +431,9 @@ pub fn view(s: &State, pane: Pane) -> El {
     let k = &s.editor.kit;
     let mut root = col().grow(1.0).min_w(0.0).h_full().min_h(0.0).w_full();
     root = root.child(toolbar(s, pane, &ink, k));
+    if s.editor.diff_find.pane == Some(pane) && s.editor.diff_find.find.open {
+        root = root.child(find_bar(s, pane, &ink));
+    }
     if let Some(patch) = patch_for(s, pane) {
         for notice in notices(patch) {
             root = root.child(notice_bar(notice, &ink));
@@ -497,6 +753,31 @@ fn open_file_action(s: &State, pane: Pane, idx: usize) -> El {
 mod tests {
     use super::*;
     use app_core::git_view::StatusEntry;
+
+    const RAW: &str = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n fn keep() {}\n-let old_name = 1;\n+let new_name = 1;\n fn tail() { new_name }\n";
+
+    #[test]
+    fn find_in_a_diff_marks_lines_on_their_own_side() {
+        let mut diff = DiffState::new(rune_kit::diff::parse(RAW));
+        let mut df = DiffFind::default();
+        df.find.set_query("name");
+        df.rebuild(&mut diff, true);
+        assert_eq!(df.find.matches.len(), 3);
+        let at: Vec<_> = df
+            .find
+            .matches
+            .iter()
+            .filter_map(|r| df.locate(r))
+            .collect();
+        assert_eq!(at[0], (0, Side::Old, 2, 8..12));
+        assert_eq!(at[1], (0, Side::New, 2, 8..12));
+        assert_eq!(at[2].2, 3);
+        df.find.options.whole_word = true;
+        df.find.set_query("new_name");
+        df.rebuild(&mut diff, true);
+        assert_eq!(df.find.matches.len(), 2);
+        assert_eq!(df.find.count_label(), "1 of 2");
+    }
 
     fn patch(binary: bool, truncated: bool, files: usize) -> Patch {
         Patch {

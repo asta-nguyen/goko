@@ -7,12 +7,15 @@ license.workspace = true
 [dependencies]
 base64 = { workspace = true }
 lsp-types = { workspace = true }
+memchr = "2"
 protocol = { path = "../protocol" }
+regex = "1"
 rusqlite = { version = "=0.42.0", features = ["bundled"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = "0.10"
 shlex = "2"
+unicode-normalization = "0.1"
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 url = "2"
 uuid = { workspace = true }

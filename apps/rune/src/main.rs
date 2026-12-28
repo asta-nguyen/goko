@@ -1961,6 +1961,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // CodeState::reveal selects the line, focuses the field and
         // centres it in the scroll viewport (1-based, clamped).
         doc.code.reveal(line as u32, tx);
+        // A search result narrows the selection to its match.
+        if let Some((path, at, column, len)) = s.editor.reveal_match.take()
+            && path == doc.path
+            && at == line
+        {
+            doc.code
+                .select_on_line(line as u32, column as usize, len as usize, tx);
+        }
         changed = true;
     }
     changed

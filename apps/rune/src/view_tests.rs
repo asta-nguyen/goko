@@ -574,9 +574,11 @@ fn search_open_shows_results_in_aside_without_overflow() {
                 path: format!("src/f{i}.rs"),
                 line: i,
                 text: "fn f() -> i32 { i }".into(),
+                ..Default::default()
             })
             .collect(),
         truncated: false,
+        ..Default::default()
     });
     let mut rt = Runtime::new(s, view, (760.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);

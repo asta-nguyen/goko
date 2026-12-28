@@ -24,7 +24,6 @@ const CAP: usize = 1024 * 1024;
 /// `git blame --porcelain` repeats the file's whole text plus a metadata
 /// block per commit, so its output is several times the file's size.
 const BLAME_CAP: usize = 8 * 1024 * 1024;
-const SEARCH_OUTPUT_CAP: usize = 256 * 1024;
 const SEARCH_MATCH_CAP: usize = 500;
 pub(crate) const SEARCH_PREVIEW_CHARS: usize = 300;
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
@@ -175,17 +174,33 @@ pub struct GitViewFile {
     pub size: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct GitViewSearchMatch {
     pub path: String,
     pub line: u64,
+    /// The line as shown: a window around its first match.
     pub text: String,
+    /// Byte offset of the first match in the whole line.
+    #[serde(default)]
+    pub column: u32,
+    /// Byte length of the first match.
+    #[serde(default)]
+    pub len: u32,
+    /// Byte ranges of the matches within `text`.
+    #[serde(default)]
+    pub ranges: Vec<(u32, u32)>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct GitViewSearch {
     pub matches: Vec<GitViewSearchMatch>,
     pub truncated: bool,
+    /// Matches across every listed line (a line can hold several).
+    #[serde(default)]
+    pub match_count: usize,
+    /// Files with at least one listed line.
+    #[serde(default)]
+    pub files: usize,
 }
 
 /// One source line's blame: who last touched it, when, and in which commit.
@@ -1207,74 +1222,25 @@ pub fn folder_file_list(checkout: &Path) -> Result<(Vec<String>, bool), BridgeEr
     Ok((paths, truncated))
 }
 
-/// Search tracked and non-ignored untracked text files without changing the checkout.
+/// Search tracked and non-ignored untracked text files without changing the
+/// checkout: a literal, smart-case query (any capital makes it case
+/// sensitive), at most [`SEARCH_MATCH_CAP`] lines.
 pub fn search(checkout: &Path, query: &str) -> Result<GitViewSearch, BridgeError> {
     let query = query.trim();
-    if query.is_empty() {
-        return Err(invalid(
-            "the search query must contain at least one character",
-        ));
-    }
-    if query.contains('\0') {
-        return Err(invalid("the search query cannot contain a NUL character"));
-    }
-
-    let mut args = vec!["grep", "-n", "-I", "-F", "--untracked", "--no-color", "-z"];
-    if !query.chars().any(char::is_uppercase) {
-        args.push("-i");
-    }
-    args.extend(["-e", query]);
-    let output = worktrees::run_bounded(checkout, &args, SEARCH_OUTPUT_CAP)?;
-    if !output.status.success() && !output.truncated {
-        if output.status.code() == Some(1) && output.stderr.is_empty() {
-            return Ok(GitViewSearch {
-                matches: Vec::new(),
-                truncated: false,
-            });
-        }
-        return Err(worktrees::git_error(&output.stderr));
-    }
-
-    let mut matches = Vec::new();
-    let mut truncated = output.truncated;
-    let mut remaining = output.stdout.as_slice();
-    while !remaining.is_empty() {
-        let Some(path_end) = remaining.iter().position(|byte| *byte == 0) else {
-            break;
-        };
-        let path = &remaining[..path_end];
-        remaining = &remaining[path_end + 1..];
-        let Some(line_end) = remaining.iter().position(|byte| *byte == 0) else {
-            break;
-        };
-        let line = &remaining[..line_end];
-        remaining = &remaining[line_end + 1..];
-        let (text, next) = if let Some(text_end) = remaining.iter().position(|byte| *byte == b'\n')
-        {
-            (&remaining[..text_end], &remaining[text_end + 1..])
-        } else if output.truncated {
-            (remaining, &[][..])
-        } else {
-            truncated = true;
-            break;
-        };
-        remaining = next;
-
-        let Ok(line) = std::str::from_utf8(line).unwrap_or("").parse::<u64>() else {
-            continue;
-        };
-        if matches.len() == SEARCH_MATCH_CAP {
-            truncated = true;
-            break;
-        }
-        let text = lossy(text).chars().take(SEARCH_PREVIEW_CHARS).collect();
-        matches.push(GitViewSearchMatch {
-            path: lossy(path),
-            line,
-            text,
-        });
-    }
-    Ok(GitViewSearch { matches, truncated })
+    let options = crate::text_search::SearchOptions {
+        case_sensitive: query.chars().any(char::is_uppercase),
+        ..Default::default()
+    };
+    crate::project_search::search_capped(
+        checkout,
+        false,
+        &crate::project_search::ProjectQuery {
+            query: query.to_string(),
+            options,
+            ..Default::default()
+        },
+        SEARCH_MATCH_CAP,
+    )
 }
 
 /// One directory level of tracked files plus non-ignored untracked files.
@@ -3917,13 +3883,16 @@ mod tests {
             format!("needle{}\n", "x".repeat(300 * 1024)),
         )
         .unwrap();
+        fs::write(root.join("other.txt"), "needle\n").unwrap();
         let bounded = search(&root, "needle").unwrap();
-        assert!(bounded.truncated);
-        assert_eq!(bounded.matches.len(), 1);
+        // A long line costs one short preview, not every other result.
+        assert!(!bounded.truncated);
+        assert_eq!(bounded.matches.len(), 2);
         assert_eq!(
             bounded.matches[0].text.chars().count(),
             SEARCH_PREVIEW_CHARS
         );
+        assert_eq!(bounded.matches[1].path, "other.txt");
     }
 
     #[test]

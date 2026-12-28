@@ -217,6 +217,9 @@ struct Look {
     selected: Color,
     selected_gutter: Color,
     selection: Color,
+    /// Find matches, and the current one.
+    find: Color,
+    find_current: Color,
     accent: Color,
     on_accent: Color,
     triangle_down: &'static Icon,
@@ -270,6 +273,8 @@ impl Look {
             selected: tint(bg, info, if dark { 0.2 } else { 0.14 }),
             selected_gutter: tint(bg, info, if dark { 0.32 } else { 0.26 }),
             selection: k.selection(),
+            find: k.alpha(c.warning.icon, if dark { 0.32 } else { 0.28 }),
+            find_current: k.alpha(c.warning.icon, if dark { 0.62 } else { 0.55 }),
             accent: info,
             on_accent: c.white,
             triangle_down: k.glyph.triangle_down,
@@ -703,7 +708,11 @@ impl<S: 'static> View<S> {
         let syntax: Vec<(Range<usize>, Color)> =
             st.highlights(f, src, n).into_iter().map(|(r, p)| (r, l.syntax.paint(p))).collect();
         let word = l.tints(c.kind).map(|t| t.word);
-        let spans = layer(c.text.len(), &syntax, word.map_or(&[][..], |_| c.changes), word);
+        let mut spans = layer(c.text.len(), &syntax, word.map_or(&[][..], |_| c.changes), word);
+        let marks = st.find_marks_at(f, src, n);
+        if !marks.is_empty() {
+            spans = overlay(spans, marks, l.find, l.find_current, c.text.len());
+        }
         let (shown, spans, pads) = tabbed(c.text, spans, st.wraps());
         let mut t = rich(shown, spans).font(l.font).color(l.text).key("text");
         t = if st.wraps() { t.w_full() } else { t.single_line() };
@@ -921,6 +930,42 @@ fn note(el: El, a: &Annotation) -> El {
 
 /// Spans for a line from its syntax colours and the byte ranges given `bg` (word changes):
 /// cut where either starts or ends, so each piece has one colour and one background.
+/// `spans` with find matches washed in: `bg` on each mark, `current` on the
+/// current one, keeping each piece's text colour.
+fn overlay(spans: Vec<Span>, marks: &[(Range<usize>, bool)], bg: Color, current: Color, len: usize) -> Vec<Span> {
+    let wash =
+        |at: usize| marks.iter().find(|(r, _)| r.start <= at && at < r.end).map(|(_, c)| if *c { current } else { bg });
+    let color = |at: usize| spans.iter().find(|s| (s.start as usize) <= at && at < s.end as usize);
+    let mut cuts: Vec<usize> = spans
+        .iter()
+        .flat_map(|s| [s.start as usize, s.end as usize])
+        .chain(marks.iter().flat_map(|(r, _)| [r.start, r.end]))
+        .filter(|&c| c <= len)
+        .collect();
+    cuts.push(0);
+    cuts.push(len);
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<Span> = Vec::new();
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a == b {
+            continue;
+        }
+        let base = color(a);
+        let fg = base.and_then(|s| s.color);
+        let bg = wash(a).or_else(|| base.and_then(|s| s.bg));
+        if fg.is_none() && bg.is_none() {
+            continue;
+        }
+        let mut sp = Span::new(a, b);
+        sp.color = fg;
+        sp.bg = bg;
+        out.push(sp);
+    }
+    out
+}
+
 fn layer(len: usize, syntax: &[(Range<usize>, Color)], words: &[Range<usize>], bg: Option<Color>) -> Vec<Span> {
     let mut cuts: Vec<usize> =
         syntax.iter().flat_map(|(r, _)| [r.start, r.end]).chain(words.iter().flat_map(|r| [r.start, r.end])).collect();
@@ -992,6 +1037,26 @@ fn tabbed(code: &str, mut spans: Vec<Span>, wrap: bool) -> (String, Vec<Span>, V
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn find_marks_wash_over_syntax_colours() {
+        let red = Color::WHITE;
+        let (bg, cur) = (Color::BLACK, Color::WHITE.alpha(0.5));
+        let mut sp = Span::new(0, 6);
+        sp.color = Some(red);
+        let out = overlay(vec![sp], &[(2..4, false), (8..9, true)], bg, cur, 10);
+        let got: Vec<_> = out.iter().map(|s| (s.start, s.end, s.color, s.bg)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, 2, Some(red), None),
+                (2, 4, Some(red), Some(bg)),
+                (4, 6, Some(red), None),
+                (8, 9, None, Some(cur)),
+            ]
+        );
+    }
+
     use super::*;
 
     #[test]

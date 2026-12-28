@@ -2798,6 +2798,7 @@ mod tests {
             GitViewSearch {
                 matches: Vec::new(),
                 truncated: false,
+                ..Default::default()
             },
         );
         assert_eq!(s.editor.files.search.mode, SearchMode::Content);
@@ -2818,8 +2819,10 @@ mod tests {
                     path: "src/a.rs".into(),
                     line: 1,
                     text: "fn needle() {}".into(),
+                    ..Default::default()
                 }],
                 truncated: false,
+                ..Default::default()
             },
         );
         assert_eq!(s.editor.files.search.mode, SearchMode::Concept);

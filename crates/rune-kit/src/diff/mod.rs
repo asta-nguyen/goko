@@ -11,5 +11,5 @@ mod state;
 mod view;
 
 pub use model::{FileDiff, FileStatus, Hunk, Line, LineKind, Side, parse};
-pub use state::{Annotation, DiffMode, DiffState, EXPAND_STEP, Expand, LineRange, LineRef};
+pub use state::{Annotation, DiffMode, DiffState, EXPAND_STEP, Expand, FindMark, LineRange, LineRef};
 pub use view::DiffView;
