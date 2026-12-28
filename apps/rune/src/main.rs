@@ -223,6 +223,9 @@ pub struct State {
     /// The terminal link under the pointer, as (pane's session key, link id):
     /// underlined in every row it covers, and a click there opens it.
     term_link_hover: Option<(String, String)>,
+    /// Device pixels per point where the panes are drawn: programs are told
+    /// a cell's size in these pixels.
+    term_scale: f32,
     /// The sidebar's workspace selector (rune-kit's searchable select).
     pub workspace_picker: rune_kit::ComboboxState,
     needs_you_picker: rune_kit::ComboboxState,
@@ -430,6 +433,7 @@ impl State {
             sidebar_cursor: None,
             last_link_open: None,
             term_link_hover: None,
+            term_scale: 1.0,
             workspace_picker: rune_kit::ComboboxState::default(),
             needs_you_picker: rune_kit::ComboboxState::default(),
             new_session_picker: rune_kit::ComboboxState::default(),
