@@ -174,8 +174,8 @@ struct Modes {
     motion: bool,
     /// SGR extended coordinates (?1006, or ?1016 which has the same shape).
     sgr: bool,
-    /// SGR coordinates in pixels (?1016), which count from 0. `Vt` tells
-    /// programs a cell is 1x1 pixel, so a cell's pixel is its own index.
+    /// SGR coordinates in pixels (?1016), which count from 0, at the cell
+    /// size in device pixels that programs are told (`Vt::set_cell_pixels`).
     pixels: bool,
     /// UTF-8 extended coordinates (?1005).
     utf8: bool,
@@ -190,11 +190,25 @@ struct Modes {
 }
 
 impl Modes {
-    /// Cell `(row, column)` as a mouse report counts it: cells from 1, pixels
-    /// from 0.
-    fn position(&self, (row, column): (usize, usize)) -> (usize, usize) {
-        let first = usize::from(!self.pixels);
-        (row + first, column + first)
+    /// The pointer at the fractional cell `(row, column)` as a mouse report
+    /// counts it: the cell from 1, or in the pixel mode its device pixel from
+    /// 0 at `cell_px` (width, height) pixels a cell, kept on the grid of
+    /// `size` (columns, rows).
+    fn position(
+        &self,
+        (row, column): (f32, f32),
+        size: (usize, usize),
+        cell_px: (u32, u32),
+    ) -> (usize, usize) {
+        let (row, column) = (row.max(0.0), column.max(0.0));
+        if self.pixels {
+            let (cols, rows) = (size.0.max(1), size.1.max(1));
+            let (w, h) = (cell_px.0.max(1) as usize, cell_px.1.max(1) as usize);
+            let y = ((row * h as f32) as usize).min(rows * h - 1);
+            let x = ((column * w as f32) as usize).min(cols * w - 1);
+            return (y, x);
+        }
+        (row as usize + 1, column as usize + 1)
     }
 }
 
@@ -330,20 +344,33 @@ impl Terminal {
         }
     }
 
-    /// A wheel turn over the cell `(row, column)`, in wheel points (positive
-    /// reveals older lines), `line_h` points to a line: what the program asked
-    /// for decides where it goes. Without Shift, a program that requested
+    /// [`Terminal::wheel_at`] over the middle of cell `(row, column)`.
+    #[cfg(test)]
+    pub fn wheel(
+        &mut self,
+        dy: f32,
+        line_h: f32,
+        cell: (usize, usize),
+        shift: bool,
+        mods: u8,
+    ) -> Option<Vec<u8>> {
+        self.wheel_at(dy, line_h, centre(cell), shift, mods)
+    }
+
+    /// A wheel turn with the pointer at the fractional cell `at` (row,
+    /// column), in wheel points (positive reveals older lines), `line_h`
+    /// points to a line: what the program asked for decides where it goes. Without Shift, a program that requested
     /// mouse reporting gets wheel reports, and one on the alternate screen
     /// with alternate scroll gets Up/Down keys; the bytes are returned for
     /// the PTY. Otherwise (and always with Shift) the history scrolls, drawn at
     /// once, and nothing is returned; new output leaves the view where it is
     /// while it is scrolled up. `mods` is the report's modifier
     /// bits: 8 for Alt, 16 for Ctrl.
-    pub fn wheel(
+    pub fn wheel_at(
         &mut self,
         dy: f32,
         line_h: f32,
-        cell: (usize, usize),
+        at: (f32, f32),
         shift: bool,
         mods: u8,
     ) -> Option<Vec<u8>> {
@@ -356,7 +383,8 @@ impl Terminal {
         // Positive lines reveal older rows: the wheel turned up.
         let up = lines > 0;
         if !shift && modes.mouse {
-            let report = wheel_report(&modes, up, cell, mods)?;
+            let at = modes.position(at, self.size(), self.vt.cell_pixels());
+            let report = wheel_report(&modes, up, at, mods)?;
             return Some(report.repeat(count));
         }
         if !shift && modes.alt_screen && modes.alt_scroll {
@@ -407,10 +435,17 @@ impl Terminal {
         self.vt.mode(1003)
     }
 
-    /// The report bytes for `kind` over cell `(row, column)`, or `None`
-    /// when the program didn't ask for that kind of event. `mods` is the
-    /// xterm modifier bits: 4 Shift, 8 Alt, 16 Ctrl.
+    /// [`Terminal::mouse_at`] over the middle of cell `(row, column)`.
+    #[cfg(test)]
     pub fn mouse(&self, kind: MouseKind, cell: (usize, usize), mods: u8) -> Option<Vec<u8>> {
+        self.mouse_at(kind, centre(cell), mods)
+    }
+
+    /// The report bytes for `kind` with the pointer at the fractional cell
+    /// `at` (row, column), or `None` when the program didn't ask for that
+    /// kind of event. `mods` is the xterm modifier bits: 4 Shift, 8 Alt, 16
+    /// Ctrl.
+    pub fn mouse_at(&self, kind: MouseKind, at: (f32, f32), mods: u8) -> Option<Vec<u8>> {
         let modes = self.modes();
         let (cb, release) = match kind {
             MouseKind::Press(b) if modes.mouse => (b + mods, false),
@@ -419,7 +454,7 @@ impl Terminal {
             MouseKind::Hover if modes.motion => (35 + mods, false),
             _ => return None,
         };
-        let (row, column) = modes.position(cell);
+        let (row, column) = modes.position(at, self.size(), self.vt.cell_pixels());
         if modes.sgr {
             // SGR marks a release with `m` and the button's own code.
             let last = if release { 'm' } else { 'M' };
@@ -858,6 +893,16 @@ impl Terminal {
         // A resized grid is drawn at once: no burst is settling.
         self.paced = None;
     }
+    /// A cell's size in device pixels, which programs are told and divide
+    /// pixel mouse reports by. The grid is drawn again at once.
+    pub fn set_cell_pixels(&mut self, width: u32, height: u32) {
+        if self.vt.set_cell_pixels(width, height) {
+            self.drawn.top = None;
+            self.dirty = true;
+            self.paced = None;
+        }
+    }
+
     /// How many times the grid's text changed; see the `rev` field.
     pub fn revision(&self) -> u64 {
         self.rev
@@ -1291,6 +1336,12 @@ fn run_of(text: String, (color, weight, italic, underline, strike): RunStyle) ->
     }
 }
 
+/// The middle of cell `(row, column)`, as a fractional cell.
+#[cfg(test)]
+fn centre((row, column): (usize, usize)) -> (f32, f32) {
+    (row as f32 + 0.5, column as f32 + 0.5)
+}
+
 /// Most wheel lines one turn reports or sends as keys, so a fling cannot
 /// flood the PTY.
 const MAX_WHEEL_LINES: u32 = 100;
@@ -1312,9 +1363,9 @@ pub enum MouseKind {
 /// One wheel report for the cell `(row, column)`, in the encoding the program
 /// chose: SGR, or the legacy one (UTF-8 when requested). `None` when the cell
 /// is past what the legacy encoding can address.
-fn wheel_report(modes: &Modes, up: bool, cell: (usize, usize), mods: u8) -> Option<Vec<u8>> {
+fn wheel_report(modes: &Modes, up: bool, at: (usize, usize), mods: u8) -> Option<Vec<u8>> {
     let button: u8 = (if up { 64 } else { 65 }) + mods;
-    let (row, column) = modes.position(cell);
+    let (row, column) = at;
     if modes.sgr {
         return Some(format!("\x1b[<{button};{column};{row}M").into_bytes());
     }
@@ -1608,10 +1659,11 @@ fn grid_row(
     line_h: f32,
 ) -> GridRow {
     let text = line.text();
+    let font = term_font();
     let style_of = |run: &TermRun| TextStyle {
         weight: run.weight,
         italic: run.italic,
-        ..TERM_FONT
+        ..font
     };
     // Each run's range of the text, to find a cell's run.
     let mut run_ends = Vec::with_capacity(line.runs.len());
@@ -1694,7 +1746,7 @@ fn grid_row(
     if let Some(on_line) = hover.as_ref().and_then(to_line) {
         decorations.push(TextDecoration::underline(on_line).color(ink.accent));
     }
-    let mut row = GridRow::new(out, spans, TERM_FONT)
+    let mut row = GridRow::new(out, spans, font)
         .color(ink.text)
         .wraps(line.wrapped);
     for (col, width, range, run) in pins {
@@ -1883,11 +1935,38 @@ fn save_pasted_image_in(dir: &std::path::Path, png: &[u8]) -> std::io::Result<st
 }
 
 /// The monospace cell: one character's advance and the line height, both
-/// in points, measured from the same font the lines are drawn with.
+/// in whole points, measured from the font the lines are drawn with.
 pub fn cell_metrics() -> (f32, f32) {
-    let cell_w = rune::text::advance("M", TERM_FONT).max(1.0);
     let (_, line_h) = rune::text::measure("M", &[], TERM_FONT, None);
-    (cell_w, line_h.max(1.0))
+    (cell_width(), line_h.round().max(1.0))
+}
+
+/// The face's advance rounded to whole points: a cell is then whole device
+/// pixels at every scale in steps of 1/8 (1x, 1.25x, 1.5x, 2x...), which is
+/// the size programs are told it is, and every column starts on a pixel.
+fn cell_width() -> f32 {
+    rune::text::advance("M", TERM_FONT)
+        .max(1.0)
+        .round()
+        .max(1.0)
+}
+
+/// The terminal font with its letters spaced to the cell: `tracking` makes up
+/// the difference between the face's advance and [`cell_metrics`]'s width, so
+/// the shaped text stays on the columns the cells are drawn at.
+pub fn term_font() -> TextStyle {
+    let advance = rune::text::advance("M", TERM_FONT).max(1.0);
+    TextStyle {
+        tracking: cell_width() - advance,
+        ..TERM_FONT
+    }
+}
+
+/// A cell's size in device pixels at `scale`, as programs are told it.
+pub fn cell_pixels(scale: f32) -> (u32, u32) {
+    let (cell_w, line_h) = cell_metrics();
+    let px = |pt: f32| (pt * scale.max(0.1)).round().max(1.0) as u32;
+    (px(cell_w), px(line_h))
 }
 
 /// What one drawn [`GridRow`] was built from.
@@ -3130,6 +3209,44 @@ mod tests {
         assert_eq!(
             term.wheel(16.0, 16.0, (9, 1), false, 0),
             Some(b"\x1b[<64;1;9M".to_vec())
+        );
+    }
+
+    #[test]
+    fn a_pixel_mouse_report_uses_the_real_cell_size_the_program_was_told() {
+        let mut term = terminal_with("\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1016h");
+        // A 16x32 pixel cell (8x16 points at 2x).
+        term.set_cell_pixels(16, 32);
+        term.vt.write(b"\x1b[16t");
+        assert_eq!(term.take_replies(), b"\x1b[6;32;16t");
+        // A quarter down row 9, half across column 1: pixels from 0.
+        assert_eq!(
+            term.mouse_at(MouseKind::Press(0), (9.25, 1.5), 0),
+            Some(b"\x1b[<0;24;296M".to_vec())
+        );
+        // A whole cell is the middle of the cell.
+        assert_eq!(
+            term.mouse(MouseKind::Release(0), (9, 1), 0),
+            Some(b"\x1b[<0;24;304m".to_vec())
+        );
+        // Dividing by the cell size the program was told gives the cell back.
+        assert_eq!((296 / 32, 24 / 16), (9, 1));
+    }
+
+    #[test]
+    fn the_cell_is_whole_points_and_the_font_is_spaced_to_it() {
+        let (cell_w, line_h) = cell_metrics();
+        assert_eq!(cell_w, cell_w.round());
+        assert_eq!(line_h, line_h.round());
+        let advance = rune::text::advance("M", term_font());
+        assert!(
+            (advance - cell_w).abs() < 0.01,
+            "a letter advances {advance}pt in a {cell_w}pt cell"
+        );
+        assert!(fits_cell("M", term_font(), cell_w));
+        assert_eq!(
+            cell_pixels(2.0),
+            ((cell_w * 2.0) as u32, (line_h * 2.0) as u32)
         );
     }
 

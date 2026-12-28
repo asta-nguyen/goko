@@ -43,9 +43,6 @@ const FORCE_KILL_AFTER_MS: i64 = sessions::FORCE_KILL_AFTER_MS;
 /// The host inset around each pane's line grid — the same 8 px the single
 /// terminal used.
 const PANE_PAD: f32 = 8.0;
-/// 13 pt monospace on a 16 pt line — must match `term::TERM_FONT` so the
-/// measured grid still fits the pane.
-const PANE_FONT: TextStyle = TextStyle::new(13.0, 400.0).mono().lh(16.0);
 /// How often a session that keeps printing has its find matches searched
 /// again: the whole retained grid is read each time.
 const FIND_EVERY: Duration = Duration::from_millis(250);
@@ -958,15 +955,13 @@ impl State {
             return;
         };
         let (row_f, col_f) = grid_at(self.pane_rects.get(key), x, y, window, cell_w, line_h);
-        let (row, column) = (row_f.max(0.0) as usize, col_f.max(0.0) as usize);
-        let cell = (
-            row.min(att.rows.saturating_sub(1)),
-            column.min(att.cols.saturating_sub(1)),
-        );
+        // The pointer stays on the grid: a drag past its edge reports the edge.
+        let on_grid = |at: f32, cells: usize| at.clamp(0.0, (cells.max(1) as f32) - 0.001);
+        let at = (on_grid(row_f, att.rows), on_grid(col_f, att.cols));
         // xterm's modifier bits: 4 Shift, 8 Alt, 16 Ctrl.
         let mods = self.editor.modifiers;
         let m = (mods.shift as u8) << 2 | (mods.alt as u8) << 3 | (mods.ctrl as u8) << 4;
-        let Some(bytes) = att.term.mouse(kind, cell, m) else {
+        let Some(bytes) = att.term.mouse_at(kind, at, m) else {
             return;
         };
         let session = att.term.session;
@@ -1931,6 +1926,8 @@ impl State {
             // makes the program redraw).
             let mut terminal = term::Terminal::new(session, chunks, ready);
             terminal.resize(cols, rows);
+            let (cell_w, cell_h) = term::cell_pixels(self.term_scale);
+            terminal.set_cell_pixels(cell_w, cell_h);
             let mut attachment = Attachment::new(terminal, cols, rows);
             attachment.pty = (cols, rows);
             self.attachments.insert(key.clone(), attachment);
@@ -2077,6 +2074,19 @@ impl State {
         });
         if let Some((session, cols, rows)) = send {
             self.resize_terminal(session, cols, rows);
+        }
+    }
+
+    /// The panes are drawn at `scale` device pixels per point: tell every
+    /// terminal's program a cell's size in those pixels.
+    pub fn set_term_scale(&mut self, scale: f32) {
+        if !(scale.is_finite() && scale > 0.0) || scale == self.term_scale {
+            return;
+        }
+        self.term_scale = scale;
+        let (cell_w, cell_h) = term::cell_pixels(scale);
+        for att in self.attachments.values_mut() {
+            att.term.set_cell_pixels(cell_w, cell_h);
         }
     }
 
@@ -2534,9 +2544,7 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
         .map(|view| view.title())
         .unwrap_or_else(|| key.clone());
     // The same cell metrics the single terminal measured.
-    let cell_w = rune::text::advance("M", PANE_FONT).max(1.0);
-    let (_, line_h) = rune::text::measure("M", &[], PANE_FONT, None);
-    let line_h = line_h.max(1.0);
+    let (cell_w, line_h) = term::cell_metrics();
     // The rows as one grid of cells: every glyph on its column, and a row that
     // did not change drawn again as it was.
     let link_hover = s
@@ -2613,15 +2621,12 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
             // reports; the event is in the pane's own points.
             let (row_f, col_f) =
                 grid_at(s.pane_rects.get(&wheel_key), e.x, e.y, None, cell_w, line_h);
-            let (row, column) = (row_f.max(0.0) as usize, col_f.max(0.0) as usize);
-            let cell = (
-                row.min(att.rows.saturating_sub(1)),
-                column.min(att.cols.saturating_sub(1)),
-            );
+            let on_grid = |at: f32, cells: usize| at.clamp(0.0, (cells.max(1) as f32) - 0.001);
+            let at = (on_grid(row_f, att.rows), on_grid(col_f, att.cols));
             let mods = if e.mods.alt { 8 } else { 0 } + if e.mods.ctrl { 16 } else { 0 };
             let bytes = att
                 .term
-                .wheel(e.dy * speed, line_h, cell, e.mods.shift, mods);
+                .wheel_at(e.dy * speed, line_h, at, e.mods.shift, mods);
             let lines = att.term.lines(&ink);
             if att.lines.as_slice() != lines {
                 let lines = lines.to_vec();
@@ -2635,6 +2640,7 @@ fn pane_cell(s: &State, ink: &Ink, pane: &Pane, tab: &Tab) -> El {
         })
         .on_layout_tx(move |s: &mut State, rect: [f32; 4], tx: &mut Tx| {
             s.pane_rects.entry(pane_key.clone()).or_default().pane = Some(rect);
+            s.set_term_scale(tx.scale());
             // A point to spare on the width: a line a hair too wide would
             // wrap, and a wrapped line is what made content jump.
             let cols = ((rect[2] - 2.0 * PANE_PAD - 1.0) / cell_w)
@@ -3003,7 +3009,7 @@ fn flip_option(options: &mut app_core::text_search::SearchOptions, letter: char)
 /// cursor block and the text after the cursor show through the letters being
 /// composed, and a Telex word reads as two words drawn on top of each other.
 fn preedit_el(text: &str, ink: &Ink) -> El {
-    theme::txt(text, PANE_FONT, ink.text)
+    theme::txt(text, term::term_font(), ink.text)
         .spans(vec![rune::Span::new(0, text.len()).underline(ink.accent)])
         .fill(ink.bg)
 }
