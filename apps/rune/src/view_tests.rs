@@ -336,27 +336,14 @@ fn the_terminal_grid_fits_the_pane() {
     // poll then draws the grid at its new size.
     rt.frame(1.0 / 60.0);
 
-    // Every drawn row is one line tall: nothing wrapped.
-    let mut rows = 0;
-    let mut height = 0.0;
-    let mut widest = 0.0_f32;
-    for e in els(&rt) {
-        let Some(text) = e.text.as_deref() else {
-            continue;
-        };
-        if !text.starts_with("xxx") {
-            continue;
-        }
-        rows += 1;
-        height += e.visible[3];
-        widest = widest.max(e.visible[2]);
-        assert!(
-            e.visible[3] <= 17.0,
-            "a terminal row wrapped: height {} for {text:?}",
-            e.visible[3]
-        );
-    }
-    assert!(rows > 0, "the terminal drew its grid");
+    // The rows are one grid, each row one cell line: nothing wraps.
+    let (rows, _) = pane_rows(&rt, &pane_key);
+    assert!(
+        rows.iter().any(|(text, _)| text.starts_with("xxx")),
+        "the terminal drew its grid"
+    );
+    let grid = grid_rect(&rt, &pane_key);
+    let (height, widest) = (grid[3], grid[2]);
 
     // The grid took the pane's size, and the drawn grid fits inside
     // it — the pane never has to scroll, so the content never jumps.
@@ -462,11 +449,13 @@ fn a_full_screen_redraw_does_not_move_the_grid() {
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
+    let grid_key = key.clone();
     let rows_of = |rt: &Runtime<State>| -> Vec<[f32; 4]> {
-        els(rt)
-            .iter()
-            .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("xxx")))
-            .map(|e| e.visible)
+        pane_rows(rt, &grid_key)
+            .0
+            .into_iter()
+            .filter(|(text, _)| text.starts_with("xxx"))
+            .map(|(_, rect)| rect)
             .collect()
     };
     let before = rows_of(&rt);
@@ -4938,35 +4927,47 @@ fn settings_updates_offers_update_now_and_the_release_notes() {
 
 // -- Terminal row geometry ------------------------------------------------
 
-/// Whether the element `idx` sits under the element `ancestor` —
-/// `ElementInfo::parent` chains up the mounted tree.
-fn inside_ancestor(els: &[rune::ElementInfo], idx: usize, ancestor: usize) -> bool {
-    let mut i = Some(idx);
-    while let Some(n) = i {
-        if n == ancestor {
-            return true;
-        }
-        i = els[n].parent;
-    }
-    false
-}
-
-/// The text rows mounted inside the pane `pane_key`'s cell, plus the
-/// cell's own rect — a pane holds exactly one terminal's grid.
-fn pane_rows(rt: &Runtime<State>, pane_key: &str) -> (Vec<rune::ElementInfo>, [f32; 4]) {
+/// The rows pane `pane_key`'s grid draws, each its text and where it is
+/// drawn, plus the pane cell's own rect — a pane holds one terminal's grid.
+fn pane_rows(rt: &Runtime<State>, pane_key: &str) -> (Vec<(String, [f32; 4])>, [f32; 4]) {
     let want = format!("pane:{}", panes::pane_id(pane_key));
     let els = els(rt);
     let cell = els
         .iter()
         .position(|e| e.key.as_deref() == Some(want.as_str()))
         .expect("the pane cell is mounted");
-    let rows = els
-        .iter()
-        .enumerate()
-        .filter(|(i, e)| e.text.is_some() && inside_ancestor(&els, *i, cell))
-        .map(|(_, e)| e.clone())
-        .collect();
+    // The grid draws its rows one cell line apart from its own top.
+    let grid = grid_rect(rt, pane_key);
+    let (_, line_h) = term::cell_metrics();
+    let rows = rt
+        .state
+        .attachments
+        .get(pane_key)
+        .map(|att| {
+            att.lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let top = grid[1] + i as f32 * line_h;
+                    (line.text(), [grid[0], top, grid[2], line_h])
+                })
+                // Rows past the grid's height are clipped, not drawn.
+                .filter(|(_, rect)| rect[1] + rect[3] <= grid[1] + grid[3] + 0.5)
+                .collect()
+        })
+        .unwrap_or_default();
     (rows, els[cell].rect)
+}
+
+/// Where pane `pane_key`'s terminal grid was laid out.
+fn grid_rect(rt: &Runtime<State>, pane_key: &str) -> [f32; 4] {
+    let want = format!("grid:{}", panes::pane_id(pane_key));
+    let grid = els(rt)
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(want.as_str()))
+        .expect("the pane's grid is mounted");
+    assert_eq!(grid.role, "terminal");
+    grid.rect
 }
 
 /// A frame like the agent TUI draws: styled banner lines (colour runs,
@@ -5002,13 +5003,14 @@ fn feed_last_row_marker(tx: &mpsc::Sender<daemon::Output>, seq: &mut u64, row: u
 /// The terminal's rows inside a column deliberately narrower than the
 /// text: the same mount the pane gives, squeezed.
 fn narrow_term_view(s: &State, _cx: &mut Cx<State>) -> El {
-    let rows = s
-        .attachments
-        .values()
-        .next()
-        .map(|att| term::term_lines_el(&att.lines, &att.links, &att.marks, &s.ink))
-        .unwrap_or_default();
-    col().w(220.0).min_h(0.0).children(rows)
+    let (cell_w, line_h) = term::cell_metrics();
+    let grid = s.attachments.values().next().map(|att| {
+        let rows = att.grid.borrow_mut().rows(
+            &att.lines, &att.links, &att.marks, None, &s.ink, cell_w, line_h,
+        );
+        term::term_grid(att.term.size().0, rows, &s.ink).key("narrow-grid")
+    });
+    col().w(220.0).min_h(0.0).children(grid)
 }
 
 #[test]
@@ -5041,18 +5043,21 @@ fn a_terminal_row_stays_one_cell_line_wide_or_not() {
     );
     s.attachments.get_mut(&key).unwrap().set_lines(&lines, &key);
 
+    let rows = lines.len();
     let mut rt = Runtime::new(s, narrow_term_view, (400.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    for e in els(&rt) {
-        let Some(text) = e.text.as_deref() else {
-            continue;
-        };
-        assert!(
-            e.rect[3] <= 17.0,
-            "a terminal row took {:.1}pt inside a narrow pane: {text:?}",
-            e.rect[3]
-        );
-    }
+    // The grid is its rows' cell lines tall however narrow its column: a row
+    // never wraps onto a second line.
+    let (_, line_h) = term::cell_metrics();
+    let grid = els(&rt)
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("narrow-grid"))
+        .expect("the grid is mounted");
+    assert!(
+        (grid.rect[3] - rows as f32 * line_h).abs() < 0.5,
+        "the grid is {:.1}pt tall for {rows} rows of {line_h}pt",
+        grid.rect[3]
+    );
 }
 
 #[test]
@@ -5863,23 +5868,14 @@ fn the_last_terminal_row_stays_inside_its_pane() {
         let (rows, pane_rect) = pane_rows(&rt, &pane_key);
         assert!(!rows.is_empty(), "the pane drew its grid at {w}x{h}");
         let pane_bottom = pane_rect[1] + pane_rect[3];
-        for row in &rows {
+        for (_, rect) in &rows {
             assert!(
-                row.rect[3] <= 17.0,
-                "a terminal row is {:.1}pt tall at {w}x{h}",
-                row.rect[3]
-            );
-            assert!(
-                row.rect[1] + row.rect[3] <= pane_bottom + 0.5,
-                "a terminal row sits below its pane: {:?} vs {pane_bottom} at {w}x{h}",
-                row.rect
+                rect[1] + rect[3] <= pane_bottom + 0.5,
+                "a terminal row sits below its pane: {rect:?} vs {pane_bottom} at {w}x{h}"
             );
         }
         assert!(
-            rows.iter().any(|e| e
-                .text
-                .as_deref()
-                .is_some_and(|t| t.contains("PROMPT-MARKER"))),
+            rows.iter().any(|(text, _)| text.contains("PROMPT-MARKER")),
             "the input row on the grid's last line is mounted at {w}x{h}"
         );
     }
@@ -5924,16 +5920,10 @@ fn split_panes_keep_their_last_rows_inside() {
         let (rows, pane_rect) = pane_rows(&rt, key);
         assert!(!rows.is_empty(), "pane {key} drew its grid");
         let pane_bottom = pane_rect[1] + pane_rect[3];
-        for row in &rows {
+        for (_, rect) in &rows {
             assert!(
-                row.rect[3] <= 17.0,
-                "a terminal row is {:.1}pt tall in pane {key}",
-                row.rect[3]
-            );
-            assert!(
-                row.rect[1] + row.rect[3] <= pane_bottom + 0.5,
-                "a terminal row sits below pane {key}: {:?} vs {pane_bottom}",
-                row.rect
+                rect[1] + rect[3] <= pane_bottom + 0.5,
+                "a terminal row sits below pane {key}: {rect:?} vs {pane_bottom}"
             );
         }
     }

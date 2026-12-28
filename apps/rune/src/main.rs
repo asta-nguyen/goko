@@ -171,7 +171,7 @@ pub struct State {
     /// layout fires only when its rect changes, so an attachment made after
     /// that (tab switch, new session) starts from this, not the default.
     pane_grids: HashMap<String, (usize, usize)>,
-    /// Where each session's pane and its first grid row were laid out, in
+    /// Where each session's pane and its grid were laid out, in
     /// window points: a pointer on the pane is mapped to a cell from where
     /// the rows really are, not from where the padding says they should be.
     pane_rects: HashMap<String, panes::PaneRects>,
@@ -220,6 +220,9 @@ pub struct State {
     /// The last terminal link opened and when — a double-click's repeat is
     /// swallowed so one gesture opens once.
     last_link_open: Option<(String, std::time::Instant)>,
+    /// The terminal link under the pointer, as (pane's session key, link id):
+    /// underlined in every row it covers, and a click there opens it.
+    term_link_hover: Option<(String, String)>,
     /// The sidebar's workspace selector (rune-kit's searchable select).
     pub workspace_picker: rune_kit::ComboboxState,
     needs_you_picker: rune_kit::ComboboxState,
@@ -426,6 +429,7 @@ impl State {
             sidebar_menu: None,
             sidebar_cursor: None,
             last_link_open: None,
+            term_link_hover: None,
             workspace_picker: rune_kit::ComboboxState::default(),
             needs_you_picker: rune_kit::ComboboxState::default(),
             new_session_picker: rune_kit::ComboboxState::default(),
