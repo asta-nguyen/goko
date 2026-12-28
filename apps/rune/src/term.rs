@@ -154,8 +154,11 @@ struct Modes {
     drag: bool,
     /// Every-motion reporting, hover included (?1003).
     motion: bool,
-    /// SGR extended coordinates (?1006).
+    /// SGR extended coordinates (?1006, or ?1016 which has the same shape).
     sgr: bool,
+    /// SGR coordinates in pixels (?1016), which count from 0. `Vt` tells
+    /// programs a cell is 1x1 pixel, so a cell's pixel is its own index.
+    pixels: bool,
     /// UTF-8 extended coordinates (?1005).
     utf8: bool,
     /// The wheel sends arrow keys on the alternate screen (?1007).
@@ -166,6 +169,15 @@ struct Modes {
     bracketed: bool,
     /// The alternate screen is on.
     alt_screen: bool,
+}
+
+impl Modes {
+    /// Cell `(row, column)` as a mouse report counts it: cells from 1, pixels
+    /// from 0.
+    fn position(&self, (row, column): (usize, usize)) -> (usize, usize) {
+        let first = usize::from(!self.pixels);
+        (row + first, column + first)
+    }
 }
 
 /// Output is drawn on a clock of about 60 frames a second, so panes printing
@@ -348,7 +360,8 @@ impl Terminal {
             mouse: self.vt.mouse_tracking(),
             drag: self.vt.mode(1002),
             motion: self.vt.mode(1003),
-            sgr: self.vt.mode(1006),
+            sgr: self.vt.mode(1006) || self.vt.mode(1016),
+            pixels: self.vt.mode(1016),
             utf8: self.vt.mode(1005),
             alt_scroll: self.vt.mode(1007),
             app_cursor: self.vt.mode(1),
@@ -388,7 +401,7 @@ impl Terminal {
             MouseKind::Hover if modes.motion => (35 + mods, false),
             _ => return None,
         };
-        let (row, column) = (cell.0 + 1, cell.1 + 1);
+        let (row, column) = modes.position(cell);
         if modes.sgr {
             // SGR marks a release with `m` and the button's own code.
             let last = if release { 'm' } else { 'M' };
@@ -1265,14 +1278,9 @@ pub enum MouseKind {
 /// One wheel report for the cell `(row, column)`, in the encoding the program
 /// chose: SGR, or the legacy one (UTF-8 when requested). `None` when the cell
 /// is past what the legacy encoding can address.
-fn wheel_report(
-    modes: &Modes,
-    up: bool,
-    (row, column): (usize, usize),
-    mods: u8,
-) -> Option<Vec<u8>> {
+fn wheel_report(modes: &Modes, up: bool, cell: (usize, usize), mods: u8) -> Option<Vec<u8>> {
     let button: u8 = (if up { 64 } else { 65 }) + mods;
-    let (row, column) = (row + 1, column + 1);
+    let (row, column) = modes.position(cell);
     if modes.sgr {
         return Some(format!("\x1b[<{button};{column};{row}M").into_bytes());
     }
@@ -2718,6 +2726,29 @@ mod tests {
         );
         // A column past 222 cannot be written in one byte: nothing is sent.
         assert_eq!(term.wheel(16.0, 16.0, (0, 300), false, 0), None);
+    }
+
+    /// Claude Code turns ?1016 on when the terminal says it knows it, divides
+    /// the pixels by the reported cell size and selects that row: counted from
+    /// 1, every click and drag landed one row down and one column right.
+    #[test]
+    fn a_pixel_mouse_report_divides_back_to_the_cell_under_the_pointer() {
+        let mut term = terminal_with("\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1016h");
+        // The answer the program divides by: a cell is 1x1 pixel.
+        term.vt.write(b"\x1b[16t");
+        assert_eq!(term.take_replies(), b"\x1b[6;1;1t");
+        assert_eq!(
+            term.mouse(MouseKind::Press(0), (9, 1), 0),
+            Some(b"\x1b[<0;1;9M".to_vec())
+        );
+        assert_eq!(
+            term.mouse(MouseKind::Motion(0), (9, 45), 0),
+            Some(b"\x1b[<32;45;9M".to_vec())
+        );
+        assert_eq!(
+            term.wheel(16.0, 16.0, (9, 1), false, 0),
+            Some(b"\x1b[<64;1;9M".to_vec())
+        );
     }
 
     #[test]
