@@ -782,6 +782,9 @@ impl State {
                 if past > 0.0 {
                     let lines = past.ceil().clamp(1.0, 5.0) as i32;
                     att.term.scroll_by(if row_f < 0.0 { lines } else { -lines });
+                    // Draw the rows the scroll brought in before the end is
+                    // placed on them, so the end lands on what is shown.
+                    att.term.lines(&ink);
                     tx.drag_repeat_after(Duration::from_millis(50));
                 }
                 att.term.select_update(row, col, side);
@@ -2847,10 +2850,13 @@ fn flip_option(options: &mut app_core::text_search::SearchOptions, letter: char)
 }
 
 /// The marked text an input method is composing, over the cursor's cell.
-/// Only an underline marks it: no wash, no box.
+/// An underline marks it, on the terminal's own background: without one the
+/// cursor block and the text after the cursor show through the letters being
+/// composed, and a Telex word reads as two words drawn on top of each other.
 fn preedit_el(text: &str, ink: &Ink) -> El {
     theme::txt(text, PANE_FONT, ink.text)
         .spans(vec![rune::Span::new(0, text.len()).underline(ink.accent)])
+        .fill(ink.bg)
 }
 
 /// The pane's close progress: "Closing", the last error with Retry, and

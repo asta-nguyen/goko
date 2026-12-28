@@ -184,6 +184,8 @@ struct Shared {
     state: GhosttyRenderState,
     size: GhosttySizeReportSize,
     held_since: Option<Instant>,
+    /// A synchronized update ended since the last frame.
+    sync_ended: bool,
     title_changed: bool,
     /// What the terminal writes back to the program.
     replies: Vec<u8>,
@@ -202,8 +204,8 @@ unsafe extern "C" fn on_render_hold(t: GhosttyTerminal, userdata: *mut c_void, h
         // Capture the finished frame the program wants on screen before it redraws.
         unsafe { ghostty_render_state_update(shared.state, t) };
         shared.held_since = Some(Instant::now());
-    } else {
-        shared.held_since = None;
+    } else if shared.held_since.take().is_some() {
+        shared.sync_ended = true;
     }
 }
 
@@ -359,6 +361,7 @@ impl Vt {
                     cell_height: 1,
                 },
                 held_since: None,
+                sync_ended: false,
                 title_changed: false,
                 replies: Vec::new(),
                 clipboard: None,
@@ -646,11 +649,7 @@ impl Vt {
             size: std::mem::size_of::<GhosttyGridRef>(),
             ..Default::default()
         };
-        let mut p = GhosttyPoint {
-            tag: GHOSTTY_POINT_TAG_SCREEN,
-            ..Default::default()
-        };
-        p.value.coordinate = GhosttyPointCoordinate { x, y: y as u32 };
+        let p = screen_point(x, y);
         (unsafe { ghostty_terminal_grid_ref(self.term, p, &mut r) } == GHOSTTY_SUCCESS).then_some(r)
     }
 
@@ -1041,6 +1040,13 @@ impl Vt {
         }
     }
 
+    /// Whether the program finished a synchronized update since the last
+    /// frame: it marked its screen whole, so the frame need not wait for the
+    /// output to go quiet.
+    pub fn sync_ended(&self) -> bool {
+        self.shared.sync_ended
+    }
+
     /// When a synchronized update that is holding the frame stops holding it.
     pub fn render_hold_deadline(&self) -> Option<Instant> {
         self.shared.held_since.map(|since| since + MAX_HOLD)
@@ -1187,6 +1193,7 @@ impl Vt {
             });
 
             self.drawn = self.drawable();
+            self.shared.sync_ended = false;
             ghostty_render_state_clean(state);
             let cursor_cell = cur
                 .viewport_has_value
@@ -1318,6 +1325,66 @@ impl Vt {
                     || wide == GHOSTTY_CELL_WIDE_SPACER_HEAD,
             }
         }
+    }
+}
+
+/// A cell the terminal keeps pointing at as its rows move: output scrolling
+/// past the screen, the oldest history rows dropped at the scrollback limit,
+/// a reflow. A screen row number (0 the oldest history row) shifts whenever
+/// rows are dropped; a `Tracked` cell does not.
+pub struct Tracked(GhosttyTrackedGridRef);
+
+// SAFETY: as for `Vt`: a tracked reference is plain memory owned by the
+// terminal's page list, reached only through the `Vt` that made it.
+unsafe impl Send for Tracked {}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        // SAFETY: made by `ghostty_terminal_grid_ref_track` and freed once;
+        // freeing after the terminal itself is allowed.
+        unsafe { ghostty_tracked_grid_ref_free(self.0) };
+    }
+}
+
+fn screen_point(x: u16, y: usize) -> GhosttyPoint {
+    let mut p = GhosttyPoint {
+        tag: GHOSTTY_POINT_TAG_SCREEN,
+        ..Default::default()
+    };
+    p.value.coordinate = GhosttyPointCoordinate { x, y: y as u32 };
+    p
+}
+
+impl Vt {
+    /// Start tracking the cell (column, screen row). `None` when there is no
+    /// such cell.
+    pub fn track(&self, at: (u16, usize)) -> Option<Tracked> {
+        let mut out: GhosttyTrackedGridRef = std::ptr::null_mut();
+        // SAFETY: `term` is live; `out` receives an owned handle or NULL.
+        let result = unsafe {
+            ghostty_terminal_grid_ref_track(self.term, screen_point(at.0, at.1), &mut out)
+        };
+        (result == GHOSTTY_SUCCESS && !out.is_null()).then(|| Tracked(out))
+    }
+
+    /// Move `tracked` to the cell (column, screen row); `false` when there is
+    /// no such cell (the reference is left where it was).
+    pub fn retrack(&self, tracked: &Tracked, at: (u16, usize)) -> bool {
+        // SAFETY: `tracked` was made by this terminal, which is live.
+        unsafe {
+            ghostty_tracked_grid_ref_set(tracked.0, self.term, screen_point(at.0, at.1))
+                == GHOSTTY_SUCCESS
+        }
+    }
+
+    /// Where `tracked` is now, as (column, screen row): `None` once its row
+    /// was dropped from the history.
+    pub fn tracked_at(&self, tracked: &Tracked) -> Option<(u16, usize)> {
+        let mut p = GhosttyPointCoordinate::default();
+        // SAFETY: `tracked` is a live handle; `p` is filled on success.
+        let result =
+            unsafe { ghostty_tracked_grid_ref_point(tracked.0, GHOSTTY_POINT_TAG_SCREEN, &mut p) };
+        (result == GHOSTTY_SUCCESS).then_some((p.x, p.y as usize))
     }
 }
 
