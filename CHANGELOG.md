@@ -49,11 +49,11 @@ same entry. Keep each link on one line: What's new shows it as its text. The
   [@asta-nguyen](https://github.com/asta-nguyen) in #78 (`218bb7e`).
 - A team's Verify no longer leaves a copy of the project on disk after its
   checks, and copies left by a restart are cleared when gokod starts. By
-  [@asta-nguyen](https://github.com/asta-nguyen) in #79 (`72443f2`).
+  [@asta-nguyen](https://github.com/asta-nguyen) in #79 (`72443f2`) and #86 (`3875abf`).
 - Updating on Windows with `install.ps1` no longer stops half-way and leaves a
   partly deleted install while gokod is running: replaced files are moved
   aside, and put back if the copy fails. By
-  [@asta-nguyen](https://github.com/asta-nguyen) in #80 (`38c2fed`).
+  [@asta-nguyen](https://github.com/asta-nguyen) in #80 (`38c2fed`) and #86 (`3875abf`).
 
 ## [0.8.0] - 2026-12-28
 
