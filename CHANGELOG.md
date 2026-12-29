@@ -29,7 +29,7 @@ same entry. Keep each link on one line: What's new shows it as its text. The
   starts on a screen pixel, and a program that asks is told the real cell size
   in pixels, so one that reads the mouse in pixels (such as Claude Code's
   fullscreen mode) gets the cell under the pointer. By
-  [@asta-nguyen](https://github.com/asta-nguyen) in #74 (`e3243a7`) and #75 (`eb763b2`).
+  [@asta-nguyen](https://github.com/asta-nguyen) in #74 (`e3243a7`), #75 (`eb763b2`) and #84 (`908c6cd`).
 - Every confirmation opens the same dialog over the whole app: Move to Trash,
   Replace in files, Discard changes, Remove worktree, project or workspace,
   closing a tab with running sessions, unsaved edits and the rest. It names
