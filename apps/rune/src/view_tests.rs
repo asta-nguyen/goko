@@ -2079,8 +2079,7 @@ fn switching_workspaces_keeps_the_editor_checkout_and_running_sessions() {
 
 #[test]
 fn the_workspace_selector_and_remove_confirmation_are_accessible() {
-    let mut s = two_workspace_scene();
-    s.workspace_remove_confirm = Some("w1".into());
+    let s = two_workspace_scene();
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let e = els(&rt);
@@ -2096,6 +2095,13 @@ fn the_workspace_selector_and_remove_confirmation_are_accessible() {
         "the selector keeps one row's height: {:?}",
         selector.rect
     );
+    // The confirmation is a modal dialog above the app; its buttons take focus.
+    rt.state.workspace_remove_confirm = Some("w1".into());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0);
+    let e = els(&rt);
+    assert!(e.iter().any(|el| el.role == "dialog"), "a dialog mounts");
     for key in [
         "sidebar-workspace-remove-confirm",
         "sidebar-workspace-remove-cancel",
@@ -2109,9 +2115,11 @@ fn the_workspace_selector_and_remove_confirmation_are_accessible() {
     }
     let texts: Vec<String> = e.iter().filter_map(|el| el.text.clone()).collect();
     assert!(
-        texts.iter().any(|t| t.contains(
-            "Remove Work? Its terminals and agents are closed; its projects move to Default."
-        )),
+        texts.iter().any(|t| t == "Remove workspace Work?")
+            && texts
+                .iter()
+                .any(|t| t
+                    == "Its terminals and agents are closed, and its projects move to Default."),
         "{texts:?}"
     );
 
@@ -2624,6 +2632,7 @@ fn the_confirmation_shows_the_live_dirty_state_not_the_captured_one() {
         name: "feat-a".into(),
         dirty: Some(false),
         sessions: 0,
+        discard: false,
     });
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
@@ -2664,7 +2673,7 @@ fn an_ended_session_is_not_counted_in_the_removal_confirmation() {
     assert!(
         texts_on(&rt)
             .iter()
-            .any(|t| t.contains("1 session runs in it.")),
+            .any(|t| t.contains("1 session runs in it and keeps running.")),
         "{:?}",
         texts_on(&rt)
     );
@@ -2737,12 +2746,19 @@ fn a_dirty_worktree_says_it_has_uncommitted_changes() {
     click_label(&mut rt, "Remove worktree");
     let texts = texts_on(&rt);
     assert!(
-        texts
-            .iter()
-            .any(|t| t.contains("It has uncommitted changes. No sessions run in it.")),
+        texts.iter().any(|t| t == "It has uncommitted changes."),
         "{texts:?}"
     );
-    assert!(texts.iter().any(|t| t == "Remove feat-a?"), "{texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Its branch stays. No sessions run in it."),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Remove worktree feat-a?"),
+        "{texts:?}"
+    );
 }
 
 #[test]
@@ -2757,10 +2773,12 @@ fn a_clean_or_unknown_worktree_says_so() {
     assert!(
         texts_on(&rt)
             .iter()
-            .any(|t| t.contains("It has no uncommitted changes.")),
+            .any(|t| t.contains("It has no uncommitted changes")),
     );
 
     rt.state.sidebar_confirm = None;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
     rt.state
         .editor
         .sidebar_worktrees
@@ -2776,7 +2794,7 @@ fn a_clean_or_unknown_worktree_says_so() {
     assert!(
         texts_on(&rt)
             .iter()
-            .any(|t| t.contains("Git status unknown.")),
+            .any(|t| t == "Goko couldn't read its Git status."),
     );
 }
 
@@ -2793,7 +2811,7 @@ fn two_attached_sessions_are_counted_in_the_worktree_row() {
     assert!(
         texts_on(&rt)
             .iter()
-            .any(|t| t.contains("Git status unknown. 2 sessions run in it.")),
+            .any(|t| t.contains("2 sessions run in it and keep running.")),
         "{:?}",
         texts_on(&rt)
     );
@@ -2835,29 +2853,40 @@ fn a_vanished_worktree_shows_the_notice_and_enqueues_nothing() {
     );
 }
 
+/// A confirmation is modal: while the workspace removal asks, the sidebar
+/// behind it takes no presses; a press outside or Escape cancels it.
 #[test]
-fn opening_a_removal_closes_the_workspace_confirmation_and_back() {
+fn an_open_confirmation_keeps_the_sidebar_inert_and_escape_cancels() {
     let mut s = two_workspace_scene();
     s.workspace_remove_confirm = Some("w1".into());
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
+    rt.frame(1.0);
 
+    // A press on the sidebar lands on the dialog's backdrop: it cancels the
+    // question and opens nothing behind it.
     click_key(&mut rt, "sidebar-action:more:/work/a/feat-a");
-    click_label(&mut rt, "Remove worktree");
-    assert!(rt.state.workspace_remove_confirm.is_none());
-    assert!(rt.state.sidebar_confirm.is_some());
-
-    click_key(&mut rt, "sidebar-workspace-selector");
-    assert!(rt.state.workspace_picker.open, "the workspace picker opens");
-    // Let the surface finish opening before pressing one of its options.
-    rt.frame(0.5);
-    click_key(&mut rt, "sidebar-workspace-action-w1-remove");
-    assert!(
-        !rt.state.workspace_picker.open,
-        "choosing closes the picker"
-    );
-    assert_eq!(rt.state.workspace_remove_confirm.as_deref(), Some("w1"));
+    assert!(rt.state.sidebar_menu.is_none(), "the row menu stays shut");
     assert!(rt.state.sidebar_confirm.is_none());
+    assert!(
+        rt.state.workspace_remove_confirm.is_none(),
+        "outside cancels"
+    );
+
+    rt.state.workspace_remove_confirm = Some("w1".into());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.workspace_remove_confirm.is_none(),
+        "Escape cancels"
+    );
+    assert!(rt.state.workspaces.iter().any(|w| w.id == "w1"));
 }
 /// The workspace picker opened on `scene`, its surface settled.
 fn open_workspace_picker(scene: State) -> Runtime<State> {
@@ -2965,7 +2994,7 @@ fn remove_project_waits_for_confirm_then_enqueues_once() {
     );
     assert!(
         texts_on(&rt).iter().any(|t| t
-            == "Remove web? Only its registration is removed; its sessions become Unassigned and its files stay."),
+            == "Only its registration in Goko is removed: its files stay on disk and its sessions become Unassigned."),
         "{:?}",
         texts_on(&rt)
     );
@@ -3014,9 +3043,17 @@ fn a_vanished_project_shows_the_notice_and_enqueues_nothing() {
     assert!(workspace_jobs(&rx).is_empty());
 }
 
+/// Git gets `--force` only when "Delete my uncommitted changes too" was
+/// ticked; a checkout with changes and no tick is not removed at all.
 #[test]
-fn only_a_checkout_shown_as_clean_is_removed_without_force() {
-    for (dirty, forced) in [(Some(false), false), (Some(true), true), (None, true)] {
+fn only_a_ticked_removal_is_forced() {
+    for (dirty, discard, sent) in [
+        (Some(false), false, Some(false)),
+        (None, false, Some(false)),
+        (None, true, Some(true)),
+        (Some(true), true, Some(true)),
+        (Some(true), false, None),
+    ] {
         let mut s = sidebar_scene();
         let (backend, rx) = crate::editor::backend::channel_backend();
         s.editor.backend = backend;
@@ -3030,14 +3067,47 @@ fn only_a_checkout_shown_as_clean_is_removed_without_force() {
             name: "feat-a".into(),
             dirty,
             sessions: 0,
+            discard,
         });
         s.confirm_sidebar_removal();
-        let sent = workspace_jobs(&rx).into_iter().find_map(|req| match req {
+        let force = workspace_jobs(&rx).into_iter().find_map(|req| match req {
             Req::RemoveWorktree { force, .. } => Some(force),
             _ => None,
         });
-        assert_eq!(sent, Some(forced), "dirty {dirty:?}");
+        assert_eq!(force, sent, "dirty {dirty:?} discard {discard}");
     }
+}
+
+/// A worktree with uncommitted changes: the red button waits for the tick,
+/// and the tick lets it remove with `--force`.
+#[test]
+fn a_dirty_worktree_needs_the_tick_before_remove() {
+    let mut s = sidebar_scene();
+    let (backend, rx) = crate::editor::backend::channel_backend();
+    s.editor.backend = backend;
+    let list = s.editor.sidebar_worktrees.get_mut("p1").unwrap();
+    list.list.as_mut().unwrap().worktrees[1].dirty = Some(true);
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_key(&mut rt, "sidebar-action:more:/work/a/feat-a");
+    click_label(&mut rt, "Remove worktree");
+    rt.frame(1.0);
+
+    click_key(&mut rt, "sidebar-confirm-remove");
+    assert!(rt.state.sidebar_confirm.is_some(), "disabled until ticked");
+    assert!(
+        !workspace_jobs(&rx)
+            .iter()
+            .any(|r| matches!(r, Req::RemoveWorktree { .. }))
+    );
+
+    click_label(&mut rt, "Delete my uncommitted changes too");
+    click_key(&mut rt, "sidebar-confirm-remove");
+    assert!(rt.state.sidebar_confirm.is_none());
+    assert!(workspace_jobs(&rx).iter().any(|r| matches!(
+        r,
+        Req::RemoveWorktree { force: true, path, .. } if path == "/work/a/feat-a"
+    )));
 }
 
 #[test]
@@ -3533,6 +3603,7 @@ fn shortcuts_do_not_fire_under_a_confirmation_or_a_composition() {
         name: "web".into(),
         dirty: Some(false),
         sessions: 0,
+        discard: false,
     });
     let mut rt = key_runtime(s);
     press_cmd(&mut rt, 't');

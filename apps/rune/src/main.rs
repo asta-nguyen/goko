@@ -7,6 +7,7 @@ mod askpass;
 mod bots;
 mod cadence;
 mod chrome;
+mod confirm;
 mod daemon;
 mod data;
 mod editor;
@@ -1512,9 +1513,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .min_h(0.0)
             .child(chrome::tab_bar(s, ink));
-        if s.close_confirm.is_some() {
-            stack = stack.child(chrome::close_confirm_bar(s, ink));
-        }
         if s.view == View::Terminal {
             stack = stack.child(chrome::controls_bar(s, ink));
         }
@@ -1630,6 +1628,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .build(&s.editor.kit),
         );
     }
+    // The open confirmation (delete, discard, stop) mounts above the app
+    // and its menus, so nothing can cover it or take its presses.
+    confirm::layer(s, &mut layer);
     // A running Push's SSH passphrase prompt mounts above every view and
     // overlay; the push keeps running across view switches.
     askpass::modal(s, ink, &s.editor.kit, &mut layer);
@@ -2029,6 +2030,11 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == rune::Key::Escape && s.close_confirm.take().is_some() {
         return true;
     }
+    // An open confirmation owns the keyboard: its dialog answers Escape and
+    // Return, and nothing reaches the shell, the tree or a shortcut behind it.
+    if confirm::open(s) {
+        return true;
+    }
     if s.project_map.open {
         return project_map::key(s, ev, tx);
     }
@@ -2138,6 +2144,7 @@ pub(crate) fn yield_focus(s: &State, tx: &mut Tx) {
 fn shortcut_owned(s: &State) -> bool {
     // The worktree form also holds `sidebar_input`, which `on_key` checked.
     s.sidebar_confirm.is_some()
+        || confirm::open(s)
         || s.close_confirm_subject().is_some()
         || s.workspace_remove_confirm.is_some()
         || s.sidebar_menu.is_some()

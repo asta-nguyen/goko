@@ -1592,6 +1592,15 @@ impl State {
         }
     }
 
+    /// Flip the worktree removal's "Delete my uncommitted changes too".
+    pub fn toggle_worktree_discard(&mut self) {
+        if let Some(crate::sidebar::SidebarConfirm::RemoveWorktree { discard, .. }) =
+            &mut self.sidebar_confirm
+        {
+            *discard = !*discard;
+        }
+    }
+
     /// Confirm the open worktree or project removal. The target must still be
     /// listed; otherwise nothing runs. Running sessions are never stopped.
     pub fn confirm_sidebar_removal(&mut self) {
@@ -1601,7 +1610,10 @@ impl State {
         };
         match confirm {
             SidebarConfirm::RemoveWorktree {
-                project_id, path, ..
+                project_id,
+                path,
+                discard,
+                ..
             } => {
                 let listed = self
                     .editor
@@ -1613,10 +1625,17 @@ impl State {
                     self.notice = Some("That item no longer exists".into());
                     return;
                 };
-                // Only a checkout the confirmation called clean is removed without
-                // force, so Git refuses when a file was written since that reading.
-                let force = listed.dirty != Some(false);
-                self.remove_worktree(&project_id, &path, force);
+                // `--force` only when the user ticked "Delete my uncommitted
+                // changes too"; otherwise Git refuses a checkout with changes,
+                // including one written since the dialog read its status.
+                if listed.dirty == Some(true) && !discard {
+                    self.notice = Some(
+                        "That worktree has uncommitted changes; tick the box to delete them too"
+                            .into(),
+                    );
+                    return;
+                }
+                self.remove_worktree(&project_id, &path, discard);
             }
             SidebarConfirm::RemoveProject { project_id, .. } => {
                 if !self
