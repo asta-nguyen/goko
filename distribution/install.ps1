@@ -85,9 +85,17 @@ try {
         }
     } catch {
         $reason = $_.Exception.Message
+        $notRestored = @()
         foreach ($entry in $moved) {
             Remove-Item -LiteralPath $entry.Dest -Force -ErrorAction SilentlyContinue
-            Move-Item -LiteralPath $entry.Aside -Destination $entry.Dest -Force -ErrorAction SilentlyContinue
+            try {
+                Move-Item -LiteralPath $entry.Aside -Destination $entry.Dest -Force -ErrorAction Stop
+            } catch {
+                $notRestored += $entry.Dest
+            }
+        }
+        if ($notRestored.Count -gt 0) {
+            Fail "cannot update ${installDir}: $reason. These files could not be put back: $($notRestored -join ', '). Run the installer again to finish the update."
         }
         Fail "cannot update ${installDir}: $reason. The previous install was kept."
     }
@@ -128,8 +136,9 @@ try {
     Write-Host ""
     Write-Host "  Or launch Goko from the Start menu." -ForegroundColor DarkGray
     Write-Host ""
+    $installPrefix = [IO.Path]::GetFullPath($installDir).TrimEnd('\') + '\'
     $daemon = Get-Process -Name gokod -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and $_.Path.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase) }
+        Where-Object { $_.Path -and $_.Path.StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase) }
     if ($daemon) {
         Write-Host "  A gokod daemon is running; it keeps serving your sessions until they end," -ForegroundColor Gray
         Write-Host "  so the new daemon starts only after you stop it (this ends those sessions)." -ForegroundColor Gray
