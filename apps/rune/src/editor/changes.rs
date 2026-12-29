@@ -15,12 +15,13 @@ use rune_kit::{
 };
 
 use crate::State;
+use crate::confirm::{self, Confirm, Tone};
 use crate::editor::backend::Req;
 use crate::editor::history_layout::PaneKind;
 use crate::editor::keyboard;
 use crate::editor::pane_layout;
 use crate::editor::patch::{self, Pane};
-use crate::editor::state::{ChangeGroup, EditorState, ListMenu, ListView};
+use crate::editor::state::{ChangeGroup, EditorState, ListMenu, ListView, Section};
 use crate::theme::{self, Ink, T11M_LH, T11MN, T12, T12M};
 
 // Row/header glyphs `theme` doesn't carry (lucide stroke bodies, same
@@ -711,15 +712,59 @@ pub fn resolve_conflict(s: &mut State, path: &str, action: &str) {
 // ---------------------------------------------------------------------------
 
 fn root_render(s: &State, ink: &Ink, k: &Kit) -> El {
-    let mut root = col().grow(1.0).min_w(0.0).h_full().min_h(0.0);
-    root = root.child(render(s, ink, k).grow(1.0).min_h(0.0));
-    if s.editor.changes.discard_prompt.is_some() {
-        root = root.child(discard_dialog(s, ink));
+    let root = col().grow(1.0).min_w(0.0).h_full().min_h(0.0);
+    // Discard and Abort ask from `confirm::layer`, above the whole app.
+    root.child(render(s, ink, k).grow(1.0).min_h(0.0))
+}
+
+/// The Changes section's open confirmation: Discard changes or Abort.
+pub(crate) fn confirm(s: &State) -> Option<Confirm> {
+    if s.view != crate::View::Editor || s.editor.section != Section::Changes {
+        return None;
     }
-    if s.editor.changes.abort_prompt.is_some() {
-        root = root.child(abort_dialog(s, ink));
+    if let Some((layer, path)) = s.editor.changes.discard_prompt.clone() {
+        let name = s
+            .editor
+            .changes
+            .data
+            .as_ref()
+            .and_then(|d| find_entry(d, &layer, &path))
+            .map(entry_name)
+            .unwrap_or_else(|| path.clone());
+        return Some(
+            Confirm::new(
+                "changes-discard",
+                format!("Discard the changes to {}?", confirm::short(&name)),
+                confirm::dismiss(|st: &mut State| cancel_discard(&mut st.editor)),
+            )
+            .detail(path)
+            .warning(
+                "This can't be undone.",
+                "Your changes to this file are thrown away.",
+            )
+            .choice(
+                "Discard changes",
+                Tone::Danger,
+                confirm::act(|st: &mut State| confirm_discard(&mut st.editor)),
+            ),
+        );
     }
-    root
+    let op = s.editor.changes.abort_prompt?;
+    Some(
+        Confirm::new(
+            "changes-abort",
+            format!("Abort the {op}?"),
+            confirm::dismiss(|st: &mut State| st.editor.changes.abort_prompt = None),
+        )
+        .line(format!(
+            "The {op} stops and the resolutions you made so far are lost."
+        ))
+        .choice(
+            format!("Abort {op}"),
+            Tone::Danger,
+            confirm::act(|st: &mut State| confirm_abort(&mut st.editor)),
+        ),
+    )
 }
 
 fn render(s: &State, ink: &Ink, k: &Kit) -> El {
@@ -1548,108 +1593,6 @@ fn operation_banner(s: &State, ink: &Ink, k: &Kit, op: &'static str) -> El {
         )
 }
 
-/// Abort confirmation overlay — same modal pattern as `files.rs`'s stage
-/// dialog: a named operation, trapped focus, inert background,
-/// Escape/outside-press cancels.
-fn abort_dialog(s: &State, ink: &Ink) -> El {
-    let op = s.editor.changes.abort_prompt.unwrap_or("operation");
-    let cancel = |st: &mut State| st.editor.changes.abort_prompt = None;
-    col()
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(rune::Color::BLACK.alpha(0.45))
-        .items_center()
-        .justify_center()
-        .child(
-            col()
-                .role("dialog")
-                .label(format!("Abort the {op}?"))
-                .w(400.0)
-                .gap(12.0)
-                .padding(16.0)
-                .radius(12.0)
-                .fill(ink.panel)
-                .border(1.0, ink.border)
-                .child(theme::txt(&format!("Abort the {op}?"), T12M, ink.text))
-                .child(theme::txt(
-                    &format!("Abort the {op}? Resolutions made so far are lost."),
-                    T12,
-                    ink.muted,
-                ))
-                .child(
-                    row()
-                        .gap(8.0)
-                        .justify_end()
-                        .w_full()
-                        .child(theme::btn_sm("Cancel", None, true, ink).on_press(
-                            |st: &mut State| {
-                                st.editor.changes.abort_prompt = None;
-                            },
-                        ))
-                        .child(theme::btn_sm("Abort", None, false, ink).on_press(
-                            |st: &mut State| {
-                                confirm_abort(&mut st.editor);
-                            },
-                        )),
-                )
-                .modal(true, cancel)
-                .modal_click_outside(true),
-        )
-}
-
-/// Discard confirmation overlay (named file, cannot be undone) — same modal
-/// pattern as the draft guard in `workspace.rs`.
-fn discard_dialog(s: &State, ink: &Ink) -> El {
-    let (layer, path) = s.editor.changes.discard_prompt.clone().unwrap_or_default();
-    let name = s
-        .editor
-        .changes
-        .data
-        .as_ref()
-        .and_then(|d| find_entry(d, &layer, &path))
-        .map(entry_name)
-        .unwrap_or(path);
-    col()
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(rune::Color::BLACK.alpha(0.45))
-        .items_center()
-        .justify_center()
-        .child(
-            col()
-                .w(400.0)
-                .gap(12.0)
-                .padding(16.0)
-                .radius(12.0)
-                .fill(ink.panel)
-                .border(1.0, ink.border)
-                .child(theme::txt("Discard changes?", T12M, ink.text))
-                .child(theme::txt(
-                    &format!("Discard the changes to {name}? This cannot be undone."),
-                    T12,
-                    ink.muted,
-                ))
-                .child(
-                    row()
-                        .gap(8.0)
-                        .justify_end()
-                        .w_full()
-                        .child(theme::btn_sm("Cancel", None, true, ink).on_press(
-                            |st: &mut State| {
-                                cancel_discard(&mut st.editor);
-                            },
-                        ))
-                        .child(theme::btn_sm("Discard", None, false, ink).on_press(
-                            |st: &mut State| {
-                                confirm_discard(&mut st.editor);
-                            },
-                        )),
-                ),
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1870,7 +1813,7 @@ mod tests {
     }
 
     fn changes_only(s: &State, _cx: &mut Cx<State>) -> El {
-        view(s)
+        crate::confirm::with_layer(s, view(s))
     }
 
     /// The changed-files/diff split exposes the same draggable separator as
@@ -3140,8 +3083,9 @@ mod tests {
         );
         assert!(jobs.try_iter().next().is_none(), "Escape enqueues nothing");
 
-        // Reopen, then the dialog's own Abort sends the write.
+        // Reopen, then the dialog's own Abort merge sends the write.
         press(&mut rt, "Abort");
+        rt.frame(1.0);
         let dialog = rt
             .elements()
             .into_iter()
@@ -3153,13 +3097,13 @@ mod tests {
             .find(|e| {
                 !e.exiting
                     && e.role == "button"
-                    && e.label.as_deref() == Some("Abort")
+                    && e.label.as_deref() == Some("Abort merge")
                     && e.rect[0] >= dialog.rect[0] - 0.5
                     && e.rect[1] >= dialog.rect[1] - 0.5
                     && e.rect[0] + e.rect[2] <= dialog.rect[0] + dialog.rect[2] + 0.5
                     && e.rect[1] + e.rect[3] <= dialog.rect[1] + dialog.rect[3] + 0.5
             })
-            .expect("dialog Abort mounted");
+            .expect("dialog Abort merge mounted");
         click(
             &mut rt,
             confirm.rect[0] + confirm.rect[2] / 2.0,

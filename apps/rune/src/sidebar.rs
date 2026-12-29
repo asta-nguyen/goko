@@ -16,6 +16,7 @@ use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row};
 use rune_kit::MenuItem;
 
 use crate::State;
+use crate::confirm::{self, Confirm, Tone};
 use crate::data::{self, SessionView, WorktreeInfo};
 use crate::editor::navigation::{self, PendingNav};
 use crate::theme::{self, Ink, T11, T11M, T11ST, T12, T12M, T128};
@@ -132,6 +133,9 @@ pub enum SidebarConfirm {
         name: String,
         dirty: Option<bool>,
         sessions: usize,
+        /// The user ticked "Delete my uncommitted changes too": only then
+        /// does Git remove it with `--force`.
+        discard: bool,
     },
     /// A registered project: only its registration goes.
     RemoveProject {
@@ -390,6 +394,7 @@ pub fn menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
                         name: wt.map_or_else(|| path.clone(), |w| w.name.clone()),
                         dirty: wt.and_then(|w| w.dirty),
                         sessions: data::sessions_for_checkout(worktrees, &all, path).len(),
+                        discard: false,
                     };
                     // The list refreshes too: the confirmation reads the live
                     // dirty state while it is open.
@@ -827,7 +832,7 @@ pub fn sidebar(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
 
     let waiting_counts = s.workspace_waiting_counts();
     let waiting_count = waiting_counts.values().sum();
-    let mut header = col().w_full().gap(4.0).child(
+    let header = col().w_full().gap(4.0).child(
         row()
             .w_full()
             .items_center()
@@ -859,12 +864,6 @@ pub fn sidebar(s: &State, ink: &Ink, layer: &mut Vec<El>) -> El {
                     .child(theme::ic(&theme::FOLDER_TREE, 14.0, ink.muted)),
             ),
     );
-    if let Some(id) = &s.workspace_remove_confirm {
-        header = header.child(workspace_remove_confirm_row(s, ink, id));
-    }
-    if let Some(confirm) = &s.sidebar_confirm {
-        header = header.child(sidebar_confirm_row(s, ink, confirm));
-    }
     col().w(s.sidebar_width).h_full().fill(ink.panel).child(
         col()
             .w_full()
@@ -1333,59 +1332,21 @@ fn needs_you_picker(s: &State, ink: &Ink, layer: &mut Vec<El>, count: usize) -> 
     .build(&s.editor.kit, layer)
 }
 
-/// The removal confirmation: what happens to the projects, and the two
-/// buttons. Nothing is removed until Remove is pressed.
-fn workspace_remove_confirm_row(s: &State, ink: &Ink, id: &str) -> El {
-    let name = s
-        .workspaces
-        .iter()
-        .find(|workspace| workspace.id == id)
-        .map_or_else(|| "this workspace".to_string(), |w| s.workspace_label(w));
-    let remove_id = id.to_string();
-    col()
-        .w_full()
-        .gap(4.0)
-        .padding(6.0)
-        .radius(6.0)
-        .border(1.0, ink.border)
-        .child(theme::txt(
-            &format!(
-                "Remove {name}? Its terminals and agents are closed; its projects move to Default."
-            ),
-            T11M,
-            ink.muted,
-        ))
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(
-                    small_button("Remove", ink.danger, ink, move |s: &mut State| {
-                        s.remove_workspace(&remove_id);
-                    })
-                    .key("sidebar-workspace-remove-confirm"),
-                )
-                .child(
-                    small_button("Cancel", ink.text, ink, |s: &mut State| {
-                        s.workspace_remove_confirm = None;
-                    })
-                    .key("sidebar-workspace-remove-cancel"),
-                ),
-        )
-}
-
-/// The worktree or project removal confirmation: what goes, and the two
-/// buttons. Nothing is removed until Remove is pressed.
-fn sidebar_confirm_row(s: &State, ink: &Ink, confirm: &SidebarConfirm) -> El {
-    let mut body = col().w_full().gap(2.0);
-    match confirm {
+/// The worktree or project removal confirmation: what goes, and what stays.
+/// Nothing is removed until the red button is pressed. A worktree with
+/// uncommitted changes, or one whose Git status couldn't be read, is removed
+/// with `--force` only once "Delete my uncommitted changes too" is ticked.
+pub(crate) fn removal_confirm(s: &State) -> Option<Confirm> {
+    let cancel = confirm::dismiss(|s: &mut State| s.sidebar_confirm = None);
+    let remove = confirm::act(|s: &mut State| s.confirm_sidebar_removal());
+    Some(match s.sidebar_confirm.as_ref()? {
         SidebarConfirm::RemoveWorktree {
             project_id,
             path,
             name,
             dirty,
             sessions,
+            discard,
         } => {
             // The live entry wins over the state captured when the menu was
             // chosen, so a refreshed list replaces a stale dirty flag.
@@ -1396,82 +1357,92 @@ fn sidebar_confirm_row(s: &State, ink: &Ink, confirm: &SidebarConfirm) -> El {
                 .and_then(|e| e.list.as_ref())
                 .and_then(|l| l.worktrees.iter().find(|w| w.path == *path));
             let dirty = live.map_or(*dirty, |w| w.dirty);
-            let status = match dirty {
-                Some(true) => "It has uncommitted changes.",
-                Some(false) => "It has no uncommitted changes.",
-                None => "Git status unknown.",
-            };
+            let changed = live.and_then(|w| w.changed);
             let attached = match sessions {
                 0 => "No sessions run in it.".to_string(),
-                1 => "1 session runs in it.".to_string(),
-                n => format!("{n} sessions run in it."),
+                1 => "1 session runs in it and keeps running.".to_string(),
+                n => format!("{n} sessions run in it and keep running."),
             };
-            body = body
-                .child(theme::txt(&format!("Remove {name}?"), T11M, ink.text))
-                .child(theme::txt(&format!("{status} {attached}"), T11M, ink.muted));
+            let mut c = Confirm::new(
+                "sidebar-remove-worktree",
+                format!("Remove worktree {}?", confirm::short(name)),
+                cancel,
+            )
+            .detail(path.clone())
+            .cancel_key("sidebar-confirm-cancel");
+            let toggle = confirm::act(|s: &mut State| s.toggle_worktree_discard());
+            c = match dirty {
+                Some(false) => c.line(format!(
+                    "Its folder is deleted. It has no uncommitted changes, and its branch stays. {attached}"
+                )),
+                Some(true) => c
+                    .warning(
+                        match changed {
+                            Some(1) => "1 file has uncommitted changes.".to_string(),
+                            Some(n) if n > 1 => format!("{n} files have uncommitted changes."),
+                            _ => "It has uncommitted changes.".to_string(),
+                        },
+                        "Removing the worktree deletes them for good. Commit or stash them first to keep them.",
+                    )
+                    .line(format!("Its branch stays. {attached}"))
+                    .ack("Delete my uncommitted changes too", *discard, toggle),
+                None => c
+                    .warning(
+                        "Goko couldn't read its Git status.",
+                        "It may have uncommitted changes. Without the tick below, Git refuses to remove it if it does.",
+                    )
+                    .line(format!("Its branch stays. {attached}"))
+                    .ack("Delete any uncommitted changes too", *discard, toggle),
+            };
+            c.choice("Remove worktree", Tone::Danger, remove)
+                .key("sidebar-confirm-remove")
+                .enabled(dirty != Some(true) || *discard)
         }
         SidebarConfirm::RemoveProject { name, children, .. } => {
-            let tail = if *children == 0 {
-                String::new()
-            } else if *children == 1 {
-                " Its 1 child repository stays registered without the group.".to_string()
-            } else {
-                format!(" Its {children} child repositories stay registered without the group.")
+            let tail = match children {
+                0 => String::new(),
+                1 => " Its 1 child repository stays registered without the group.".to_string(),
+                n => format!(" Its {n} child repositories stay registered without the group."),
             };
-            body = body.child(theme::txt(
-                &format!(
-                    "Remove {name}? Only its registration is removed; its sessions become Unassigned and its files stay.{tail}"
-                ),
-                T11M,
-                ink.muted,
-            ));
+            Confirm::new(
+                "sidebar-remove-project",
+                format!("Remove project {}?", confirm::short(name)),
+                cancel,
+            )
+            .cancel_key("sidebar-confirm-cancel")
+            .line(format!(
+                "Only its registration in Goko is removed: its files stay on disk and its sessions become Unassigned.{tail}"
+            ))
+            .choice("Remove project", Tone::Danger, remove)
+            .key("sidebar-confirm-remove")
+            .enter_confirms()
         }
-    }
-    col()
-        .w_full()
-        .gap(4.0)
-        .padding(6.0)
-        .radius(6.0)
-        .border(1.0, ink.border)
-        .child(body)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(
-                    small_button("Remove", ink.danger, ink, |s: &mut State| {
-                        s.confirm_sidebar_removal();
-                    })
-                    .key("sidebar-confirm-remove"),
-                )
-                .child(
-                    small_button("Cancel", ink.text, ink, |s: &mut State| {
-                        s.sidebar_confirm = None;
-                    })
-                    .key("sidebar-confirm-cancel"),
-                ),
-        )
+    })
 }
 
-/// A compact inline text button for the header's confirmation.
-fn small_button(label: &str, tone: Color, ink: &Ink, action: impl Fn(&mut State) + 'static) -> El {
-    row()
-        .h(22.0)
-        .px(8.0)
-        .items_center()
-        .radius(4.0)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .hover_group()
-        .hover(ink.text.alpha(0.10))
-        .press(ink.text.alpha(0.16))
-        .child(theme::txt(label, T11M, tone).group_color(ink.white))
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            action(s);
-            crate::yield_focus(s, tx);
-        })
+/// The workspace removal confirmation.
+pub(crate) fn workspace_remove_confirm(s: &State) -> Option<Confirm> {
+    let id = s.workspace_remove_confirm.clone()?;
+    let name = s
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.id == id)
+        .map_or_else(|| "this workspace".to_string(), |w| s.workspace_label(w));
+    Some(
+        Confirm::new(
+            "sidebar-remove-workspace",
+            format!("Remove workspace {}?", confirm::short(&name)),
+            confirm::dismiss(|s: &mut State| s.workspace_remove_confirm = None),
+        )
+        .cancel_key("sidebar-workspace-remove-cancel")
+        .line("Its terminals and agents are closed, and its projects move to Default.")
+        .choice(
+            "Remove workspace",
+            Tone::Danger,
+            confirm::act(move |s: &mut State| s.remove_workspace(&id)),
+        )
+        .key("sidebar-workspace-remove-confirm"),
+    )
 }
 
 /// ResizableSplit separator: an 8 px zone with a 1 px border line centred,

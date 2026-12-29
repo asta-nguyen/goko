@@ -16,6 +16,7 @@ use rune_kit::{
 };
 
 use crate::State;
+use crate::confirm::{self, Confirm, Tone};
 use crate::editor::backend::Req;
 use crate::editor::code::VimCommand;
 use crate::editor::draft::{self, DocKind};
@@ -41,9 +42,6 @@ const CHECKOUT_ROOT_KEY: &str = "files-checkout-root";
 /// Search spans the split; the filter and tree actions belong to the aside.
 pub fn files_view(s: &State, ink: &Ink, k: &Kit) -> El {
     let mut root = col().grow(1.0).min_w(0.0).h_full().min_h(0.0);
-    if let Some(dialog) = trash_dialog(s, ink) {
-        root = root.child(dialog);
-    }
     root = root.child(search_row(s, ink, k));
     // The aside (tree/search) and the editor detail are one horizontal split;
     // `list_aside_side` flips which side the aside docks on, VS Code-style.
@@ -96,20 +94,9 @@ pub fn files_view(s: &State, ink: &Ink, k: &Kit) -> El {
     } else {
         split.child(aside).child(detail)
     };
-    root = root.child(split);
-    // The confirmation is a modal: its members are itself plus everything
-    // after it in tree order, so it must mount last — mounted earlier the
-    // whole section would stay live and steal the dialog's presses.
-    if let Some(dialog) = stage_dialog(s, ink) {
-        root = root.child(dialog);
-    }
-    if let Some(dialog) = reload_dialog(s, ink) {
-        root = root.child(dialog);
-    }
-    if let Some(dialog) = replace_dialog(s, ink) {
-        root = root.child(dialog);
-    }
-    root
+    // Its confirmations (Move to Trash, Replace, Stage, Reload) mount above
+    // the whole app from `confirm::layer`.
+    root.child(split)
 }
 
 /// "Reload from disk": a clean doc reloads at once; unsaved edits ask first,
@@ -133,63 +120,6 @@ fn confirm_reload(st: &mut State) {
     if same && st.editor.doc_reload.is_none() {
         navigation::request_doc_reload(st);
     }
-}
-
-/// The "replace unsaved edits?" confirmation in front of Reload from disk.
-fn reload_dialog(s: &State, ink: &Ink) -> Option<El> {
-    let path = s.editor.files.reload_prompt.clone()?;
-    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    let cancel = |st: &mut State| st.editor.files.reload_prompt = None;
-    Some(
-        col()
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(rune::Color::BLACK.alpha(0.45))
-            .items_center()
-            .justify_center()
-            .child(
-                col()
-                    .role("dialog")
-                    .label("Reload from disk?")
-                    .w(400.0)
-                    .gap(12.0)
-                    .padding(16.0)
-                    .radius(12.0)
-                    .fill(ink.panel)
-                    .border(1.0, ink.border)
-                    .child(theme::txt("Reload from disk?", T12M, ink.text))
-                    .child(
-                        theme::txt(
-                            &format!(
-                                "{name} has unsaved edits. Reloading replaces them with the \
-                             file on disk. Undo brings them back."
-                            ),
-                            T12,
-                            ink.muted,
-                        )
-                        .wrap()
-                        .w_full(),
-                    )
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .justify_end()
-                            .w_full()
-                            .child(
-                                theme::btn_sm("Cancel", None, true, ink).on_press(
-                                    |st: &mut State| st.editor.files.reload_prompt = None,
-                                ),
-                            )
-                            .child(
-                                theme::btn_sm("Reload", None, false, ink)
-                                    .on_press(|st: &mut State| confirm_reload(st)),
-                            ),
-                    )
-                    .modal(true, cancel)
-                    .modal_click_outside(true),
-            ),
-    )
 }
 
 /// The file filter's `on_change`: rebuild the tree for the new text and show it.
@@ -511,66 +441,6 @@ fn replace_row(s: &State, ink: &Ink, k: &Kit) -> El {
                 .max_w(400.0),
         )
         .child(button)
-}
-
-/// "Replace all" confirmation: how many matches in how many files, and that
-/// it writes the files on disk.
-fn replace_dialog(s: &State, ink: &Ink) -> Option<El> {
-    let prompt = s.editor.files.search.replace_prompt.as_ref()?;
-    let files = prompt.paths.len();
-    let with = if prompt.replacement.is_empty() {
-        "nothing (delete them)".to_string()
-    } else {
-        format!("“{}”", prompt.replacement)
-    };
-    let mut body = format!(
-        "Replace {} {} of “{}” in {files} {} with {with}? This changes the files on disk.",
-        prompt.matches,
-        if prompt.matches == 1 {
-            "match"
-        } else {
-            "matches"
-        },
-        prompt.query.query,
-        if files == 1 { "file" } else { "files" },
-    );
-    if prompt.truncated {
-        body.push_str(" Only the files listed in the results are changed.");
-    }
-    Some(
-        col()
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(rune::Color::BLACK.alpha(0.45))
-            .items_center()
-            .justify_center()
-            .child(
-                col()
-                    .w(420.0)
-                    .gap(12.0)
-                    .padding(16.0)
-                    .radius(12.0)
-                    .fill(ink.panel)
-                    .border(1.0, ink.border)
-                    .role("dialog")
-                    .label("Replace in files")
-                    .child(theme::txt("Replace in files?", T12M, ink.text))
-                    .child(theme::txt(&body, T12, ink.muted))
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .justify_end()
-                            .w_full()
-                            .child(theme::btn_sm("Cancel", None, true, ink).on_press(
-                                |st: &mut State| st.editor.files.search.replace_prompt = None,
-                            ))
-                            .child(theme::btn_sm("Replace", None, false, ink).on_press(
-                                |st: &mut State| crate::editor::search::confirm_replace(st),
-                            )),
-                    ),
-            ),
-    )
 }
 
 /// The `Text | Context` switch: a radio group named `Search mode` whose
@@ -1430,101 +1300,121 @@ fn allow_path_change(s: &mut State, id: &str, action: &str) -> bool {
     true
 }
 
-/// The Move-to-Trash confirmation: names the entry, and says it can be put
-/// back from the Trash.
-fn trash_dialog(s: &State, ink: &Ink) -> Option<El> {
+/// The Files section's open confirmation: Move to Trash, Replace in files,
+/// Stage with conflict markers, or Reload from disk.
+pub(crate) fn confirm(s: &State) -> Option<Confirm> {
+    if s.view != crate::View::Editor || s.editor.section != Section::Files {
+        return None;
+    }
+    trash_confirm(s)
+        .or_else(|| replace_confirm(s))
+        .or_else(|| stage_confirm(s))
+        .or_else(|| reload_confirm(s))
+}
+
+/// Move to Trash: names the entry, and says it can be put back.
+fn trash_confirm(s: &State) -> Option<Confirm> {
     let id = s.editor.files.delete_prompt.clone()?;
     let name = id.rsplit('/').next().unwrap_or(&id).to_string();
+    let folder = tree_get(s).get(&id).is_some_and(|n| n.dir);
     Some(
-        col()
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(rune::Color::BLACK.alpha(0.45))
-            .items_center()
-            .justify_center()
-            .child(
-                col()
-                    .w(400.0)
-                    .gap(12.0)
-                    .padding(16.0)
-                    .radius(12.0)
-                    .fill(ink.panel)
-                    .border(1.0, ink.border)
-                    .child(theme::txt("Move to Trash?", T12M, ink.text))
-                    .child(theme::txt(
-                        &format!("Move {name} to the Trash? You can put it back from there."),
-                        T12,
-                        ink.muted,
-                    ))
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .justify_end()
-                            .w_full()
-                            .child(
-                                theme::btn_sm("Cancel", None, true, ink).on_press(
-                                    |st: &mut State| st.editor.files.delete_prompt = None,
-                                ),
-                            )
-                            .child(theme::btn_sm("Move to Trash", None, false, ink).on_press(
-                                move |st: &mut State| {
-                                    st.editor.files.delete_prompt = None;
-                                    submit_trash(st, &id);
-                                },
-                            )),
-                    ),
-            ),
+        Confirm::new(
+            "files-trash",
+            format!("Move {} to the Trash?", confirm::short(&name)),
+            confirm::dismiss(|st: &mut State| st.editor.files.delete_prompt = None),
+        )
+        .detail(id.clone())
+        .line(if folder {
+            "The folder and everything in it go to the Trash. You can put them back from there."
+        } else {
+            "You can put it back from the Trash."
+        })
+        .cancel_key("files-trash-cancel")
+        .choice(
+            "Move to Trash",
+            Tone::Danger,
+            confirm::act(move |st: &mut State| {
+                st.editor.files.delete_prompt = None;
+                submit_trash(st, &id);
+            }),
+        )
+        .key("files-trash-confirm")
+        .enter_confirms(),
     )
 }
 
-/// The "stage with conflict markers" confirmation: names the file, and
-/// the Stage button is what permits marker-containing text into the index.
-fn stage_dialog(s: &State, ink: &Ink) -> Option<El> {
+/// Replace all: how many matches in how many files, and that it writes the
+/// files on disk.
+fn replace_confirm(s: &State) -> Option<Confirm> {
+    let prompt = s.editor.files.search.replace_prompt.as_ref()?;
+    let files = prompt.paths.len();
+    let with = if prompt.replacement.is_empty() {
+        "nothing (delete them)".to_string()
+    } else {
+        format!("“{}”", prompt.replacement)
+    };
+    let mut body = format!(
+        "{} {} of “{}” are replaced with {with}. This changes the files on disk.",
+        prompt.matches,
+        if prompt.matches == 1 {
+            "match"
+        } else {
+            "matches"
+        },
+        prompt.query.query,
+    );
+    if prompt.truncated {
+        body.push_str(" Only the files listed in the results are changed.");
+    }
+    Some(
+        Confirm::new(
+            "files-replace",
+            format!(
+                "Replace in {files} {}?",
+                if files == 1 { "file" } else { "files" }
+            ),
+            confirm::dismiss(|st: &mut State| st.editor.files.search.replace_prompt = None),
+        )
+        .line(body)
+        .choice(
+            "Replace",
+            Tone::Danger,
+            confirm::act(crate::editor::search::confirm_replace),
+        ),
+    )
+}
+
+/// Stage with conflict markers: the Stage button is what lets
+/// marker-containing text into the index.
+fn stage_confirm(s: &State) -> Option<Confirm> {
     let id = s.editor.files.stage_prompt.clone()?;
     let name = id.rsplit('/').next().unwrap_or(&id).to_string();
-    let cancel = |st: &mut State| st.editor.files.stage_prompt = None;
     Some(
-        col()
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(rune::Color::BLACK.alpha(0.45))
-            .items_center()
-            .justify_center()
-            .child(
-                col()
-                    .role("dialog")
-                    .label("Stage with conflict markers?")
-                    .w(400.0)
-                    .gap(12.0)
-                    .padding(16.0)
-                    .radius(12.0)
-                    .fill(ink.panel)
-                    .border(1.0, ink.border)
-                    .child(theme::txt("Stage with conflict markers?", T12M, ink.text))
-                    .child(theme::txt(
-                        &format!("{name} still contains conflict markers. Stage it anyway?"),
-                        T12,
-                        ink.muted,
-                    ))
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .justify_end()
-                            .w_full()
-                            .child(
-                                theme::btn_sm("Cancel", None, true, ink)
-                                    .on_press(|st: &mut State| st.editor.files.stage_prompt = None),
-                            )
-                            .child(
-                                theme::btn_sm("Stage", None, false, ink)
-                                    .on_press(move |st: &mut State| confirm_stage(st)),
-                            ),
-                    )
-                    .modal(true, cancel)
-                    .modal_click_outside(true),
-            ),
+        Confirm::new(
+            "files-stage",
+            format!("Stage {} with conflict markers?", confirm::short(&name)),
+            confirm::dismiss(|st: &mut State| st.editor.files.stage_prompt = None),
+        )
+        .detail(id)
+        .line("It still contains conflict markers. Staging marks the conflict resolved as it is.")
+        .choice("Stage", Tone::Warning, confirm::act(confirm_stage)),
+    )
+}
+
+/// Reload from disk over unsaved edits: Undo brings them back.
+fn reload_confirm(s: &State) -> Option<Confirm> {
+    let path = s.editor.files.reload_prompt.clone()?;
+    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+    Some(
+        Confirm::new(
+            "files-reload",
+            format!("Reload {} from disk?", confirm::short(&name)),
+            confirm::dismiss(|st: &mut State| st.editor.files.reload_prompt = None),
+        )
+        .detail(path)
+        .line("Your unsaved edits are replaced with the file on disk. Undo brings them back.")
+        .choice("Reload", Tone::Warning, confirm::act(confirm_reload))
+        .enter_confirms(),
     )
 }
 
@@ -2952,7 +2842,7 @@ mod tests {
     }
 
     fn files_only(s: &State, _cx: &mut Cx<State>) -> El {
-        files_view(s, &s.ink, &s.editor.kit)
+        crate::confirm::with_layer(s, files_view(s, &s.ink, &s.editor.kit))
     }
 
     fn click(rt: &mut Runtime<State>, x: f32, y: f32) {
@@ -5163,9 +5053,16 @@ mod tests {
         assert!(jobs.try_iter().next().is_none(), "cancel sends nothing");
 
         rt.state.editor.files.delete_prompt = Some("docs/guide.md".into());
+        rt.invalidate();
         rt.frame(1.0 / 60.0);
+        // Let the dialog's entrance finish before pressing.
+        rt.frame(1.0);
         let confirm = button(&rt, "Move to Trash");
-        click(&mut rt, confirm.rect[0] + 5.0, confirm.rect[1] + 5.0);
+        click(
+            &mut rt,
+            confirm.rect[0] + confirm.rect[2] / 2.0,
+            confirm.rect[1] + confirm.rect[3] / 2.0,
+        );
         assert!(rt.state.editor.files.delete_prompt.is_none());
         assert!(
             jobs.try_iter()
