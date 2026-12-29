@@ -2063,6 +2063,18 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         s.notice = Some("Copied to clipboard".into());
     }
+    // Linux and Windows copy from the terminal with Ctrl+Shift+C, as GNOME
+    // Terminal and VS Code do: plain Ctrl+C is the shell's interrupt.
+    if !cfg!(target_os = "macos")
+        && s.view == View::Terminal
+        && !shortcut_owned(s)
+        && app_chord(ev, tx.key_base(), false) == Some('c')
+    {
+        if s.copy_pane_selection(tx) {
+            s.notice = Some("Copied to clipboard".into());
+        }
+        return true;
+    }
     if let Some(c) = app_chord(ev, tx.key_base(), cfg!(target_os = "macos"))
         && app_shortcut(s, c, tx)
     {

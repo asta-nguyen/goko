@@ -1391,6 +1391,27 @@ fn wheel_report(modes: &Modes, up: bool, at: (usize, usize), mods: u8) -> Option
 /// the modifier keys themselves).
 pub fn key_bytes(ev: &rune::KeyEvent) -> Option<Vec<u8>> {
     use rune::Key;
+    // Off macOS, Rune sets `cmd` with every Ctrl and reports Ctrl+letter as
+    // `Command(letter)`. Ctrl without the logo key belongs to the shell
+    // there: read it as the plain Ctrl chord (^C, ^D, ^R, Ctrl+Space, …).
+    // On macOS `cmd` is the ⌘ (logo) key, so this never applies.
+    let plain;
+    let ev = if ev.mods.ctrl && ev.mods.cmd && !ev.mods.logo {
+        let key = match &ev.key {
+            Key::Command(c) => Key::Text(c.to_string()),
+            key => key.clone(),
+        };
+        plain = rune::KeyEvent {
+            key,
+            mods: rune::Mods {
+                cmd: false,
+                ..ev.mods
+            },
+        };
+        &plain
+    } else {
+        ev
+    };
     // ⌘ is the app's, except the line-editing chords Terminal.app and iTerm
     // map to readline: ⌘←/⌘→ line start/end (^A/^E), ⌘⌫ kill line (^U).
     if ev.mods.cmd && !ev.mods.ctrl {
@@ -3929,6 +3950,46 @@ mod tests {
         };
         assert_eq!(enter(shift), b"\x1b\r");
         assert_eq!(enter(alt), b"\x1b\r");
+    }
+
+    #[test]
+    fn ctrl_chords_reach_the_shell_off_macos() {
+        // Linux and Windows: Rune sets `cmd` with Ctrl (no logo key) and
+        // reports Ctrl+letter as `Command(letter)`.
+        let ctrl = |key: rune::Key, shift: bool| {
+            key_bytes(&KeyEvent {
+                key,
+                mods: Mods {
+                    ctrl: true,
+                    cmd: true,
+                    shift,
+                    ..Mods::default()
+                },
+            })
+        };
+        assert_eq!(ctrl(rune::Key::Command('c'), false), Some(vec![0x03]));
+        assert_eq!(ctrl(rune::Key::Command('d'), false), Some(vec![0x04]));
+        assert_eq!(ctrl(rune::Key::Command('r'), false), Some(vec![0x12]));
+        assert_eq!(ctrl(rune::Key::Command('l'), false), Some(vec![0x0c]));
+        assert_eq!(ctrl(rune::Key::Command('['), false), Some(vec![0x1b]));
+        assert_eq!(ctrl(rune::Key::Command('/'), false), Some(vec![0x1f]));
+        assert_eq!(ctrl(rune::Key::Text(" ".into()), false), Some(vec![0x00]));
+        assert_eq!(ctrl(rune::Key::Command('a'), true), Some(vec![0x01]));
+        assert_eq!(
+            ctrl(rune::Key::Left, false),
+            Some(b"\x1b[1;5D".to_vec()),
+            "Ctrl+Left keeps xterm's modifier"
+        );
+        // macOS ⌘ (the logo key) stays the app's.
+        let cmd_c = key_bytes(&KeyEvent {
+            key: rune::Key::Command('c'),
+            mods: Mods {
+                cmd: true,
+                logo: true,
+                ..Mods::default()
+            },
+        });
+        assert_eq!(cmd_c, None);
     }
 
     #[test]
