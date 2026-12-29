@@ -54,12 +54,47 @@ try {
         Fail "the archive does not contain gokoc.exe"
     }
 
-    # Replace the install in place; a running app keeps its mapped files until
-    # it exits, which is the same update story as the macOS installer.
+    # Update in place without deleting the folder first: Windows will not
+    # delete an exe that is running (goko-rune.exe until Goko quits, gokod.exe
+    # until its sessions end), and a delete that stops half-way leaves no
+    # working install. A running exe can be renamed, though: each file that
+    # is replaced is moved aside to <name>.old-<id> first, a running process
+    # keeps its renamed copy, and a later update removes it. If a copy fails,
+    # the moved files go back, so the previous install still runs.
     $firstInstall = -not (Test-Path $installDir)
-    if (-not $firstInstall) { Remove-Item -Recurse -Force $installDir }
     New-Item -ItemType Directory -Force $installDir | Out-Null
-    Copy-Item -Recurse -Force (Join-Path $source "*") $installDir
+    Get-ChildItem -LiteralPath $installDir -Recurse -File -Filter "*.old-*" -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    $sourceRoot = (Get-Item -LiteralPath $source).FullName.TrimEnd('\')
+    $stamp = [guid]::NewGuid().ToString('N')
+    $moved = @()
+    try {
+        foreach ($file in Get-ChildItem -LiteralPath $sourceRoot -Recurse -File) {
+            $relative = $file.FullName.Substring($sourceRoot.Length).TrimStart('\')
+            $dest = Join-Path $installDir $relative
+            $parent = Split-Path -Parent $dest
+            if (-not (Test-Path -LiteralPath $parent)) {
+                New-Item -ItemType Directory -Force $parent | Out-Null
+            }
+            if (Test-Path -LiteralPath $dest) {
+                $aside = "$dest.old-$stamp"
+                Move-Item -LiteralPath $dest -Destination $aside -Force
+                $moved += [pscustomobject]@{ Dest = $dest; Aside = $aside }
+            }
+            Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+        }
+    } catch {
+        $reason = $_.Exception.Message
+        foreach ($entry in $moved) {
+            Remove-Item -LiteralPath $entry.Dest -Force -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath $entry.Aside -Destination $entry.Dest -Force -ErrorAction SilentlyContinue
+        }
+        Fail "cannot update ${installDir}: $reason. The previous install was kept."
+    }
+    # Copies no process holds go now; one a running Goko holds stays until the next update.
+    foreach ($entry in $moved) {
+        Remove-Item -LiteralPath $entry.Aside -Force -ErrorAction SilentlyContinue
+    }
 
     # `goko` on the user PATH, pointing at the launcher beside the app.
     $launcher = Join-Path $installDir "goko.cmd"
@@ -93,6 +128,13 @@ try {
     Write-Host ""
     Write-Host "  Or launch Goko from the Start menu." -ForegroundColor DarkGray
     Write-Host ""
+    $daemon = Get-Process -Name gokod -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase) }
+    if ($daemon) {
+        Write-Host "  A gokod daemon is running; it keeps serving your sessions until they end," -ForegroundColor Gray
+        Write-Host "  so the new daemon starts only after you stop it (this ends those sessions)." -ForegroundColor Gray
+        Write-Host ""
+    }
 } finally {
     Remove-Item -Recurse -Force $temp -ErrorAction SilentlyContinue
 }
