@@ -17,6 +17,44 @@ same entry. Keep each link on one line: What's new shows it as its text. The
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
+### Changed
+
+- A terminal pane is drawn as a grid of cells, so an emoji, a wide character
+  or a symbol from a fallback font no longer pushes the rest of the line off
+  its columns, away from its colours, the selection, the cursor and find
+  marks. The cursor can be a bar, an underline or a box, and curly, double,
+  dotted and dashed underlines and struck-through text are drawn. Each column
+  starts on a screen pixel, and a program that asks is told the real cell size
+  in pixels, so one that reads the mouse in pixels (such as Claude Code's
+  fullscreen mode) gets the cell under the pointer. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #74 (`e3243a7`) and #75 (`eb763b2`).
+- Every confirmation opens the same dialog over the whole app: Move to Trash,
+  Replace in files, Discard changes, Remove worktree, project or workspace,
+  closing a tab with running sessions, unsaved edits and the rest. It names
+  the item and its path, focuses Cancel, and Escape or a click outside
+  cancels. Move to Trash no longer opens behind the file tree and editor.
+  Removing a worktree with uncommitted changes deletes them only when "Delete
+  my uncommitted changes too" is ticked. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #76 (`1f5262b`).
+
+### Fixed
+
+- Closing a tab with unsaved edits and choosing Discard or Save acts on that
+  file only; edits in other tabs are kept. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #77 (`a89d27e`).
+- On Linux and Windows, Ctrl+C, Ctrl+D, Ctrl+R, Ctrl+L and the other Ctrl
+  keys reach the shell in a terminal. Copy there with Ctrl+Shift+C. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #78 (`218bb7e`).
+- A team's Verify no longer leaves a copy of the project on disk after its
+  checks, and copies left by a restart are cleared when gokod starts. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #79 (`72443f2`).
+- Updating on Windows with `install.ps1` no longer stops half-way and leaves a
+  partly deleted install while gokod is running: replaced files are moved
+  aside, and put back if the copy fails. By
+  [@asta-nguyen](https://github.com/asta-nguyen) in #80 (`38c2fed`).
+
 ## [0.8.0] - 2026-12-28
 
 ### Added
@@ -47,7 +85,7 @@ same entry. Keep each link on one line: What's new shows it as its text. The
   selection; terminal find starts at the newest output; ⌘F works in diffs;
   ⌘P ranks the obvious file first and takes `name:line:col`. Every search
   matches without accents, so "viet" finds "Việt". By
-  [@asta-nguyen](https://github.com/asta-nguyen) in #68 (`840b83b`).
+  [@asta-nguyen](https://github.com/asta-nguyen) in #68 (`840b83b`) and #73 (`b704c4f`).
 
 ### Changed
 
