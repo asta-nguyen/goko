@@ -5041,6 +5041,32 @@ fn grid_rect(rt: &Runtime<State>, pane_key: &str) -> [f32; 4] {
     grid.rect
 }
 
+/// The rows any mounted terminal grid draws whose text starts with
+/// `prefix`, each its text and where it is drawn, top to bottom. The grid
+/// draws a pane's rows as one element, so a row has no element of its own.
+fn terminal_rows(rt: &Runtime<State>, prefix: &str) -> Vec<(String, [f32; 4])> {
+    let mounted = els(rt);
+    let mut keys: Vec<&String> = rt
+        .state
+        .attachments
+        .keys()
+        .filter(|key| {
+            let want = format!("grid:{}", panes::pane_id(key));
+            mounted
+                .iter()
+                .any(|e| e.key.as_deref() == Some(want.as_str()))
+        })
+        .collect();
+    keys.sort();
+    let mut rows: Vec<(String, [f32; 4])> = keys
+        .into_iter()
+        .flat_map(|key| pane_rows(rt, key).0)
+        .filter(|(text, _)| text.starts_with(prefix))
+        .collect();
+    rows.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+    rows
+}
+
 /// A frame like the agent TUI draws: styled banner lines (colour runs,
 /// spaces to wrap at, and 'W's wider than the measured cell), a blank
 /// stretch, then home. 'W' shapes wider than the cell in the test
@@ -5344,11 +5370,9 @@ fn dragging_across_terminal_rows_selects_them_and_cmd_c_copies() {
     for _ in 0..6 {
         rt.frame(1.0 / 60.0);
     }
-    let rows: Vec<[f32; 4]> = rt
-        .elements()
-        .iter()
-        .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("row")))
-        .map(|e| e.rect)
+    let rows: Vec<[f32; 4]> = terminal_rows(&rt, "row")
+        .into_iter()
+        .map(|(_, rect)| rect)
         .collect();
     assert!(rows.len() > 4, "terminal rows are laid out: {}", rows.len());
     let (first, last) = (rows[1], rows[rows.len() - 2]);
@@ -5410,13 +5434,9 @@ fn dragging_along_one_row_selects_exactly_that_row() {
         rt.frame(1.0 / 60.0);
     }
     let (cell_w, _) = term::cell_metrics();
-    let rows: Vec<(String, [f32; 4])> = rt
-        .elements()
-        .iter()
-        .filter_map(|e| {
-            let t = e.text.as_deref()?.trim_end();
-            t.starts_with("row").then(|| (t.to_string(), e.rect))
-        })
+    let rows: Vec<(String, [f32; 4])> = terminal_rows(&rt, "row")
+        .into_iter()
+        .map(|(text, rect)| (text.trim_end().to_string(), rect))
         .collect();
     assert!(rows.len() > 6, "terminal rows are laid out: {}", rows.len());
     for (text, rect) in [&rows[2], &rows[rows.len() / 2], &rows[rows.len() - 2]] {
@@ -5462,11 +5482,9 @@ fn a_finished_selection_copies_without_cmd_c() {
     for _ in 0..6 {
         rt.frame(1.0 / 60.0);
     }
-    let rows: Vec<[f32; 4]> = rt
-        .elements()
-        .iter()
-        .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("row")))
-        .map(|e| e.rect)
+    let rows: Vec<[f32; 4]> = terminal_rows(&rt, "row")
+        .into_iter()
+        .map(|(_, rect)| rect)
         .collect();
     let (first, last) = (rows[1], rows[rows.len() - 2]);
     let (x0, y0) = (first[0] + 2.0, first[1] + first[3] / 2.0);
@@ -5524,11 +5542,9 @@ fn captured_pane_runtime(prefix: &str) -> Runtime<State> {
 
 /// Drag from the second shown row to the second-to-last and release.
 fn drag_across_rows(rt: &mut Runtime<State>) {
-    let rows: Vec<[f32; 4]> = rt
-        .elements()
-        .iter()
-        .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("row")))
-        .map(|e| e.rect)
+    let rows: Vec<[f32; 4]> = terminal_rows(rt, "row")
+        .into_iter()
+        .map(|(_, rect)| rect)
         .collect();
     let (first, last) = (rows[1], rows[rows.len() - 2]);
     let (x0, y0) = (first[0] + 2.0, first[1] + first[3] / 2.0);
@@ -5565,11 +5581,9 @@ fn dragging_past_the_top_scrolls_and_selects_into_the_history() {
     for _ in 0..6 {
         rt.frame(1.0 / 60.0);
     }
-    let rows: Vec<[f32; 4]> = rt
-        .elements()
-        .iter()
-        .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("row")))
-        .map(|e| e.rect)
+    let rows: Vec<[f32; 4]> = terminal_rows(&rt, "row")
+        .into_iter()
+        .map(|(_, rect)| rect)
         .collect();
     let (top, bottom) = (rows[0], rows[rows.len() - 2]);
     let x = bottom[0] + 20.0;
@@ -5800,11 +5814,9 @@ fn a_terminal_link_opens_on_click_and_never_takes_tab() {
     for _ in 0..6 {
         rt.frame(1.0 / 60.0);
     }
-    let row = rt
-        .elements()
-        .iter()
-        .find(|e| e.text.as_deref().is_some_and(|t| t.starts_with("see nope")))
-        .map(|e| e.rect)
+    let row = terminal_rows(&rt, "see nope")
+        .first()
+        .map(|(_, rect)| *rect)
         .expect("the row is laid out");
     let (cell_w, _) = term::cell_metrics();
     let (x, y) = (row[0] + cell_w * 8.0, row[1] + row[3] / 2.0);
@@ -11277,11 +11289,9 @@ fn terminal_with_row(cwd: &str, line: &str) -> (Runtime<State>, String) {
 
 /// Click the `col`th cell of the row that starts with `prefix`.
 fn click_row_cell(rt: &mut Runtime<State>, prefix: &str, col: f32) {
-    let row = rt
-        .elements()
-        .iter()
-        .find(|e| e.text.as_deref().is_some_and(|t| t.starts_with(prefix)))
-        .map(|e| e.rect)
+    let row = terminal_rows(rt, prefix)
+        .first()
+        .map(|(_, rect)| *rect)
         .expect("the row is laid out");
     let (cell_w, _) = term::cell_metrics();
     let (x, y) = (row[0] + cell_w * col, row[1] + row[3] / 2.0);
