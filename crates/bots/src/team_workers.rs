@@ -1036,7 +1036,15 @@ fn remove_check_checkout(root: &Path, checkout: &Path) {
 /// does not survive one, so every `check-*` folder is stale. Git's record
 /// of each is pruned the next time the project prunes its worktrees.
 pub(crate) fn sweep_check_checkouts(home: &Path) {
-    let Ok(entries) = std::fs::read_dir(home.join("bot-team-checks")) else {
+    // A linked `bot-team-checks` would lead the sweep into another folder.
+    let parent = home.join("bot-team-checks");
+    let Ok(meta) = parent.symlink_metadata() else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&parent) else {
         return;
     };
     for entry in entries.flatten() {
@@ -6464,6 +6472,19 @@ mod tests {
         sweep_check_checkouts(dir.path());
         assert!(!checks.join("check-1").exists());
         assert!(checks.join("keep-me").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_never_sweeps_through_a_linked_checks_folder() {
+        let dir = TempDir::new("check-sweep-link");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("check-1")).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, home.join("bot-team-checks")).unwrap();
+        sweep_check_checkouts(&home);
+        assert!(elsewhere.join("check-1").exists());
     }
 
     #[tokio::test]
