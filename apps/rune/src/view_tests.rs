@@ -336,27 +336,14 @@ fn the_terminal_grid_fits_the_pane() {
     // poll then draws the grid at its new size.
     rt.frame(1.0 / 60.0);
 
-    // Every drawn row is one line tall: nothing wrapped.
-    let mut rows = 0;
-    let mut height = 0.0;
-    let mut widest = 0.0_f32;
-    for e in els(&rt) {
-        let Some(text) = e.text.as_deref() else {
-            continue;
-        };
-        if !text.starts_with("xxx") {
-            continue;
-        }
-        rows += 1;
-        height += e.visible[3];
-        widest = widest.max(e.visible[2]);
-        assert!(
-            e.visible[3] <= 17.0,
-            "a terminal row wrapped: height {} for {text:?}",
-            e.visible[3]
-        );
-    }
-    assert!(rows > 0, "the terminal drew its grid");
+    // The rows are one grid, each row one cell line: nothing wraps.
+    let (rows, _) = pane_rows(&rt, &pane_key);
+    assert!(
+        rows.iter().any(|(text, _)| text.starts_with("xxx")),
+        "the terminal drew its grid"
+    );
+    let grid = grid_rect(&rt, &pane_key);
+    let (height, widest) = (grid[3], grid[2]);
 
     // The grid took the pane's size, and the drawn grid fits inside
     // it — the pane never has to scroll, so the content never jumps.
@@ -462,11 +449,13 @@ fn a_full_screen_redraw_does_not_move_the_grid() {
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
 
+    let grid_key = key.clone();
     let rows_of = |rt: &Runtime<State>| -> Vec<[f32; 4]> {
-        els(rt)
-            .iter()
-            .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("xxx")))
-            .map(|e| e.visible)
+        pane_rows(rt, &grid_key)
+            .0
+            .into_iter()
+            .filter(|(text, _)| text.starts_with("xxx"))
+            .map(|(_, rect)| rect)
             .collect()
     };
     let before = rows_of(&rt);
@@ -2090,8 +2079,7 @@ fn switching_workspaces_keeps_the_editor_checkout_and_running_sessions() {
 
 #[test]
 fn the_workspace_selector_and_remove_confirmation_are_accessible() {
-    let mut s = two_workspace_scene();
-    s.workspace_remove_confirm = Some("w1".into());
+    let s = two_workspace_scene();
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let e = els(&rt);
@@ -2107,6 +2095,13 @@ fn the_workspace_selector_and_remove_confirmation_are_accessible() {
         "the selector keeps one row's height: {:?}",
         selector.rect
     );
+    // The confirmation is a modal dialog above the app; its buttons take focus.
+    rt.state.workspace_remove_confirm = Some("w1".into());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0);
+    let e = els(&rt);
+    assert!(e.iter().any(|el| el.role == "dialog"), "a dialog mounts");
     for key in [
         "sidebar-workspace-remove-confirm",
         "sidebar-workspace-remove-cancel",
@@ -2120,9 +2115,11 @@ fn the_workspace_selector_and_remove_confirmation_are_accessible() {
     }
     let texts: Vec<String> = e.iter().filter_map(|el| el.text.clone()).collect();
     assert!(
-        texts.iter().any(|t| t.contains(
-            "Remove Work? Its terminals and agents are closed; its projects move to Default."
-        )),
+        texts.iter().any(|t| t == "Remove workspace Work?")
+            && texts
+                .iter()
+                .any(|t| t
+                    == "Its terminals and agents are closed, and its projects move to Default."),
         "{texts:?}"
     );
 
@@ -2635,6 +2632,7 @@ fn the_confirmation_shows_the_live_dirty_state_not_the_captured_one() {
         name: "feat-a".into(),
         dirty: Some(false),
         sessions: 0,
+        discard: false,
     });
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
@@ -2675,7 +2673,7 @@ fn an_ended_session_is_not_counted_in_the_removal_confirmation() {
     assert!(
         texts_on(&rt)
             .iter()
-            .any(|t| t.contains("1 session runs in it.")),
+            .any(|t| t.contains("1 session runs in it and keeps running.")),
         "{:?}",
         texts_on(&rt)
     );
@@ -2748,12 +2746,19 @@ fn a_dirty_worktree_says_it_has_uncommitted_changes() {
     click_label(&mut rt, "Remove worktree");
     let texts = texts_on(&rt);
     assert!(
-        texts
-            .iter()
-            .any(|t| t.contains("It has uncommitted changes. No sessions run in it.")),
+        texts.iter().any(|t| t == "It has uncommitted changes."),
         "{texts:?}"
     );
-    assert!(texts.iter().any(|t| t == "Remove feat-a?"), "{texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Its branch stays. No sessions run in it."),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Remove worktree feat-a?"),
+        "{texts:?}"
+    );
 }
 
 #[test]
@@ -2768,10 +2773,12 @@ fn a_clean_or_unknown_worktree_says_so() {
     assert!(
         texts_on(&rt)
             .iter()
-            .any(|t| t.contains("It has no uncommitted changes.")),
+            .any(|t| t.contains("It has no uncommitted changes")),
     );
 
     rt.state.sidebar_confirm = None;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
     rt.state
         .editor
         .sidebar_worktrees
@@ -2787,7 +2794,7 @@ fn a_clean_or_unknown_worktree_says_so() {
     assert!(
         texts_on(&rt)
             .iter()
-            .any(|t| t.contains("Git status unknown.")),
+            .any(|t| t == "Goko couldn't read its Git status."),
     );
 }
 
@@ -2804,7 +2811,7 @@ fn two_attached_sessions_are_counted_in_the_worktree_row() {
     assert!(
         texts_on(&rt)
             .iter()
-            .any(|t| t.contains("Git status unknown. 2 sessions run in it.")),
+            .any(|t| t.contains("2 sessions run in it and keep running.")),
         "{:?}",
         texts_on(&rt)
     );
@@ -2846,29 +2853,40 @@ fn a_vanished_worktree_shows_the_notice_and_enqueues_nothing() {
     );
 }
 
+/// A confirmation is modal: while the workspace removal asks, the sidebar
+/// behind it takes no presses; a press outside or Escape cancels it.
 #[test]
-fn opening_a_removal_closes_the_workspace_confirmation_and_back() {
+fn an_open_confirmation_keeps_the_sidebar_inert_and_escape_cancels() {
     let mut s = two_workspace_scene();
     s.workspace_remove_confirm = Some("w1".into());
     let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
     rt.frame(0.0);
+    rt.frame(1.0);
 
+    // A press on the sidebar lands on the dialog's backdrop: it cancels the
+    // question and opens nothing behind it.
     click_key(&mut rt, "sidebar-action:more:/work/a/feat-a");
-    click_label(&mut rt, "Remove worktree");
-    assert!(rt.state.workspace_remove_confirm.is_none());
-    assert!(rt.state.sidebar_confirm.is_some());
-
-    click_key(&mut rt, "sidebar-workspace-selector");
-    assert!(rt.state.workspace_picker.open, "the workspace picker opens");
-    // Let the surface finish opening before pressing one of its options.
-    rt.frame(0.5);
-    click_key(&mut rt, "sidebar-workspace-action-w1-remove");
-    assert!(
-        !rt.state.workspace_picker.open,
-        "choosing closes the picker"
-    );
-    assert_eq!(rt.state.workspace_remove_confirm.as_deref(), Some("w1"));
+    assert!(rt.state.sidebar_menu.is_none(), "the row menu stays shut");
     assert!(rt.state.sidebar_confirm.is_none());
+    assert!(
+        rt.state.workspace_remove_confirm.is_none(),
+        "outside cancels"
+    );
+
+    rt.state.workspace_remove_confirm = Some("w1".into());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.workspace_remove_confirm.is_none(),
+        "Escape cancels"
+    );
+    assert!(rt.state.workspaces.iter().any(|w| w.id == "w1"));
 }
 /// The workspace picker opened on `scene`, its surface settled.
 fn open_workspace_picker(scene: State) -> Runtime<State> {
@@ -2976,7 +2994,7 @@ fn remove_project_waits_for_confirm_then_enqueues_once() {
     );
     assert!(
         texts_on(&rt).iter().any(|t| t
-            == "Remove web? Only its registration is removed; its sessions become Unassigned and its files stay."),
+            == "Only its registration in Goko is removed: its files stay on disk and its sessions become Unassigned."),
         "{:?}",
         texts_on(&rt)
     );
@@ -3025,9 +3043,17 @@ fn a_vanished_project_shows_the_notice_and_enqueues_nothing() {
     assert!(workspace_jobs(&rx).is_empty());
 }
 
+/// Git gets `--force` only when "Delete my uncommitted changes too" was
+/// ticked; a checkout with changes and no tick is not removed at all.
 #[test]
-fn only_a_checkout_shown_as_clean_is_removed_without_force() {
-    for (dirty, forced) in [(Some(false), false), (Some(true), true), (None, true)] {
+fn only_a_ticked_removal_is_forced() {
+    for (dirty, discard, sent) in [
+        (Some(false), false, Some(false)),
+        (None, false, Some(false)),
+        (None, true, Some(true)),
+        (Some(true), true, Some(true)),
+        (Some(true), false, None),
+    ] {
         let mut s = sidebar_scene();
         let (backend, rx) = crate::editor::backend::channel_backend();
         s.editor.backend = backend;
@@ -3041,14 +3067,47 @@ fn only_a_checkout_shown_as_clean_is_removed_without_force() {
             name: "feat-a".into(),
             dirty,
             sessions: 0,
+            discard,
         });
         s.confirm_sidebar_removal();
-        let sent = workspace_jobs(&rx).into_iter().find_map(|req| match req {
+        let force = workspace_jobs(&rx).into_iter().find_map(|req| match req {
             Req::RemoveWorktree { force, .. } => Some(force),
             _ => None,
         });
-        assert_eq!(sent, Some(forced), "dirty {dirty:?}");
+        assert_eq!(force, sent, "dirty {dirty:?} discard {discard}");
     }
+}
+
+/// A worktree with uncommitted changes: the red button waits for the tick,
+/// and the tick lets it remove with `--force`.
+#[test]
+fn a_dirty_worktree_needs_the_tick_before_remove() {
+    let mut s = sidebar_scene();
+    let (backend, rx) = crate::editor::backend::channel_backend();
+    s.editor.backend = backend;
+    let list = s.editor.sidebar_worktrees.get_mut("p1").unwrap();
+    list.list.as_mut().unwrap().worktrees[1].dirty = Some(true);
+    let mut rt = Runtime::new(s, view, (1100.0, 700.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    click_key(&mut rt, "sidebar-action:more:/work/a/feat-a");
+    click_label(&mut rt, "Remove worktree");
+    rt.frame(1.0);
+
+    click_key(&mut rt, "sidebar-confirm-remove");
+    assert!(rt.state.sidebar_confirm.is_some(), "disabled until ticked");
+    assert!(
+        !workspace_jobs(&rx)
+            .iter()
+            .any(|r| matches!(r, Req::RemoveWorktree { .. }))
+    );
+
+    click_label(&mut rt, "Delete my uncommitted changes too");
+    click_key(&mut rt, "sidebar-confirm-remove");
+    assert!(rt.state.sidebar_confirm.is_none());
+    assert!(workspace_jobs(&rx).iter().any(|r| matches!(
+        r,
+        Req::RemoveWorktree { force: true, path, .. } if path == "/work/a/feat-a"
+    )));
 }
 
 #[test]
@@ -3544,6 +3603,7 @@ fn shortcuts_do_not_fire_under_a_confirmation_or_a_composition() {
         name: "web".into(),
         dirty: Some(false),
         sessions: 0,
+        discard: false,
     });
     let mut rt = key_runtime(s);
     press_cmd(&mut rt, 't');
@@ -4938,35 +4998,73 @@ fn settings_updates_offers_update_now_and_the_release_notes() {
 
 // -- Terminal row geometry ------------------------------------------------
 
-/// Whether the element `idx` sits under the element `ancestor` —
-/// `ElementInfo::parent` chains up the mounted tree.
-fn inside_ancestor(els: &[rune::ElementInfo], idx: usize, ancestor: usize) -> bool {
-    let mut i = Some(idx);
-    while let Some(n) = i {
-        if n == ancestor {
-            return true;
-        }
-        i = els[n].parent;
-    }
-    false
-}
-
-/// The text rows mounted inside the pane `pane_key`'s cell, plus the
-/// cell's own rect — a pane holds exactly one terminal's grid.
-fn pane_rows(rt: &Runtime<State>, pane_key: &str) -> (Vec<rune::ElementInfo>, [f32; 4]) {
+/// The rows pane `pane_key`'s grid draws, each its text and where it is
+/// drawn, plus the pane cell's own rect — a pane holds one terminal's grid.
+fn pane_rows(rt: &Runtime<State>, pane_key: &str) -> (Vec<(String, [f32; 4])>, [f32; 4]) {
     let want = format!("pane:{}", panes::pane_id(pane_key));
     let els = els(rt);
     let cell = els
         .iter()
         .position(|e| e.key.as_deref() == Some(want.as_str()))
         .expect("the pane cell is mounted");
-    let rows = els
-        .iter()
-        .enumerate()
-        .filter(|(i, e)| e.text.is_some() && inside_ancestor(&els, *i, cell))
-        .map(|(_, e)| e.clone())
-        .collect();
+    // The grid draws its rows one cell line apart from its own top.
+    let grid = grid_rect(rt, pane_key);
+    let (_, line_h) = term::cell_metrics();
+    let rows = rt
+        .state
+        .attachments
+        .get(pane_key)
+        .map(|att| {
+            att.lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let top = grid[1] + i as f32 * line_h;
+                    (line.text(), [grid[0], top, grid[2], line_h])
+                })
+                // Rows past the grid's height are clipped, not drawn.
+                .filter(|(_, rect)| rect[1] + rect[3] <= grid[1] + grid[3] + 0.5)
+                .collect()
+        })
+        .unwrap_or_default();
     (rows, els[cell].rect)
+}
+
+/// Where pane `pane_key`'s terminal grid was laid out.
+fn grid_rect(rt: &Runtime<State>, pane_key: &str) -> [f32; 4] {
+    let want = format!("grid:{}", panes::pane_id(pane_key));
+    let grid = els(rt)
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(want.as_str()))
+        .expect("the pane's grid is mounted");
+    assert_eq!(grid.role, "terminal");
+    grid.rect
+}
+
+/// The rows any mounted terminal grid draws whose text starts with
+/// `prefix`, each its text and where it is drawn, top to bottom. The grid
+/// draws a pane's rows as one element, so a row has no element of its own.
+fn terminal_rows(rt: &Runtime<State>, prefix: &str) -> Vec<(String, [f32; 4])> {
+    let mounted = els(rt);
+    let mut keys: Vec<&String> = rt
+        .state
+        .attachments
+        .keys()
+        .filter(|key| {
+            let want = format!("grid:{}", panes::pane_id(key));
+            mounted
+                .iter()
+                .any(|e| e.key.as_deref() == Some(want.as_str()))
+        })
+        .collect();
+    keys.sort();
+    let mut rows: Vec<(String, [f32; 4])> = keys
+        .into_iter()
+        .flat_map(|key| pane_rows(rt, key).0)
+        .filter(|(text, _)| text.starts_with(prefix))
+        .collect();
+    rows.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+    rows
 }
 
 /// A frame like the agent TUI draws: styled banner lines (colour runs,
@@ -5002,13 +5100,14 @@ fn feed_last_row_marker(tx: &mpsc::Sender<daemon::Output>, seq: &mut u64, row: u
 /// The terminal's rows inside a column deliberately narrower than the
 /// text: the same mount the pane gives, squeezed.
 fn narrow_term_view(s: &State, _cx: &mut Cx<State>) -> El {
-    let rows = s
-        .attachments
-        .values()
-        .next()
-        .map(|att| term::term_lines_el(&att.lines, &att.links, &att.marks, &s.ink))
-        .unwrap_or_default();
-    col().w(220.0).min_h(0.0).children(rows)
+    let (cell_w, line_h) = term::cell_metrics();
+    let grid = s.attachments.values().next().map(|att| {
+        let rows = att.grid.borrow_mut().rows(
+            &att.lines, &att.links, &att.marks, None, &s.ink, cell_w, line_h,
+        );
+        term::term_grid(att.term.size().0, rows, &s.ink).key("narrow-grid")
+    });
+    col().w(220.0).min_h(0.0).children(grid)
 }
 
 #[test]
@@ -5041,18 +5140,21 @@ fn a_terminal_row_stays_one_cell_line_wide_or_not() {
     );
     s.attachments.get_mut(&key).unwrap().set_lines(&lines, &key);
 
+    let rows = lines.len();
     let mut rt = Runtime::new(s, narrow_term_view, (400.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    for e in els(&rt) {
-        let Some(text) = e.text.as_deref() else {
-            continue;
-        };
-        assert!(
-            e.rect[3] <= 17.0,
-            "a terminal row took {:.1}pt inside a narrow pane: {text:?}",
-            e.rect[3]
-        );
-    }
+    // The grid is its rows' cell lines tall however narrow its column: a row
+    // never wraps onto a second line.
+    let (_, line_h) = term::cell_metrics();
+    let grid = els(&rt)
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("narrow-grid"))
+        .expect("the grid is mounted");
+    assert!(
+        (grid.rect[3] - rows as f32 * line_h).abs() < 0.5,
+        "the grid is {:.1}pt tall for {rows} rows of {line_h}pt",
+        grid.rect[3]
+    );
 }
 
 #[test]
@@ -5268,11 +5370,9 @@ fn dragging_across_terminal_rows_selects_them_and_cmd_c_copies() {
     for _ in 0..6 {
         rt.frame(1.0 / 60.0);
     }
-    let rows: Vec<[f32; 4]> = rt
-        .elements()
-        .iter()
-        .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("row")))
-        .map(|e| e.rect)
+    let rows: Vec<[f32; 4]> = terminal_rows(&rt, "row")
+        .into_iter()
+        .map(|(_, rect)| rect)
         .collect();
     assert!(rows.len() > 4, "terminal rows are laid out: {}", rows.len());
     let (first, last) = (rows[1], rows[rows.len() - 2]);
@@ -5334,13 +5434,9 @@ fn dragging_along_one_row_selects_exactly_that_row() {
         rt.frame(1.0 / 60.0);
     }
     let (cell_w, _) = term::cell_metrics();
-    let rows: Vec<(String, [f32; 4])> = rt
-        .elements()
-        .iter()
-        .filter_map(|e| {
-            let t = e.text.as_deref()?.trim_end();
-            t.starts_with("row").then(|| (t.to_string(), e.rect))
-        })
+    let rows: Vec<(String, [f32; 4])> = terminal_rows(&rt, "row")
+        .into_iter()
+        .map(|(text, rect)| (text.trim_end().to_string(), rect))
         .collect();
     assert!(rows.len() > 6, "terminal rows are laid out: {}", rows.len());
     for (text, rect) in [&rows[2], &rows[rows.len() / 2], &rows[rows.len() - 2]] {
@@ -5386,11 +5482,9 @@ fn a_finished_selection_copies_without_cmd_c() {
     for _ in 0..6 {
         rt.frame(1.0 / 60.0);
     }
-    let rows: Vec<[f32; 4]> = rt
-        .elements()
-        .iter()
-        .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("row")))
-        .map(|e| e.rect)
+    let rows: Vec<[f32; 4]> = terminal_rows(&rt, "row")
+        .into_iter()
+        .map(|(_, rect)| rect)
         .collect();
     let (first, last) = (rows[1], rows[rows.len() - 2]);
     let (x0, y0) = (first[0] + 2.0, first[1] + first[3] / 2.0);
@@ -5448,11 +5542,9 @@ fn captured_pane_runtime(prefix: &str) -> Runtime<State> {
 
 /// Drag from the second shown row to the second-to-last and release.
 fn drag_across_rows(rt: &mut Runtime<State>) {
-    let rows: Vec<[f32; 4]> = rt
-        .elements()
-        .iter()
-        .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("row")))
-        .map(|e| e.rect)
+    let rows: Vec<[f32; 4]> = terminal_rows(rt, "row")
+        .into_iter()
+        .map(|(_, rect)| rect)
         .collect();
     let (first, last) = (rows[1], rows[rows.len() - 2]);
     let (x0, y0) = (first[0] + 2.0, first[1] + first[3] / 2.0);
@@ -5489,11 +5581,9 @@ fn dragging_past_the_top_scrolls_and_selects_into_the_history() {
     for _ in 0..6 {
         rt.frame(1.0 / 60.0);
     }
-    let rows: Vec<[f32; 4]> = rt
-        .elements()
-        .iter()
-        .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("row")))
-        .map(|e| e.rect)
+    let rows: Vec<[f32; 4]> = terminal_rows(&rt, "row")
+        .into_iter()
+        .map(|(_, rect)| rect)
         .collect();
     let (top, bottom) = (rows[0], rows[rows.len() - 2]);
     let x = bottom[0] + 20.0;
@@ -5724,11 +5814,9 @@ fn a_terminal_link_opens_on_click_and_never_takes_tab() {
     for _ in 0..6 {
         rt.frame(1.0 / 60.0);
     }
-    let row = rt
-        .elements()
-        .iter()
-        .find(|e| e.text.as_deref().is_some_and(|t| t.starts_with("see nope")))
-        .map(|e| e.rect)
+    let row = terminal_rows(&rt, "see nope")
+        .first()
+        .map(|(_, rect)| *rect)
         .expect("the row is laid out");
     let (cell_w, _) = term::cell_metrics();
     let (x, y) = (row[0] + cell_w * 8.0, row[1] + row[3] / 2.0);
@@ -5863,23 +5951,14 @@ fn the_last_terminal_row_stays_inside_its_pane() {
         let (rows, pane_rect) = pane_rows(&rt, &pane_key);
         assert!(!rows.is_empty(), "the pane drew its grid at {w}x{h}");
         let pane_bottom = pane_rect[1] + pane_rect[3];
-        for row in &rows {
+        for (_, rect) in &rows {
             assert!(
-                row.rect[3] <= 17.0,
-                "a terminal row is {:.1}pt tall at {w}x{h}",
-                row.rect[3]
-            );
-            assert!(
-                row.rect[1] + row.rect[3] <= pane_bottom + 0.5,
-                "a terminal row sits below its pane: {:?} vs {pane_bottom} at {w}x{h}",
-                row.rect
+                rect[1] + rect[3] <= pane_bottom + 0.5,
+                "a terminal row sits below its pane: {rect:?} vs {pane_bottom} at {w}x{h}"
             );
         }
         assert!(
-            rows.iter().any(|e| e
-                .text
-                .as_deref()
-                .is_some_and(|t| t.contains("PROMPT-MARKER"))),
+            rows.iter().any(|(text, _)| text.contains("PROMPT-MARKER")),
             "the input row on the grid's last line is mounted at {w}x{h}"
         );
     }
@@ -5924,16 +6003,10 @@ fn split_panes_keep_their_last_rows_inside() {
         let (rows, pane_rect) = pane_rows(&rt, key);
         assert!(!rows.is_empty(), "pane {key} drew its grid");
         let pane_bottom = pane_rect[1] + pane_rect[3];
-        for row in &rows {
+        for (_, rect) in &rows {
             assert!(
-                row.rect[3] <= 17.0,
-                "a terminal row is {:.1}pt tall in pane {key}",
-                row.rect[3]
-            );
-            assert!(
-                row.rect[1] + row.rect[3] <= pane_bottom + 0.5,
-                "a terminal row sits below pane {key}: {:?} vs {pane_bottom}",
-                row.rect
+                rect[1] + rect[3] <= pane_bottom + 0.5,
+                "a terminal row sits below pane {key}: {rect:?} vs {pane_bottom}"
             );
         }
     }
@@ -11216,11 +11289,9 @@ fn terminal_with_row(cwd: &str, line: &str) -> (Runtime<State>, String) {
 
 /// Click the `col`th cell of the row that starts with `prefix`.
 fn click_row_cell(rt: &mut Runtime<State>, prefix: &str, col: f32) {
-    let row = rt
-        .elements()
-        .iter()
-        .find(|e| e.text.as_deref().is_some_and(|t| t.starts_with(prefix)))
-        .map(|e| e.rect)
+    let row = terminal_rows(rt, prefix)
+        .first()
+        .map(|(_, rect)| *rect)
         .expect("the row is laid out");
     let (cell_w, _) = term::cell_metrics();
     let (x, y) = (row[0] + cell_w * col, row[1] + row[3] / 2.0);

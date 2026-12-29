@@ -117,6 +117,7 @@ impl BotService {
         TeamChat::recover(&service.store)?;
         team_workers::recover(&service.store)?;
         team_workers::sweep_ad_hoc_homes(&service, None);
+        team_workers::sweep_check_checkouts(&service.home);
         Ok(service)
     }
 

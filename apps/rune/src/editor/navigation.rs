@@ -362,7 +362,14 @@ fn raise_dirty_guard(s: &mut State, pending: PendingNav, quitting: bool) {
 /// Revert every dirty tab — the active document and each parked one.
 /// `discard` restores the file's saved baseline as one undo group.
 fn discard_dirty_tabs(s: &mut State) {
-    for path in s.editor.dirty_paths() {
+    let paths = s.editor.dirty_paths();
+    discard_tabs(s, paths);
+}
+
+/// Revert the listed tabs only: closing one tab discards that tab, never the
+/// other dirty tabs the dialog did not name.
+fn discard_tabs(s: &mut State, paths: Vec<String>) {
+    for path in paths {
         if s.editor.doc.as_ref().is_some_and(|d| d.path == path) {
             if let Some(doc) = s.editor.active_doc_mut() {
                 doc.discard();
@@ -822,22 +829,31 @@ pub fn resolve_guard(s: &mut State, action: GuardAction, tx: &mut Tx) {
             cancel_deferred_quit(s);
         }
         GuardAction::Discard => {
-            // Discard All: every dirty tab reverts, then the navigation
-            // proceeds.
-            discard_dirty_tabs(s);
+            // Closing one tab reverts only that tab (the dialog names just
+            // it); any other navigation is Discard All: every dirty tab
+            // reverts, then the navigation proceeds.
+            if matches!(guard.pending, PendingNav::CloseTab { .. }) {
+                discard_tabs(s, vec![guard.doc_path.clone()]);
+            } else {
+                discard_dirty_tabs(s);
+            }
             apply(s, guard.pending, tx);
         }
         GuardAction::Save => {
             // Save All: the active doc saves first; the other dirty paths
             // queue behind it — `finish_save` activates and saves each in
-            // turn, then resumes `guard.pending`.
+            // turn, then resumes `guard.pending`. Closing one tab saves
+            // only that tab.
             let mut guard = guard;
-            guard.queue = s
-                .editor
-                .dirty_paths()
-                .into_iter()
-                .filter(|p| *p != guard.doc_path)
-                .collect();
+            guard.queue = if matches!(guard.pending, PendingNav::CloseTab { .. }) {
+                Vec::new()
+            } else {
+                s.editor
+                    .dirty_paths()
+                    .into_iter()
+                    .filter(|p| *p != guard.doc_path)
+                    .collect()
+            };
             // Enqueue the save; the reply resumes `guard.pending` on success
             // or re-raises the error and drops it on failure.
             s.editor.save_resume = Some(guard);
@@ -3085,6 +3101,49 @@ mod tests {
         assert!(s.editor.guard.is_none());
         assert_eq!(buffer(&s, "a.txt"), "edited", "the draft survives Cancel");
         assert!(s.editor.tabs.is_open("a.txt"));
+    }
+
+    #[test]
+    fn closing_one_dirty_tab_and_discarding_keeps_the_other_drafts() {
+        let mut s = checkout_state();
+        open_tab(&mut s, "a.txt", "orig");
+        open_tab(&mut s, "b.txt", "two");
+        make_dirty(&mut s, "b.txt", "b edited");
+        make_dirty(&mut s, "a.txt", "a edited");
+        let mut tx = Tx::default();
+        navigate(
+            &mut s,
+            PendingNav::CloseTab {
+                path: "a.txt".into(),
+            },
+            &mut tx,
+        );
+        assert!(s.editor.guard.as_ref().unwrap().queue.is_empty());
+        resolve_guard(&mut s, GuardAction::Discard, &mut tx);
+        assert!(!s.editor.tabs.is_open("a.txt"), "the closed tab is gone");
+        assert_eq!(buffer(&s, "b.txt"), "b edited", "the other draft stays");
+        assert!(s.editor.path_is_dirty("b.txt"));
+    }
+
+    #[test]
+    fn closing_one_dirty_tab_and_saving_saves_only_that_tab() {
+        let mut s = checkout_state();
+        open_tab(&mut s, "a.txt", "orig");
+        open_tab(&mut s, "b.txt", "two");
+        make_dirty(&mut s, "b.txt", "b edited");
+        make_dirty(&mut s, "a.txt", "a edited");
+        let mut tx = Tx::default();
+        navigate(
+            &mut s,
+            PendingNav::CloseTab {
+                path: "a.txt".into(),
+            },
+            &mut tx,
+        );
+        resolve_guard(&mut s, GuardAction::Save, &mut tx);
+        let resume = s.editor.save_resume.as_ref().unwrap();
+        assert_eq!(resume.doc_path, "a.txt");
+        assert!(resume.queue.is_empty(), "b.txt is not saved behind it");
     }
 
     #[test]

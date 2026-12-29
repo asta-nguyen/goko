@@ -928,7 +928,7 @@ pub(crate) fn team_worker_verify(
         thread_id.to_owned(),
         worker.clone(),
         head.clone(),
-        checkout,
+        (root.root.clone(), checkout),
         target.checks,
         generation,
     );
@@ -942,7 +942,8 @@ fn spawn_verification(
     thread_id: String,
     worker: TeamWorker,
     sha: String,
-    checkout: PathBuf,
+    // The project root and the detached checkout made in it for the checks.
+    (root, checkout): (PathBuf, PathBuf),
     checks: Vec<protocol::team::TeamCheck>,
     generation: u64,
 ) {
@@ -1000,7 +1001,62 @@ fn spawn_verification(
         if !cancelled && !service.shutting_down.load(Ordering::Acquire) {
             crate::team_chat::wake_lead(&service, &thread_id, &worker.id);
         }
+        // The evidence is stored and reported: the checkout (and whatever
+        // the checks built in it) is not needed any more.
+        let _ = tokio::task::spawn_blocking(move || remove_check_checkout(&root, &checkout)).await;
     });
+}
+
+/// Removes a verification checkout under `bot-team-checks`: `git worktree
+/// remove --force` first, so the project forgets it; if Git refuses (the
+/// project moved, the record is gone), the folder is deleted and the
+/// project's stale record pruned.
+fn remove_check_checkout(root: &Path, checkout: &Path) {
+    let ours = checkout
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "bot-team-checks")
+        && checkout
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("check-"));
+    if !ours {
+        return;
+    }
+    if let Some(path) = checkout.to_str() {
+        let _ = worktrees::remove(root, path, true);
+    }
+    if checkout.exists() {
+        let _ = std::fs::remove_dir_all(checkout);
+        let _ = worktrees::prune(root);
+    }
+}
+
+/// Removes verification checkouts a restart left behind: a verification
+/// does not survive one, so every `check-*` folder is stale. Git's record
+/// of each is pruned the next time the project prunes its worktrees.
+pub(crate) fn sweep_check_checkouts(home: &Path) {
+    // A linked `bot-team-checks` would lead the sweep into another folder.
+    let parent = home.join("bot-team-checks");
+    let Ok(meta) = parent.symlink_metadata() else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_check = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("check-"));
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_check && is_dir {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn not_run(command: &protocol::team::TeamCheck, sha: &str) -> TeamCheckResult {
@@ -6357,6 +6413,78 @@ mod tests {
             !marker.exists(),
             "the second check ran after the first failed"
         );
+    }
+
+    #[tokio::test]
+    async fn verify_removes_its_checkout_when_the_checks_end() {
+        let l = live("verify-cleans-up");
+        let service = l.service.clone();
+        let (pm, dev) = (bot(&service, "Lead"), bot(&service, "Dev"));
+        put_preset(&service, true, &pm, &dev);
+        let (wid, _did, _sha) = settled_worker_with_commit(&service, &dev).await;
+        set_checks(
+            &service.store,
+            vec![check(
+                "python3",
+                &["-c", "open('built.txt', 'w').write('x')"],
+            )],
+        );
+        service.team_worker_verify("thread", &wid).unwrap();
+        let checks = service.home.canonicalize().unwrap().join("bot-team-checks");
+        let leftovers = || {
+            std::fs::read_dir(&checks)
+                .map(|entries| entries.flatten().count())
+                .unwrap_or(0)
+        };
+        for _ in 0..250 {
+            let open = service
+                .team_worker_open("thread", &wid, None, false)
+                .unwrap();
+            if open.checks.len() == 1 && leftovers() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(leftovers(), 0, "the check checkout was left behind");
+        let worker_path: String = service
+            .store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT path FROM bot_team_workers WHERE id=?1",
+                params![wid],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let listed = team_checks::git(Path::new(&worker_path), &["worktree", "list"]).unwrap();
+        assert!(
+            !listed.contains("bot-team-checks"),
+            "the project still lists the check checkout: {listed}"
+        );
+    }
+
+    #[test]
+    fn a_restart_sweeps_leftover_check_checkouts_only() {
+        let dir = TempDir::new("check-sweep");
+        let checks = dir.path().join("bot-team-checks");
+        std::fs::create_dir_all(checks.join("check-1/target")).unwrap();
+        std::fs::create_dir_all(checks.join("keep-me")).unwrap();
+        sweep_check_checkouts(dir.path());
+        assert!(!checks.join("check-1").exists());
+        assert!(checks.join("keep-me").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_never_sweeps_through_a_linked_checks_folder() {
+        let dir = TempDir::new("check-sweep-link");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("check-1")).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, home.join("bot-team-checks")).unwrap();
+        sweep_check_checkouts(&home);
+        assert!(elsewhere.join("check-1").exists());
     }
 
     #[tokio::test]

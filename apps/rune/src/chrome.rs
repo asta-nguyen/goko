@@ -8,6 +8,7 @@ use std::f32::consts::FRAC_PI_3;
 use app_core::usage_records::{UsageRecord, UsageWindow};
 use rune::{El, Spring, TextStyle, Transition, Tx, col, el, row, spacer};
 
+use crate::confirm::{self, Confirm, Tone};
 use crate::data;
 use crate::editor::backend;
 use crate::editor::navigation::{self, PendingNav};
@@ -1154,67 +1155,45 @@ fn switch_item(
 }
 
 /// The question a close asks before stopping live terminal sessions.
-pub fn close_confirm_bar(s: &State, ink: &Ink) -> El {
-    let Some((sessions, title)) = s.close_confirm_subject() else {
-        return el();
-    };
+pub(crate) fn close_confirm(s: &State) -> Option<Confirm> {
+    let (sessions, title) = s.close_confirm_subject()?;
     let location = if title.is_empty() {
         String::new()
     } else {
         format!(" in {title}")
     };
-    let message = match sessions.as_slice() {
-        [] => "The session has already ended.".to_owned(),
-        [one] => format!("{one} is still running{location}. Closing stops it."),
-        [first, rest @ ..] => format!(
-            "{first} and {} more are still running{location}. Closing stops them.",
-            rest.len()
+    let (question, line) = match sessions.as_slice() {
+        [] => (
+            "Close it?".to_owned(),
+            "The session has already ended.".to_owned(),
+        ),
+        [one] => (
+            format!("Stop {} and close?", confirm::short(one)),
+            format!("{one} is still running{location}. Closing stops it."),
+        ),
+        [first, rest @ ..] => (
+            format!("Stop {} sessions and close?", rest.len() + 1),
+            format!(
+                "{first} and {} more are still running{location}. Closing stops them.",
+                rest.len()
+            ),
         ),
     };
-    let stop = row()
-        .key("close-confirm-stop")
-        .h(28.0)
-        .px(10.0)
-        .items_center()
-        .radius(8.0)
-        .fill(ink.danger.alpha(0.16))
-        .hover(ink.danger.alpha(0.24))
-        .press(ink.danger.alpha(0.30))
-        .press_scale(0.97)
-        .role("button")
-        .label("Stop and close")
-        .focusable(true)
-        .focus_ring(2.0, 1.0, ink.accent)
-        .child(theme::txt("Stop and close", theme::T128, ink.danger))
-        .on_press(|s: &mut State, tx: &mut Tx| {
-            s.confirm_close();
-            crate::yield_focus(s, tx);
-        });
-    let cancel = theme::btn_sm("Cancel", None, true, ink)
-        .key("close-confirm-cancel")
-        .on_press(|s: &mut State, tx: &mut Tx| {
-            s.close_confirm = None;
-            crate::yield_focus(s, tx);
-        });
-    row()
-        .key("close-confirm")
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .px(16.0)
-        .py(8.0)
-        .fill(ink.warning.alpha(0.08))
-        .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
-        .role("alert")
-        .child(
-            theme::txt(&message, T14, ink.text)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
+    Some(
+        Confirm::new(
+            "close-confirm",
+            question,
+            confirm::dismiss(|s: &mut State| s.close_confirm = None),
         )
-        .child(el().grow(1.0))
-        .child(cancel)
-        .child(stop)
+        .cancel_key("close-confirm-cancel")
+        .line(line)
+        .choice(
+            "Stop and close",
+            Tone::Danger,
+            confirm::act(|s: &mut State| s.confirm_close()),
+        )
+        .key("close-confirm-stop"),
+    )
 }
 
 // ---------------------------------------------------------------------------

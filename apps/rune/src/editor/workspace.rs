@@ -15,6 +15,7 @@ use rune::{El, Tx, col, row};
 use rune_kit::Kit;
 
 use crate::State;
+use crate::confirm::{self, Confirm, Tone};
 use crate::editor::navigation::{self, GuardAction, PendingNav};
 use crate::editor::state::Section;
 use crate::theme::{self, Ink};
@@ -124,12 +125,8 @@ pub fn workspace(s: &State, ink: &Ink, k: &Kit) -> El {
     } else {
         root = root.child(empty_state(s, ink));
     }
-    // Guard dialog renders above everything (Save/Discard/Cancel) as a real
-    // modal: `Dialog` + `El::modal` trap focus, inert the background and
-    // answer Escape — all required for the dirty-draft guard to be honest.
-    if s.editor.guard.is_some() {
-        guard_dialog(s, ink, k, &mut layer);
-    }
+    // The unsaved-edits guard (Save/Discard/Cancel) is a real modal above
+    // the whole app: `confirm::layer` mounts it.
     // `kit::root` wraps the base in an `h_full` div: without `grow` it claims
     // the whole column and pushes the section content below the tab/controls
     // bars (the buried-footer defect). `grow(1).min_h(0)` makes it take the
@@ -538,16 +535,11 @@ fn empty_state(s: &State, ink: &Ink) -> El {
     )
 }
 
-/// The dirty-draft guard as a rune-kit `Dialog`: `role="dialog"`, a trapped
-/// focus scope, an inert background and Escape/outside-press → Cancel. The
-/// kit's `on_close` has no `Tx`, so dismissal routes through
-/// `navigation::cancel_guard` (identical to `resolve_guard(Cancel)`).
-fn guard_dialog(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) {
-    let Some(guard) = s.editor.guard.as_ref() else {
-        return;
-    };
-    let quitting = guard.quitting;
-    let title = if quitting {
+/// The unsaved-edits guard: Save, Discard or stay. It mounts above the
+/// whole app from `confirm::layer`.
+pub(crate) fn guard_confirm(s: &State) -> Option<Confirm> {
+    let guard = s.editor.guard.as_ref()?;
+    let title = if guard.quitting {
         "Save changes before quitting?"
     } else {
         "Save changes before leaving?"
@@ -556,42 +548,38 @@ fn guard_dialog(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) {
     // file names and the buttons become Save All / Discard All.
     let mut files = vec![guard.doc_path.clone()];
     files.extend(guard.queue.iter().cloned());
-    let description = if files.len() == 1 {
-        "The open file has unsaved edits.".to_string()
-    } else {
+    let multi = files.len() > 1;
+    let mut c = Confirm::new(
+        "editor-guard",
+        title,
+        confirm::dismiss(navigation::cancel_guard),
+    );
+    if multi {
         let names: Vec<&str> = files
             .iter()
             .take(10)
             .map(|p| p.rsplit('/').next().unwrap_or(p.as_str()))
             .collect();
         let mut text = format!(
-            "Save changes to the following {} files?\n{}",
+            "{} files have unsaved edits: {}",
             files.len(),
-            names.join("\n")
+            names.join(", ")
         );
         if files.len() > 10 {
-            text.push_str(&format!("\n…and {} more", files.len() - 10));
+            text.push_str(&format!(", and {} more", files.len() - 10));
         }
-        text
-    };
-    let multi = files.len() > 1;
-    let buttons = row()
-        .gap(8.0)
-        .justify_end()
-        .w_full()
-        .child(
-            theme::btn_sm("Cancel", None, true, ink).on_press(|st: &mut State, tx: &mut Tx| {
-                navigation::resolve_guard(st, GuardAction::Cancel, tx);
-            }),
-        )
-        .child(
-            theme::btn_sm(
-                if multi { "Discard All" } else { "Discard" },
-                None,
-                true,
-                ink,
-            )
-            .on_press(|st: &mut State, tx: &mut Tx| {
+        c = c.line(text);
+    } else {
+        let name = guard.doc_path.rsplit('/').next().unwrap_or(&guard.doc_path);
+        c = c
+            .detail(guard.doc_path.clone())
+            .line(format!("{} has unsaved edits.", confirm::short(name)));
+    }
+    Some(
+        c.choice(
+            if multi { "Discard All" } else { "Discard" },
+            Tone::Plain,
+            confirm::act_tx(|st: &mut State, tx: &mut Tx| {
                 if st.editor.quit_vetoed {
                     navigation::quit_discard(st);
                 } else {
@@ -599,25 +587,19 @@ fn guard_dialog(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) {
                 }
             }),
         )
-        .child(
-            theme::btn_sm(if multi { "Save All" } else { "Save" }, None, false, ink).on_press(
-                |st: &mut State, tx: &mut Tx| {
-                    if st.editor.quit_vetoed {
-                        navigation::quit_after_save(st);
-                    } else {
-                        navigation::resolve_guard(st, GuardAction::Save, tx);
-                    }
-                },
-            ),
-        );
-    rune_kit::Dialog::new("editor-guard", title)
-        .open(true)
-        .fit()
-        .width(400.0)
-        .description(description)
-        .on_close(|st: &mut State| navigation::cancel_guard(st))
-        .child(buttons)
-        .build(k, layer);
+        .choice(
+            if multi { "Save All" } else { "Save" },
+            Tone::Primary,
+            confirm::act_tx(|st: &mut State, tx: &mut Tx| {
+                if st.editor.quit_vetoed {
+                    navigation::quit_after_save(st);
+                } else {
+                    navigation::resolve_guard(st, GuardAction::Save, tx);
+                }
+            }),
+        )
+        .enter_confirms(),
+    )
 }
 
 #[cfg(test)]
@@ -679,7 +661,7 @@ mod tests {
         });
         let mut rt = Runtime::new(
             s,
-            |s, _| workspace(s, &Ink::new(), &s.editor.kit),
+            |s, _| crate::confirm::with_layer(s, workspace(s, &Ink::new(), &s.editor.kit)),
             (480.0, 700.0),
             Env::new(true, 2.0),
         );
@@ -723,7 +705,7 @@ mod tests {
         s.editor.branch.data = branch;
         let mut rt = Runtime::new(
             s,
-            |s, _| workspace(s, &Ink::new(), &s.editor.kit),
+            |s, _| crate::confirm::with_layer(s, workspace(s, &Ink::new(), &s.editor.kit)),
             (480.0, 700.0),
             Env::new(true, 2.0),
         );
@@ -1050,7 +1032,7 @@ mod tests {
         });
         let mut rt = Runtime::new(
             s,
-            |s, _| workspace(s, &Ink::new(), &s.editor.kit),
+            |s, _| crate::confirm::with_layer(s, workspace(s, &Ink::new(), &s.editor.kit)),
             (480.0, 700.0),
             Env::new(true, 2.0),
         );
@@ -1062,12 +1044,12 @@ mod tests {
             .collect();
         let joined = texts.join("\n");
         assert!(
-            joined.contains("following 11 files"),
+            joined.contains("11 files have unsaved edits"),
             "one dialog for all: {joined}"
         );
         assert!(joined.contains("f09.txt"), "the tenth name shows: {joined}");
         assert!(
-            joined.contains("…and 1 more"),
+            joined.contains(", and 1 more"),
             "the rest is counted: {joined}"
         );
         assert!(

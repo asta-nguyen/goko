@@ -311,6 +311,9 @@ pub struct Vt {
     seen: HashMap<[u64; 2], SeenRow>,
     /// The width and colors they were read with: a change reads every row.
     seen_with: (u16, u64),
+    /// A cell's size in device pixels, as programs are told it (`CSI 16 t`,
+    /// the pixel mouse mode). 1x1 until the app says.
+    cell_px: (u32, u32),
 }
 
 // SAFETY: a libghostty terminal has no thread affinity: it is plain memory
@@ -446,6 +449,7 @@ impl Vt {
                 drawn: Default::default(),
                 seen: HashMap::new(),
                 seen_with: (0, 0),
+                cell_px: (1, 1),
             };
             vt.apply_theme();
             vt
@@ -509,13 +513,37 @@ impl Vt {
         }
         self.cols = cols;
         self.rows = rows;
+        self.apply_size();
+    }
+
+    /// The size of a cell in device pixels, which programs are told when they
+    /// ask (`CSI 16 t`, `CSI 14 t`) and divide pixel mouse reports by. `false`
+    /// when it was already that size.
+    pub fn set_cell_pixels(&mut self, width: u32, height: u32) -> bool {
+        let px = (width.max(1), height.max(1));
+        if px == self.cell_px {
+            return false;
+        }
+        self.cell_px = px;
+        self.apply_size();
+        true
+    }
+
+    /// A cell's size in device pixels, as set by [`Vt::set_cell_pixels`].
+    pub fn cell_pixels(&self) -> (u32, u32) {
+        self.cell_px
+    }
+
+    fn apply_size(&mut self) {
+        let (cols, rows) = (self.cols, self.rows);
+        let (width, height) = self.cell_px;
         self.shared.size = GhosttySizeReportSize {
             rows,
             columns: cols,
-            cell_width: 1,
-            cell_height: 1,
+            cell_width: width,
+            cell_height: height,
         };
-        unsafe { ghostty_terminal_resize(self.term, cols, rows, 1, 1) };
+        unsafe { ghostty_terminal_resize(self.term, cols, rows, width, height) };
     }
 
     /// What the terminal wants to say back to the program since the last call.
