@@ -188,7 +188,11 @@ pub struct FilesState {
     pub empty_dirs: std::collections::BTreeSet<String>,
     /// An entry to open the tree on once the next file list lands.
     pub reveal: Option<String>,
+    /// The tree row to scroll into view once the tree shows.
     pub scroll_to: Option<String>,
+    /// The checkout key and path of the active tab the tree last followed
+    /// (`EditorState::follow_active_doc`); a tab change moves it on.
+    pub followed: Option<(String, String)>,
     pub drag: Option<FileDrag>,
     /// The entry awaiting a Move-to-Trash confirmation.
     pub delete_prompt: Option<String>,
@@ -816,6 +820,7 @@ impl EditorState {
                 empty_dirs: Default::default(),
                 reveal: None,
                 scroll_to: None,
+                followed: None,
                 drag: None,
                 menu: None,
                 actions_open: false,

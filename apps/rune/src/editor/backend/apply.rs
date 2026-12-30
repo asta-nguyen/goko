@@ -1050,6 +1050,7 @@ impl EditorState {
         let Some(path) = self.files.reveal.take() else {
             return;
         };
+        self.mark_followed();
         if self.files.model.contains(&path) {
             self.files.model.expand_to(&path);
             self.files.model.select(&path);
