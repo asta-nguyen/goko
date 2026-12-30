@@ -6628,7 +6628,7 @@ fn bot_turn(status: protocol::bot::TurnStatus) -> protocol::bot::BotTurn {
     }
 }
 
-fn bot_entry(
+pub(crate) fn bot_entry(
     id: &str,
     name: &str,
     turn: Option<protocol::bot::BotTurn>,
@@ -6642,7 +6642,11 @@ fn bot_entry(
     }
 }
 
-fn bot_item(number: i64, title: &str, status: protocol::bot::ItemStatus) -> protocol::bot::BotItem {
+pub(crate) fn bot_item(
+    number: i64,
+    title: &str,
+    status: protocol::bot::ItemStatus,
+) -> protocol::bot::BotItem {
     protocol::bot::BotItem {
         id: format!("item-{number}"),
         number,

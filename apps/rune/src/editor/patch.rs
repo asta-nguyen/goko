@@ -615,7 +615,7 @@ fn notice_bar(notice: Notice, ink: &Ink) -> El {
         .px(10.0)
         .py(4.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
-        .child(theme::txt(text, T11M_LH, color))
+        .child(theme::msg(text, T11M_LH, color))
 }
 
 fn body(s: &State, pane: Pane, ink: &Ink, k: &Kit) -> El {
@@ -647,9 +647,11 @@ fn centered(ink: &Ink, label: &str) -> El {
     col()
         .grow(1.0)
         .w_full()
+        .min_w(0.0)
+        .px(16.0)
         .items_center()
         .justify_center()
-        .child(theme::txt(label, T12, ink.muted))
+        .child(theme::msg_center(label, T12, ink.muted))
 }
 
 /// The changed files a pane lists: History's file scope narrows to the scoped

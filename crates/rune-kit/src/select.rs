@@ -290,7 +290,16 @@ impl Select {
                     .py(4.0)
                     .gap(4.0)
                     .radius(k.radius.sm)
-                    .child(text(label).key("value").font(font).color(ink).truncate_middle().a11y_hidden())
+                    .child(
+                        text(label)
+                            .key("value")
+                            .font(font)
+                            .color(ink)
+                            .min_w(0.0)
+                            .shrink()
+                            .truncate_middle()
+                            .a11y_hidden(),
+                    )
                     .child(icon(chevron, 16.0).key("chevron").color(c.icon_muted).a11y_hidden());
                 if hover {
                     t = t.fill(c.hover);
@@ -302,8 +311,12 @@ impl Select {
                 t
             }
             SelectAppearance::Field => {
+                // Its width is a preference: in a narrower parent the field gives way
+                // rather than paint past it.
                 let mut t = trigger
                     .w(self.width)
+                    .min_w(0.0)
+                    .shrink()
                     .h(28.0)
                     .pr(6.0)
                     .gap(8.0)
@@ -315,7 +328,8 @@ impl Select {
                             .grow(1.0)
                             .shrink()
                             .pl(8.0)
-                            .child(text(label).font(k.ty.ui_compact).color(ink).truncate_middle())
+                            // Shrinks with the field, so a long choice ends in "…" inside it.
+                            .child(text(label).font(k.ty.ui_compact).color(ink).min_w(0.0).shrink().truncate_middle())
                             .a11y_hidden(),
                     )
                     .child(

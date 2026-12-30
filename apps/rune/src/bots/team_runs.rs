@@ -654,7 +654,7 @@ pub(super) fn view(s: &State, ink: &Ink) -> El {
         );
     }
     if let Some(notice) = s.bots.teams.presets.notice() {
-        page = page.child(theme::txt(notice, T12, ink.muted).w_full().padding(8.0));
+        page = page.child(theme::msg(notice, T12, ink.muted).w_full().padding(8.0));
     }
     let Some(team_id) = s.bots.teams.selected_team.clone() else {
         return page.child(empty_team(s, ink));
@@ -761,7 +761,7 @@ fn team_header(
                         ),
                 ),
         )
-        .child(theme::txt(&line, T12, ink.muted));
+        .child(theme::msg(&line, T12, ink.muted));
     if missing {
         header = header.child(
             row().child(

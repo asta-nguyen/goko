@@ -314,7 +314,7 @@ pub fn view(s: &State) -> El {
         .or_else(|| s.editor.commit.generate_error.clone())
         .or_else(|| s.editor.acp.error.clone());
     if let Some(err) = error {
-        panel = panel.child(theme::txt(&err, T11M_LH, ink.danger));
+        panel = panel.child(theme::msg(&err, T11M_LH, ink.danger));
     }
 
     // -- agent picker + connect ----------------------------------------------

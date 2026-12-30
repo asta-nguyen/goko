@@ -30,7 +30,7 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 5] = [
+    pub(crate) const ALL: [Section; 5] = [
         Section::Editor,
         Section::Appearance,
         Section::Accounts,
@@ -518,7 +518,7 @@ pub fn field(label: &str, description: &str, control: El, ink: &Ink) -> El {
         .gap(4.0)
         .child(theme::txt(label, T12M, ink.text))
         .child(control)
-        .child(theme::txt(description, T11M.lh(16.0), ink.muted))
+        .child(theme::msg(description, T11M.lh(16.0), ink.muted))
 }
 
 /// A small ghost button for the settings actions (`btn_sm` outline).
@@ -869,7 +869,7 @@ fn updates_section(s: &State, ink: &Ink) -> El {
     let mut status = col()
         .w_full()
         .gap(8.0)
-        .child(theme::txt(&line, T12, color))
+        .child(theme::msg(&line, T12, color))
         .child(actions);
     if let Some(release) = s.update.release().filter(|r| !r.notes.is_empty()) {
         status = status.child(notes_view(release, ink));
@@ -1087,7 +1087,7 @@ fn agent_card(s: &State, ink: &Ink, agent: &str, title: &str) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(2.0)
-                        .child(theme::txt(title, T12M, ink.text))
+                        .child(theme::line(title, T12M, ink.text))
                         .child(
                             theme::txt(shared_note(agent), T11M.lh(16.0), ink.muted)
                                 .w_full()
@@ -1299,7 +1299,7 @@ fn account_row(
                         .min_w(0.0)
                         .gap(6.0)
                         .items_center()
-                        .child(theme::txt(&item.name, T12M, ink.text));
+                        .child(theme::line(&item.name, T12M, ink.text));
                     if item.login_expired {
                         line = line.child(
                             theme::txt(LOGIN_EXPIRED, T12, ink.warning)
@@ -1354,7 +1354,7 @@ fn account_row(
         );
         // A failed rename keeps the inline editor and the typed name.
         if let Some(error) = s.settings.rename_error() {
-            editor = editor.child(theme::txt(error, T11M.lh(16.0), ink.danger));
+            editor = editor.child(theme::msg(error, T11M.lh(16.0), ink.danger));
         }
         return editor;
     }
@@ -1584,7 +1584,7 @@ fn add_form(s: &State, ink: &Ink, agent: &str) -> El {
     // The failure stays with the drafts: the user can fix the name or the
     // folder and press Add again.
     if let Some(error) = s.settings.add_error() {
-        form = form.child(theme::txt(error, T11M.lh(16.0), ink.danger));
+        form = form.child(theme::msg(error, T11M.lh(16.0), ink.danger));
     }
     form
 }
@@ -1714,16 +1714,17 @@ fn acp_card(s: &State, ink: &Ink, agent: &AcpAgent) -> El {
                     row()
                         .gap(8.0)
                         .items_center()
-                        .child(theme::txt(&agent.label, T12M, ink.text))
+                        .min_w(0.0)
+                        .shrink()
+                        .child(theme::line(&agent.label, T12M, ink.text))
                         .child(
                             row()
                                 .gap(5.0)
                                 .items_center()
                                 .child(el().w(6.0).h(6.0).radius(3.0).fill(tone_color))
-                                .child(
-                                    theme::txt(&status, T11M.lh(16.0), tone_color)
-                                        .help_when_truncated(status.clone()),
-                                ),
+                                .min_w(0.0)
+                                .shrink()
+                                .child(theme::line(&status, T11M.lh(16.0), tone_color)),
                         ),
                 )
                 .child(

@@ -319,10 +319,10 @@ fn pickers(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
     }
 
     if let Some(err) = &s.editor.projects_error {
-        bar = bar.child(theme::txt(err, theme::T11M_LH, ink.danger));
+        bar = bar.child(theme::line(err, theme::T11M_LH, ink.danger));
     }
     if let Some(err) = &s.editor.worktrees_error {
-        bar = bar.child(theme::txt(err, theme::T11M_LH, ink.danger));
+        bar = bar.child(theme::line(err, theme::T11M_LH, ink.danger));
     }
     col().w_full().child(bar)
 }
@@ -337,6 +337,10 @@ fn section_tabs(s: &State, ink: &Ink) -> El {
         .gap(4.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
+        // In a narrow pane the tabs scroll sideways rather than run past it.
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .scroll_edge_fade(16.0)
         // A focus group gives the tabs arrow-key roving and reports each
         // tab's selected state to assistive tech (ARIA tab pattern).
         .focus_group();
@@ -409,7 +413,7 @@ fn notice_bar(notice: &crate::editor::state::Notice, ink: &Ink) -> El {
         .items_center()
         .fill(tone.alpha(0.08))
         .border_sides([0.0, 0.0, 1.0, 0.0], tone.alpha(0.25))
-        .child(theme::txt(&notice.text, theme::T12, tone))
+        .child(theme::msg(&notice.text, theme::T12, tone).grow(1.0))
         .child(
             theme::btn_sm("Dismiss notice", None, true, ink).on_press(|st: &mut State| {
                 st.editor.notice = None;
@@ -513,11 +517,13 @@ fn empty_state(s: &State, ink: &Ink) -> El {
     let mut column = col()
         .grow(1.0)
         .w_full()
+        .min_w(0.0)
+        .px(16.0)
         .items_center()
         .justify_center()
         .gap(8.0)
         .child(theme::txt("Editor", theme::T14M, ink.text))
-        .child(theme::txt(body, theme::T12, ink.muted));
+        .child(theme::msg_center(body, theme::T12, ink.muted));
     // Up to five registered projects, each opening its root checkout.
     if !s.editor.projects.is_empty() {
         let mut list = col().w_full().max_w(320.0).gap(6.0);

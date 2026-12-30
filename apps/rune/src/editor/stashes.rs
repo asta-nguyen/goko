@@ -145,7 +145,7 @@ fn aside(s: &State, ink: &Ink, k: &Kit) -> El {
     );
     // Desktop shows this unconditionally — the stash stack is repository-wide.
     col_el = col_el.child(
-        txt(
+        crate::theme::msg(
             "Shared across all worktrees of this repository.",
             T11,
             ink.muted,

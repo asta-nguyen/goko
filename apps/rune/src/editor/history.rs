@@ -926,12 +926,13 @@ fn detail_error_pane(s: &State, ink: &Ink) -> Option<El> {
     Some(
         col()
             .grow(1.0)
+            .min_w(0.0)
             .items_center()
             .justify_center()
             .gap(8.0)
             .px(24.0)
             .child(txt("Couldn't load this commit", T12M, ink.text))
-            .child(txt(err, T12, ink.danger).wrap_anywhere().max_w(520.0))
+            .child(crate::theme::msg_center(err, T12, ink.danger).max_w(520.0))
             .child(
                 btn_sm("Retry", None, true, ink)
                     .on_press(move |st: &mut State, _tx: &mut Tx| enqueue_commit_diff(st, &retry)),
@@ -1101,9 +1102,13 @@ fn sync_layout_from_table(s: &mut State) -> bool {
 // ---------------------------------------------------------------------------
 
 fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
+    // Wraps: in a narrow pane the buttons drop to a second line instead of
+    // running past its edge.
     let mut bar = row()
         .w_full()
-        .h(34.0)
+        .min_h(34.0)
+        .py(3.0)
+        .flex_wrap()
         .px(8.0)
         .gap(6.0)
         .items_center()
@@ -1192,6 +1197,9 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
             })
             .build(k)
             .shrink()
+            // Measured from nothing, so the bar wraps only when the
+            // buttons and the filter's 120 pt really don't fit.
+            .flex_basis(0.0)
             .min_w(120.0),
     );
 
@@ -1234,7 +1242,13 @@ fn toolbar(s: &State, ink: &Ink, k: &Kit, layer: &mut Vec<El>) -> El {
             }),
     );
 
-    bar
+    // The detail clamps add the toolbar's real height, which a wrap changes.
+    bar.on_layout_tx(|st: &mut State, r: [f32; 4], tx: &mut Tx| {
+        if (r[3] - st.editor.history.measured_toolbar_height).abs() > 0.5 {
+            st.editor.history.measured_toolbar_height = r[3];
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+    })
 }
 
 /// Bottom / Right detail position segmented switch matching `chrome::view_switch`.
@@ -2322,6 +2336,12 @@ pub(crate) fn detail_pane_height(s: &State) -> f32 {
     s.editor.history.measured_detail_height
 }
 
+/// The toolbar's height: [`TOOLBAR_H`] on one line, more once a narrow pane
+/// wraps its controls onto a second.
+pub(crate) fn toolbar_height(h: &HistoryState) -> f32 {
+    h.measured_toolbar_height.max(TOOLBAR_H)
+}
+
 /// `(render_floor, dmax)` for the detail pane from the measured container —
 /// the single source for the view's render clamp AND the handle's drag clamp.
 /// `dmax` is `f64::MAX`-ish while the root height is unmeasured so the first
@@ -2333,7 +2353,7 @@ fn detail_height_bounds(h: &HistoryState) -> (f64, f64) {
     } else {
         0.0
     };
-    let chrome_h = TOOLBAR_H as f64
+    let chrome_h = toolbar_height(h) as f64
         + if h.path.is_some() {
             SCOPE_CHIP_H as f64
         } else {
@@ -2467,9 +2487,11 @@ fn detail_width_handle(ink: &Ink) -> El {
 pub(crate) fn loading_pane(label: &str, ink: &Ink) -> El {
     col()
         .grow(1.0)
+        .min_w(0.0)
+        .px(16.0)
         .items_center()
         .justify_center()
-        .child(txt(label, T12, ink.muted))
+        .child(crate::theme::msg_center(label, T12, ink.muted))
 }
 
 pub(crate) fn stale_notice(err: &str, ink: &Ink) -> El {
@@ -2479,7 +2501,7 @@ pub(crate) fn stale_notice(err: &str, ink: &Ink) -> El {
         .py(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
         .fill(ink.warning.alpha(0.08))
-        .child(txt(
+        .child(crate::theme::msg(
             &format!("Refresh failed — showing the last result. {err}"),
             T12,
             ink.warning,
@@ -2489,10 +2511,12 @@ pub(crate) fn stale_notice(err: &str, ink: &Ink) -> El {
 pub(crate) fn error_pane(err: &str, ink: &Ink) -> El {
     col()
         .grow(1.0)
+        .min_w(0.0)
+        .px(16.0)
         .items_center()
         .justify_center()
         .gap(8.0)
-        .child(txt(err, T12, ink.danger))
+        .child(crate::theme::msg_center(err, T12, ink.danger))
         .child(
             btn_sm("Retry", None, true, ink).on_press(|st: &mut State, _tx: &mut Tx| {
                 st.editor.refresh_active();
@@ -2786,13 +2810,14 @@ fn empty_history_pane(ink: &Ink) -> El {
 pub(crate) fn empty_pane(ink: &Ink, title: &str, body: &str) -> El {
     let mut c = col()
         .grow(1.0)
+        .min_w(0.0)
         .items_center()
         .justify_center()
         .gap(6.0)
         .px(24.0);
-    c = c.child(txt(title, T12M, ink.text));
+    c = c.child(crate::theme::msg_center(title, T12M, ink.text));
     if !body.is_empty() {
-        c = c.child(txt(body, T12, ink.muted));
+        c = c.child(crate::theme::msg_center(body, T12, ink.muted));
     }
     c
 }
@@ -3698,7 +3723,10 @@ mod tests {
 
         let container = rt.state.editor.history.measured_root_height as f64;
         assert!(container > 0.0, "root height measured");
-        let dmax = container - TOOLBAR_H as f64 - TABLE_MIN_H as f64 - DETAIL_HANDLE_H as f64;
+        let dmax = container
+            - toolbar_height(&rt.state.editor.history) as f64
+            - TABLE_MIN_H as f64
+            - DETAIL_HANDLE_H as f64;
         assert!(dmax > 0.0 && dmax < 5000.0, "dmax={dmax} bounded");
 
         // Rendered boundary: the handle's y sits below the grown table.
@@ -3777,7 +3805,9 @@ mod tests {
         let home = app_core::test_support::TempDir::new("history-pane-short");
         let _guard = HomeGuard::set(home.path());
         let s = handle_scene(5000.0);
-        let mut rt = Runtime::new(s, crate::view, (760.0, 480.0), Env::new(true, 2.0));
+        // Wide enough for the toolbar's one line: a narrower pane wraps it,
+        // and the drag's room shrinks by the second line.
+        let mut rt = Runtime::new(s, crate::view, (1100.0, 480.0), Env::new(true, 2.0));
         for _ in 0..4 {
             rt.frame(1.0 / 60.0);
         }
@@ -3787,7 +3817,10 @@ mod tests {
         drag_y(&mut rt, x, y, y + 40.0);
         let persisted = rt.state.editor.history.layout.detail_height;
         let container = rt.state.editor.history.measured_root_height as f64;
-        let dmax = container - TOOLBAR_H as f64 - TABLE_MIN_H as f64 - DETAIL_HANDLE_H as f64;
+        let dmax = container
+            - toolbar_height(&rt.state.editor.history) as f64
+            - TABLE_MIN_H as f64
+            - DETAIL_HANDLE_H as f64;
         assert!(
             persisted <= dmax.max(160.0) + 1.0,
             "persisted {persisted} within short-window bound"
@@ -3834,7 +3867,9 @@ mod tests {
             }),
             checkout: s.editor.checkout_key.clone().unwrap_or_default(),
         });
-        let mut rt = Runtime::new(s, crate::view, (900.0, 700.0), Env::new(true, 2.0));
+        // Wide enough for the toolbar's one line: a narrower pane wraps it,
+        // and the drag's room shrinks by the second line.
+        let mut rt = Runtime::new(s, crate::view, (1100.0, 700.0), Env::new(true, 2.0));
         for _ in 0..4 {
             rt.frame(1.0 / 60.0);
         }
@@ -4007,7 +4042,10 @@ mod tests {
         let mut rt2 = Runtime::new(s2, crate::view, (760.0, 480.0), Env::new(true, 2.0));
         settle_detail(&mut rt2);
         let container = rt2.state.editor.history.measured_root_height as f64;
-        let dmax = container - TOOLBAR_H as f64 - TABLE_MIN_H as f64 - DETAIL_HANDLE_H as f64;
+        let dmax = container
+            - toolbar_height(&rt2.state.editor.history) as f64
+            - TABLE_MIN_H as f64
+            - DETAIL_HANDLE_H as f64;
         let floor = if dmax >= DETAIL_MIN {
             DETAIL_MIN
         } else {

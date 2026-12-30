@@ -774,7 +774,7 @@ fn render(s: &State, ink: &Ink, k: &Kit) -> El {
         None => {
             let mut pane = centered(ink, "");
             if let Some(err) = &changes.error {
-                pane = pane.child(theme::txt(err, T12, ink.danger));
+                pane = pane.child(theme::msg_center(err, T12, ink.danger));
             } else {
                 pane = pane.child(theme::txt("No changes data", T12, ink.muted));
             }
@@ -818,11 +818,13 @@ fn centered(ink: &Ink, label: &str) -> El {
     let mut pane = col()
         .grow(1.0)
         .w_full()
+        .min_w(0.0)
+        .px(16.0)
         .items_center()
         .justify_center()
         .gap(8.0);
     if !label.is_empty() {
-        pane = pane.child(theme::txt(label, T12, ink.muted));
+        pane = pane.child(theme::msg_center(label, T12, ink.muted));
     }
     pane
 }
@@ -962,7 +964,7 @@ fn aside(s: &State, ink: &Ink, k: &Kit, data: &app_core::git_view::GitViewChange
                 .px(10.0)
                 .py(4.0)
                 .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
-                .child(theme::txt(err, T11M_LH, ink.danger)),
+                .child(theme::msg(err, T11M_LH, ink.danger)),
         );
     }
     let filter = s.editor.changes.filter.text.clone();
@@ -1368,7 +1370,7 @@ fn group_toggle(
             11.0,
             ink.muted,
         ))
-        .child(theme::txt(label, T12M, ink.text))
+        .child(theme::line(label, T12M, ink.text))
         .child(theme::count_badge(count, ink));
     if let Some((added, removed)) = totals {
         toggle = toggle
@@ -1578,7 +1580,7 @@ fn operation_banner(s: &State, ink: &Ink, k: &Kit, op: &'static str) -> El {
         .items_center()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
-        .child(theme::txt(label, T12M, ink.text))
+        .child(theme::line(label, T12M, ink.text))
         .child(
             Button::new("Abort")
                 .variant(ButtonVariant::Outline)

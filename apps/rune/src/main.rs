@@ -2428,4 +2428,6 @@ fn main() {
 }
 
 #[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
 mod view_tests;

@@ -821,10 +821,10 @@ fn worker_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>) -> E
             let agent_id = form.worker_agent_id.clone();
             let mut failed = col().gap(6.0);
             if let Some(error) = &options.error {
-                failed = failed.child(theme::txt(error, T12, ink.danger));
+                failed = failed.child(theme::msg(error, T12, ink.danger));
             }
             if let Some(hint) = &options.hint {
-                failed = failed.child(theme::txt(hint, T12, ink.muted));
+                failed = failed.child(theme::msg(hint, T12, ink.muted));
             }
             body = body.child(
                 failed.child(
@@ -1200,7 +1200,7 @@ fn roles_view(s: &State, ink: &Ink, form: &TeamDraft, layer: &mut Vec<El>, full:
         "The lead answers messages that mention no one. Set Dev and QA for code tasks under \
          Team settings."
     };
-    body.child(theme::txt(help, T11, ink.muted))
+    body.child(theme::msg(help, T11, ink.muted))
 }
 
 fn instructions_view(s: &State, ink: &Ink, form: &TeamDraft) -> El {
@@ -1321,7 +1321,7 @@ fn footer(s: &State, ink: &Ink, form: &TeamDraft) -> El {
     let kit = &s.editor.kit;
     let reason = form.disabled_reason(s.bots.teams.presets.busy());
     let note = match &s.bots.teams.error {
-        Some(error) => theme::txt(error, T12, ink.danger),
+        Some(error) => theme::msg(error, T12, ink.danger),
         None => el(),
     };
     let mut primary = Button::new(if form.existing.is_some() {

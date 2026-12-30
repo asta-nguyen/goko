@@ -551,7 +551,7 @@ fn form_view(s: &State, ink: &Ink, form: &Form) -> El {
     let mut details = col().key("bot-project-run-form").px(20.0).py(16.0).gap(12.0).w_full().min_h(0.0).grow(1.0).scroll(ScrollSpec { stick_bottom: false })
         .child(theme::txt("Run on project", T14M, ink.text))
         .child(theme::txt("Goko creates a fresh worktree from the selected branch. It does not copy environment files. A worktree is not a sandbox.", T12, ink.muted).wrap())
-        .child(theme::txt(&format!("Permissions: {permission}"), T12M, ink.text));
+        .child(theme::msg(&format!("Permissions: {permission}"), T12M, ink.text));
     if locked {
         if let Some(input) = &form.submitted {
             let name = projects

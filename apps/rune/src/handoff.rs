@@ -576,7 +576,7 @@ pub fn layers(s: &State) -> Vec<El> {
     let can_open = editable && h.prepared.is_some() && !h.agent.is_empty() && !over_limit(h);
     let mut actions = row().w_full().items_center().justify_end().gap(8.0);
     if let Some(busy) = busy {
-        actions = actions.child(theme::txt(busy, theme::T11, ink.muted).grow(1.0));
+        actions = actions.child(theme::msg(busy, theme::T11, ink.muted).grow(1.0));
     }
     actions = actions
         .child(
