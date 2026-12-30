@@ -153,9 +153,11 @@ pub fn view(media: &Media, ink: &Ink) -> El {
 fn note(message: &str, ink: &Ink) -> El {
     el().grow(1.0)
         .w_full()
+        .min_w(0.0)
+        .px(16.0)
         .items_center()
         .justify_center()
-        .child(theme::txt(message, T12, ink.muted))
+        .child(theme::msg_center(message, T12, ink.muted))
 }
 
 #[cfg(test)]

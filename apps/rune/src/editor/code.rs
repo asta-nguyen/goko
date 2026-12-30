@@ -1404,7 +1404,7 @@ impl<S: 'static> Code<S> {
                 }),
         );
         if let Some(error) = &cmd.error {
-            bar = bar.child(theme::txt(error, T12, ink.warning));
+            bar = bar.child(theme::line(error, T12, ink.warning));
         }
         bar
     }
@@ -1435,7 +1435,7 @@ impl<S: 'static> Code<S> {
                 .px(10.0)
                 .items_center()
                 .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
-                .child(theme::txt(&msg, T11M_LH, color)),
+                .child(theme::line(&msg, T11M_LH, color)),
         )
     }
 

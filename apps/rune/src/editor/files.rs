@@ -262,7 +262,16 @@ fn search_row(s: &State, ink: &Ink, k: &Kit) -> El {
     } else {
         "Search by context"
     };
-    let mut bar = row().w_full().h(38.0).px(10.0).gap(6.0).items_center();
+    // Wraps: in a narrow pane the toggles and the mode switch drop to a
+    // second line instead of running past its edge.
+    let mut bar = row()
+        .w_full()
+        .min_h(38.0)
+        .py(5.0)
+        .px(10.0)
+        .gap(6.0)
+        .flex_wrap()
+        .items_center();
     bar = bar.child(
         rune_kit::TextInput::new(&s.editor.files.search_edit)
             .placeholder(placeholder)
@@ -276,6 +285,9 @@ fn search_row(s: &State, ink: &Ink, k: &Kit) -> El {
             .build(k)
             .grow(1.0)
             .shrink()
+            // Measured from nothing, so the bar wraps only when the
+            // toggles and the box's 90 pt really don't fit.
+            .flex_basis(0.0)
             .min_w(90.0)
             .max_w(400.0),
     );
@@ -682,9 +694,11 @@ fn tree_pane(s: &State, ink: &Ink, k: &Kit) -> El {
         };
         return col()
             .grow(1.0)
+            .min_w(0.0)
+            .px(12.0)
             .items_center()
             .justify_center()
-            .child(theme::txt(&label, T12, tone));
+            .child(theme::msg_center(&label, T12, tone));
     }
     let dim = ink.muted;
     let accent = ink.accent;
@@ -2125,11 +2139,19 @@ fn doc_bar(s: &State, ink: &Ink) -> El {
 /// doc's `TextEdit`. Read-only kinds render selectable text instead.
 fn editor_pane(s: &State, ink: &Ink, k: &Kit) -> El {
     let Some(doc) = s.editor.doc.as_ref() else {
-        return col().grow(1.0).items_center().justify_center().child(
-            // `truncate` shrinks the line to the column — a narrow
-            // editor pane must not push the hint past the window.
-            theme::txt("Open a file from the tree or search", T12, ink.muted).truncate_middle(),
-        );
+        // Wraps inside the column: a narrow editor pane must not push the
+        // hint past the window.
+        return col()
+            .grow(1.0)
+            .min_w(0.0)
+            .px(12.0)
+            .items_center()
+            .justify_center()
+            .child(theme::msg_center(
+                "Open a file from the tree or search",
+                T12,
+                ink.muted,
+            ));
     };
     let mut pane = col().grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(ink.bg);
     if !doc.editable() && doc.media.is_none() {
@@ -2153,7 +2175,7 @@ fn editor_pane(s: &State, ink: &Ink, k: &Kit) -> El {
                 .px(10.0)
                 .items_center()
                 .border_sides([0.0, 0.0, 1.0, 0.0], ink.border)
-                .child(theme::txt(&reason, T11M_LH, ink.warning)),
+                .child(theme::line(&reason, T11M_LH, ink.warning)),
         );
     }
     if changed_layer(s, &doc.path) == Some("conflict") {
@@ -2613,7 +2635,7 @@ fn search_results(s: &State, ink: &Ink, k: &Kit) -> El {
         return pane.child(theme::txt("Searching…", T12, ink.muted).px(10.0).py(6.0));
     }
     if let Some(err) = &search.error {
-        return pane.child(theme::txt(err, T12, ink.danger).px(10.0).py(6.0));
+        return pane.child(theme::msg(err, T12, ink.danger).px(10.0).py(6.0));
     }
     let Some(results) = &search.results else {
         return pane.child(

@@ -428,7 +428,8 @@ fn message_view(s: &State, ink: &Ink, bot: Option<&BotInfo>, message: &BotMessag
                     .key(format!("bot-request:{}", message.id))
                     .w_full()
                     .center()
-                    .child(theme::txt(&line, T11, ink.muted)),
+                    .px(12.0)
+                    .child(theme::msg_center(&line, T11, ink.muted)),
             );
         }
         let field = |name: &str| {
@@ -455,7 +456,13 @@ fn message_view(s: &State, ink: &Ink, bot: Option<&BotInfo>, message: &BotMessag
                 .key(format!("message:{}", message.id))
                 .w_full()
                 .gap(6.0)
-                .child(row().w_full().center().child(theme::txt(&line, T11, color)))
+                .child(
+                    row()
+                        .w_full()
+                        .center()
+                        .px(12.0)
+                        .child(theme::msg_center(&line, T11, color)),
+                )
                 .child(
                     col()
                         .w_full()

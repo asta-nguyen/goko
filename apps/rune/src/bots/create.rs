@@ -280,10 +280,10 @@ fn agent_body(
         Some(AgentOptionsState::Failed(options)) => {
             let mut failed = col().gap(6.0);
             if let Some(error) = &options.error {
-                failed = failed.child(theme::txt(error, T12, ink.danger));
+                failed = failed.child(theme::msg(error, T12, ink.danger));
             }
             if let Some(hint) = &options.hint {
-                failed = failed.child(theme::txt(hint, T12, ink.muted));
+                failed = failed.child(theme::msg(hint, T12, ink.muted));
             }
             // In a row so the button keeps its own width instead of
             // stretching across the card.
@@ -392,7 +392,7 @@ fn footer(s: &State, ink: &Ink, form: &BotForm, editing: bool) -> El {
         .items_center()
         .border_sides([1.0, 0.0, 0.0, 0.0], ink.border);
     let note = match &s.bots.dialog_error {
-        Some(error) => theme::txt(error, T12, ink.danger),
+        Some(error) => theme::msg(error, T12, ink.danger),
         None if editing && changed => theme::txt("Unsaved changes", T12, ink.muted),
         None => el(),
     };
@@ -565,7 +565,7 @@ pub(super) fn permission_row(
         .w_full()
         .gap(6.0)
         .child(choices)
-        .child(theme::txt(line, T12, color))
+        .child(theme::msg(line, T12, color))
 }
 
 /// The delete confirmation, in the main panel.
@@ -587,8 +587,8 @@ pub fn delete_view(s: &State, ink: &Ink, bot_id: &str, delete_home: bool) -> El 
         .radius(10.0)
         .border(1.0, ink.danger.alpha(0.4))
         .fill(ink.panel)
-        .child(theme::txt(&format!("Delete {name}?"), T14M, ink.text))
-        .child(theme::txt(
+        .child(theme::msg(&format!("Delete {name}?"), T14M, ink.text))
+        .child(theme::msg(
             "The bot's record, chats, and items are removed. Its Home chat stops first. This \
              cannot be undone.",
             T12,
@@ -602,7 +602,7 @@ pub fn delete_view(s: &State, ink: &Ink, bot_id: &str, delete_home: bool) -> El 
                 .build(kit),
         );
     if let Some(error) = &s.bots.dialog_error {
-        card = card.child(theme::txt(error, T12, ink.danger));
+        card = card.child(theme::msg(error, T12, ink.danger));
     }
     if s.bots.project_runs.has_runs() {
         card = card.child(

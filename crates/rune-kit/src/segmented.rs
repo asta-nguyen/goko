@@ -113,7 +113,8 @@ impl SegmentedControl {
             // An unselected segment lights under the pointer on the first frame and fades as it
             // leaves (the runtime's default hover motion); the selected one already reads raised.
             let hovers = st == State::Rest && !on && self.pick.is_some();
-            let mut label = text(l.clone()).key("label").font(font).color(ink).truncate_middle().a11y_hidden();
+            let mut label =
+                text(l.clone()).key("label").font(font).color(ink).min_w(0.0).shrink().truncate_middle().a11y_hidden();
             if hovers {
                 label = label.group_color(c.text_base);
             }

@@ -602,6 +602,33 @@ pub fn txt(s: &str, style: TextStyle, color: Color) -> El {
     text(s).font(style).color(color)
 }
 
+// Rune lays text out at its natural width and never shrinks a flex item
+// unless told to, so a long error, path or name painted past its box and
+// over its neighbours. These two say which way a text that can run long
+// gives way when its box is narrower.
+
+/// A message that can run long (an error, a notice, a reason): it wraps
+/// inside its box, breaking a path or another long word where it must.
+pub fn msg(s: &str, style: TextStyle, color: Color) -> El {
+    txt(s, style, color).wrap_anywhere().min_w(0.0).shrink()
+}
+
+/// [`msg`] centred, for the empty or error state in the middle of a pane:
+/// its column needs `min_w(0)` and side padding so the lines have an edge.
+pub fn msg_center(s: &str, style: TextStyle, color: Color) -> El {
+    msg(s, style, color).align(rune::Align::Center).max_w(480.0)
+}
+
+/// One line that can run long (a name, a title, a path): it gives up width
+/// in its row and ends in "…" when cut, and hovering shows it whole.
+pub fn line(s: &str, style: TextStyle, color: Color) -> El {
+    txt(s, style, color)
+        .min_w(0.0)
+        .shrink()
+        .truncate()
+        .help_when_truncated(s.to_string())
+}
+
 pub fn ic(i: &'static Icon, size: f32, color: Color) -> El {
     icon(i, size).color(color)
 }

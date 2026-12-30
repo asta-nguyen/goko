@@ -768,7 +768,7 @@ fn session_row(s: &State, row_data: &Row, max_kib: u64) -> El {
             Status::NeedsYou => "It is waiting for your answer. Stop it?",
             _ => "It is working right now. Stop it?",
         };
-        r = r.child(theme::txt(what, theme::T12, ink.warning));
+        r = r.child(theme::msg(what, theme::T12, ink.warning));
     } else {
         r = r
             .child(status_cell(row_data, ink, kit))
@@ -892,11 +892,7 @@ pub fn layers(s: &State) -> Vec<El> {
         .gap(10.0)
         .items_center()
         .child(theme::txt("Sessions", theme::T14S, ink.text))
-        .child(
-            theme::txt(&summary(s, &all), theme::T12, ink.muted)
-                .grow(1.0)
-                .min_w(0.0),
-        )
+        .child(theme::line(&summary(s, &all), theme::T12, ink.muted).grow(1.0))
         .child(theme::txt(
             &format!("{} · esc", open_chord_label()),
             theme::T11,
@@ -1019,12 +1015,8 @@ pub fn layers(s: &State) -> Vec<El> {
             .pt(6.0)
             .gap(8.0)
             .items_center()
-            .child(theme::txt(&group.title, theme::T12M, ink.text))
-            .child(
-                theme::txt(&group.detail, theme::T11, ink.muted)
-                    .grow(1.0)
-                    .min_w(0.0),
-            );
+            .child(theme::line(&group.title, theme::T12M, ink.text))
+            .child(theme::line(&group.detail, theme::T11, ink.muted).grow(1.0));
         if let Some(kib) = group_kib {
             heading = heading.child(theme::txt(&format_kib(kib), theme::T11, ink.muted));
         }

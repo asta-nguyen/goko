@@ -888,7 +888,7 @@ pub fn layer(s: &State, layers: &mut Vec<El>) -> Option<El> {
                     .w_full()
                     .gap(8.0)
                     .items_center()
-                    .child(theme::txt(error, T11, ink.danger).grow(1.0))
+                    .child(theme::msg(error, T11, ink.danger).grow(1.0))
                     .child(
                         theme::btn_sm("Retry", None, true, ink)
                             .disabled(busy)
@@ -952,10 +952,10 @@ pub fn layer(s: &State, layers: &mut Vec<El>) -> Option<El> {
         .child(branch_box)
         .child(env_box);
     if let Some(error) = &f.error {
-        card = card.child(el().role("alert").child(theme::txt(error, T12, ink.danger)));
+        card = card.child(theme::msg(error, T12, ink.danger).role("alert"));
     }
     if let Some(error) = &f.branches_error {
-        card = card.child(el().role("alert").child(theme::txt(error, T12, ink.danger)));
+        card = card.child(theme::msg(error, T12, ink.danger).role("alert"));
     }
     card = card.child(
         row()

@@ -286,7 +286,7 @@ pub fn layers(s: &State) -> Vec<El> {
                 .help_when_truncated(d.path.clone()),
         );
     if let Some(error) = &d.error {
-        card = card.child(theme::txt(error, theme::T11, ink.danger));
+        card = card.child(theme::msg(error, theme::T11, ink.danger));
     }
     if d.scanning {
         card = card.child(theme::txt("Scanning repositories…", theme::T12, ink.muted));

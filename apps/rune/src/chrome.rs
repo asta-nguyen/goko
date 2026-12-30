@@ -344,7 +344,7 @@ pub fn usage_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
                         .gap(6.0)
                         .items_center()
                         .child(el().w(6.0).h(6.0).radius(3.0).fill(ink.accent))
-                        .child(theme::txt(&provider.name, T12M, ink.text)),
+                        .child(theme::line(&provider.name, T12M, ink.text)),
                 )
                 .child(if !tier_text.is_empty() {
                     row()
@@ -392,7 +392,7 @@ pub fn usage_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
                     .items_center()
                     .justify_between()
                     .gap(8.0)
-                    .child(theme::txt(display_title, T11, ink.muted).w(80.0))
+                    .child(theme::line(display_title, T11, ink.muted).w(80.0))
                     .child(
                         row()
                             .h(4.0)
@@ -418,7 +418,7 @@ pub fn usage_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
                 } else {
                     format!("{} free resets", rc.available)
                 };
-                prov_col = prov_col.child(theme::txt(&note, T10_SUB, ink.muted).pt(2.0));
+                prov_col = prov_col.child(theme::msg(&note, T10_SUB, ink.muted).pt(2.0));
             }
 
             // Multi-account switcher rows if accounts view exists
@@ -479,7 +479,7 @@ pub fn usage_menu_layer(s: &State, layer: &mut Vec<El>) -> Option<El> {
                             .child(if provider.id == "devin" {
                                 el()
                             } else {
-                                theme::txt(&summary, T10_SUB, ink.muted)
+                                theme::line(&summary, T10_SUB, ink.muted)
                             })
                             .on_press(move |st: &mut State, _tx: &mut Tx| {
                                 if !is_active {
@@ -740,11 +740,49 @@ pub fn header(s: &State, ink: &Ink, inset: f32) -> El {
 /// colour, so selecting never changes a label's width and nudges its neighbours.
 const TAB: TextStyle = T12M.lh(16.0);
 
+/// Widest a tab's title gets; a narrower strip shares its width out evenly.
+const TAB_TITLE_MAX: f32 = 160.0;
+/// Narrowest a title gets before the strip scrolls instead: a few letters.
+const TAB_TITLE_MIN: f32 = 44.0;
+/// What a pill holds besides its title: 10 pt left padding, the 14 pt glyph,
+/// two 6 pt gaps, the 20 pt close box and 6 pt right padding.
+const TAB_CHROME: f32 = 62.0;
+const TAB_GAP: f32 = 4.0;
+
+/// The width each tab title may take when `count` tabs share a strip
+/// `strip_w` wide: the titles shrink together until they reach
+/// [`TAB_TITLE_MIN`], and past that the strip scrolls.
+pub(crate) fn tab_title_max(strip_w: f32, count: usize) -> f32 {
+    if count == 0 || !strip_w.is_finite() {
+        return TAB_TITLE_MAX;
+    }
+    let each = (strip_w + TAB_GAP) / count as f32 - TAB_GAP - TAB_CHROME;
+    each.clamp(TAB_TITLE_MIN, TAB_TITLE_MAX)
+}
+
 pub fn tab_bar(s: &State, ink: &Ink) -> El {
-    let mut tabs = row().grow(1.0).min_w(0.0).items_center().gap(4.0);
     let count = s.visible_tabs().count();
+    // The strip's own width from the last layout (rune re-runs the view when
+    // it changes): the tabs shrink to fit it rather than run under New tab.
+    let strip_w = rune::memo::layout_with("tab-strip", |r| r[2].round()).unwrap_or(f32::INFINITY);
+    let title_max = tab_title_max(strip_w, count);
+    // A viewport: when even the narrowest tabs don't fit, the strip scrolls
+    // sideways (wheel, trackpad) and New tab and the split buttons stay put.
+    let mut tabs = row()
+        .key("tab-strip")
+        .grow(1.0)
+        .min_w(0.0)
+        .shrink()
+        .items_center()
+        .gap(TAB_GAP)
+        .scroll_x()
+        .scroll_x_wheel(true)
+        // Each edge fades while tabs hide under it, so a cut pill reads as
+        // more to scroll to; a tab scrolled into view stops clear of it.
+        .scroll_edge_fade(24.0)
+        .scroll_margin(24.0);
     for (pos, (i, tab)) in s.visible_tabs().enumerate() {
-        tabs = tabs.child(tab_el(tab, i, pos, count, s, ink));
+        tabs = tabs.child(tab_el(tab, i, pos, count, title_max, s, ink));
     }
     // A border is drawn inside the box without shrinking the space children are
     // centred in, so a 40 pt bar with a bottom line centred its 32 pt tabs in 40 and
@@ -885,7 +923,15 @@ fn split_button(
 /// Dragging a pill sideways reorders it among the visible tabs (`pos` of `count`): it
 /// follows the pointer, its neighbours step aside, and the drop moves the tab. A press
 /// that doesn't move is still a click.
-fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &Ink) -> El {
+fn tab_el(
+    tab: &Tab,
+    index: usize,
+    pos: usize,
+    count: usize,
+    title_max: f32,
+    s: &State,
+    ink: &Ink,
+) -> El {
     let active = !matches!(s.view, View::Preview | View::Bots) && index == s.active_tab;
     let lifted = s.tab_reorder.dragging() == Some(pos);
     let title = tab.title.clone();
@@ -956,7 +1002,8 @@ fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &In
         .child(
             theme::txt(&title, TAB, if active { ink.text } else { ink.muted })
                 .group_color(ink.text)
-                .max_w(160.0)
+                .min_w(0.0)
+                .max_w(title_max)
                 .truncate_middle()
                 .help_when_truncated(title.clone()),
         );
@@ -972,7 +1019,18 @@ fn tab_el(tab: &Tab, index: usize, pos: usize, count: usize, s: &State, ink: &In
     // Titles vary, so each tab's laid-out width is kept: a drop lands past a neighbour
     // once the pointer crosses that neighbour's middle, however wide it is.
     let width_id = tab.id.clone();
+    let mount_id = tab.id.clone();
     pill.child(close)
+        // A tab that opens as the active one (New tab, ⌘T, a session from the
+        // sidebar) is scrolled into sight when the strip overflows.
+        .on_mount(move |s: &mut State, tx: &mut Tx| {
+            if s.open_tabs
+                .get(s.active_tab)
+                .is_some_and(|t| t.id == mount_id)
+            {
+                tx.scroll_into_view(format!("tab:{mount_id}"));
+            }
+        })
         .on_layout(move |s: &mut State, rect: [f32; 4]| {
             s.tab_widths.insert(width_id.clone(), rect[2]);
         })
@@ -1229,7 +1287,7 @@ pub fn controls_bar(s: &State, ink: &Ink) -> El {
 
     let mut crumb = row().min_w(0.0).shrink().items_center();
     if let Some(pn) = project_name {
-        crumb = crumb.child(theme::txt(&format!("{pn} › "), T14, ink.muted));
+        crumb = crumb.child(theme::line(&format!("{pn} › "), T14, ink.muted));
     }
     if let Some(a) = agent {
         let (glyph, tint) = theme::agent_glyph(sv.agent_id(), ink);
@@ -1241,6 +1299,8 @@ pub fn controls_bar(s: &State, ink: &Ink) -> El {
     }
     crumb = crumb.child(
         theme::txt(&title, T14M, ink.text)
+            .min_w(0.0)
+            .shrink()
             .truncate_middle()
             .help_when_truncated(title.clone()),
     );

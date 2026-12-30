@@ -989,7 +989,7 @@ pub fn view(s: &State, ink: &Ink, k: &Kit) -> El {
     let has_base = tab.base.is_some();
     let body = match &tab.content {
         Content::Loading(_) => theme::txt("Loading file preview...", theme::T12, ink.muted),
-        Content::Error(error) => theme::txt(error, theme::T12, ink.warning).px(12.0).py(8.0),
+        Content::Error(error) => theme::msg(error, theme::T12, ink.warning).px(12.0).py(8.0),
         Content::Media(media) => media::view(media, ink),
         Content::Ready(file) if file.kind == "text" && has_base && tab.mode == Mode::Changes => {
             if tab.diff.files().is_empty() {
@@ -1042,7 +1042,7 @@ pub fn view(s: &State, ink: &Ink, k: &Kit) -> El {
                 "nonutf8" => "Non-UTF-8 file - no text preview",
                 _ => "This file cannot be previewed",
             };
-            theme::txt(reason, theme::T12, ink.warning).px(12.0).py(8.0)
+            theme::msg(reason, theme::T12, ink.warning).px(12.0).py(8.0)
         }
     };
     let text_ready = matches!(&tab.content, Content::Ready(file) if file.kind == "text");

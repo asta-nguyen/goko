@@ -162,7 +162,7 @@ fn header(s: &State, ink: &Ink, entry: &BotListEntry) -> El {
         if index > 0 {
             details = details.child(theme::txt("·", T12, ink.muted));
         }
-        details = details.child(theme::txt(part, T12, ink.muted));
+        details = details.child(theme::line(part, T12, ink.muted));
     }
     let mut entries = TABS.to_vec();
     if s.daemon.supports_project_runs() {
@@ -170,9 +170,12 @@ fn header(s: &State, ink: &Ink, entry: &BotListEntry) -> El {
     }
     let selected = entries.iter().position(|(_, tab)| *tab == s.bots.tab);
     let labels: Vec<&str> = entries.iter().map(|(label, _)| *label).collect();
+    let tabs_w = if entries.len() == 4 { 400.0 } else { 240.0 };
+    // Filling a box that prefers `tabs_w` and gives way in a narrow window,
+    // so the segments shrink with it instead of running past the view.
     let tabs = rune_kit::SegmentedControl::new(&labels, selected)
         .label("Bot view")
-        .width(Some(if entries.len() == 4 { 400.0 } else { 240.0 }))
+        .width(None)
         .on_pick(move |s: &mut State, index: usize, _tx: &mut Tx| {
             if let Some((_, tab)) = entries.get(index) {
                 state::set_tab(s, *tab);
@@ -187,8 +190,11 @@ fn header(s: &State, ink: &Ink, entry: &BotListEntry) -> El {
         .pb(12.0)
         .gap(6.0)
         .child(
+            // The view tabs drop under the name when the two don't fit side
+            // by side; the name then cuts with "…" on its own line.
             row()
                 .w_full()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(12.0)
@@ -196,13 +202,14 @@ fn header(s: &State, ink: &Ink, entry: &BotListEntry) -> El {
                     row()
                         .grow(1.0)
                         .min_w(0.0)
+                        .shrink()
                         .gap(8.0)
                         .items_center()
                         .child(avatar(ink, Some(&bot.id), &bot.name, 32.0))
-                        .child(theme::txt(&bot.name, T14M, ink.text).truncate())
+                        .child(theme::line(&bot.name, T14M, ink.text))
                         .child(status_chip(entry, ink)),
                 )
-                .child(tabs),
+                .child(row().w(tabs_w).min_w(0.0).shrink().child(tabs)),
         )
         .child(details)
 }

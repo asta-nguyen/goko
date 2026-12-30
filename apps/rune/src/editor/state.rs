@@ -489,6 +489,9 @@ pub struct HistoryState {
     /// History root width measured by `on_layout_tx`; feeds the Right
     /// position's detail-width render clamp.
     pub measured_root_width: f32,
+    /// Toolbar height measured by `on_layout_tx`: 34 on one line, taller
+    /// when a narrow pane wraps its controls. 0 until measured.
+    pub measured_toolbar_height: f32,
     /// Measured width of a commit row's description cell; caps the ref
     /// pills so the subject keeps room. 0 until measured.
     pub desc_width: f32,
@@ -873,6 +876,7 @@ impl EditorState {
                 table: TableState::new(),
                 measured_root_height: 0.0,
                 measured_root_width: 0.0,
+                measured_toolbar_height: 0.0,
                 desc_width: 0.0,
                 measured_detail_height: 0.0,
                 row_menu: None,

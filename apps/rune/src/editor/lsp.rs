@@ -2492,7 +2492,7 @@ pub fn servers_view(s: &crate::State, ink: &crate::theme::Ink, k: &Kit) -> El {
     let mut body = col().gap(6.0).padding(12.0);
     body = body.child(theme::txt("Language servers", theme::T14M, ink.text));
     if let Some(err) = &lsp.config_error {
-        body = body.child(theme::txt(err, theme::T11M_LH, ink.muted));
+        body = body.child(theme::msg(err, theme::T11M_LH, ink.muted));
     }
     if lsp.runtime_failed {
         body = body.child(theme::txt(
@@ -2577,17 +2577,17 @@ fn server_row(s: &crate::State, ink: &crate::theme::Ink, k: &Kit, entry: &Server
         row()
             .gap(8.0)
             .items_center()
-            .child(theme::txt(&entry.id, theme::T12M, ink.text))
-            .child(theme::txt(&state_label, theme::T11M_LH, ink.muted)),
+            .child(theme::line(&entry.id, theme::T12M, ink.text))
+            .child(theme::line(&state_label, theme::T11M_LH, ink.muted)),
     );
-    lines = lines.child(theme::txt(&entry.command, theme::T11M_LH, ink.muted));
+    lines = lines.child(theme::msg(&entry.command, theme::T11M_LH, ink.muted));
     let exts: Vec<String> = entry.spec.languages.keys().cloned().collect();
-    lines = lines.child(theme::txt(
+    lines = lines.child(theme::msg(
         &format!(".{} → {}", exts.join(", ."), langs.join(", ")),
         theme::T11M_LH,
         ink.muted,
     ));
-    lines = lines.child(theme::txt(&feature_summary, theme::T11M_LH, ink.muted));
+    lines = lines.child(theme::msg(&feature_summary, theme::T11M_LH, ink.muted));
     // Command override: an inline single-line field + Save/Cancel.
     if ed.lsp.command_edit_id.as_deref() == Some(entry.id.as_str()) {
         let input = rune::text_input(&ed.lsp.command_edit, theme::T12)
