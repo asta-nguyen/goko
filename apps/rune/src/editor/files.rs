@@ -1465,6 +1465,7 @@ pub(super) fn reveal_path(s: &mut State, path: &str, tx: &mut Tx) {
     if s.editor.checkout_key.is_none() {
         return;
     }
+    s.editor.mark_followed();
     s.editor.files.search.open = false;
     let warm = s.editor.files.model_checkout == s.editor.checkout_key;
     if !s.editor.files.filter.text.is_empty() {
@@ -5872,5 +5873,104 @@ mod tests {
         let mut rt = kb_runtime(s);
         rt.frame(0.0);
         assert!(doc_tabs(&rt).is_empty(), "no document, no tab strip");
+    }
+
+    /// Open `path` as a tab in `s`, active.
+    fn open_tab(s: &mut State, path: &str) {
+        let file = app_core::git_view::GitViewFile {
+            path: path.into(),
+            kind: "text",
+            text: Some("x\n".into()),
+            truncated: false,
+            size: 2,
+        };
+        s.editor
+            .tabs
+            .open(&mut s.editor.doc, draft::OpenDoc::new(path, &file));
+    }
+
+    /// Like VS Code's explorer: the active tab's file is selected, the
+    /// folders above it open and its row is queued to scroll into view —
+    /// once per tab change, so the user can move the selection after.
+    #[test]
+    fn tree_follows_the_active_tab() {
+        let mut s = scene();
+        s.editor.files.model.collapse_all();
+        open_tab(&mut s, "src/a.rs");
+        assert!(s.editor.follow_active_doc());
+        let m = &s.editor.files.model;
+        assert!(m.is_selected("src/a.rs"));
+        assert!(m.visible_row("src/a.rs").is_some(), "src opened");
+        assert_eq!(s.editor.files.scroll_to.as_deref(), Some("src/a.rs"));
+
+        s.editor.files.scroll_to = None;
+        s.editor.files.model.select("top.txt");
+        assert!(!s.editor.follow_active_doc(), "same tab: nothing moves");
+        assert!(s.editor.files.model.is_selected("top.txt"));
+        assert_eq!(s.editor.files.scroll_to, None);
+
+        open_tab(&mut s, "docs/guide.md");
+        assert!(s.editor.follow_active_doc());
+        assert!(s.editor.files.model.is_selected("docs/guide.md"));
+        assert!(!s.editor.files.model.is_selected("top.txt"));
+
+        assert!(s.editor.activate_tab("src/a.rs"));
+        assert!(s.editor.follow_active_doc(), "switching back follows");
+        assert!(s.editor.files.model.is_selected("src/a.rs"));
+
+        s.editor.close_tab("src/a.rs");
+        assert!(s.editor.follow_active_doc(), "the neighbour that activates");
+        assert!(s.editor.files.model.is_selected("docs/guide.md"));
+
+        s.editor.close_tab("docs/guide.md");
+        assert!(!s.editor.follow_active_doc(), "no tab: selection stays");
+        assert!(s.editor.files.model.is_selected("docs/guide.md"));
+        assert_eq!(s.editor.files.followed, None);
+    }
+
+    /// A tab opened before the file list lands is followed once it does;
+    /// a pending reveal, a name being typed or a filter hiding the file
+    /// holds the follow back until it clears.
+    #[test]
+    fn tree_follow_waits_for_the_tree() {
+        let mut s = scene();
+        s.editor.files.model_checkout = None;
+        open_tab(&mut s, "src/b.rs");
+        assert!(!s.editor.follow_active_doc(), "list still loading");
+        s.editor.rebuild_file_model();
+        assert!(s.editor.follow_active_doc());
+        assert!(s.editor.files.model.is_selected("src/b.rs"));
+
+        open_tab(&mut s, "src/a.rs");
+        s.editor.files.reveal = Some("top.txt".into());
+        assert!(!s.editor.follow_active_doc(), "a pending reveal goes first");
+        s.editor.files.reveal = None;
+
+        s.editor.files.filter = rune::edit::TextEdit::new("guide");
+        s.editor.rebuild_file_model();
+        assert!(!s.editor.follow_active_doc(), "the filter hides the file");
+        s.editor.files.filter = rune::edit::TextEdit::new("");
+        s.editor.rebuild_file_model();
+        assert!(s.editor.follow_active_doc());
+        assert!(s.editor.files.model.is_selected("src/a.rs"));
+    }
+
+    /// An explicit reveal (Changes' "Open in Files") keeps its row: the
+    /// tree goes back to following only when the active tab changes.
+    #[test]
+    fn explicit_reveal_is_not_undone_by_the_follow() {
+        let mut s = scene();
+        open_tab(&mut s, "src/a.rs");
+        let mut rt = Runtime::new(s, files_only, (900.0, 700.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt.update(|st: &mut State, tx: &mut Tx| reveal_path(st, "top.txt", tx));
+        rt.frame(1.0 / 60.0);
+        let s = &mut rt.state;
+        assert!(s.editor.files.model.is_selected("top.txt"));
+        assert!(!s.editor.follow_active_doc());
+        assert!(s.editor.files.model.is_selected("top.txt"));
+        open_tab(s, "docs/guide.md");
+        assert!(s.editor.follow_active_doc());
+        assert!(s.editor.files.model.is_selected("docs/guide.md"));
     }
 }

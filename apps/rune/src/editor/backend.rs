@@ -2545,6 +2545,47 @@ impl EditorState {
         }
     }
 
+    /// The Files tree follows the active tab, as VS Code's explorer does:
+    /// once per tab change it opens the folders above the file, selects its
+    /// row and leaves the scroll for the view (`files.scroll_to`, applied
+    /// once the tree shows). Keyboard focus stays where it is. It waits for
+    /// the tree to list the checkout, for a pending reveal to land (Changes'
+    /// "Open in Files", a move, a new entry), for a name being typed, and
+    /// for a filter that hides the file. `true` when the tree changed.
+    pub fn follow_active_doc(&mut self) -> bool {
+        let (Some(key), Some(doc)) = (self.checkout_key.as_deref(), self.doc.as_ref()) else {
+            self.files.followed = None;
+            return false;
+        };
+        if self
+            .files
+            .followed
+            .as_ref()
+            .is_some_and(|(k, p)| k == key && *p == doc.path)
+            || self.files.reveal.is_some()
+            || self.files.inline.is_some()
+            || self.files.model_checkout.as_deref() != Some(key)
+            || !self.files.model.get(&doc.path).is_some_and(|n| !n.dir)
+        {
+            return false;
+        }
+        let path = doc.path.clone();
+        self.files.model.expand_to(&path);
+        self.files.model.select(&path);
+        self.files.scroll_to = Some(path.clone());
+        self.files.followed = Some((key.to_owned(), path));
+        true
+    }
+
+    /// An explicit reveal owns the tree's selection until the active tab
+    /// changes, so following the tab does not undo it.
+    pub(crate) fn mark_followed(&mut self) {
+        self.files.followed = match (self.checkout_key.as_ref(), self.doc.as_ref()) {
+            (Some(key), Some(doc)) => Some((key.clone(), doc.path.clone())),
+            _ => None,
+        };
+    }
+
     /// The active-document slot changed (tab switch, close-neighbour,
     /// guard activation): re-arm the highlight debounce, re-request blame
     /// and line changes — they follow the active doc — and probe the file

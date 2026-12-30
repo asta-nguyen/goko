@@ -1834,9 +1834,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= bots::state::poll(s);
     changed |= editor::session::try_restore_last(s);
     changed |= editor::session::try_terminal_entry(s, tx);
-    if let Some(path) = s.editor.files.scroll_to.take()
-        && s.view == View::Editor
+    // The Files tree follows the active tab, as VS Code's explorer does.
+    changed |= s.editor.follow_active_doc();
+    // A row to scroll to waits until the tree shows (Files section, no
+    // content search over it).
+    if s.view == View::Editor
         && s.editor.section == editor::state::Section::Files
+        && !s.editor.files.search.open
+        && let Some(path) = s.editor.files.scroll_to.take()
     {
         tx.scroll_into_view_in("files", path);
     }
